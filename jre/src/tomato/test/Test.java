@@ -98,6 +98,10 @@ public class Test {
         MethodDispatchTest.testNullReceivers();
         MethodDispatchTest.testInterfaceThrow();
         MethodDispatchTest.testArrayObjectMethod();
+        DefaultMethodTest.testInherited();
+        DefaultMethodTest.testSpecificDefault();
+        DefaultMethodTest.testClassWins();
+        DefaultMethodTest.testExplicitSuper();
         InstanceOfTest.testNull();
         InstanceOfTest.testHierarchy();
         InstanceOfTest.testArrays();

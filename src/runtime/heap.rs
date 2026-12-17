@@ -154,6 +154,15 @@ impl Heap {
         self.memory[start] & 0b10000000 == 0
     }
 
+    // 只复制实例字段，引用仍然指向原对象，保留新分配的对象头。
+    pub fn clone_instance(&mut self, id: u32, class: &Class) -> Result<usize, Throwable> {
+        let copy = self.create_object(class)?;
+        let src = (self.address_map[id as usize] + OBJECT_HEADER_SIZE) as usize;
+        let dst = (self.address_map[copy] + OBJECT_HEADER_SIZE) as usize;
+        self.memory.copy_within(src..src + class.instance_size as usize, dst);
+        Ok(copy)
+    }
+
     pub fn get_object_class_id(&self, object_id: usize) -> Result<u32,Throwable> {
         let start = self.address_map[object_id] as usize;
         let mut array = [0u8;4];

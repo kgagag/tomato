@@ -81,6 +81,8 @@ pub enum Exception {
     // ========== CheckedException（检查异常）==========
     // 这些异常继承自 java.lang.Exception 但不是 RuntimeException
     
+    CloneNotSupportedException(String),
+
     /// IO异常
     /// 发生某种 I/O 异常时抛出的信号
     IOException {
@@ -452,6 +454,7 @@ impl Exception {
     pub fn message(&self) -> String {
         match self {
             Exception::NullPointerException(msg)
+            | Exception::CloneNotSupportedException(msg)
             | Exception::ArithmeticException(msg)
             | Exception::IllegalArgumentException(msg)
             | Exception::IllegalStateException(msg)
@@ -519,6 +522,7 @@ impl Exception {
     pub fn type_name(&self) -> &'static str {
         match self {
             Exception::NullPointerException(_) => "NullPointerException",
+            Exception::CloneNotSupportedException(_) => "CloneNotSupportedException",
             Exception::ArrayIndexOutOfBoundsException { .. } => "ArrayIndexOutOfBoundsException",
             Exception::ClassCastException { .. } => "ClassCastException",
             Exception::ArithmeticException(_) => "ArithmeticException",

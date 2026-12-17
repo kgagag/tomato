@@ -9,6 +9,17 @@ use crate::{
     utils::java,
 };
 
+pub fn get_length(frame: &mut StackFrame, heap: &Heap) -> Result<(), Throwable> {
+    let Some(StackFrameValue::Reference(id)) = frame.op_stack.pop() else {
+        return Err(Exception::null_pointer("Array.getLength").into());
+    };
+    if !heap.is_array(id as usize) {
+        return Err(Exception::IllegalArgumentException("Argument is not an array".into()).into());
+    }
+    frame.op_stack.push(StackFrameValue::Int(heap.get_array_length(id) as i32));
+    Ok(())
+}
+
 pub fn new_array(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,

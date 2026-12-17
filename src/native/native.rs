@@ -11,12 +11,12 @@ use crate::{
 
 use super::{
     native_access_controller::do_privileged,
-    native_array::new_array,
+    native_array::{get_length, new_array},
     native_class::{desired_assertion_status0, for_name, get_primitive_class},
     native_math::{
         self, double_to_raw_long_bits, float_to_raw_int_bits, int_bits_to_float, long_bits_to_double,
     },
-    native_object::{get_class, hash_code},
+    native_object::{clone_object, get_class, hash_code},
     native_system::{self, array_copy},
     native_throwable,
 };
@@ -148,13 +148,20 @@ pub fn run_native(
             int_bits_to_float(&mut vm_stack[frame_index]);
             Ok(())
         }
-        ("java/lang/Object", "hashCode", "()I") => {
+        ("java/lang/Object", "clone", "()Ljava/lang/Object;") => {
+            clone_object(vm_stack.last_mut().unwrap(), heap, metaspace)
+        }
+        ("java/lang/Object", "hashCode", "()I")
+        | ("java/lang/System", "identityHashCode", "(Ljava/lang/Object;)I") => {
             let frame_index = vm_stack.len() - 1;
             hash_code(&mut vm_stack[frame_index]);
             Ok(())
         }
         ("java/lang/Object", "getClass", "()Ljava/lang/Class;") => {
             get_class(vm_stack, heap, metaspace)
+        }
+        ("java/lang/reflect/Array", "getLength", "(Ljava/lang/Object;)I") => {
+            get_length(vm_stack.last_mut().unwrap(), heap)
         }
         ("java/lang/reflect/Array", "newArray", "(Ljava/lang/Class;I)Ljava/lang/Object;") => {
             new_array(vm_stack, heap, metaspace)

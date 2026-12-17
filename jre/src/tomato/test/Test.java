@@ -291,6 +291,14 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // 对象身份、数组反射和浅拷贝
+        SystemIdentityTest.test();
+        ReflectArrayLengthTest.test();
+        ArrayCloneTest.test();
+        ObjectCloneTest.test();
+        ArrayListCloneTest.test();
+        HashMapCloneTest.test();
+
         // 字符串、包装类、小数和内存流
         StringTest.test();
         StringBuilderTest.test();

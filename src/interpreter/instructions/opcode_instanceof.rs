@@ -10,7 +10,7 @@ use crate::{
 };
 
 // 只读已有的类型信息，避免 instanceof 触发目标类的静态初始化。
-fn matches_class(id: usize, target: &str, metaspace: &Metaspace) -> bool {
+pub(crate) fn matches_class(id: usize, target: &str, metaspace: &Metaspace) -> bool {
     let class = &metaspace.classes[id];
     if class.class_name == target || target == "java/lang/Object" {
         return true;

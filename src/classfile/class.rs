@@ -157,8 +157,15 @@ pub struct FieldInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct BootstrapMethod {
+    pub handle: u16,
+    pub arguments: Vec<u16>,
+}
+
+#[derive(Debug, Clone)]
 pub enum AttributeInfo {
     Code(CodeAttribute),
+    BootstrapMethods(Vec<BootstrapMethod>),
     Exceptions(Vec<u16>),
     SourceFile(String),
     Reflection(String, Vec<u8>),

@@ -10,6 +10,7 @@ pub mod op_code {
     use opcode_goto::*;
     use opcode_instanceof::*;
     use opcode_invoke::*;
+    use opcode_invokedynamic::invokedynamic;
     use opcode_ldc::*;
     use opcode_load::*;
     use opcode_math::*;
@@ -366,7 +367,7 @@ pub mod op_code {
                 0xb7 => runtime.execute(vm_stack, invokespecial),
                 0xb8 => runtime.execute(vm_stack, invokestatic),
                 0xb9 => runtime.execute(vm_stack, invokeinterface),
-                // 0xba => invokedynamic(&mut vm_stack[frame_index]),
+                0xba => runtime.execute(vm_stack, invokedynamic),
                 0xbb => runtime.execute(vm_stack, _new),
                 0xbc => runtime.execute(vm_stack, newarray),
                 0xbd => runtime.execute(vm_stack, anewarray),

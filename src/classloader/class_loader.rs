@@ -1,5 +1,5 @@
 use crate::classfile::class;
-use crate::classfile::class::AttributeInfo;
+use crate::classfile::class::{AttributeInfo, BootstrapMethod};
 use crate::classfile::class::{Class, InitState};
 use crate::classfile::class::CodeAttribute;
 use crate::classfile::class::ConstantPoolInfo;
@@ -118,7 +118,7 @@ fn parse_descriptor(descriptor: &Vec<u8>) -> Result<Option<Vec<DataType>>, Strin
     }
 }
 
-fn parse_field_descriptor(descriptor: Vec<u8>) -> Result<DataType, Throwable> {
+pub(crate) fn parse_field_descriptor(descriptor: Vec<u8>) -> Result<DataType, Throwable> {
     let mut index: usize = 0;
     let descriptor_length = descriptor.len();
     let descriptor_char = descriptor[index] as char;
@@ -789,6 +789,26 @@ fn line_numbers(mut data: &[u8], pool: &[ConstantPoolInfo]) -> Result<Vec<(u16, 
     Ok(lines)
 }
 
+// 每一项包含引导方法的 MethodHandle 索引及其静态参数的常量池索引。
+fn bootstrap_methods(bytes: &[u8]) -> Result<AttributeInfo, Throwable> {
+    let invalid = || JvmError::class_format("class", "Invalid BootstrapMethods", None);
+    let mut data = bytes;
+    let mut next = || data.read_u16::<BigEndian>().map_err(|_| invalid());
+    let mut methods = Vec::new();
+    for _ in 0..next()? {
+        let handle = next()?;
+        let mut arguments = Vec::new();
+        for _ in 0..next()? {
+            arguments.push(next()?);
+        }
+        methods.push(BootstrapMethod { handle, arguments });
+    }
+    if !data.is_empty() {
+        return Err(invalid().into());
+    }
+    Ok(AttributeInfo::BootstrapMethods(methods))
+}
+
 pub fn get_attribute(
     constant_pool: &Vec<ConstantPoolInfo>,
     cnt: u16,
@@ -796,18 +816,25 @@ pub fn get_attribute(
 ) -> Result<Vec<AttributeInfo>, Throwable> {
     let mut ans: Vec<AttributeInfo> = Vec::new();
     for _i in 0..cnt {
-        let attribute_name_index = cursor.read_u16::<BigEndian>().unwrap();
-        let attribute_length = cursor.read_u32::<BigEndian>().unwrap();
-        let mut attr_info: Vec<u8> = Vec::new();
-        for _j in 0..attribute_length {
-            attr_info.push(cursor.read_u8().unwrap());
+        let invalid = || JvmError::class_format("class", "Invalid attribute", None);
+        let attribute_name_index = cursor.read_u16::<BigEndian>().map_err(|_| invalid())?;
+        let attribute_length = cursor.read_u32::<BigEndian>().map_err(|_| invalid())?;
+        if cursor.position() + u64::from(attribute_length) > cursor.get_ref().len() as u64 {
+            return Err(invalid().into());
         }
+        let mut attr_info = vec![0; attribute_length as usize];
+        cursor.read_exact(&mut attr_info).map_err(|_| invalid())?;
         let mut index: usize = 0;
-        let cons = &constant_pool[attribute_name_index as usize];
+        let cons = constant_pool.get(attribute_name_index as usize).ok_or_else(invalid)?;
         match cons {
             ConstantPoolInfo::Utf8(attr_name) => {
                 if matches!(attr_name.as_str(), "InnerClasses" | "EnclosingMethod" | "Signature" | "RuntimeVisibleAnnotations") {
                     ans.push(AttributeInfo::Reflection(attr_name.clone(), attr_info));
+                } else if attr_name == "BootstrapMethods" {
+                    if ans.iter().any(|a| matches!(a, AttributeInfo::BootstrapMethods(_))) {
+                        return Err(invalid().into());
+                    }
+                    ans.push(bootstrap_methods(&attr_info)?);
                 } else if attr_name == "SourceFile" {
                     if attr_info.len() != 2 {
                         return Err(JvmError::class_format("class", "Invalid SourceFile length", None).into());
@@ -1121,14 +1148,24 @@ pub fn find_class<'a>(
         return Ok(&mut metaspace.classes[id]);
     }
 
-    let mut class = load_class(class_name, vm_stack, heap, metaspace)?;
+    let class = load_class(class_name, vm_stack, heap, metaspace)?;
+    let id = register_class(class, heap, metaspace)?;
+    Ok(&mut metaspace.classes[id])
+}
+
+// 普通 class 文件和 invokedynamic 生成的类共用字段布局、方法表和 GC 注册。
+pub(crate) fn register_class(
+    mut class: Class,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<usize, Throwable> {
     let id = metaspace.classes.len();
     class.id = id;
     parse_method_field(&mut class, &mut metaspace.method_area)?;
     heap.register_class(&class);
+    metaspace.class_map.insert(class.class_name.clone(), id);
     metaspace.classes.push(class);
-    metaspace.class_map.insert(class_name.clone(), id);
-    Ok(&mut metaspace.classes[id])
+    Ok(id)
 }
 
 // new、访问静态字段、调用静态方法时才主动初始化声明类。

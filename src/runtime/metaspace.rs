@@ -18,6 +18,8 @@ pub struct Metaspace {
     pub threads: Arc<super::threads::Threads>,
     pub classes: Vec<Class>,
     pub class_map: HashMap<String, usize>,
+    // 每条 invokedynamic 指令首次链接后，缓存目标类或链接错误。
+    pub(crate) dynamic_sites: HashMap<String, Result<usize, Throwable>>,
     pub method_area: HashMap<String, MethodInfo>,
 }
 
@@ -35,6 +37,7 @@ impl Metaspace {
             classes: vec![],
             class_map: HashMap::new(),
             method_area: HashMap::new(),
+            dynamic_sites: HashMap::new(),
         }
     }
 

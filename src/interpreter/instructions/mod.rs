@@ -10,6 +10,7 @@ pub mod opcode_field;
 pub mod opcode_goto;
 pub mod opcode_instanceof;
 pub mod opcode_invoke;
+pub mod opcode_invokedynamic;
 pub mod opcode_ldc;
 pub mod opcode_load;
 pub mod opcode_math;

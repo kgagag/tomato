@@ -1,0 +1,78 @@
+//! Java 8 的 invokedynamic。链接发生在第一次执行时，每次调用只传入本次捕获的值。
+use super::opcode_field::write_value;
+use crate::{
+    classfile::class::InitState,
+    classloader::{class_loader, lambda},
+    common::{
+        error::{JvmError, Throwable},
+        stack_frame::StackFrame,
+        value::StackFrameValue,
+    },
+    runtime::{heap::Heap, metaspace::Metaspace},
+};
+
+pub fn invokedynamic(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let frame = stack.last().unwrap();
+    let invalid = || {
+        JvmError::class_format(
+            &frame.class_name,
+            "Invalid invokedynamic",
+            Some(frame.pc as u32),
+        )
+    };
+    let Some([hi, lo, 0, 0]) = frame.code.get(frame.pc + 1..frame.pc + 5) else {
+        return Err(invalid().into());
+    };
+    let index = u16::from_be_bytes([*hi, *lo]);
+    // 同一个常量池项可以被多个不同的调用点引用。
+    let site = format!(
+        "{}.{}{}@{}",
+        frame.class, frame.method_name, frame.descriptor, frame.pc
+    );
+    let id = if let Some(result) = space.dynamic_sites.get(&site) {
+        result.clone()?
+    } else {
+        let result = lambda::link(&space.classes[frame.class], index, space).and_then(|class| {
+            for name in class.interface_names() {
+                let interface = class_loader::find_class(&name, stack, heap, space)?;
+                if interface.access_flags & 0x0200 == 0 {
+                    return Err(JvmError::BootstrapMethodError {
+                        method_name: "invokedynamic".into(),
+                        cause: None,
+                        message: format!("{name} is not an interface"),
+                    }
+                    .into());
+                }
+            }
+            class_loader::register_class(class, heap, space)
+        });
+        space.dynamic_sites.insert(site, result.clone());
+        result?
+    };
+
+    if space.classes[id].init_state != InitState::Initialized {
+        let name = space.classes[id].class_name.clone();
+        class_loader::init_class(&name, stack, heap, space)?;
+    }
+    let class = &space.classes[id];
+    let frame = stack.last_mut().unwrap();
+    let start = frame
+        .op_stack
+        .len()
+        .checked_sub(class.field_info.len())
+        .ok_or_else(|| {
+            JvmError::class_format(&frame.class_name, "Missing captured values", None)
+        })?;
+    let object = heap.create_object(class)? as u32;
+    for (field, &value) in class.field_info.values().zip(&frame.op_stack[start..]) {
+        write_value(heap, object, field.offset, &field.data_type, value)?;
+    }
+    frame.op_stack.truncate(start);
+    frame.op_stack.push(StackFrameValue::Reference(object));
+    frame.pc += 5;
+    Ok(())
+}

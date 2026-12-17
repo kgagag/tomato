@@ -153,25 +153,24 @@ public class MyHashSetTest {
         }
     }
     
-    // 测试toArray方法
-//    public int testToArray() {
-//        MyHashSet<String> set = new MyHashSet<>();
-//        set.add("first");
-//        set.add("second");
-//        set.add("third");
-//
-//        String[] array = set.toArray();
-//        StringHelper.print20240503("testToArray - 转换的数组: " + Arrays.toString(array));
-//
-//        if (array.length == 3) {
-//            StringHelper.print20240503("测试通过: toArray方法正常工作");
-//            return Result.SUCCESS;
-//        } else {
-//            StringHelper.print20240503("测试失败: 数组转换不正确");
-//            return Result.FAILED;
-//        }
-//    }
-    
+    public int testToArray() {
+        MyHashSet<String> set = new MyHashSet<>();
+        Object[] empty = set.toArray();
+        if (empty.length != 0) return Result.FAILED;
+        set.add("first");
+        set.add("second");
+        set.add("third");
+
+        Object[] array = set.toArray();
+        int seen = 0;
+        for (Object item : array) {
+            if ("first".equals(item)) seen |= 1;
+            if ("second".equals(item)) seen |= 2;
+            if ("third".equals(item)) seen |= 4;
+        }
+        return array.length == 3 && seen == 7 ? Result.SUCCESS : Result.FAILED;
+    }
+
     // 综合测试 - 模拟原格式
     public int testOriginalFormat() {
         MyHashSet<String> set = new MyHashSet<>();
@@ -225,6 +224,8 @@ public class MyHashSetTest {
         results[7] = tester.testIterator();
         StringHelper.print20240503("");
 
+        results[8] = tester.testToArray();
+
         // 统计测试结果
         int successCount = 0;
         int failedCount = 0;
@@ -247,6 +248,6 @@ public class MyHashSetTest {
         } else {
             StringHelper.print20240503(failedCount + " 个测试失败");
         }
-        return Result.SUCCESS;
+        return failedCount == 0 ? Result.SUCCESS : Result.FAILED;
     }
 }

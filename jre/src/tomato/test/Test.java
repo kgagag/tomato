@@ -291,6 +291,16 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // 反射访问、参数转换、方法分派和嵌套类
+        FieldAccessTest.test();
+        InvokeTest.test();
+        NewInstanceTest.test();
+        ReflectDispatchTest.test();
+        ReflectFailureTest.test();
+        ReflectFieldKindsTest.test();
+        ReflectArrayAccessTest.test();
+        ReflectNestedTest.test();
+
         // 异常堆栈、重抛和打印
         ImplicitTraceTest.test();
         RethrowTraceTest.test();

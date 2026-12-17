@@ -57,36 +57,7 @@ pub fn putfield(
             let (_field_index, offset, data_type, access_flag, class_name) =
                 metaspace.get_field_tupple(owner, field_name, descriptor)?;
             if access_flag & 0x0008 == 0 {
-                match DataType::from(data_type) {
-                    DataType::Int => {
-                        heap.put_field_i32(object_id, offset, value::as_i32(&value)?);
-                    }
-                    DataType::Long => {
-                        heap.put_field_i64(object_id, offset, value::as_i64(&value)?);
-                    }
-                    DataType::Float => {
-                        heap.put_field_f32(object_id, offset, value::as_f32(&value)?);
-                    }
-                    DataType::Byte => {
-                        heap.put_field_i8(object_id, offset, value::as_i8(&value)?);
-                    }
-                    DataType::Char => {
-                        heap.put_field_i16(object_id, offset, value::as_i32(&value)? as i16);
-                    }
-                    DataType::Double => {
-                        heap.put_field_f64(object_id, offset, value::as_f64(&value)?);
-                    }
-                    DataType::Reference(_) | DataType::Array { .. } => {
-                        heap.put_field_u32(object_id, offset, value::as_u32(&value)?);
-                    }
-                    DataType::Short => {
-                        heap.put_field_i16(object_id, offset, value::as_i16(&value)?);
-                    }
-                    DataType::Boolean => {
-                        heap.put_field_i8(object_id, offset, value::as_i8(&value)?);
-                    }
-                    DataType::Unknown => todo!(),
-                }
+                write_value(heap, object_id, offset, &data_type, value)?;
             } else {
                 metaspace.put_field_value_to_root(&class_name, &field_name.clone(), value)?;
             }
@@ -139,71 +110,46 @@ pub fn getfield(
     let (_field_index, offset, data_type, access_flag, class_name) =
         metaspace.get_field_tupple(owner, field_name, descriptor)?;
     if access_flag & 0x0008 == 0 {
-        match data_type {
-            DataType::Int => {
-                let value = heap.get_field_i32(object_id, offset);
-                frame.op_stack.push(StackFrameValue::Int(value));
-            }
-            DataType::Long => {
-                let value = heap.get_field_i64(object_id, offset);
-                frame.op_stack.push(StackFrameValue::Long(value));
-            }
-            DataType::Float => {
-                let value = heap.get_field_f32(object_id, offset);
-                frame.op_stack.push(StackFrameValue::Float(value));
-            }
-            DataType::Byte => {
-                let value = heap.get_field_i8(object_id, offset);
-                frame.op_stack.push(StackFrameValue::Byte(value));
-            }
-            DataType::Char => {
-                let value = heap.get_field_i16(object_id, offset);
-                frame.op_stack.push(StackFrameValue::Int(value as u16 as i32));
-            }
-            DataType::Double => {
-                let value = heap.get_field_f64(object_id, offset);
-                frame.op_stack.push(StackFrameValue::Double(value));
-            }
-            DataType::Reference(_) => {
-                let value = heap.get_field_ptr(object_id, offset);
-                if value.is_none() {
-                    frame.op_stack.push(StackFrameValue::Null);
-                } else {
-                    frame
-                        .op_stack
-                        .push(StackFrameValue::Reference(value.unwrap()));
-                }
-            }
-            DataType::Short => {
-                let value = heap.get_field_i16(object_id, offset);
-                frame.op_stack.push(StackFrameValue::Short(value));
-            }
-            DataType::Boolean => {
-                let value = heap.get_field_i8(object_id, offset);
-                frame.op_stack.push(StackFrameValue::Boolean(value == 1));
-            }
-            DataType::Array {
-                element_type,
-                depth,
-            } => {
-                let value = heap.get_field_ptr(object_id, offset);
-                if value.is_none() {
-                    frame.op_stack.push(StackFrameValue::Null);
-                } else {
-                    frame
-                        .op_stack
-                        .push(StackFrameValue::Reference(value.unwrap()));
-                }
-            }
-            DataType::Unknown => {
-                panic!("Unknown data type")
-            }
-        }
+        frame.op_stack.push(read_value(heap, object_id, offset, &data_type));
     } else {
         frame
             .op_stack
             .push(metaspace.get_field_value_from_root(&class_name, &field_name.clone())?);
     }
     frame.pc += 3;
+    Ok(())
+}
+
+// 反射与普通字节码共用字段宽度和引用编码。
+pub(crate) fn read_value(heap: &Heap, id: u32, offset: u32, ty: &DataType) -> StackFrameValue {
+    match ty {
+        DataType::Int => StackFrameValue::Int(heap.get_field_i32(id, offset)),
+        DataType::Long => StackFrameValue::Long(heap.get_field_i64(id, offset)),
+        DataType::Float => StackFrameValue::Float(heap.get_field_f32(id, offset)),
+        DataType::Double => StackFrameValue::Double(heap.get_field_f64(id, offset)),
+        DataType::Short => StackFrameValue::Short(heap.get_field_i16(id, offset)),
+        DataType::Byte => StackFrameValue::Byte(heap.get_field_i8(id, offset)),
+        DataType::Boolean => StackFrameValue::Boolean(heap.get_field_i8(id, offset) == 1),
+        DataType::Char => StackFrameValue::Int(heap.get_field_i16(id, offset) as u16 as i32),
+        DataType::Reference(_) | DataType::Array { .. } => heap.get_field_ptr(id, offset)
+            .map_or(StackFrameValue::Null, StackFrameValue::Reference),
+        DataType::Unknown => unreachable!(),
+    }
+}
+
+pub(crate) fn write_value(
+    heap: &mut Heap, id: u32, offset: u32, ty: &DataType, value: StackFrameValue,
+) -> Result<(), Throwable> {
+    match ty {
+        DataType::Int => heap.put_field_i32(id, offset, value::as_i32(&value)?),
+        DataType::Long => heap.put_field_i64(id, offset, value::as_i64(&value)?),
+        DataType::Float => heap.put_field_f32(id, offset, value::as_f32(&value)?),
+        DataType::Double => heap.put_field_f64(id, offset, value::as_f64(&value)?),
+        DataType::Byte | DataType::Boolean => heap.put_field_i8(id, offset, value::as_i8(&value)?),
+        DataType::Char => heap.put_field_i16(id, offset, value::as_i32(&value)? as i16),
+        DataType::Short => heap.put_field_i16(id, offset, value::as_i16(&value)?),
+        DataType::Reference(_) | DataType::Array { .. } => heap.put_field_u32(id, offset, value::as_u32(&value)?),
+        DataType::Unknown => unreachable!(),
+    }
     Ok(())
 }

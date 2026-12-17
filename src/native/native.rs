@@ -123,6 +123,21 @@ pub fn run_native(
             native_system::nano_time(vm_stack, heap, metaspace);
             Ok(())
         }
+        ("sun/reflect/UnsafeFieldAccessorFactory", "read", "(Ljava/lang/reflect/Field;Ljava/lang/Object;)Ljava/lang/Object;")
+        | ("sun/reflect/UnsafeFieldAccessorFactory", "write", "(Ljava/lang/reflect/Field;Ljava/lang/Object;Ljava/lang/Object;)V") => {
+            super::native_access::field(vm_stack, heap, metaspace, key.1 == "write")
+        }
+        ("sun/reflect/TomatoAccess", "allocate", "(Ljava/lang/Class;)Ljava/lang/Object;") => {
+            super::native_access::allocate(vm_stack, heap, metaspace)
+        }
+        ("sun/reflect/TomatoAccess", "callVoid", "(Ljava/lang/reflect/Executable;Ljava/lang/Object;[Ljava/lang/Object;)V")
+        | ("sun/reflect/TomatoAccess", "callObject", "(Ljava/lang/reflect/Executable;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;")
+        | ("sun/reflect/TomatoAccess", "callInt", "(Ljava/lang/reflect/Executable;Ljava/lang/Object;[Ljava/lang/Object;)I")
+        | ("sun/reflect/TomatoAccess", "callLong", "(Ljava/lang/reflect/Executable;Ljava/lang/Object;[Ljava/lang/Object;)J")
+        | ("sun/reflect/TomatoAccess", "callFloat", "(Ljava/lang/reflect/Executable;Ljava/lang/Object;[Ljava/lang/Object;)F")
+        | ("sun/reflect/TomatoAccess", "callDouble", "(Ljava/lang/reflect/Executable;Ljava/lang/Object;[Ljava/lang/Object;)D") => {
+            super::native_access::call(vm_stack, heap, metaspace)
+        }
         ("sun/reflect/Reflection", "getCallerClass", "()Ljava/lang/Class;") => {
             native_reflect::caller_class(vm_stack, heap, metaspace)
         }
@@ -130,7 +145,13 @@ pub fn run_native(
         | ("java/lang/Class", "isAssignableFrom", "(Ljava/lang/Class;)Z") => {
             super::native_class::test_type(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
         }
-        ("java/lang/Class", "isInterface", "()Z")
+        ("sun/reflect/Reflection", "getClassAccessFlags", "(Ljava/lang/Class;)I")
+        | ("java/lang/Class", "getEnclosingMethod0", "()[Ljava/lang/Object;")
+        | ("java/lang/Class", "getDeclaringClass0", "()Ljava/lang/Class;")
+        | ("java/lang/Class", "getGenericSignature0", "()Ljava/lang/String;")
+        | ("java/lang/Class", "getRawAnnotations", "()[B")
+        | ("java/lang/Class", "getModifiers", "()I")
+        | ("java/lang/Class", "isInterface", "()Z")
         | ("java/lang/Class", "getSuperclass", "()Ljava/lang/Class;")
         | ("java/lang/Class", "getInterfaces0", "()[Ljava/lang/Class;")
         | ("java/lang/Class", "getDeclaredMethods0", "(Z)[Ljava/lang/reflect/Method;")

@@ -62,12 +62,68 @@ fn signature(descriptor: &str) -> Result<(Vec<String>, String), Throwable> {
     Ok((params, type_name(&rest[1..])?))
 }
 
+fn attribute<'a>(attrs: &'a [AttributeInfo], key: &str) -> Option<&'a [u8]> {
+    attrs.iter().find_map(|a| match a {
+        AttributeInfo::Reflection(name, bytes) if name == key => Some(bytes.as_slice()),
+        _ => None,
+    })
+}
+
+fn u16_at(data: &[u8], i: usize) -> u16 {
+    u16::from_be_bytes([data[i], data[i + 1]])
+}
+
+fn inner(class: &Class) -> Option<(u16, u16)> {
+    let data = attribute(&class.attribute_info, "InnerClasses")?;
+    data.get(2..)?
+        .chunks_exact(8)
+        .find(|row| u16_at(row, 0) == class.this_class)
+        .map(|row| (u16_at(row, 2), u16_at(row, 6)))
+}
+
+fn signature_text(class: &Class, attrs: &[AttributeInfo]) -> Option<String> {
+    let data = attribute(attrs, "Signature")?.get(..2)?;
+    match class.constant_pool.get(u16_at(data, 0) as usize)? {
+        ConstantPoolInfo::Utf8(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn annotation_bytes(data: &[u8], heap: &mut Heap) -> Result<u32, Throwable> {
+    let array = heap.create_basic_array(8, data.len() as u32, 1)? as u32;
+    for (i, b) in data.iter().enumerate() {
+        heap.put_array_element(array, i, *b as u64);
+    }
+    Ok(array)
+}
+
+fn enclosing(class: &Class) -> Option<(String, Option<(String, String)>)> {
+    let data = attribute(&class.attribute_info, "EnclosingMethod")?.get(..4)?;
+    let owner = class.class_name_at(u16_at(data, 0))?.clone();
+    let index = u16_at(data, 2);
+    if index == 0 {
+        return Some((owner, None));
+    }
+    let ConstantPoolInfo::NameAndType(n, d) = class.constant_pool.get(index as usize)? else {
+        return None;
+    };
+    let ConstantPoolInfo::Utf8(name) = class.constant_pool.get(*n as usize)? else {
+        return None;
+    };
+    let ConstantPoolInfo::Utf8(desc) = class.constant_pool.get(*d as usize)? else {
+        return None;
+    };
+    Some((owner, Some((name.clone(), desc.clone()))))
+}
+
 struct Member {
     slot: usize,
     name: String,
     descriptor: String,
     flags: u16,
     exceptions: Vec<String>,
+    signature: Option<String>,
+    annotations: Option<Vec<u8>>,
 }
 
 fn members(class: &Class, kind: &str, public_only: bool) -> Result<Vec<Member>, Throwable> {
@@ -81,6 +137,9 @@ fn members(class: &Class, kind: &str, public_only: bool) -> Result<Vec<Member>, 
                     descriptor: f.descriptor.clone(),
                     flags: f.access_flag,
                     exceptions: Vec::new(),
+                    signature: signature_text(class, &f.atrributes),
+                    annotations: attribute(&f.atrributes, "RuntimeVisibleAnnotations")
+                        .map(Vec::from),
                 });
             }
         }
@@ -118,6 +177,8 @@ fn members(class: &Class, kind: &str, public_only: bool) -> Result<Vec<Member>, 
             name,
             descriptor: utf8(m.descriptor_index)?,
             flags: m.access_flag,
+            signature: signature_text(class, &m.attributes),
+            annotations: attribute(&m.attributes, "RuntimeVisibleAnnotations").map(Vec::from),
             exceptions,
         });
     }
@@ -172,6 +233,44 @@ pub fn query(
     };
     let interface = class.is_some_and(|c| c.access_flags & 0x0200 != 0);
     let value = match op {
+        "getClassAccessFlags" => Int(class.map_or(0x0411, |c| c.access_flags as i32)),
+        "getModifiers" => Int(class.map_or(0x0411, |c| {
+            inner(c).map_or(c.access_flags & 0x7611, |(_, flags)| flags) as i32
+        })),
+        "getGenericSignature0" => match class.and_then(|c| signature_text(c, &c.attribute_info)) {
+            Some(text) => Reference(java::create_string_object(text, stack, heap, space)?),
+            None => Null,
+        },
+        "getRawAnnotations" => {
+            match class.and_then(|c| attribute(&c.attribute_info, "RuntimeVisibleAnnotations")) {
+                Some(bytes) => Reference(annotation_bytes(bytes, heap)?),
+                None => Null,
+            }
+        }
+        "getDeclaringClass0" => match class.and_then(|c| c.class_name_at(inner(c)?.0)).cloned() {
+            Some(name) => Reference(java::create_class_object(&name, stack, heap, space)?),
+            None => Null,
+        },
+        "getEnclosingMethod0" => match class.and_then(enclosing) {
+            None => Null,
+            Some((owner, method)) => {
+                let a = heap.create_reference_array(
+                    space.class_map["java/lang/Object"] as u32,
+                    3,
+                    1,
+                    12,
+                )? as u32;
+                let declaring = java::create_class_object(&owner, stack, heap, space)?;
+                heap.put_array_element(a, 0, declaring.into());
+                if let Some((name, desc)) = method {
+                    for (idx, text) in [name, desc].into_iter().enumerate() {
+                        let id = java::create_string_object(text, stack, heap, space)?;
+                        heap.put_array_element(a, idx + 1, id.into());
+                    }
+                }
+                Reference(a)
+            }
+        },
         "isInterface" => Int(interface as i32),
         "getSuperclass" => {
             let parent = if array {
@@ -219,6 +318,22 @@ pub fn query(
                 heap.create_reference_array(member_class as u32, items.len() as u32, 1, 12)? as u32;
             for (i, item) in items.into_iter().enumerate() {
                 let mut refs = vec![("clazz", owner)];
+                if let Some(text) = item.signature {
+                    refs.push((
+                        "signature",
+                        java::create_string_object(text, stack, heap, space)?,
+                    ));
+                }
+                if let Some(bytes) = item.annotations {
+                    refs.push(("annotations", annotation_bytes(&bytes, heap)?));
+                } else if kind == "Field" {
+                    // 未声明运行时注解时，直接缓存空结果，避免为解析空字节调用 SharedSecrets。
+                    let collections = "java/util/Collections".to_owned();
+                    let c = find_class(&collections, stack, heap, space)?;
+                    if let Reference(empty) = c.field_info["EMPTY_MAP"].value {
+                        refs.push(("declaredAnnotations", empty));
+                    }
+                }
                 if kind != "Constructor" {
                     // Class.searchFields 和 searchMethods 按引用比较已驻留的成员名。
                     let text = java::create_string_object(item.name.clone(), stack, heap, space)?;
@@ -240,7 +355,10 @@ pub fn query(
                 } else {
                     let (params, ret) = signature(&item.descriptor)?;
                     refs.push(("parameterTypes", mirrors(&params, stack, heap, space)?));
-                    refs.push(("exceptionTypes", mirrors(&item.exceptions, stack, heap, space)?));
+                    refs.push((
+                        "exceptionTypes",
+                        mirrors(&item.exceptions, stack, heap, space)?,
+                    ));
                     if kind == "Method" {
                         refs.push((
                             "returnType",

@@ -145,6 +145,7 @@ pub enum AttributeInfo {
     Code(CodeAttribute),
     Exceptions(Vec<u16>),
     SourceFile(String),
+    Reflection(String, Vec<u8>),
 }
 
 #[derive(Debug, Clone)]

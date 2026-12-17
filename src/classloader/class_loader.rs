@@ -806,7 +806,9 @@ pub fn get_attribute(
         let cons = &constant_pool[attribute_name_index as usize];
         match cons {
             ConstantPoolInfo::Utf8(attr_name) => {
-                if attr_name == "SourceFile" {
+                if matches!(attr_name.as_str(), "InnerClasses" | "EnclosingMethod" | "Signature" | "RuntimeVisibleAnnotations") {
+                    ans.push(AttributeInfo::Reflection(attr_name.clone(), attr_info));
+                } else if attr_name == "SourceFile" {
                     if attr_info.len() != 2 {
                         return Err(JvmError::class_format("class", "Invalid SourceFile length", None).into());
                     }

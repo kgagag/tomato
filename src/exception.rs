@@ -21,7 +21,7 @@ fn code<'a>(frame: &StackFrame, metaspace: &'a Metaspace) -> Option<&'a CodeAttr
         .iter()
         .find_map(|a| match a {
             AttributeInfo::Code(c) => Some(c),
-            AttributeInfo::Exceptions(_) | AttributeInfo::SourceFile(_) => None,
+            _ => None,
         })
 }
 

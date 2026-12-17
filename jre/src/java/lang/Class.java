@@ -1262,7 +1262,7 @@ public final class Class<T> implements java.io.Serializable,
     public Class<?> getDeclaringClass() throws SecurityException {
         final Class<?> candidate = getDeclaringClass0();
 
-        if (candidate != null)
+        if (candidate != null && System.getSecurityManager() != null)
             candidate.checkPackageAccess(
                     ClassLoader.getClassLoader(Reflection.getCallerClass()), true);
         return candidate;
@@ -1312,7 +1312,7 @@ public final class Class<T> implements java.io.Serializable,
                 enclosingCandidate = enclosingClass;
         }
 
-        if (enclosingCandidate != null)
+        if (enclosingCandidate != null && System.getSecurityManager() != null)
             enclosingCandidate.checkPackageAccess(
                     ClassLoader.getClassLoader(Reflection.getCallerClass()), true);
         return enclosingCandidate;
@@ -1337,7 +1337,7 @@ public final class Class<T> implements java.io.Serializable,
         String simpleName = getSimpleBinaryName();
         if (simpleName == null) { // top level class
             simpleName = getName();
-            return simpleName.substring(simpleName.lastIndexOf(".")+1); // strip the package name
+            return simpleName.substring(Math.max(simpleName.lastIndexOf('.'), simpleName.lastIndexOf('/')) + 1); // strip the package name
         }
         // According to JLS3 "Binary Compatibility" (13.1) the binary
         // name of non-package classes (not top level) is the binary
@@ -3529,26 +3529,18 @@ public final class Class<T> implements java.io.Serializable,
     private volatile transient AnnotationData annotationData;
 
     private AnnotationData annotationData() {
-        while (true) { // retry loop
-            AnnotationData annotationData = this.annotationData;
-            int classRedefinedCount = this.classRedefinedCount;
-            if (annotationData != null &&
-                annotationData.redefinedCount == classRedefinedCount) {
-                return annotationData;
-            }
-            // null or stale annotationData -> optimistically create new instance
-            AnnotationData newAnnotationData = createAnnotationData(classRedefinedCount);
-            // try to install it
-            if (Atomic.casAnnotationData(this, annotationData, newAnnotationData)) {
-                // successfully installed new AnnotationData
-                return newAnnotationData;
-            }
+        // 单线程解释器直接更新缓存，避免为类注解引入 Unsafe。
+        if (annotationData == null || annotationData.redefinedCount != classRedefinedCount) {
+            annotationData = createAnnotationData(classRedefinedCount);
         }
+        return annotationData;
     }
 
     private AnnotationData createAnnotationData(int classRedefinedCount) {
-        Map<Class<? extends Annotation>, Annotation> declaredAnnotations =
-            AnnotationParser.parseAnnotations(getRawAnnotations(), getConstantPool(), this);
+        byte[] raw = getRawAnnotations();
+        Map<Class<? extends Annotation>, Annotation> declaredAnnotations = raw == null
+            ? java.util.Collections.emptyMap()
+            : AnnotationParser.parseAnnotations(raw, getConstantPool(), this);
         Class<?> superClass = getSuperclass();
         Map<Class<? extends Annotation>, Annotation> annotations = null;
         if (superClass != null) {

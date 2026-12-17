@@ -266,6 +266,13 @@ public class Test {
         //new SimpleHttpServer().tomato.test();
         new Test99().test();
         new Test100().test();
+        ExceptionFlowTest.testRethrow();
+        ExceptionFlowTest.testHandlerOrder();
+        ExceptionFlowTest.testFinallyReturn();
+        ExceptionFlowTest.testFinallyReplacesException();
+        ExceptionFlowTest.testNullThrow();
+        ExceptionFlowTest.testSynchronizedExit();
+        ExceptionFlowTest.testNullMonitor();
         //long t1 = System.nanoTime();
         //new Test103().tomato.test();
         //long t2 = System.nanoTime();

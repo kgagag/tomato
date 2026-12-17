@@ -291,6 +291,11 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // 标准流与 UTF-8 输出
+        StandardStreamsTest.test();
+        PrintStreamTest.test();
+        OutputStreamWriterTest.test();
+
         // Socket 生命周期，实际 TCP 收发由 LoopbackHttpTest 单独验证
         SocketTest.test();
 

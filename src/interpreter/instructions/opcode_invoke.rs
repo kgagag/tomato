@@ -10,7 +10,7 @@ use crate::{
     },
     native::native::run_native,
     runtime::{heap::Heap, metaspace::Metaspace},
-    utils::{debug::dprint, u8c::u8s_to_u16},
+    utils::u8c::u8s_to_u16,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -221,14 +221,6 @@ fn invoke(
 
     let frame = stack.last_mut().unwrap();
     frame.pc += if kind == Kind::Interface { 5 } else { 3 };
-    if is_static
-        && method.class_name == "tomato/test/StringHelper"
-        && name == "print20240503"
-        && descriptor == "(Ljava/lang/String;)V"
-    {
-        let value = frame.op_stack.pop().unwrap();
-        return dprint(value, stack, heap, metaspace);
-    }
     if method.access_flag & 0x0100 != 0 {
         return run_native(&method.clone(), stack, heap, metaspace);
     }

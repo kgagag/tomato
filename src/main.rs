@@ -34,6 +34,9 @@ fn main() {
  */
 pub fn run(main_class_path: String) -> Result<(), Throwable> {
     let mut vm: Vm = Vm::create();
+    class_loader::find_class(
+        &"java/lang/TomatoStreams".into(), &mut Vec::new(), &mut vm.heap, &mut vm.metaspace,
+    )?;
     let class = class_loader::find_class(
         &main_class_path,
         &mut Vec::new(),

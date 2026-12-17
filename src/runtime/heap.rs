@@ -8,7 +8,7 @@ use crate::{
     utils::u8c,
 };
 // 常量定义
-const DEFAULT_HEAP_SIZE: usize = 1024 * 1024;
+const DEFAULT_HEAP_SIZE: usize = 4 * 1024 * 1024;
 //对象头（2个字节，第1位 1）+ class_id（4个字节） = 6字节
 const OBJECT_HEADER_SIZE: u32 = 6;
 //数组对象头（2个字节，第1位 0,第 2 位 1）+ 数组长度(4字节） +维度(预留1个字节）+ data_type（1个字节) = 8字节
@@ -48,7 +48,7 @@ impl Heap {
             //大小默认heap_size的四分之一
             address_map: vec![0u32; DEFAULT_HEAP_SIZE / 8],
             //可用内存块列表
-            memory_block: vec![(0, 1024 * 1024)],
+            memory_block: vec![(0, DEFAULT_HEAP_SIZE as u32)],
             //省略0这个位置
             address_map_index: 1,
             address_malloc_method: 0,

@@ -58,7 +58,7 @@ pub fn run_native(
             native_io::file_op(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
         }
         ("java/io/FileDescriptor", "valid" | "sync0", "()Z") => {
-            native_io::descriptor_op(vm_stack.last_mut().unwrap(), heap, key.1)
+            native_io::descriptor_op(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
         }
         ("java/io/FileInputStream", "open0", "(Ljava/lang/String;)V")
         | ("java/io/FileOutputStream", "open0", "(Ljava/lang/String;Z)V") => {
@@ -84,6 +84,16 @@ pub fn run_native(
             "registerNatives",
             "()V",
         ) => Ok(()),
+        ("java/lang/System", "setIn0", "(Ljava/io/InputStream;)V")
+        | ("java/lang/System", "setOut0" | "setErr0", "(Ljava/io/PrintStream;)V") => {
+            let field = match key.1 {
+                "setIn0" => "in",
+                "setOut0" => "out",
+                _ => "err",
+            };
+            let stream = vm_stack.last_mut().unwrap().op_stack.pop().unwrap();
+            metaspace.put_field_value_to_root(&method.class_name, &field.into(), stream)
+        }
         ("java/lang/System", "registerNatives", "()V") => {
             native_system::init_properties(vm_stack, heap, metaspace)
         }

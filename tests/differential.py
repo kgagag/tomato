@@ -119,6 +119,23 @@ def compare(work, binary, suite, count, timeout):
     print(f"{suite}: {count} matched")
 
 
+def compare_streams(work, binary, timeout):
+    def read(command):
+        result = subprocess.run(command, cwd=work, input="你好🍅\n".encode(),
+                                capture_output=True, timeout=timeout, check=True)
+        # Keep stdout and stderr separate and ignore launcher diagnostics.
+        return tuple([line for line in data.splitlines() if line.startswith(b"@@")]
+                     for data in (result.stdout, result.stderr))
+
+    expected = read(["java", "-Dfile.encoding=UTF-8", "-cp", "rt-mod.jar",
+                     "tomato.test.StandardStreamsProbe"])
+    actual = read([binary, "tomato/test/StandardStreamsProbe"])
+    if list(map(len, expected)) != [3, 1] or actual != expected:
+        raise RuntimeError(f"StandardStreamsProbe: OpenJDK={expected!r}, Tomato={actual!r}")
+    print("StandardStreamsProbe: 4 matched")
+    return 4
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tomato", type=Path, help="use an existing Tomato executable")
@@ -135,7 +152,8 @@ def main():
         suites = compile_tests(work)
         for suite, count in suites.items():
             compare(work, binary, suite, count, args.timeout)
-        print(f"Total: {sum(suites.values())} matched")
+        streams = compare_streams(work, binary, args.timeout)
+        print(f"Total: {sum(suites.values()) + streams} matched")
 
 
 if __name__ == "__main__":

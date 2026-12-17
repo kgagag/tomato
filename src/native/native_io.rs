@@ -80,10 +80,27 @@ pub fn file_op(
     Ok(())
 }
 
-pub fn descriptor_op(frame: &mut StackFrame, heap: &Heap, op: &str) -> Result<(), Throwable> {
-    let file = heap.files.get(&pop_ref(frame)?);
+// 关闭标准流只影响当前虚拟机，不接管宿主机的原始文件描述符。
+fn standard(id: u32, heap: &Heap, space: &Metaspace) -> Option<&'static str> {
+    let fields = &space.classes[space.class_map["java/io/FileDescriptor"]].field_info;
+    if heap.get_field_i8(id, fields["closed"].offset) != 0 {
+        return None;
+    }
+    ["in", "out", "err"]
+        .into_iter()
+        .find(|key| matches!(fields[*key].value, Reference(fd) if fd == id))
+}
+
+pub fn descriptor_op(
+    frame: &mut StackFrame,
+    heap: &Heap,
+    space: &Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    let id = pop_ref(frame)?;
+    let file = heap.files.get(&id);
     let ok = match op {
-        "valid" => file.is_some(),
+        "valid" => file.is_some() || standard(id, heap, space).is_some(),
         "sync0" => file.is_some_and(|file| file.sync_all().is_ok()),
         _ => unreachable!(),
     };
@@ -142,7 +159,10 @@ pub fn open(
     Ok(())
 }
 
-pub(super) fn byte_range(frame: &mut StackFrame, heap: &Heap) -> Result<(u32, Range<usize>), Throwable> {
+pub(super) fn byte_range(
+    frame: &mut StackFrame,
+    heap: &Heap,
+) -> Result<(u32, Range<usize>), Throwable> {
     let len = frame.popi64() as i32;
     let off = frame.popi64() as i32;
     let id = pop_ref(frame)?;
@@ -161,6 +181,14 @@ fn opened(heap: &mut Heap, id: u32) -> Result<&mut File, Throwable> {
         .ok_or_else(|| Exception::io_error(IOErrorKind::Other, "Stream Closed", None).into())
 }
 
+fn read(fd: u32, heap: &mut Heap, space: &Metaspace, buf: &mut [u8]) -> Result<usize, Throwable> {
+    if standard(fd, heap, space) == Some("in") {
+        io::stdin().read(buf).map_err(io_error)
+    } else {
+        opened(heap, fd)?.read(buf).map_err(io_error)
+    }
+}
+
 pub fn stream_op(
     frame: &mut StackFrame,
     heap: &mut Heap,
@@ -174,6 +202,10 @@ pub fn stream_op(
         }
         "available" => {
             let fd = descriptor(frame, heap, metaspace)?;
+            if standard(fd, heap, metaspace) == Some("in") {
+                frame.op_stack.push(Int(0));
+                return Ok(());
+            }
             let file = opened(heap, fd)?;
             let len = file.metadata().map_err(io_error)?.len();
             let left = len.saturating_sub(file.stream_position().map_err(io_error)?);
@@ -190,7 +222,7 @@ pub fn stream_op(
         "read0" => {
             let fd = descriptor(frame, heap, metaspace)?;
             let mut byte = [0u8];
-            let count = opened(heap, fd)?.read(&mut byte).map_err(io_error)?;
+            let count = read(fd, heap, metaspace, &mut byte)?;
             frame
                 .op_stack
                 .push(Int(if count == 0 { -1 } else { byte[0] as i32 }));
@@ -203,7 +235,7 @@ pub fn stream_op(
                 return Ok(());
             }
             let mut buf = vec![0u8; range.len()];
-            let count = opened(heap, fd)?.read(&mut buf).map_err(io_error)?;
+            let count = read(fd, heap, metaspace, &mut buf)?;
             for (i, &byte) in range.zip(&buf[..count]) {
                 heap.put_array_element(id, i, byte.into());
             }
@@ -223,7 +255,15 @@ pub fn stream_op(
             };
             let fd = descriptor(frame, heap, metaspace)?;
             if !buf.is_empty() {
-                opened(heap, fd)?.write_all(&buf).map_err(io_error)?;
+                match standard(fd, heap, metaspace) {
+                    Some("out") => {
+                        let mut out = io::stdout().lock();
+                        out.write_all(&buf).and_then(|_| out.flush())
+                    }
+                    Some("err") => io::stderr().write_all(&buf),
+                    _ => opened(heap, fd)?.write_all(&buf),
+                }
+                .map_err(io_error)?;
             }
         }
         _ => unreachable!(),

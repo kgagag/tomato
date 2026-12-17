@@ -117,7 +117,7 @@ grep -ac ' failed$' target/java-tests.log
 grep -a ' failed$' target/java-tests.log
 ```
 
-在提交 `d92fa2bb` 上实测共 **142 条结果，139 通过，3 失败**。已知失败项是 [TestPrimitives](jre/src/tomato/test/TestPrimitives.java) 中的 `testFloatPrecision`、`testIntegerCache` 和 `testDoubleZero`。单个用例返回失败时，整套程序仍可能以 0 退出，因此要查看日志。
+在提交 `b929c8e1` 上，Debug 和 Release 均记录 **191 条结果，191 通过，0 失败**。单个用例返回失败时，整套程序仍可能以 0 退出。检查日志时也要核对结果总数，避免漏掉中途退出的情况。
 
 新增用例可参考 [NullArrayAccessTest](jre/src/tomato/test/NullArrayAccessTest.java)。
 
@@ -128,15 +128,19 @@ grep -a ' failed$' target/java-tests.log
 Rust 侧还可以直接构造常量池和栈帧，验证普通 Java 源码不容易表达的字节码场景。
 
 ```sh
-cargo test --locked --test field_descriptor
-cargo test --locked --lib
+cargo test --locked
+cargo test --locked --release
 ```
 
-[字段描述符集成测试](tests/field_descriptor.rs) 可以独立运行。当前 Rust 单元测试中，`common::error::tests::test_errors` 对 `ClassFormatError` 消息中的 `offset` 有一处已知断言失败。
+同一提交的 Rust 测试共 **12 条，全部通过**。集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)和[操作数栈的槽位宽度](tests/operand_stack.rs)。
 
 ## 当前边界
 
-Tomato 面向 Java 8 字节码的学习和实验。当前按主类名启动，尚未接通通用的 `-jar` 启动流程。部分字节码和 Native 方法仍未实现，例如 `invokedynamic` 和完整的异常堆栈采集。堆默认大小为 1 MiB，当前执行路径没有启用垃圾回收。未支持的指令、Native 调用或堆耗尽都可能触发 Rust `panic`，请用小型、可信的程序进行实验。
+Tomato 面向 Java 8 字节码的学习和实验。当前按主类名启动，尚未接通通用的 `-jar` 启动流程。部分字节码和 Native 方法仍未实现，例如 `invokedynamic` 和完整的异常堆栈采集。未支持的指令和 Native 调用仍可能触发 Rust `panic`，请用小型、可信的程序进行实验。
+
+堆默认大小为 1 MiB，当前执行路径没有启用垃圾回收。超大数组请求可以抛出 `OutOfMemoryError`，但堆完全耗尽时可能连异常对象也无法分配。
+
+`instanceof` 使用已有的类信息。尚未加载的接口和引用数组元素类型可能无法准确判断。`checkcast`、`aastore` 和 `System.arraycopy` 对引用类型的兼容性检查仍不完整。
 
 ## 许可与联系
 

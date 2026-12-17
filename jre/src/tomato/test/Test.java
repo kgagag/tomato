@@ -18,6 +18,9 @@ public class Test {
         new Test4().test();
         // while 循环
         new Test5().test();
+        BranchTest.testIntLoop();
+        BranchTest.testReferenceLoop();
+        BranchTest.testSwitch();
         //递归修改成员变量
         new Test6().test();
 

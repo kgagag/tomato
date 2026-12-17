@@ -39,7 +39,7 @@ cargo run --locked -- tomato/test/TryCatchTest01
 
 | 文件 | 内容 |
 | --- | --- |
-| `rt-mod.jar` | [项目改造的 Java 类](jre/src/java/lang)，包括 `Class`、`Integer`、`StringCoding`、`ThreadLocal`、`Throwable`，以及 [Java 测试程序](jre/src/tomato/test) |
+| `rt-mod.jar` | [项目改造的 Java 类](jre/src/java)和[区域缓存、UTF-8 流解码适配](jre/src/sun)，以及 [Java 测试程序](jre/src/tomato/test) |
 | `rt.jar` | Java 8 标准库，提供其余类 |
 
 如果改了 Java 代码却仍看到旧结果，检查项目根目录是否有旧的 `rt-mod.jar` 遮住了 `bin/` 下的新文件。Cargo 只负责编译 Rust 部分。
@@ -119,9 +119,27 @@ grep -ac ' failed$' target/java-tests.log
 grep -a ' failed$' target/java-tests.log
 ```
 
-当前实测 **584 条结果，584 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 为 328 组输入分别记录结果。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
+当前实测 **817 条结果，817 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
 
-其中 41 个常用类用例各有独立入口。可以用 `cargo run --locked -- tomato/test/BigDecimalTest` 单独检查金额舍入和科学计数法输出。其他例子包括 [HashMap 的哈希冲突](jre/src/tomato/test/HashMapTest.java)、[内存流的读写和 EOF 异常](jre/src/tomato/test/DataStreamTest.java)、[对象浅拷贝](jre/src/tomato/test/ObjectCloneTest.java)和[浮点特殊值](jre/src/tomato/test/MathSpecialValuesTest.java)。
+常用类用例各有独立入口。可以用 `cargo run --locked -- tomato/test/BigDecimalTest` 单独检查金额舍入和科学计数法输出。其他例子包括 [HashMap 的哈希冲突](jre/src/tomato/test/HashMapTest.java)、[内存流的读写和 EOF 异常](jre/src/tomato/test/DataStreamTest.java)、[对象浅拷贝](jre/src/tomato/test/ObjectCloneTest.java)和[浮点特殊值](jre/src/tomato/test/MathSpecialValuesTest.java)。
+
+[文件测试](jre/src/tomato/test/FileTest.java) 在系统临时目录中独占创建文件，测试结束时删除。运行时需要临时目录的写权限。普通回归不监听端口。
+
+### 在本机验证 HTTP
+
+[LoopbackHttpTest](jre/src/tomato/test/LoopbackHttpTest.java) 用系统分配的临时端口，在同一个解释器里完成 TCP 连接、请求、响应和关闭。需要允许本地回环连接。
+
+```sh
+cargo run --locked -- tomato/test/LoopbackHttpTest
+```
+
+[MyHttpServer2](jre/src/tomato/test/MyHttpServer2.java) 提供中文示例页面，按 UTF-8 字节数设置 `Content-Length`。用下面的命令启动，在另一个终端执行 `curl -i http://127.0.0.1:8080/` 验证，按 Ctrl+C 停止服务。
+
+```sh
+cargo run --locked -- tomato/test/MyHttpServer2
+```
+
+### 新增用例
 
 新增用例可参考 [NullArrayAccessTest](jre/src/tomato/test/NullArrayAccessTest.java)。
 
@@ -151,11 +169,12 @@ python3 tests/differential.py
 | 组别 | 比较内容 | 当前项数 |
 |---|---|---:|
 | ComparisonMatrixTest | 每对输入的六种关系运算结果，覆盖整数边界、正负零、无穷和 NaN | 328 |
+| RegexMatrixTest | Matcher.reset 后的完整匹配结果，覆盖 Unicode、回溯引用、换行与零长度输入 | 196 |
 | [ArithmeticProbe](tests/java/ArithmeticProbe.java) | int 和 long 的四则运算、取余、位运算和移位的实际值 | 220 |
-| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 120 |
+| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 157 |
 | WideProbe | 临时生成超过 255 个局部变量和超过 32 KiB 跳转距离的方法，检查返回值 | 3 |
 
-这 **671 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
+这 **904 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
 
 ## 当前边界
 
@@ -166,6 +185,14 @@ Tomato 面向 Java 8 字节码的学习和实验。当前按主类名启动，�
 [ThreadLocal](jre/src/java/lang/ThreadLocal.java) 在每个实例中保存单线程的值，供 `BigDecimal` 等类使用。它不提供线程隔离。`AccessController.doPrivileged(PrivilegedAction)` 只执行 Java 回调并传递返回值或异常，Tomato 没有实现安全上下文。
 
 [`StrictMath` 的 20 个 Native 方法](src/native/native_math.rs) 使用 Rust 的浮点运算，单独处理了 `pow` 的特殊值和 `IEEEremainder` 的偶数舍入。部分函数使用容差验证，不保证与 JDK 8 的 fdlibm 逐位一致。
+
+常用类的支持范围如下。
+
+- [文件 IO](src/native/native_io.rs) 支持普通文件、目录、共享描述符、读写与追加。[StreamDecoder](jre/src/sun/nio/cs/StreamDecoder.java) 支持默认 UTF-8 和显式指定 UTF-8 名称的输入流。文件操作使用宿主机权限，标准输入输出和 NIO 通道尚未接通。
+- [网络](src/native/native_socket.rs) 提供阻塞式 TCP 流。Tomato 的 `ServerSocket(int)` 只监听 `127.0.0.1`，客户端用 `Socket(String, int)` 连接。示例只适合短时间本地验证，暂不支持并发、超时配置或 TLS。
+- [反射](src/native/native_reflect.rs) 可以查询父类、直接接口、声明字段、方法、构造器和声明异常。只读查询不会执行目标类的静态初始化。暂未实现反射调用、注解和泛型签名。
+- 日期测试覆盖 `Date`、`Instant`、`Duration`、闰日和时间进位。`Calendar`、`SimpleDateFormat` 仍依赖 `Unsafe`，部分跨日或跨年操作会触发 `invokedynamic`。
+- 系统属性初始化默认使用 UTF-8 和 en_US。区域缓存保留强引用，引用队列只支持显式操作。`notifyAll` 按单线程无等待者处理，不检查锁所有权。
 
 堆默认大小为 1 MiB，当前执行路径没有启用垃圾回收。超大数组请求可以抛出 `OutOfMemoryError`，但堆完全耗尽时可能连异常对象也无法分配。
 

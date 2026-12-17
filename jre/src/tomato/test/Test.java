@@ -91,6 +91,9 @@ public class Test {
         InterfaceTest interfaceTest = new Test22();
         interfaceTest.test(20240320, 5);
         new Test23().test();
+        InstanceOfTest.testNull();
+        InstanceOfTest.testHierarchy();
+        InstanceOfTest.testArrays();
 
         //测试数组作为参数
         new Test24().test(new int[2025], new long[5]);

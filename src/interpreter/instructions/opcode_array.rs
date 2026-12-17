@@ -43,7 +43,7 @@ pub fn newarray(
     Ok(())
 }
 
-fn extract_array_base_type_info(descriptor: &str) -> Option<(u8, Option<String>)> {
+pub(super) fn extract_array_base_type_info(descriptor: &str) -> Option<(u8, Option<String>)> {
     // 跳过所有的'['，找到第一个非数组的字符
     let start_pos = descriptor.chars().position(|c| c != '[').unwrap_or(0);
 

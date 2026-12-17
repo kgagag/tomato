@@ -1126,7 +1126,9 @@ pub fn find_class<'a, 'b>(
             metaspace.classes.push(class);
             let _ = parse_method_field(&mut metaspace.classes[id], &mut metaspace.method_area);
             metaspace.class_map.insert(class_name.clone(), id);
-            invoke::invoke(class_name, "<clinit>".to_string(), heap, metaspace)?;
+            let thread_object = vm_stack.last()
+                .map_or_else(|| metaspace.threads.main_id(), |frame| frame.thread_object);
+            invoke::invoke(class_name, "<clinit>".to_string(), thread_object, heap, metaspace)?;
             (&mut metaspace.classes[id], true)
         } else {
             (&mut metaspace.classes[class_op.unwrap().clone()], false)

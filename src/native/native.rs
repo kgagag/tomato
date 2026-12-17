@@ -84,6 +84,16 @@ pub fn run_native(
             "registerNatives",
             "()V",
         ) => Ok(()),
+        ("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;") => {
+            let frame = vm_stack.last_mut().unwrap();
+            // 启动阶段的 <clinit> 尚无入口帧，使用 Thread 自己创建的主线程对象。
+            let thread = match frame.thread_object {
+                0 => metaspace.get_field_value_from_root(&method.class_name, &"main".into())?,
+                id => StackFrameValue::Reference(id),
+            };
+            frame.op_stack.push(thread);
+            Ok(())
+        }
         ("java/lang/System", "setIn0", "(Ljava/io/InputStream;)V")
         | ("java/lang/System", "setOut0" | "setErr0", "(Ljava/io/PrintStream;)V") => {
             let field = match key.1 {
@@ -120,7 +130,7 @@ pub fn run_native(
             Ok(())
         }
         ("java/lang/System", "nanoTime", "()J") => {
-            native_system::nano_time(vm_stack, heap, metaspace);
+            native_system::nano_time(vm_stack.last_mut().unwrap());
             Ok(())
         }
         ("sun/reflect/UnsafeFieldAccessorFactory", "read", "(Ljava/lang/reflect/Field;Ljava/lang/Object;)Ljava/lang/Object;")
@@ -250,10 +260,15 @@ pub fn run_native(
             int_bits_to_float(&mut vm_stack[frame_index]);
             Ok(())
         }
-        // 与 monitorenter 一致，单线程模式只消费接收者，没有等待线程。
-        ("java/lang/Object", "notifyAll", "()V") => {
-            vm_stack.last_mut().unwrap().op_stack.pop();
-            Ok(())
+        ("java/lang/Thread", "start0", "(Z)V")
+        | ("java/lang/Thread", "state0", "()I")
+        | ("java/lang/Thread", "yield" | "interrupt", "()V")
+        | ("java/lang/Thread", "interrupted0", "(Z)Z")
+        | ("java/lang/Thread", "holdsLock", "(Ljava/lang/Object;)Z")
+        | ("java/lang/Thread", "sleep", "(J)V")
+        | ("java/lang/Object", "wait", "(J)V")
+        | ("java/lang/Object", "notify" | "notifyAll", "()V") => {
+            super::native_thread::invoke(key.1, vm_stack.last_mut().unwrap(), metaspace)
         }
         ("java/lang/Object", "clone", "()Ljava/lang/Object;") => {
             clone_object(vm_stack.last_mut().unwrap(), heap, metaspace)

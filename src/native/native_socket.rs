@@ -1,9 +1,9 @@
 use std::{
-    io::{Read, Write},
+    io::Write,
     net::{Ipv4Addr, TcpListener, TcpStream},
 };
 
-use super::native_io::{byte_range, io_error, pop_ref};
+use super::native_io::{byte_range, io_error, pop_ref, BlockingIo, IoResult};
 use crate::{
     common::{
         error::{Exception, IOErrorKind, Throwable},
@@ -37,9 +37,11 @@ pub fn server(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Result<(), T
             let peer = pop_ref(frame)?;
             let id = pop_ref(frame)?;
             let listener = heap.listeners.get(&id).ok_or_else(closed)?;
-            let (stream, remote) = listener.accept().map_err(io_error)?;
-            heap.sockets.insert(peer, stream);
-            frame.op_stack.push(Int(remote.port().into()));
+            let listener = listener.try_clone().map_err(io_error)?;
+            BlockingIo::defer(frame, move || {
+                let (stream, remote) = listener.accept()?;
+                Ok(IoResult::Connected(peer, stream, remote.port()))
+            });
         }
         "close0" => {
             heap.listeners.remove(&pop_ref(frame)?);
@@ -62,10 +64,11 @@ pub fn socket(
             let host = String::from_utf16(&host)
                 .map_err(|_| Exception::IllegalArgumentException("Invalid host".into()))?;
             let id = pop_ref(frame)?;
-            let stream = TcpStream::connect((host.as_str(), port)).map_err(io_error)?;
-            let local = stream.local_addr().map_err(io_error)?;
-            heap.sockets.insert(id, stream);
-            frame.op_stack.push(Int(local.port().into()));
+            BlockingIo::defer(frame, move || {
+                let stream = TcpStream::connect((host.as_str(), port))?;
+                let local = stream.local_addr()?;
+                Ok(IoResult::Connected(id, stream, local.port()))
+            });
         }
         "read0" => {
             let (dst, range) = byte_range(frame, heap)?;
@@ -75,14 +78,8 @@ pub fn socket(
                 frame.op_stack.push(Int(0));
                 return Ok(());
             }
-            let mut bytes = vec![0; range.len()];
-            let count = stream.read(&mut bytes).map_err(io_error)?;
-            for (i, &byte) in range.zip(&bytes[..count]) {
-                heap.put_array_element(dst, i, byte.into());
-            }
-            frame
-                .op_stack
-                .push(Int(if count == 0 { -1 } else { count as i32 }));
+            let stream = stream.try_clone().map_err(io_error)?;
+            BlockingIo::defer(frame, move || IoResult::read(stream, dst, range));
         }
         "write0" => {
             let (src, range) = byte_range(frame, heap)?;
@@ -91,10 +88,16 @@ pub fn socket(
                 .map(|i| heap.get_basic_array_element(src, i).1.unwrap() as u8)
                 .collect();
             let stream = heap.sockets.get_mut(&id).ok_or_else(closed)?;
-            stream.write_all(&bytes).map_err(io_error)?;
+            let mut stream = stream.try_clone().map_err(io_error)?;
+            BlockingIo::defer(frame, move || {
+                stream.write_all(&bytes)?;
+                Ok(IoResult::Written)
+            });
         }
         "close0" => {
-            heap.sockets.remove(&pop_ref(frame)?);
+            if let Some(stream) = heap.sockets.remove(&pop_ref(frame)?) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
         }
         _ => unreachable!(),
     }

@@ -57,6 +57,7 @@ pub enum Exception {
     /// 非法状态异常
     /// 在非法或不适当的时间调用方法时抛出
     IllegalStateException(String),
+    IllegalMonitorStateException(String),
     
     /// 索引越界异常
     /// 指示某种索引（如数组、字符串或向量）越界时抛出
@@ -458,6 +459,7 @@ impl Exception {
             | Exception::ArithmeticException(msg)
             | Exception::IllegalArgumentException(msg)
             | Exception::IllegalStateException(msg)
+            | Exception::IllegalMonitorStateException(msg)
             | Exception::IndexOutOfBoundsException(msg)
             | Exception::ArrayStoreException(msg)
             | Exception::NegativeArraySizeException(msg)
@@ -528,6 +530,7 @@ impl Exception {
             Exception::ArithmeticException(_) => "ArithmeticException",
             Exception::IllegalArgumentException(_) => "IllegalArgumentException",
             Exception::IllegalStateException(_) => "IllegalStateException",
+            Exception::IllegalMonitorStateException(_) => "IllegalMonitorStateException",
             Exception::IndexOutOfBoundsException(_) => "IndexOutOfBoundsException",
             Exception::ArrayStoreException(_) => "ArrayStoreException",
             Exception::NegativeArraySizeException(_) => "NegativeArraySizeException",
@@ -556,6 +559,7 @@ impl Exception {
                 | Exception::ArithmeticException(_)
                 | Exception::IllegalArgumentException(_)
                 | Exception::IllegalStateException(_)
+                | Exception::IllegalMonitorStateException(_)
                 | Exception::IndexOutOfBoundsException(_)
                 | Exception::ArrayStoreException(_)
                 | Exception::NegativeArraySizeException(_)

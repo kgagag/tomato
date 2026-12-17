@@ -14,6 +14,7 @@ use crate::{
 
 #[derive(Debug)]
 pub struct Metaspace {
+    pub threads: Arc<super::threads::Threads>,
     pub classes: Vec<Class>,
     pub class_map: HashMap<String, usize>,
     pub method_area: HashMap<String, MethodInfo>,
@@ -23,6 +24,7 @@ impl Metaspace {
     //创建元空间
     pub fn create() -> Metaspace {
         Metaspace {
+            threads: Arc::default(),
             classes: vec![],
             class_map: HashMap::new(),
             method_area: HashMap::new(),

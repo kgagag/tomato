@@ -1,13 +1,67 @@
-use crate::common::{
-    error::{Exception, JvmError, Throwable},
-    stack_frame::StackFrame,
-    value::StackFrameValue,
+use std::sync::Arc;
+
+use crate::{
+    common::{
+        error::{Exception, JvmError, Throwable},
+        stack_frame::StackFrame,
+        value::StackFrameValue,
+    },
+    runtime::threads::Threads,
 };
 
-// 单线程解释器只处理操作数、空引用和指令长度，尚不跟踪锁的所有权。
-fn consume_monitor(frame: &mut StackFrame) -> Result<(), Throwable> {
+#[derive(Debug)]
+pub(crate) enum MethodLock {
+    None,
+    Instance,
+    Static,
+    Held { _guard: MethodGuard },
+}
+
+// synchronized 方法的监视器跟随栈帧。正常返回和异常展开都会销毁该帧。
+#[derive(Debug)]
+pub(crate) struct MethodGuard {
+    threads: Arc<Threads>,
+    owner: u32,
+    object: u32,
+}
+
+impl Drop for MethodGuard {
+    fn drop(&mut self) {
+        let _ = self.threads.exit(self.owner, self.object);
+    }
+}
+
+pub(crate) fn enter_method(
+    frame: &mut StackFrame,
+    object: u32,
+    threads: Arc<Threads>,
+    nested: bool,
+) -> Result<(), Throwable> {
+    let owner = frame.thread_object;
+    threads.enter(owner, object, nested)?;
+    frame.method_lock = MethodLock::Held {
+        _guard: MethodGuard {
+            threads,
+            owner,
+            object,
+        },
+    };
+    Ok(())
+}
+
+pub(crate) fn monitor(
+    frame: &mut StackFrame,
+    threads: &Threads,
+    enter: bool,
+    nested: bool,
+) -> Result<(), Throwable> {
     match frame.op_stack.pop() {
-        Some(StackFrameValue::Reference(_)) => {
+        Some(StackFrameValue::Reference(object)) => {
+            if enter {
+                threads.enter(frame.thread_object, object, nested)?;
+            } else {
+                threads.exit(frame.thread_object, object)?;
+            }
             frame.pc += 1;
             Ok(())
         }
@@ -19,12 +73,4 @@ fn consume_monitor(frame: &mut StackFrame) -> Result<(), Throwable> {
         )
         .into()),
     }
-}
-
-pub fn monitorenter(frame: &mut StackFrame) -> Result<(), Throwable> {
-    consume_monitor(frame)
-}
-
-pub fn monitorexit(frame: &mut StackFrame) -> Result<(), Throwable> {
-    consume_monitor(frame)
 }

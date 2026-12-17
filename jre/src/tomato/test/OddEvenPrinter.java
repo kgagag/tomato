@@ -8,8 +8,12 @@ public class OddEvenPrinter {
     public static void main(String[] args) {
         OddEvenPrinter printer = new OddEvenPrinter();
         
-        Thread threadA = new Thread(() -> printer.printOdd(), "A");
-        Thread threadB = new Thread(() -> printer.printEven(), "B");
+        Thread threadA = new Thread(new Runnable() {
+            public void run() { printer.printOdd(); }
+        }, "A");
+        Thread threadB = new Thread(new Runnable() {
+            public void run() { printer.printEven(); }
+        }, "B");
         
         threadA.start();
         threadB.start();

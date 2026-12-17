@@ -181,11 +181,62 @@ fn opened(heap: &mut Heap, id: u32) -> Result<&mut File, Throwable> {
         .ok_or_else(|| Exception::io_error(IOErrorKind::Other, "Stream Closed", None).into())
 }
 
-fn read(fd: u32, heap: &mut Heap, space: &Metaspace, buf: &mut [u8]) -> Result<usize, Throwable> {
-    if standard(fd, heap, space) == Some("in") {
-        io::stdin().read(buf).map_err(io_error)
-    } else {
-        opened(heap, fd)?.read(buf).map_err(io_error)
+// 在锁内复制句柄及 Java 参数，锁外执行系统调用，再把结果写回栈和堆。
+pub(crate) struct BlockingIo(Box<dyn FnOnce() -> io::Result<IoResult> + Send>);
+
+impl std::fmt::Debug for BlockingIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BlockingIo")
+    }
+}
+
+pub(crate) enum IoResult {
+    Connected(u32, std::net::TcpStream, u16),
+    Bytes(u32, usize, Vec<u8>),
+    Byte(i32),
+    Written,
+}
+
+impl BlockingIo {
+    pub(super) fn defer(
+        frame: &mut StackFrame,
+        task: impl FnOnce() -> io::Result<IoResult> + Send + 'static,
+    ) {
+        frame.pause = Some(super::native_thread::Pause::Io(Self(Box::new(task))));
+    }
+
+    pub(crate) fn run(self) -> Result<IoResult, Throwable> {
+        (self.0)().map_err(io_error)
+    }
+}
+
+impl IoResult {
+    pub(super) fn read(mut stream: impl Read, dst: u32, range: Range<usize>) -> io::Result<Self> {
+        let mut bytes = vec![0; range.len()];
+        let count = stream.read(&mut bytes)?;
+        bytes.truncate(count);
+        Ok(Self::Bytes(dst, range.start, bytes))
+    }
+
+    pub(crate) fn apply(self, frame: &mut StackFrame, heap: &mut Heap) {
+        match self {
+            Self::Connected(id, stream, port) => {
+                heap.sockets.insert(id, stream);
+                frame.op_stack.push(Int(port.into()));
+            }
+            Self::Bytes(dst, start, bytes) => {
+                for (i, &byte) in bytes.iter().enumerate() {
+                    heap.put_array_element(dst, start + i, byte.into());
+                }
+                frame.op_stack.push(Int(if bytes.is_empty() {
+                    -1
+                } else {
+                    bytes.len() as i32
+                }));
+            }
+            Self::Byte(value) => frame.op_stack.push(Int(value)),
+            Self::Written => {}
+        }
     }
 }
 
@@ -219,29 +270,34 @@ pub fn stream_op(
                 .map_err(io_error)?;
             frame.op_stack.push(Long(offset));
         }
-        "read0" => {
+        "read0" | "readBytes" => {
+            let destination = if op == "readBytes" {
+                Some(byte_range(frame, heap)?)
+            } else {
+                None
+            };
             let fd = descriptor(frame, heap, metaspace)?;
-            let mut byte = [0u8];
-            let count = read(fd, heap, metaspace, &mut byte)?;
-            frame
-                .op_stack
-                .push(Int(if count == 0 { -1 } else { byte[0] as i32 }));
-        }
-        "readBytes" => {
-            let (id, range) = byte_range(frame, heap)?;
-            let fd = descriptor(frame, heap, metaspace)?;
-            if range.is_empty() {
+            if destination
+                .as_ref()
+                .is_some_and(|(_, range)| range.is_empty())
+            {
                 frame.op_stack.push(Int(0));
                 return Ok(());
             }
-            let mut buf = vec![0u8; range.len()];
-            let count = read(fd, heap, metaspace, &mut buf)?;
-            for (i, &byte) in range.zip(&buf[..count]) {
-                heap.put_array_element(id, i, byte.into());
-            }
-            frame
-                .op_stack
-                .push(Int(if count == 0 { -1 } else { count as i32 }));
+            let mut input: Box<dyn Read + Send> = if standard(fd, heap, metaspace) == Some("in") {
+                Box::new(io::stdin())
+            } else {
+                Box::new(opened(heap, fd)?.try_clone().map_err(io_error)?)
+            };
+            BlockingIo::defer(frame, move || {
+                if let Some((dst, range)) = destination {
+                    IoResult::read(input, dst, range)
+                } else {
+                    let mut byte = [0u8];
+                    let n = input.read(&mut byte)?;
+                    Ok(IoResult::Byte(if n == 0 { -1 } else { byte[0] as i32 }))
+                }
+            });
         }
         "write" | "writeBytes" => {
             frame.op_stack.pop(); // append 已在打开文件时设置。
@@ -255,15 +311,16 @@ pub fn stream_op(
             };
             let fd = descriptor(frame, heap, metaspace)?;
             if !buf.is_empty() {
-                match standard(fd, heap, metaspace) {
-                    Some("out") => {
-                        let mut out = io::stdout().lock();
-                        out.write_all(&buf).and_then(|_| out.flush())
-                    }
-                    Some("err") => io::stderr().write_all(&buf),
-                    _ => opened(heap, fd)?.write_all(&buf),
-                }
-                .map_err(io_error)?;
+                let mut out: Box<dyn Write + Send> = match standard(fd, heap, metaspace) {
+                    Some("out") => Box::new(io::stdout()),
+                    Some("err") => Box::new(io::stderr()),
+                    _ => Box::new(opened(heap, fd)?.try_clone().map_err(io_error)?),
+                };
+                BlockingIo::defer(frame, move || {
+                    out.write_all(&buf)?;
+                    out.flush()?;
+                    Ok(IoResult::Written)
+                });
             }
         }
         _ => unreachable!(),

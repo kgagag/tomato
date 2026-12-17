@@ -1,3 +1,4 @@
+use crate::{interpreter::instructions::opcode_thread::MethodLock, native::native_thread::Pause};
 
 use log::info;
 use std::cell::UnsafeCell;
@@ -9,7 +10,7 @@ use super::{param::DataType, value::{number_to_u32tuple, StackFrameValue}};
 /**
  * 栈桢
  */
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct StackFrame {
     // //指令
     // pub code: Vec<u8>,
@@ -30,8 +31,10 @@ pub struct StackFrame {
 
     //pub code_attr: CodeAttribute,
 
-    //所属虚拟机栈id
-    pub vm_stack_id: u32,
+    // 所属 java.lang.Thread 的对象 ID。启动阶段未绑定时为 0。
+    pub thread_object: u32,
+    pub(crate) method_lock: MethodLock,
+    pub(crate) pause: Option<Pause>,
 
     pub method_name:String,
 
@@ -64,7 +67,9 @@ impl StackFrame {
             max_locals,
             code,
             //code_attr,
-            vm_stack_id: 0,
+            thread_object: 0,
+            method_lock: MethodLock::None,
+            pause: None,
             method_name,
             descriptor,
             class_name,
@@ -118,7 +123,7 @@ pub fn init_stack_frame(
     start: usize,
 ) -> StackFrame {
     let mut new_stack_frame: StackFrame = create_stack_frame(method_info).unwrap();
-    new_stack_frame.vm_stack_id = frame.vm_stack_id;
+    new_stack_frame.thread_object = frame.thread_object;
     let mut i: usize = start;
     let op_stack_len = frame.op_stack.len();
     let param_len =  method_info.param.len();
@@ -190,7 +195,7 @@ pub fn create_stack_frame(method_info: &MethodInfo) -> Option<StackFrame> {
     for attr in &method_info.attributes {
         match attr {
             AttributeInfo::Code(code_attr) => {
-                return Some(StackFrame::new(
+                let mut frame = StackFrame::new(
                     method_info.class_id as usize,
                     code_attr.max_stack,
                     code_attr.max_locals,
@@ -198,7 +203,15 @@ pub fn create_stack_frame(method_info: &MethodInfo) -> Option<StackFrame> {
                     method_info.method_name.clone(),
                     method_info.descriptor.clone(),
                     method_info.class_name.clone()
-                ));
+                );
+                if method_info.access_flag & 0x0020 != 0 {
+                    frame.method_lock = if method_info.access_flag & 8 == 0 {
+                        MethodLock::Instance
+                    } else {
+                        MethodLock::Static
+                    };
+                }
+                return Some(frame);
             }
             _ => continue, // Explicitly handle other variants
         }

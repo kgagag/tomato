@@ -5,7 +5,6 @@ public class Thread implements Runnable {
     private static long nextId;
     private static int nextName;
     private static final Thread main = new Thread("main");
-    static { initMain(main); }
 
     private final long id;
     private String name;
@@ -29,7 +28,6 @@ public class Thread implements Runnable {
         if (main != null) daemon = currentThread().isDaemon();
     }
 
-    private static native void initMain(Thread main);
     public static native Thread currentThread();
     private native void start0(boolean daemon);
     private native int state0();
@@ -41,8 +39,8 @@ public class Thread implements Runnable {
 
     public synchronized void start() {
         if (started || this == main) throw new IllegalThreadStateException();
-        started = true;
         start0(daemon);
+        started = true;
     }
 
     public void run() {
@@ -96,6 +94,7 @@ public class Thread implements Runnable {
 
     public static boolean interrupted() { return currentThread().interrupted0(true); }
     public boolean isInterrupted() { return interrupted0(false); }
+
     public final boolean isAlive() { return state0() != 0; }
     public long getId() { return id; }
     public final String getName() { return name; }

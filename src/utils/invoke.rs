@@ -1,4 +1,4 @@
-use crate::{classfile::class::ConstantPoolInfo, common::{error::Throwable, stack_frame::create_stack_frame}, interpreter::instructions::op_code::op_code::do_opcode, runtime::{heap::Heap, metaspace::Metaspace}};
+use crate::{classfile::class::ConstantPoolInfo, common::{error::Throwable, stack_frame::create_stack_frame}, interpreter::instructions::op_code::op_code::do_nested, runtime::{heap::Heap, metaspace::Metaspace}};
 
 
 /**
@@ -7,6 +7,7 @@ use crate::{classfile::class::ConstantPoolInfo, common::{error::Throwable, stack
 pub fn invoke(
     class_name: &String,
     method_name: String,
+    thread_object: u32,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -23,11 +24,9 @@ pub fn invoke(
                 if name == &method_name {
                     let mut stack_frame = create_stack_frame(method_info).unwrap();
                     let mut vm_stack = Vec::new();
-                    stack_frame.vm_stack_id = 0;
+                    stack_frame.thread_object = thread_object;
                     vm_stack.push(stack_frame);
-                    // 转换为可变引用（需要 unsafe）
-                    do_opcode(&mut vm_stack, heap, metaspace)?;
-                    //execute(vm_stack_id,&mut vm);
+                    do_nested(&mut vm_stack, heap, metaspace)?;
                     break;
                 }
             }

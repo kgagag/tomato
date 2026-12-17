@@ -3,7 +3,7 @@ package java.net;
 import java.io.Closeable;
 import java.io.IOException;
 
-// Tomato 的单线程 HTTP 示例使用本机回环地址，端口 0 由系统分配。
+// Tomato 的 HTTP 示例使用本机回环地址，端口 0 由系统分配。
 public class ServerSocket implements Closeable {
     private final int port;
     private boolean closed;

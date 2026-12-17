@@ -114,15 +114,9 @@ pub fn current_time_millis(vm_stack: &mut Vec<StackFrame>, heap: &mut Heap, meta
     }
 }
 
-pub fn nano_time(vm_stack: &mut Vec<StackFrame>, heap: &mut Heap, metaspace: &mut Metaspace) {
-    let frame_index = vm_stack.len() - 1;
-    let frame = &mut vm_stack[frame_index];
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(n) => {
-            frame
-                .op_stack
-                .push(StackFrameValue::Long(n.as_nanos() as i64));
-        }
-        Err(_) => panic!("系统时间设置在了UNIX纪元之前！"),
-    }
+// join(timeout) 按已经过去的时间重新计算超时，不能受系统时钟校正影响。
+pub fn nano_time(frame: &mut StackFrame) {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let elapsed = ORIGIN.get_or_init(Instant::now).elapsed();
+    frame.op_stack.push(StackFrameValue::Long(elapsed.as_nanos() as i64));
 }

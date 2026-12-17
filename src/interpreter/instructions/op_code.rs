@@ -23,34 +23,103 @@ pub mod op_code {
     use opcode_swap::*;
     use opcode_thread::*;
 
-    use crate::common::error::Throwable;
+    use crate::common::{error::{Exception, Throwable}, value::StackFrameValue::Reference};
+    use crate::native::native_thread::Pause;
     use crate::common::stack_frame::StackFrame;
     use crate::interpreter::instructions::*;
-    use crate::runtime::heap::Heap;
-    use crate::runtime::metaspace::Metaspace;
+    use crate::runtime::{heap::Heap, metaspace::Metaspace, vm::Vm};
+    use std::sync::Mutex;
 
-    // pub fn execute(vm_stack_id: u8,vm:&mut Vm) {
-    //     //let mut vm = GLOBAL_VM.lock().unwrap();
-    //     // 使用指针获取多个可变引用
-    //     let vm_stack = vm.vm_stack.get_mut(&vm_stack_id).unwrap() as *mut _;
-    //     let heap = &mut vm.heap as *mut _;
-    //     let metaspace = &mut vm.metaspace as *mut _;
-    //     //drop(vm);
-    //     // 转换为可变引用（需要 unsafe）
-    //     unsafe {
-    //         let vm_stack = &mut *vm_stack;
-    //         let heap = &mut *heap;
-    //         let metaspace = &mut *metaspace;
-    //         do_opcode(vm_stack, heap, metaspace);
-    //     }
-    // }
+    // find_class 会同步执行 <clinit>。嵌套解释器借用调用者已有的访问权，
+    // 不能在同一线程上再次获取同一把 Mutex。
+    enum RuntimeAccess<'a> {
+        Shared(&'a Mutex<Vm>),
+        Borrowed(&'a mut Heap, &'a mut Metaspace),
+    }
 
-    pub fn do_opcode(vm_stack: &mut Vec<StackFrame>, heap: &mut Heap, metaspace: &mut Metaspace) -> Result<(), Throwable> {
-        //let mut map = HashMap::new();
+    impl RuntimeAccess<'_> {
+        fn with<T>(&mut self, f: impl FnOnce(&mut Heap, &mut Metaspace) -> T) -> T {
+            match self {
+                Self::Shared(runtime) => {
+                    let mut guard = runtime.lock().expect("runtime lock poisoned");
+                    let Vm { heap, metaspace } = &mut *guard;
+                    f(heap, metaspace)
+                }
+                Self::Borrowed(heap, metaspace) => f(heap, metaspace),
+            }
+        }
+
+        fn enter_method(&mut self, stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
+            let frame = stack.last().unwrap();
+            let object = match frame.method_lock {
+                MethodLock::Instance => match frame.local[0] {
+                    Reference(id) => id,
+                    _ => return Err(Exception::null_pointer("Null receiver").into()),
+                },
+                MethodLock::Static => {
+                    let name = frame.class_name.clone();
+                    self.with(|heap, space| crate::utils::java::create_class_object(
+                        &name, stack, heap, space,
+                    ))?
+                }
+                _ => return Ok(()),
+            };
+            let threads = self.with(|_, space| space.threads.clone());
+            enter_method(stack.last_mut().unwrap(), object, threads, matches!(self, Self::Borrowed(..)))
+        }
+
+        fn resume(&mut self, frame: &mut StackFrame, pause: Pause) -> Result<(), Throwable> {
+            match pause {
+                Pause::Yield => std::thread::yield_now(),
+                Pause::Io(task) => {
+                    let completed = task.run()?;
+                    self.with(|heap, _| completed.apply(frame, heap));
+                }
+                Pause::Park { object, millis } => {
+                    if matches!(self, Self::Borrowed(..)) && object.is_some() {
+                        return Err(Exception::UnsupportedOperationException(
+                            "wait during nested class initialization".into()).into());
+                    }
+                    let threads = self.with(|_, space| space.threads.clone());
+                    threads.park(frame.thread_object, object, millis)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn execute(
+            &mut self,
+            stack: &mut Vec<StackFrame>,
+            instruction: fn(&mut Vec<StackFrame>, &mut Heap, &mut Metaspace) -> Result<(), Throwable>,
+        ) -> Result<(), Throwable> {
+            self.with(|heap, space| instruction(stack, heap, space))
+        }
+    }
+
+    pub fn do_opcode(stack: &mut Vec<StackFrame>, runtime: &Mutex<Vm>) -> Result<(), Throwable> {
+        interpret(stack, RuntimeAccess::Shared(runtime))
+    }
+
+    pub(crate) fn do_nested(
+        stack: &mut Vec<StackFrame>,
+        heap: &mut Heap,
+        metaspace: &mut Metaspace,
+    ) -> Result<(), Throwable> {
+        interpret(stack, RuntimeAccess::Borrowed(heap, metaspace))
+    }
+
+    fn interpret(
+        vm_stack: &mut Vec<StackFrame>,
+        mut runtime: RuntimeAccess<'_>,
+    ) -> Result<(), Throwable> {
         while !vm_stack.is_empty() {
-            //let start = Instant::now();
-
-            //let code = vm_stack.last().unwrap().code[vm_stack.last().unwrap().pc];
+            if matches!(vm_stack.last().unwrap().method_lock, MethodLock::Instance | MethodLock::Static) {
+                if let Err(error) = runtime.enter_method(vm_stack) {
+                    vm_stack.pop();
+                    runtime.with(|heap, space| crate::exception::dispatch(error, vm_stack, heap, space))?;
+                    continue;
+                }
+            }
             let frame_index = vm_stack.len() - 1;
             vm_stack[frame_index].instruction_pc = vm_stack[frame_index].pc;
             let code = vm_stack[frame_index].code[vm_stack[frame_index].pc];
@@ -86,8 +155,8 @@ pub mod op_code {
                 0x0f => dconst_1(&mut vm_stack[frame_index]),
                 0x10 => bipush(&mut vm_stack[frame_index]),
                 0x11 => sipush(&mut vm_stack[frame_index]),
-                0x12 | 0x13 => ldc(vm_stack, heap, metaspace),
-                0x14 => ldc2_w(vm_stack, heap, metaspace),
+                0x12 | 0x13 => runtime.execute(vm_stack, ldc),
+                0x14 => runtime.execute(vm_stack, ldc2_w),
                 0x15 => iload(&mut vm_stack[frame_index]),
                 0x16 => lload(&mut vm_stack[frame_index]),
                 0x17 => fload(&mut vm_stack[frame_index]),
@@ -113,14 +182,14 @@ pub mod op_code {
                 0x2b => aload_1(&mut vm_stack[frame_index]),
                 0x2c => aload_2(&mut vm_stack[frame_index]),
                 0x2d => aload_3(&mut vm_stack[frame_index]),
-                0x2e => iaload(vm_stack, heap, metaspace),
-                0x2f => laload(vm_stack, heap, metaspace),
-                0x30 => faload(vm_stack, heap, metaspace),
-                0x31 => daload(vm_stack, heap, metaspace),
-                0x32 => aaload(vm_stack, heap, metaspace),
-                0x33 => baload(vm_stack, heap, metaspace),
-                0x34 => caload(vm_stack, heap, metaspace),
-                0x35 => saload(vm_stack, heap, metaspace),
+                0x2e => runtime.execute(vm_stack, iaload),
+                0x2f => runtime.execute(vm_stack, laload),
+                0x30 => runtime.execute(vm_stack, faload),
+                0x31 => runtime.execute(vm_stack, daload),
+                0x32 => runtime.execute(vm_stack, aaload),
+                0x33 => runtime.execute(vm_stack, baload),
+                0x34 => runtime.execute(vm_stack, caload),
+                0x35 => runtime.execute(vm_stack, saload),
                 0x36 => istore(&mut vm_stack[frame_index]),
                 0x37 => lstore(&mut vm_stack[frame_index]),
                 0x38 => fstore(&mut vm_stack[frame_index]),
@@ -146,14 +215,14 @@ pub mod op_code {
                 0x4c => astore_1(&mut vm_stack[frame_index]),
                 0x4d => astore_2(&mut vm_stack[frame_index]),
                 0x4e => astore_3(&mut vm_stack[frame_index]),
-                0x4f => iastore(vm_stack, heap, metaspace),
-                0x50 => lastore(vm_stack, heap, metaspace),
-                0x51 => fastore(vm_stack, heap, metaspace),
-                0x52 => dastore(vm_stack, heap, metaspace),
-                0x53 => aastore(vm_stack, heap, metaspace),
-                0x54 => bastore(vm_stack, heap, metaspace),
-                0x55 => castore(vm_stack, heap, metaspace),
-                0x56 => sastore(vm_stack, heap, metaspace),
+                0x4f => runtime.execute(vm_stack, iastore),
+                0x50 => runtime.execute(vm_stack, lastore),
+                0x51 => runtime.execute(vm_stack, fastore),
+                0x52 => runtime.execute(vm_stack, dastore),
+                0x53 => runtime.execute(vm_stack, aastore),
+                0x54 => runtime.execute(vm_stack, bastore),
+                0x55 => runtime.execute(vm_stack, castore),
+                0x56 => runtime.execute(vm_stack, sastore),
                 0x57 => pop(&mut vm_stack[frame_index]),
                 0x58 => pop2(&mut vm_stack[frame_index]),
                 0x59 => dup(&mut vm_stack[frame_index]),
@@ -245,26 +314,29 @@ pub mod op_code {
                 0xaf => dreturn(vm_stack),
                 0xb0 => areturn(vm_stack),
                 0xb1 => _return(vm_stack),
-                0xb2 => getstatic(vm_stack, heap, metaspace),
-                0xb3 => putstatic(vm_stack, heap, metaspace),
-                0xb4 => getfield(vm_stack, heap, metaspace),
-                0xb5 => putfield(vm_stack, heap, metaspace),
-                0xb6 => invokevirtual(vm_stack, heap, metaspace),
-                0xb7 => invokespecial(vm_stack, heap, metaspace),
-                0xb8 => invokestatic(vm_stack, heap, metaspace),
-                0xb9 => invokeinterface(vm_stack, heap, metaspace),
+                0xb2 => runtime.execute(vm_stack, getstatic),
+                0xb3 => runtime.execute(vm_stack, putstatic),
+                0xb4 => runtime.execute(vm_stack, getfield),
+                0xb5 => runtime.execute(vm_stack, putfield),
+                0xb6 => runtime.execute(vm_stack, invokevirtual),
+                0xb7 => runtime.execute(vm_stack, invokespecial),
+                0xb8 => runtime.execute(vm_stack, invokestatic),
+                0xb9 => runtime.execute(vm_stack, invokeinterface),
                 // 0xba => invokedynamic(&mut vm_stack[frame_index]),
-                0xbb => _new(vm_stack, heap, metaspace),
-                0xbc => newarray(vm_stack, heap, metaspace),
-                0xbd => anewarray(vm_stack, heap, metaspace),
-                0xbe => arraylength(vm_stack, heap),
+                0xbb => runtime.execute(vm_stack, _new),
+                0xbc => runtime.execute(vm_stack, newarray),
+                0xbd => runtime.execute(vm_stack, anewarray),
+                0xbe => runtime.with(|heap, _| arraylength(vm_stack, heap)),
                 0xbf => athrow(&mut vm_stack[frame_index]),
-                0xc0 => checkcast(&mut vm_stack[frame_index], heap, metaspace),
-                0xc1 => instanceof(vm_stack, heap, metaspace),
-                0xc2 => monitorenter(&mut vm_stack[frame_index]),
-                0xc3 => monitorexit(&mut vm_stack[frame_index]),
+                0xc0 => runtime.with(|heap, space| checkcast(&mut vm_stack[frame_index], heap, space)),
+                0xc1 => runtime.execute(vm_stack, instanceof),
+                0xc2 | 0xc3 => {
+                    let threads = runtime.with(|_, space| space.threads.clone());
+                    monitor(&mut vm_stack[frame_index], &threads, code == 0xc2,
+                            matches!(runtime, RuntimeAccess::Borrowed(..)))
+                }
                 0xc4 => opcode_wide::wide(&mut vm_stack[frame_index]),
-                0xc5 => multianewarray(vm_stack, heap, metaspace),
+                0xc5 => runtime.execute(vm_stack, multianewarray),
                 0xc6 => ifnull(&mut vm_stack[frame_index]),
                 0xc7 => ifnonnull(&mut vm_stack[frame_index]),
                 0xc8 => goto_w(&mut vm_stack[frame_index]),
@@ -274,8 +346,16 @@ pub mod op_code {
                     panic!("Unknown instruction code: 0x{:02X}", code);
                 }
             };
+            let result = result.and_then(|_| {
+                if let Some(frame) = vm_stack.last_mut() {
+                    if let Some(pause) = frame.pause.take() {
+                        return runtime.resume(frame, pause);
+                    }
+                }
+                Ok(())
+            });
             if let Err(error) = result {
-                crate::exception::dispatch(error, vm_stack, heap, metaspace)?;
+                runtime.with(|heap, space| crate::exception::dispatch(error, vm_stack, heap, space))?;
             }
         }
         Ok(())

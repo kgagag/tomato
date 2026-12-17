@@ -5,7 +5,7 @@ import tomato.test.leetcode.*;
 import java.io.IOException;
 
 public class Test {
-    public static void main(String[] args) throws IOException {
+    public static void main(String[] args) throws IOException, InterruptedException {
         //long t1 = System.nanoTime();
         //  两个int相加
         new Test1().test();
@@ -392,7 +392,20 @@ public class Test {
         LongTest.test();
         BooleanTest.test();
         CharacterTest.test();
+        MainThreadTest.test();
+        NestedInitializationTest.test();
         ThreadLocalTest.test();
+        ThreadLifecycleTest.test();
+        ThreadInterruptTest.test();
+        ThreadJoinInterruptTest.test();
+        ThreadBlockedTest.test();
+        ThreadWaitInterruptTest.test();
+        ThreadNotifyTest.test();
+        ThreadMonitorTest.test();
+        ThreadExceptionTest.test();
+        ThreadIsolationTest.test();
+        ThreadOwnershipTest.test();
+
         BigDecimalTest.test();
         ByteArrayStreamTest.test();
         DataStreamTest.test();

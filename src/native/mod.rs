@@ -14,3 +14,4 @@ pub mod native_system;
 // pub mod native_socket_output_stream;
 // pub mod native_socket_input_stream;
 pub mod native_throwable;
+pub(crate) mod native_thread;

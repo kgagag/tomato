@@ -10,6 +10,7 @@ use crate::{
 };
 
 use super::{
+    native_access_controller::do_privileged,
     native_array::new_array,
     native_class::{desired_assertion_status0, for_name, get_primitive_class},
     native_math::{
@@ -40,6 +41,11 @@ pub fn run_native(
             "registerNatives",
             "()V",
         ) => Ok(()),
+        (
+            "java/security/AccessController",
+            "doPrivileged",
+            "(Ljava/security/PrivilegedAction;)Ljava/lang/Object;",
+        ) => do_privileged(vm_stack, heap, metaspace),
         ("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V") => {
             array_copy(vm_stack.last_mut().unwrap(), heap)
         }

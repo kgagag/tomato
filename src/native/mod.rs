@@ -1,3 +1,4 @@
+pub mod native_access_controller;
 pub mod native_array;
 pub mod native;
 pub mod native_class;

@@ -290,6 +290,24 @@ public class Test {
         NativeCallTest.testMissingVirtual();
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
+
+        // 集合、排序与常用工具类
+        ArrayListTest.test();
+        LinkedListTest.test();
+        ArrayDequeTest.test();
+        HashMapTest.test();
+        LinkedHashMapTest.test();
+        HashSetTest.test();
+        TreeMapTest.test();
+        TreeSetTest.test();
+        PriorityQueueTest.test();
+        CollectionsTest.test();
+        ArraysTest.test();
+        BitSetTest.test();
+        OptionalTest.test();
+        ObjectsTest.test();
+        StringJoinerTest.test();
+        AccessControllerTest.test();
         //long t1 = System.nanoTime();
         //new Test103().tomato.test();
         //long t2 = System.nanoTime();

@@ -54,12 +54,19 @@ pub mod op_code {
             let frame_index = vm_stack.len() - 1;
             vm_stack[frame_index].instruction_pc = vm_stack[frame_index].pc;
             let code = vm_stack[frame_index].code[vm_stack[frame_index].pc];
-            log::trace!("{:x} {}.{}{} pc={}", code, vm_stack[frame_index].class_name,
-                vm_stack[frame_index].method_name, vm_stack[frame_index].descriptor,
-                vm_stack[frame_index].pc);
+            //let frame: &mut StackFrame = &mut vm_stack[frame_index];
+
+            //println!("{:x}--{}--{:?}--{:?}--{:?}--opstack:{:?}--local:{:?}",code,frame.pc,frame.class_name,frame.method_name,frame.descriptor,frame.op_stack,frame.local);
+            // println!(
+            //     "{:x}--{}--{:?}--{:?}--{:?}",
+            //     code, frame.pc, frame.class_name, frame.method_name, frame.descriptor
+            // );
             // if code == 0xbb || code == 0xbc || code == 0xbd || code == 0xc5 {
             //     full_gc();
             // }
+            log::trace!("{:x} {}.{}{} pc={}", code, vm_stack[frame_index].class_name,
+                vm_stack[frame_index].method_name, vm_stack[frame_index].descriptor,
+                vm_stack[frame_index].pc);
             let result = match code {
                 0x00 => nop(&mut vm_stack[frame_index]),
                 0x01 => aconst_null(&mut vm_stack[frame_index]),

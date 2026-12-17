@@ -31,17 +31,18 @@
                     <source>1.8</source>
                     <target>1.8</target>
                     <encoding>UTF-8</encoding>
-                    <!-- 如果需要覆盖Java标准库 -->
-                    <compilerArguments>
-                        <bootclasspath>${java.home}/lib/rt.jar</bootclasspath>
-                    </compilerArguments>
+                    <!-- 使用仓库内的 Java 8 标准库编译 java.lang 覆盖类和测试程序。 -->
+                    <compilerArgs>
+                        <arg>-bootclasspath</arg>
+                        <arg>${project.basedir}/lib/rt.jar</arg>
+                    </compilerArgs>
                 </configuration>
             </plugin>
 
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>
-                <version>3.2.0</version>
+                <version>3.5.0</version>
                 <configuration>
                     <archive>
                         <manifest>

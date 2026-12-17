@@ -15,8 +15,10 @@ fn main() {
         .init();
     let cmd = JavaCommand::parse();
     let result = if cmd.main_class.is_none() && cmd.jar_path.is_none() {
-        run(String::from("tomato/test/TryCatchTest01"))
+        println!("请指定要执行的类名或jar包路径");
+        run(String::from("tomato/test/Test"))
     } else if let Some(class) = cmd.main_class {
+        println!("aaaa");
         run(class)
     } else {
         return;

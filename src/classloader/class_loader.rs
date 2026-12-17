@@ -1125,6 +1125,7 @@ pub fn find_class<'a, 'b>(
             //class.class_name = class_name.clone();
             metaspace.classes.push(class);
             let _ = parse_method_field(&mut metaspace.classes[id], &mut metaspace.method_area);
+            heap.register_class(&metaspace.classes[id]);
             metaspace.class_map.insert(class_name.clone(), id);
             let thread_object = vm_stack.last()
                 .map_or_else(|| metaspace.threads.main_id(), |frame| frame.thread_object);

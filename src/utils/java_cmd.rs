@@ -60,6 +60,32 @@ impl JavaCommand {
         }
     }
 
+    pub fn heap_limit(&self) -> Result<usize, String> {
+        let Some(size) = self
+            .vm_options
+            .iter()
+            .rev()
+            .find_map(|arg| arg.strip_prefix("-Xmx"))
+        else {
+            return Ok(crate::runtime::heap::DEFAULT_HEAP_SIZE);
+        };
+        let (number, unit) = match size.as_bytes().last() {
+            Some(b'k' | b'K') => (&size[..size.len() - 1], 1024),
+            Some(b'm' | b'M') => (&size[..size.len() - 1], 1024 * 1024),
+            Some(b'g' | b'G') => (&size[..size.len() - 1], 1024 * 1024 * 1024),
+            _ => (size, 1),
+        };
+        number
+            .parse::<u32>()
+            .ok()
+            .and_then(|n| n.checked_mul(unit))
+            .filter(|&bytes| bytes >= 8)
+            .map(|bytes| bytes as usize)
+            .ok_or_else(|| {
+                format!("Invalid maximum heap size: -Xmx{size} (8 bytes .. 4 GiB exclusive)")
+            })
+    }
+
     pub fn get_entry_point(&self) -> Option<String> {
         if let Some(jar) = &self.jar_path {
             Some(format!("jar:{}", jar))
@@ -70,5 +96,38 @@ impl JavaCommand {
 
     pub fn is_jar_mode(&self) -> bool {
         self.jar_path.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xmx_accepts_bytes_and_binary_units_and_rejects_overflow() {
+        let limit = |arg: &str| {
+            JavaCommand {
+                jar_path: None,
+                main_class: None,
+                vm_options: vec![arg.into()],
+                app_args: vec![],
+            }
+            .heap_limit()
+        };
+        assert_eq!(limit("-verbose:gc").unwrap(), 4 * 1024 * 1024);
+        assert_eq!(limit("-Xmx1024").unwrap(), 1024);
+        assert_eq!(limit("-Xmx64K").unwrap(), 65536);
+        assert_eq!(limit("-Xmx1m").unwrap(), 1048576);
+        assert_eq!(limit("-Xmx2g").unwrap(), 2 << 30);
+        for invalid in [
+            "-Xmx",
+            "-Xmx0",
+            "-Xmx-1",
+            "-Xmx4g",
+            "-Xmx999999999999",
+            "-Xmx100kb",
+        ] {
+            assert!(limit(invalid).is_err());
+        }
     }
 }

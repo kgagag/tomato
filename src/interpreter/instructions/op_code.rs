@@ -28,19 +28,35 @@ pub mod op_code {
     use crate::common::stack_frame::StackFrame;
     use crate::interpreter::instructions::*;
     use crate::runtime::{heap::Heap, metaspace::Metaspace, vm::Vm};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
     // find_class 会同步执行 <clinit>。嵌套解释器借用调用者已有的访问权，
     // 不能在同一线程上再次获取同一把 Mutex。
     enum RuntimeAccess<'a> {
-        Shared(&'a Mutex<Vm>),
+        Shared {
+            runtime: &'a Mutex<Vm>,
+            gate: &'a RwLock<()>,
+            running: Option<RwLockReadGuard<'a, ()>>,
+        },
         Borrowed(&'a mut Heap, &'a mut Metaspace),
     }
 
-    impl RuntimeAccess<'_> {
+    impl<'a> RuntimeAccess<'a> {
+        // 纯计算循环也必须让出读锁。这里不读堆大小，只有分配器能请求 GC。
+        fn safepoint(&mut self, renew: bool) {
+            if let Self::Shared { gate, running, .. } = self {
+                if renew || running.is_none() {
+                    running.take();
+                    *running = Some(gate.read().expect("GC safepoint poisoned"));
+                }
+            }
+        }
+
         fn with<T>(&mut self, f: impl FnOnce(&mut Heap, &mut Metaspace) -> T) -> T {
             match self {
-                Self::Shared(runtime) => {
+                Self::Shared { runtime, running, .. } => {
+                    // 等待 Vm 锁前必须先放开读锁。分配者持有 Vm 锁等待 GC 写锁。
+                    running.take();
                     let mut guard = runtime.lock().expect("runtime lock poisoned");
                     let Vm { heap, metaspace } = &mut *guard;
                     f(heap, metaspace)
@@ -58,7 +74,7 @@ pub mod op_code {
                 },
                 MethodLock::Static => {
                     let name = frame.class_name.clone();
-                    self.with(|heap, space| crate::utils::java::create_class_object(
+                    self.execute(stack, |stack, heap, space| crate::utils::java::create_class_object(
                         &name, stack, heap, space,
                     ))?
                 }
@@ -87,17 +103,42 @@ pub mod op_code {
             Ok(())
         }
 
-        fn execute(
+        fn execute<T>(
             &mut self,
             stack: &mut Vec<StackFrame>,
-            instruction: fn(&mut Vec<StackFrame>, &mut Heap, &mut Metaspace) -> Result<(), Throwable>,
-        ) -> Result<(), Throwable> {
-            self.with(|heap, space| instruction(stack, heap, space))
+            instruction: impl FnOnce(&mut Vec<StackFrame>, &mut Heap, &mut Metaspace) -> Result<T, Throwable>,
+        ) -> Result<T, Throwable> {
+            let outer = matches!(self, Self::Shared { .. });
+            let id = stack.last().map_or(0, |f| f.thread_object);
+            self.with(|heap, space| {
+                let base = heap.roots.enter(stack);
+                if outer {
+                    // 本线程当前栈已在临时根中，清空上次快照，避免保留已弹出的引用。
+                    if let Some(refs) = heap.roots.stacks.get_mut(&id) {
+                        refs.clear();
+                    }
+                }
+                let result = instruction(stack, heap, space);
+                if outer {
+                    heap.roots.publish(id, stack, result.as_ref().err(), base);
+                }
+                heap.roots.leave(base);
+                result
+            })
+        }
+
+        fn dispatch(&mut self, error: Throwable, stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
+            self.execute(stack, |stack, heap, space| {
+                if let Throwable::JavaObject(id) = &error {
+                    heap.roots.temporary.push(*id);
+                }
+                crate::exception::dispatch(error, stack, heap, space)
+            })
         }
     }
 
-    pub fn do_opcode(stack: &mut Vec<StackFrame>, runtime: &Mutex<Vm>) -> Result<(), Throwable> {
-        interpret(stack, RuntimeAccess::Shared(runtime))
+    pub fn do_opcode(stack: &mut Vec<StackFrame>, runtime: &Mutex<Vm>, gate: &RwLock<()>) -> Result<(), Throwable> {
+        interpret(stack, RuntimeAccess::Shared { runtime, gate, running: None })
     }
 
     pub(crate) fn do_nested(
@@ -112,11 +153,14 @@ pub mod op_code {
         vm_stack: &mut Vec<StackFrame>,
         mut runtime: RuntimeAccess<'_>,
     ) -> Result<(), Throwable> {
+        let mut budget = 0u8;
         while !vm_stack.is_empty() {
+            runtime.safepoint(budget == 0);
+            budget = budget.wrapping_add(1);
             if matches!(vm_stack.last().unwrap().method_lock, MethodLock::Instance | MethodLock::Static) {
                 if let Err(error) = runtime.enter_method(vm_stack) {
                     vm_stack.pop();
-                    runtime.with(|heap, space| crate::exception::dispatch(error, vm_stack, heap, space))?;
+                    runtime.dispatch(error, vm_stack)?;
                     continue;
                 }
             }
@@ -355,7 +399,7 @@ pub mod op_code {
                 Ok(())
             });
             if let Err(error) = result {
-                runtime.with(|heap, space| crate::exception::dispatch(error, vm_stack, heap, space))?;
+                runtime.dispatch(error, vm_stack)?;
             }
         }
         Ok(())

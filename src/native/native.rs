@@ -110,6 +110,13 @@ pub fn run_native(
         ("java/lang/TomatoProperties", "get", "(Ljava/lang/String;)Ljava/lang/String;") => {
             native_system::property(vm_stack, heap, metaspace)
         }
+        ("java/lang/Runtime", method @ ("maxMemory" | "totalMemory" | "freeMemory"), "()J") => {
+            let frame = vm_stack.last_mut().unwrap();
+            frame.op_stack.pop();
+            let bytes = if method == "freeMemory" { heap.free_bytes() } else { heap.capacity() };
+            frame.op_stack.push(StackFrameValue::Long(bytes as i64));
+            Ok(())
+        }
         ("java/lang/Runtime", "availableProcessors", "()I") => {
             let frame = vm_stack.last_mut().unwrap();
             frame.op_stack.pop();

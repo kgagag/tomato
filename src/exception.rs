@@ -41,6 +41,17 @@ fn class_name(error: &Throwable) -> String {
     format!("{}/{}", package, error.type_name())
 }
 
+// 堆完全耗尽时，创建异常本身也会失败。启动时预留一个无栈轨迹的实例。
+pub fn reserve_oom(heap: &mut Heap, metaspace: &mut Metaspace) -> Result<(), Throwable> {
+    let name = "java/lang/OutOfMemoryError".into();
+    let class = find_class(&name, &mut Vec::new(), heap, metaspace)?;
+    let id = heap.create_object(class)? as u32;
+    let fields = &metaspace.classes[metaspace.class_map["java/lang/Throwable"]].field_info;
+    heap.put_field_u32(id, fields["cause"].offset, id);
+    heap.roots.emergency = Some(id);
+    Ok(())
+}
+
 fn materialize(
     error: Throwable,
     stack: &mut Vec<StackFrame>,
@@ -104,7 +115,14 @@ pub fn dispatch(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let id = materialize(error, stack, heap, metaspace)?;
+    let id = match materialize(error, stack, heap, metaspace) {
+        Err(Throwable::Error(JvmError::OutOfMemoryError { .. }))
+            if heap.roots.emergency.is_some() =>
+        {
+            heap.roots.emergency.unwrap()
+        }
+        result => result?,
+    };
     let thrown = &metaspace.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
     while let Some(frame) = stack.last_mut() {
         if let Some(pc) = handler(frame, thrown, metaspace)? {

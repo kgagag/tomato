@@ -16,10 +16,14 @@ pub type SharedRuntime = Arc<Mutex<Vm>>;
 
 impl Vm {
     pub fn create() -> Vm {
-        Vm {
-            heap: Heap::create(),
-            metaspace: Metaspace::create(),
-        }
+        Self::with_limit(super::heap::DEFAULT_HEAP_SIZE)
+    }
+
+    pub fn with_limit(limit: usize) -> Self {
+        let metaspace = Metaspace::create();
+        let mut heap = Heap::with_limit(limit);
+        heap.roots.world = Arc::clone(&metaspace.world);
+        Self { heap, metaspace }
     }
 
     pub fn into_shared(self) -> SharedRuntime {
@@ -34,12 +38,15 @@ pub struct JavaThread {
     pub runtime: SharedRuntime,
     stack: Vec<StackFrame>,
     object_id: u32,
+    world: Arc<crate::memory::gc::World>,
 }
 
 impl JavaThread {
     pub fn new(runtime: SharedRuntime, object_id: u32) -> Self {
+        let world = runtime.lock().unwrap().heap.roots.world.clone();
         Self {
             runtime,
+            world,
             stack: Vec::new(),
             object_id,
         }
@@ -48,7 +55,7 @@ impl JavaThread {
     pub fn run(&mut self, mut entry: StackFrame) -> Result<(), Throwable> {
         entry.thread_object = self.object_id;
         self.stack.push(entry);
-        let result = do_opcode(&mut self.stack, &self.runtime);
+        let result = do_opcode(&mut self.stack, &self.runtime, &self.world.gate);
         // 异常分发本身失败时也不保留旧帧，避免报告异常时恢复已终止的入口。
         self.stack.clear();
         result

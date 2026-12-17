@@ -1,14 +1,16 @@
-use std::{collections::HashMap, f32::consts::E};
+use std::collections::HashMap;
 
-use dashmap::DashMap;
-use log::info;
 use crate::{
     classfile::class::Class,
-    common::{error::{JvmError, Throwable}, param::DataType, value},
+    common::{
+        error::{JvmError, Throwable},
+        param::DataType,
+    },
+    memory::gc::{Collector, Roots},
     utils::u8c,
 };
 // 常量定义
-const DEFAULT_HEAP_SIZE: usize = 4 * 1024 * 1024;
+pub const DEFAULT_HEAP_SIZE: usize = 4 * 1024 * 1024;
 //对象头（2个字节，第1位 1）+ class_id（4个字节） = 6字节
 const OBJECT_HEADER_SIZE: u32 = 6;
 //数组对象头（2个字节，第1位 0,第 2 位 1）+ 数组长度(4字节） +维度(预留1个字节）+ data_type（1个字节) = 8字节
@@ -23,16 +25,19 @@ const REFERENCE_ARRAY_FLAG: u8 = 0b01100000;
 //基本类型多维数组
 const REFERENCE_ARRAY_MULTI_FLAG: u8 = 0b01000000;
 
-
-
 pub struct Heap {
     memory: Vec<u8>,
-    memory_block: Vec<(u32, u32)>,
-    address_map: Vec<u32>,
-    address_map_index: usize,
-    address_malloc_method: u8,
+    // ID 0 始终表示 null。order 按物理地址递增，ID 本身可以复用。
+    pub(crate) address_map: Vec<u32>,
+    pub(crate) order: Vec<u32>,
+    free_ids: Vec<u32>,
+    pub(crate) used: usize,
     str_pool: HashMap<Vec<u16>, u32>,
-    class_pool: HashMap<String, u32>,
+    pub(crate) class_pool: HashMap<String, u32>,
+    pub(crate) roots: Roots,
+    collector: Option<Collector>,
+    pub(crate) collections: usize,
+    pub trace_gc: bool,
     // 仅记录分配数组时尚无 class ID 的引用类型，避免丢失数组元素类型。
     pub(crate) unresolved_components: HashMap<u32, String>,
     // 按 FileDescriptor 对象 ID 共享文件位置。堆释放时一并关闭未显式关闭的文件。
@@ -42,20 +47,24 @@ pub struct Heap {
 }
 
 impl Heap {
-    //创建堆
     pub fn create() -> Heap {
-        Heap {
-            memory: vec![0u8; DEFAULT_HEAP_SIZE],
-            //设定address_map只会膨胀，不会收缩，每个元素的索引(index)就是当前对象对象的id,address_map[index]指向对象在memory的开始地址
-            //大小默认heap_size的四分之一
-            address_map: vec![0u32; DEFAULT_HEAP_SIZE / 8],
-            //可用内存块列表
-            memory_block: vec![(0, DEFAULT_HEAP_SIZE as u32)],
-            //省略0这个位置
-            address_map_index: 1,
-            address_malloc_method: 0,
+        Self::with_limit(DEFAULT_HEAP_SIZE)
+    }
+
+    pub fn with_limit(limit: usize) -> Self {
+        assert!(limit <= u32::MAX as usize, "Heap address exceeds 32 bits");
+        Self {
+            memory: vec![0; limit],
+            address_map: vec![0],
+            order: Vec::new(),
+            free_ids: Vec::new(),
+            used: 0,
             str_pool: HashMap::new(),
             class_pool: HashMap::new(),
+            roots: Roots::default(),
+            collector: None,
+            collections: 0,
+            trace_gc: false,
             unresolved_components: HashMap::new(),
             files: HashMap::new(),
             listeners: HashMap::new(),
@@ -63,69 +72,124 @@ impl Heap {
         }
     }
 
-    /**
-     * 分配内存,如果内存块足够，则分配成功,更新内存块信息
-     * 返回对象id
-     */
-    fn malloc(&mut self, size: u32) -> Result<usize,Throwable> {
-        // 查找合适的内存块
-        let mut delete_index = None;
-        for (i, (address, block_size)) in self.memory_block.iter().enumerate() {
-            if *block_size >= size {
-                delete_index = Some(i);
-                break;
-            }
-        }
-        let delete_index = match delete_index {
-            Some(idx) => idx,
-            None => return Err(JvmError::out_of_memory(
-                self.memory.len() as u64, size as u64, "Java heap space",
-            ).into()),
-        };
-        let (address, block_size) = self.memory_block[delete_index];
-        // 分割剩余内存块
-        let new_address = address + size;
-        let new_block_size = block_size - size;
-        if new_block_size > 0 {
-            self.memory_block.push((new_address, new_block_size));
-        }
-        // 移除已分配的内存块
-        self.memory_block.remove(delete_index);
-        // 更新address_map
-        let index = self.address_map_index;
-        self.address_map[index] = address;
-        // 更新address_map_index
-        self.update_address_map_index();
-        Ok(index)
+    pub fn capacity(&self) -> usize {
+        self.memory.len()
+    }
+    pub fn free_bytes(&self) -> usize {
+        self.capacity() - self.used
+    }
+    pub fn collection_count(&self) -> usize {
+        self.collections
     }
 
-    // 更新address_map_index
-    fn update_address_map_index(&mut self) {
-        if self.address_malloc_method == 0 {
-            // 顺序分配模式
-            if self.address_map_index < self.address_map.len() - 1 {
-                self.address_map_index += 1;
-            } else {
-                // 切换到寻找空闲位置模式
-                self.address_malloc_method = 1;
-                self.find_next_available_index();
-            }
+    pub(crate) fn register_class(&mut self, class: &Class) {
+        let mut offsets = if class.super_class_name.is_empty() {
+            Vec::new()
         } else {
-            // 寻找空闲位置模式
-            self.find_next_available_index();
-        }
-    }
-
-    // 寻找下一个可用的address_map索引
-    fn find_next_available_index(&mut self) {
-        for j in 0..self.address_map.len() {
-            if self.address_map[j] == 0 {
-                self.address_map_index = j;
-                return;
+            self.roots
+                .fields
+                .get(&(class.super_class_id as u32))
+                .cloned()
+                .unwrap_or_default()
+        };
+        for field in class.field_info.values() {
+            if field.access_flag & 8 == 0
+                && matches!(
+                    field.data_type,
+                    DataType::Reference(_) | DataType::Array { .. }
+                )
+            {
+                offsets.push(field.offset);
             }
         }
-        // 如果没有找到空闲位置，可以在这里处理（例如扩展address_map或panic）
-        // 暂时保持当前索引不变
+        self.roots.fields.insert(class.id as u32, offsets);
+    }
+
+    fn collect(&mut self) -> Result<(), Throwable> {
+        // 移交 Vec 和表的所有权，既不复制整块堆，也不让 GC 线程再申请 Vm 锁。
+        let collector = match self.collector.take() {
+            Some(worker) => worker,
+            None => Collector::start().map_err(|e| {
+                JvmError::out_of_memory(self.capacity() as u64, 0, format!("Cannot start GC: {e}"))
+            })?,
+        };
+        let heap = std::mem::replace(self, Self::with_limit(0));
+        *self = collector.collect(heap);
+        self.collector = Some(collector);
+        Ok(())
+    }
+
+    // 每次 Full GC 后只剩一段连续的空闲空间。
+    fn malloc(&mut self, size: u32) -> Result<usize, Throwable> {
+        let bytes = size as usize;
+        if bytes > self.free_bytes() && bytes <= self.capacity() {
+            self.collect()?;
+        }
+        if bytes > self.free_bytes() {
+            return Err(JvmError::out_of_memory(
+                self.capacity() as u64,
+                size as u64,
+                "Java heap space",
+            )
+            .into());
+        }
+        let id = self.free_ids.pop().unwrap_or_else(|| {
+            self.address_map.push(0);
+            (self.address_map.len() - 1) as u32
+        });
+        self.address_map[id as usize] = self.used as u32;
+        self.order.push(id);
+        self.used += bytes;
+        Ok(id as usize)
+    }
+
+    // 对象头初始化完才能扫描。Native 和多维数组在一条指令中可分配多个对象。
+    fn allocated(&mut self, id: usize) -> Result<usize, Throwable> {
+        if self.roots.depth != 0 {
+            self.roots.temporary.push(id as u32);
+        }
+        if self.used == self.capacity() {
+            self.roots.temporary.push(id as u32);
+            let result = self.collect();
+            self.roots.temporary.pop();
+            result?;
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn compact(&mut self, marked: &[bool]) {
+        let mut dest = 0;
+        let mut count = 0;
+        for i in 0..self.order.len() {
+            let id = self.order[i];
+            let start = self.address_map[id as usize] as usize;
+            let end = self
+                .order
+                .get(i + 1)
+                .map_or(self.used, |&next| self.address_map[next as usize] as usize);
+            if marked[id as usize] {
+                if start != dest {
+                    self.memory.copy_within(start..end, dest);
+                }
+                self.address_map[id as usize] = dest as u32;
+                self.order[count] = id;
+                count += 1;
+                dest += end - start;
+            } else {
+                self.address_map[id as usize] = u32::MAX;
+                self.free_ids.push(id);
+            }
+        }
+        self.order.truncate(count);
+        self.memory[dest..self.used].fill(0);
+        self.used = dest;
+        // 动态 intern 的字符串不由驻留表保活，避免 ID 复用后命中旧对象。
+        self.str_pool.retain(|_, id| marked[*id as usize]);
+        self.unresolved_components
+            .retain(|&id, _| marked[id as usize]);
+        self.files.retain(|&id, _| marked[id as usize]);
+        self.sockets.retain(|&id, _| marked[id as usize]);
+        self.listeners.retain(|&id, _| marked[id as usize]);
     }
 
     // 设计对象
@@ -133,6 +197,9 @@ impl Heap {
     //非数组
     // 对象头（2个字节，第1位 1） class_id（4个字节）+ 对象数据 + 对齐
     pub fn create_object(&mut self, class: & Class) -> Result<usize,Throwable> {
+        if !self.roots.fields.contains_key(&(class.id as u32)) {
+            self.register_class(class);
+        }
         let mut size = OBJECT_HEADER_SIZE + class.instance_size;
         // 确保size是8的倍数
         if size < 8 {
@@ -151,7 +218,7 @@ impl Heap {
         self.memory[start + 4] = cid[2];
         self.memory[start + 5] = cid[3];
 
-        Ok(object_id)
+        self.allocated(object_id)
     }
 
 
@@ -248,7 +315,7 @@ impl Heap {
         //设置数组类型
         self.memory[start + 7] = atype;
 
-        Ok(object_id)
+        self.allocated(object_id)
     }
 
     /**
@@ -293,7 +360,7 @@ impl Heap {
             self.memory[start + 7] = atype;
         }
 
-        Ok(object_id)
+        self.allocated(object_id)
     }
 
     /**

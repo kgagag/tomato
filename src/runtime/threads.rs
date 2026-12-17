@@ -81,6 +81,18 @@ impl Table {
 }
 
 impl Threads {
+    pub(crate) fn gc_roots(&self, roots: &mut Vec<u32>, stacks: &mut HashMap<u32, Vec<u32>>) {
+        let table = self.table.lock().unwrap();
+        stacks.retain(|id, _| table.live.contains_key(id));
+        roots.extend(table.live.keys().copied());
+        roots.extend(table.monitors.keys().copied());
+        for thread in table.live.values() {
+            if let State::Waiting { object, .. } = thread.state {
+                roots.push(object);
+            }
+        }
+    }
+
     pub(super) fn attach(&self, runtime: &SharedRuntime) {
         self.runtime
             .set(Arc::downgrade(runtime))

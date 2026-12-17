@@ -18,12 +18,17 @@ fn main() {
         .format_module_path(true)
         .init();
     let cmd = JavaCommand::parse();
+    let limit = cmd.heap_limit().unwrap_or_else(|message| {
+        eprintln!("{message}");
+        std::process::exit(1);
+    });
+    let trace_gc = cmd.vm_options.iter().any(|s| s == "-verbose:gc");
     let result = if cmd.main_class.is_none() && cmd.jar_path.is_none() {
         println!("请指定要执行的类名或jar包路径");
-        run(String::from("tomato/test/Test"))
+        run(String::from("tomato/test/Test"), limit, trace_gc)
     } else if let Some(class) = cmd.main_class {
         println!("aaaa");
-        run(class)
+        run(class, limit, trace_gc)
     } else {
         return;
     };
@@ -35,8 +40,9 @@ fn main() {
     }
 }
 
-pub fn run(main_class_path: String) -> Result<(), Throwable> {
-    let mut vm = Vm::create();
+fn run(main_class_path: String, limit: usize, trace_gc: bool) -> Result<(), Throwable> {
+    let mut vm = Vm::with_limit(limit);
+    vm.heap.trace_gc = trace_gc;
     let mut bootstrap = Vec::new();
     for name in ["java/lang/TomatoStreams", "java/lang/Thread"] {
         class_loader::find_class(
@@ -46,6 +52,7 @@ pub fn run(main_class_path: String) -> Result<(), Throwable> {
             &mut vm.metaspace,
         )?;
     }
+    tomato::exception::reserve_oom(&mut vm.heap, &mut vm.metaspace)?;
     let Reference(main_thread) = vm
         .metaspace
         .get_field_value_from_root(&"java/lang/Thread".into(), &"main".into())?

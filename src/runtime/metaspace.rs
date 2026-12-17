@@ -14,6 +14,7 @@ use crate::{
 
 #[derive(Debug)]
 pub struct Metaspace {
+    pub(crate) world: Arc<crate::memory::gc::World>,
     pub threads: Arc<super::threads::Threads>,
     pub classes: Vec<Class>,
     pub class_map: HashMap<String, usize>,
@@ -23,8 +24,14 @@ pub struct Metaspace {
 impl Metaspace {
     //创建元空间
     pub fn create() -> Metaspace {
+        let threads = Arc::default();
+        let world = Arc::new(crate::memory::gc::World {
+            threads: Arc::downgrade(&threads),
+            ..Default::default()
+        });
         Metaspace {
-            threads: Arc::default(),
+            threads,
+            world,
             classes: vec![],
             class_map: HashMap::new(),
             method_area: HashMap::new(),
@@ -156,35 +163,29 @@ impl Metaspace {
         field_name: &String,
         value: StackFrameValue,
     ) -> Result<(), Throwable> {
-        {
-            let class_id = self.class_map.get(class_name).unwrap();
-            let class = &mut self.classes[*class_id];
-            if class.field_info.contains_key(field_name) {
-                class.field_info.get_mut(field_name).unwrap().value = value;
+        let mut id = self.class_map[class_name];
+        loop {
+            let class = &mut self.classes[id];
+            if let Some(field) = class.field_info.get_mut(field_name) {
+                if field.access_flag & 8 != 0 && matches!(field.data_type,
+                    DataType::Reference(_) | DataType::Array { .. }) {
+                    let key = (id, field.field_index);
+                    let mut roots = self.world.statics.lock().unwrap();
+                    if let StackFrameValue::Reference(object) = value {
+                        roots.insert(key, object);
+                    } else {
+                        roots.remove(&key);
+                    }
+                }
+                field.value = value;
                 return Ok(());
-            }
-        }
-        let class_id = self.class_map.get(class_name).unwrap();
-        let mut class = &self.classes[*class_id];
-        let mut class_id = None;
-        while !class.field_info.contains_key(field_name) {
-            class = &self.classes[class.super_class_id];
-            if class.field_info.contains_key(field_name) {
-                class_id = Some(class.id.clone());
             }
             if class.super_class_name.is_empty() {
                 break;
             }
+            id = class.super_class_id;
         }
-        if class_id.is_some() {
-            self.classes[class_id.unwrap()]
-                .field_info
-                .get_mut(field_name)
-                .unwrap()
-                .value = value;
-            return Ok(());
-        }
-       return Err(Throwable::Error(
+        return Err(Throwable::Error(
             crate::common::error::JvmError::NoSuchFieldError {
                 class_name: class_name.clone(),
                 field_name: field_name.clone(),

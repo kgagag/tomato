@@ -95,6 +95,8 @@ pub fn ldc(
                 heap.intern_string(units, id)
             }
         };
+        // 即使先由 String.intern() 驻留，ldc 解析出的字面量也跟随类存活。
+        heap.roots.literals.insert(id);
         vm_stack[frame_index].op_stack.push(StackFrameValue::Reference(id));
     } else if let Some(class_name) = class_index {
         //确保这个类已被加载

@@ -405,6 +405,10 @@ public class Test {
         ThreadExceptionTest.test();
         ThreadIsolationTest.test();
         ThreadOwnershipTest.test();
+        FullGcTest.test();
+        FullGcThreadTest.test();
+        FullGcThreadTest.testConcurrent();
+        FullGcRecoveryTest.test();
 
         BigDecimalTest.test();
         ByteArrayStreamTest.test();

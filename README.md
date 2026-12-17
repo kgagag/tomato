@@ -39,7 +39,7 @@ cargo run --locked -- tomato/test/TryCatchTest01
 
 | 文件 | 内容 |
 | --- | --- |
-| `rt-mod.jar` | [项目改造的 Java 类](jre/src/java/lang)，包括 `Class`、`Integer`、`StringCoding`、`Throwable`，以及 [Java 测试程序](jre/src/tomato/test) |
+| `rt-mod.jar` | [项目改造的 Java 类](jre/src/java/lang)，包括 `Class`、`Integer`、`StringCoding`、`ThreadLocal`、`Throwable`，以及 [Java 测试程序](jre/src/tomato/test) |
 | `rt.jar` | Java 8 标准库，提供其余类 |
 
 如果改了 Java 代码却仍看到旧结果，检查项目根目录是否有旧的 `rt-mod.jar` 遮住了 `bin/` 下的新文件。Cargo 只负责编译 Rust 部分。
@@ -119,7 +119,9 @@ grep -ac ' failed$' target/java-tests.log
 grep -a ' failed$' target/java-tests.log
 ```
 
-当前实测 **543 条结果，543 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 为 328 组输入分别记录结果。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
+当前实测 **584 条结果，584 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 为 328 组输入分别记录结果。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
+
+其中 41 个常用类用例各有独立入口。可以用 `cargo run --locked -- tomato/test/BigDecimalTest` 单独检查金额舍入和科学计数法输出。其他例子包括 [HashMap 的哈希冲突](jre/src/tomato/test/HashMapTest.java)、[内存流的读写和 EOF 异常](jre/src/tomato/test/DataStreamTest.java)、[对象浅拷贝](jre/src/tomato/test/ObjectCloneTest.java)和[浮点特殊值](jre/src/tomato/test/MathSpecialValuesTest.java)。
 
 新增用例可参考 [NullArrayAccessTest](jre/src/tomato/test/NullArrayAccessTest.java)。
 
@@ -150,10 +152,10 @@ python3 tests/differential.py
 |---|---|---:|
 | ComparisonMatrixTest | 每对输入的六种关系运算结果，覆盖整数边界、正负零、无穷和 NaN | 328 |
 | [ArithmeticProbe](tests/java/ArithmeticProbe.java) | int 和 long 的四则运算、取余、位运算和移位的实际值 | 220 |
-| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 79 |
+| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 120 |
 | WideProbe | 临时生成超过 255 个局部变量和超过 32 KiB 跳转距离的方法，检查返回值 | 3 |
 
-这 **630 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
+这 **671 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
 
 ## 当前边界
 
@@ -161,9 +163,13 @@ Tomato 面向 Java 8 字节码的学习和实验。当前按主类名启动，�
 
 当前按单线程执行。`monitorenter` 和 `monitorexit` 处理栈操作和空引用，尚未跟踪锁所有权。类加载与静态初始化仍然耦合，接口默认方法的分派测试没有覆盖所有初始化顺序。
 
+[ThreadLocal](jre/src/java/lang/ThreadLocal.java) 在每个实例中保存单线程的值，供 `BigDecimal` 等类使用。它不提供线程隔离。`AccessController.doPrivileged(PrivilegedAction)` 只执行 Java 回调并传递返回值或异常，Tomato 没有实现安全上下文。
+
+[`StrictMath` 的 20 个 Native 方法](src/native/native_math.rs) 使用 Rust 的浮点运算，单独处理了 `pow` 的特殊值和 `IEEEremainder` 的偶数舍入。部分函数使用容差验证，不保证与 JDK 8 的 fdlibm 逐位一致。
+
 堆默认大小为 1 MiB，当前执行路径没有启用垃圾回收。超大数组请求可以抛出 `OutOfMemoryError`，但堆完全耗尽时可能连异常对象也无法分配。
 
-`instanceof` 使用已有的类信息。尚未加载的接口和引用数组元素类型可能无法准确判断。`checkcast`、`aastore` 和 `System.arraycopy` 对引用类型的兼容性检查仍不完整。
+`instanceof` 和 `Object.clone` 的 `Cloneable` 检查使用已有的类信息。尚未加载的接口和引用数组元素类型可能无法准确判断。`checkcast`、`aastore` 和 `System.arraycopy` 对引用类型的兼容性检查仍不完整。
 
 ## 许可与联系
 

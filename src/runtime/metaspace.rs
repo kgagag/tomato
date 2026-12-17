@@ -1,12 +1,9 @@
-use core::panic;
-use std::{collections::HashMap, iter::FlatMap, sync::Arc};
-
-use log::info;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
-    classfile::class::{self, Class, MethodInfo},
+    classfile::class::{Class, MethodInfo},
     common::{
-        error::{Exception, Throwable},
+        error::Throwable,
         param::DataType,
         value::StackFrameValue,
     },
@@ -100,7 +97,6 @@ impl Metaspace {
         let key = format!("{}{}{}{}{}", class_name, ".", method_name, ".", descriptor);
         let mut m: Option<&MethodInfo> = self.method_area.get(&key);
         if m.is_some() {
-            // info!("####{:?}#####",class_name);
             return (m, &self.classes[*self.class_map.get(class_name).unwrap()]);
         }
         let mut curr_class_name = class_name.clone();

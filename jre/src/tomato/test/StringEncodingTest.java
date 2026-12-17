@@ -30,9 +30,9 @@ public class StringEncodingTest {
     }
 
     public static void main(String[] args) {
-        if (testLiteral() != Result.SUCCESS) throw new AssertionError("testLiteral");
-        if (testRoundTrip() != Result.SUCCESS) throw new AssertionError("testRoundTrip");
-        if (testSlice() != Result.SUCCESS) throw new AssertionError("testSlice");
-        if (testMalformedInput() != Result.SUCCESS) throw new AssertionError("testMalformedInput");
+        Result.check("StringEncodingTest", testLiteral(), "testLiteral");
+        Result.check("StringEncodingTest", testRoundTrip(), "testRoundTrip");
+        Result.check("StringEncodingTest", testSlice(), "testSlice");
+        Result.check("StringEncodingTest", testMalformedInput(), "testMalformedInput");
     }
 }

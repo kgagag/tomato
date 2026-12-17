@@ -1,20 +1,13 @@
-use std::{f32::consts::E, string};
-
-use log::info;
-
 use crate::{
     classfile::class::ConstantPoolInfo,
     classloader::class_loader,
     common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue},
     runtime::{
-        heap::{self, Heap},
+        heap::Heap,
         metaspace::Metaspace,
     },
     utils::{java, u8c::u8s_to_u16},
 };
-
-extern crate env_logger;
-extern crate log;
 
 pub fn ldc(
     vm_stack: &mut Vec<StackFrame>,

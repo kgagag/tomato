@@ -61,10 +61,10 @@ public class IntegerArithmeticTest {
     }
 
     public static void main(String[] args) {
-        if (testZeroDivisor() != Result.SUCCESS) throw new AssertionError("testZeroDivisor");
-        if (testDivisionOverflow() != Result.SUCCESS) throw new AssertionError("testDivisionOverflow");
-        if (testWraparound() != Result.SUCCESS) throw new AssertionError("testWraparound");
-        if (testIntShifts() != Result.SUCCESS) throw new AssertionError("testIntShifts");
-        if (testLongShifts() != Result.SUCCESS) throw new AssertionError("testLongShifts");
+        Result.check("IntegerArithmeticTest", testZeroDivisor(), "testZeroDivisor");
+        Result.check("IntegerArithmeticTest", testDivisionOverflow(), "testDivisionOverflow");
+        Result.check("IntegerArithmeticTest", testWraparound(), "testWraparound");
+        Result.check("IntegerArithmeticTest", testIntShifts(), "testIntShifts");
+        Result.check("IntegerArithmeticTest", testLongShifts(), "testLongShifts");
     }
 }

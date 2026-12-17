@@ -10,7 +10,7 @@ public class Test49 extends Test48 {
         return Result.FAILED;
     }
     public static void main(String[] args) {
-        new Test49().test();
+        Result.report(49, new Test49().test());
     }
 }
 

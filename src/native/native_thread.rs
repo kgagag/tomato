@@ -1,4 +1,5 @@
 use crate::{
+    classfile::class::MethodInfo,
     common::{
         error::{Exception, Throwable},
         stack_frame::{create_stack_frame, StackFrame},
@@ -10,6 +11,7 @@ use crate::{
 // 先在运行时锁内取出参数，再由解释器在锁外等待。
 #[derive(Debug)]
 pub(crate) enum Pause {
+    SynchronizedNative { method: Box<MethodInfo>, object: u32 },
     Yield,
     Io(super::native_io::BlockingIo),
     Park { object: Option<u32>, millis: i64 },

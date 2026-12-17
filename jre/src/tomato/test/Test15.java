@@ -10,6 +10,6 @@ public class Test15 {
 
     public static void main(String[] args) {
         Test15 test15 = new Test15();
-        System.out.println(test15.test());
+        Result.report(15, test15.test());
     }
 }

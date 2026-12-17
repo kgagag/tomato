@@ -9,6 +9,6 @@ public class Test55 {
     }
 
     public static void main(String[] args) {
-        System.out.println(new Test55().test());
+        Result.report(55, new Test55().test());
     }
 }

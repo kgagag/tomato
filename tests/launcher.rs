@@ -1,0 +1,14 @@
+use std::process::Command;
+
+#[test]
+fn jar_launch_never_silently_runs_the_default_suite_or_exits_successfully() {
+    for args in [&["-jar"][..], &["-jar", "demo.jar"], &["demo.jar"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tomato"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("-jar"));
+    }
+}

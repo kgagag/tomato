@@ -115,8 +115,17 @@ public class ClassInitializationTest {
     }
 
     public static void main(String[] args) {
-        if (testRead() != Result.SUCCESS || testWrite() != Result.SUCCESS
-                || testInvoke() != Result.SUCCESS || testForName() != Result.SUCCESS
-                || testOrder() != Result.SUCCESS || testFailure() != Result.SUCCESS) throw new AssertionError();
+        if (Result.report("ClassInitializationTest", testRead()) != Result.SUCCESS)
+            throw new AssertionError("testRead");
+        if (Result.report("ClassInitializationTest", testWrite()) != Result.SUCCESS)
+            throw new AssertionError("testWrite");
+        if (Result.report("ClassInitializationTest", testInvoke()) != Result.SUCCESS)
+            throw new AssertionError("testInvoke");
+        if (Result.report("ClassInitializationTest", testForName()) != Result.SUCCESS)
+            throw new AssertionError("testForName");
+        if (Result.report("ClassInitializationTest", testOrder()) != Result.SUCCESS)
+            throw new AssertionError("testOrder");
+        if (Result.report("ClassInitializationTest", testFailure()) != Result.SUCCESS)
+            throw new AssertionError("testFailure");
     }
 }

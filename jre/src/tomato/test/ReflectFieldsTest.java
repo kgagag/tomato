@@ -32,6 +32,6 @@ public class ReflectFieldsTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("ReflectFieldsTest", test());
     }
 }

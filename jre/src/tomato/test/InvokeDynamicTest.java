@@ -167,24 +167,28 @@ public class InvokeDynamicTest {
         return values[0] + values[1] == 42 ? Result.SUCCESS : Result.FAILED;
     }
 
+    private static void check(String name, int result) {
+        if (Result.report("InvokeDynamicTest", result) != Result.SUCCESS) throw new AssertionError(name);
+    }
+
     public static void main(String[] args) throws InterruptedException {
-        if (testLambda() != Result.SUCCESS) throw new AssertionError("lambda");
-        if (testCapture() != Result.SUCCESS) throw new AssertionError("capture");
-        if (testWide() != Result.SUCCESS) throw new AssertionError("wide");
-        if (testBound() != Result.SUCCESS) throw new AssertionError("bound");
-        if (testUnbound() != Result.SUCCESS) throw new AssertionError("unbound");
-        if (testBoxing() != Result.SUCCESS) throw new AssertionError("boxing");
-        if (testConstructor() != Result.SUCCESS) throw new AssertionError("constructor");
-        if (testDiscard() != Result.SUCCESS) throw new AssertionError("discard");
-        if (testDefaultMethod() != Result.SUCCESS) throw new AssertionError("default");
-        if (testException() != Result.SUCCESS) throw new AssertionError("exception");
-        if (testMarkers() != Result.SUCCESS) throw new AssertionError("markers");
-        if (testBridges() != Result.SUCCESS) throw new AssertionError("testBridges");
-        if (testCast() != Result.SUCCESS) throw new AssertionError("testCast");
-        if (testWiden() != Result.SUCCESS) throw new AssertionError("testWiden");
-        if (testInitialization() != Result.SUCCESS) throw new AssertionError("testInitialization");
-        if (testComparator() != Result.SUCCESS) throw new AssertionError("testComparator");
-        if (testGc() != Result.SUCCESS) throw new AssertionError("gc");
-        if (testThread() != Result.SUCCESS) throw new AssertionError("thread");
+        check("testLambda", testLambda());
+        check("testCapture", testCapture());
+        check("testWide", testWide());
+        check("testBound", testBound());
+        check("testUnbound", testUnbound());
+        check("testBoxing", testBoxing());
+        check("testConstructor", testConstructor());
+        check("testDiscard", testDiscard());
+        check("testDefaultMethod", testDefaultMethod());
+        check("testException", testException());
+        check("testMarkers", testMarkers());
+        check("testBridges", testBridges());
+        check("testCast", testCast());
+        check("testWiden", testWiden());
+        check("testInitialization", testInitialization());
+        check("testComparator", testComparator());
+        check("testGc", testGc());
+        check("testThread", testThread());
     }
 }

@@ -11,8 +11,8 @@ public class TestSet {
         set.add("aaa");
         set.add("aaa");
         set.add("aaa");
-        StringHelper.print20240503("set 的容量是：" + set.size());
-        if(set.contains("aaa")){
+
+        if(set.size() == 1 && set.contains("aaa")){
             return Result.SUCCESS;
         }else {
             return Result.FAILED;

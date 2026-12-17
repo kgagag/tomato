@@ -19,7 +19,8 @@ def regression_probe(work):
     # Cover the public static int tests actually registered in the shared entry point.
     calls = []
     entry = (TESTS / "Test.java").read_text(encoding="utf-8")
-    for cls, method in re.findall(r"^\s*(\w+Test)\.(test\w*)\(\);", entry, re.M):
+    pattern = r'^\s*report(?:Test)?\([^,]+,\s*(\w+Test)\.(test\w*)\(\)\);'
+    for cls, method in re.findall(pattern, entry, re.M):
         source = (TESTS / (cls + ".java")).read_text(encoding="utf-8")
         if re.search(rf"public\s+static\s+int\s+{method}\s*\(\s*\)", source):
             calls.append(f"{cls}.{method}")
@@ -73,7 +74,7 @@ public class WideProbe {
 
 def compile_tests(work, gson):
     suites = {"ComparisonMatrixTest": 328, "RegexMatrixTest": 196,
-              "TypeMatrixTest": 196,
+              "TypeMatrixTest": 196, "ReflectArrayMatrixTest": 400,
               "ArithmeticProbe": 220,
               "RegressionProbe": regression_probe(work), "WideProbe": wide_probe(work)}
     classes = work / "classes"
@@ -106,12 +107,14 @@ def observe(work, command, timeout):
     with tempfile.TemporaryFile() as out:
         proc = subprocess.run(command, cwd=work, stdout=out, stderr=subprocess.PIPE,
                               timeout=timeout)
-        if proc.returncode or re.search(rb" failed$", proc.stderr, re.M):
+        if proc.returncode:
             raise RuntimeError(f"{command[-1]} exited {proc.returncode}\n"
                                + proc.stderr.decode(errors="replace")[-1800:])
         out.seek(0)
         result = {}
         for raw in out:
+            if raw.startswith(b"tomato/test/") and raw.rstrip().endswith(b" failed"):
+                raise RuntimeError(f"{command[-1]}: {raw.decode().strip()}")
             if not raw.startswith(b"@@"):
                 continue
             key, sep, value = raw[2:].decode("utf-8").rstrip("\r\n").partition("=")
@@ -138,9 +141,8 @@ def compare_streams(work, binary, timeout):
     def read(command):
         result = subprocess.run(command, cwd=work, input="你好🍅\n".encode(),
                                 capture_output=True, timeout=timeout, check=True)
-        # Keep stdout and stderr separate and ignore launcher diagnostics.
-        return tuple([line for line in data.splitlines() if line.startswith(b"@@")]
-                     for data in (result.stdout, result.stderr))
+        # No launcher banners or implicit test reports may leak into Java output.
+        return result.stdout.splitlines(), result.stderr.splitlines()
 
     expected = read(["java", "-Dfile.encoding=UTF-8", "-cp", "rt-mod.jar",
                      "tomato.test.StandardStreamsProbe"])

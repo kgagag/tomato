@@ -15,8 +15,6 @@ public class Test16 {
     }
 
     public static void main(String[] args) {
-//        int[][] arr = new int[2][3];
-//        arr[1][2] = 100;
-        System.out.println(new Test6().test());
+        Result.report(16, new Test16().test());
     }
 }

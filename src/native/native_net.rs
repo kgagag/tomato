@@ -1,6 +1,6 @@
 use std::{f32::consts::E, io::Read, net::TcpListener};
 
-use log::{error, info};
+use log::error;
 
 use crate::{
     common::{reference::Reference, stack_frame::StackFrame, value::StackFrameValue}};
@@ -88,7 +88,6 @@ pub fn accept(frame: &mut StackFrame) {
             for stream in tcp.incoming() {
                 match stream {
                     Ok(stream) => {
-                       // info!("{:?}","connected..");
                         runtime_data_area::put_tcp(&reference_id, stream);
                         break;
                     }

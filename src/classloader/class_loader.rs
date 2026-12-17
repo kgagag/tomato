@@ -1,4 +1,3 @@
-use crate::classfile::class;
 use crate::classfile::class::{AttributeInfo, BootstrapMethod};
 use crate::classfile::class::{Class, InitState};
 use crate::classfile::class::CodeAttribute;
@@ -11,7 +10,6 @@ use crate::common::error::Throwable;
 use crate::common::param::DataType;
 use crate::common::stack_frame::*;
 use crate::common::value::StackFrameValue;
-use crate::interpreter::instructions::op_code::op_code::do_opcode;
 use crate::runtime::heap::Heap;
 use crate::runtime::metaspace::Metaspace;
 use crate::utils::invoke;
@@ -20,182 +18,66 @@ use crate::utils::u8c::u8s_to_u16;
 use crate::utils::u8c::u8s_to_u32;
 use byteorder::{BigEndian, ReadBytesExt};
 use linked_hash_map::LinkedHashMap;
-use log::info;
-use log::warn;
 use std::collections::HashMap;
 use std::env;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::io::BufReader;
 use std::io::Cursor;
 use std::io::Read;
-use std::path::Path;
-use std::str::Utf8Error;
 use std::sync::Mutex;
-use std::time::Instant;
 use zip::read::ZipArchive;
-fn parse_descriptor(descriptor: &Vec<u8>) -> Result<Option<Vec<DataType>>, String> {
-    let mut index = 0;
-    let descriptor_length = descriptor.len();
-    let mut parameters: Vec<DataType> = Vec::new();
-    while index < descriptor_length {
-        let descriptor_char = descriptor[index] as char;
-        if descriptor_char == '(' {
-            index += 1;
-            continue;
+
+// 读一个字段或形参类型，返回尚未消费的描述符。维数在转换为 u8 之前检查。
+fn read_type(desc: &str) -> Option<(DataType, &str)> {
+    let base = desc.trim_start_matches('[');
+    let depth = u8::try_from(desc.len() - base.len()).ok()?;
+    let (ty, rest) = if let Some(object) = base.strip_prefix('L') {
+        let (name, rest) = object.split_once(';')?;
+        if name.contains(['[', '.']) || name.split('/').any(str::is_empty) {
+            return None;
         }
-        if descriptor_char == ')' {
-            break;
-        }
-        //info!("descriptor_char:{:?}", &descriptor_char);
-        match descriptor_char {
-            'B' => parameters.push(DataType::Byte),
-            'C' => parameters.push(DataType::Char),
-            'D' => parameters.push(DataType::Double),
-            'F' => parameters.push(DataType::Float),
-            'I' => parameters.push(DataType::Int),
-            'J' => parameters.push(DataType::Long),
-            'L' => {
-                // Handle reference type parameters
-                let mut class_name = String::new();
-                while index < descriptor_length {
-                    index += 1;
-                    if descriptor[index] as char == ';' {
-                        break;
-                    }
-                    class_name.push(descriptor[index] as char);
-                }
-                parameters.push(DataType::Reference(class_name));
-            }
-            'S' => parameters.push(DataType::Short),
-            'Z' => parameters.push(DataType::Boolean),
-            '[' => {
-                // Handle array type parameters
-                let mut array_depth = 1;
-                while index + 1 < descriptor_length && descriptor[index + 1] as char == '[' {
-                    array_depth += 1;
-                    index += 1;
-                }
-                index = index + 1;
-                let element_type = match descriptor[index] as char {
-                    'B' => DataType::Byte,
-                    'C' => DataType::Char,
-                    'D' => DataType::Double,
-                    'F' => DataType::Float,
-                    'I' => DataType::Int,
-                    'J' => DataType::Long,
-                    'L' => {
-                        let mut class_name = String::new();
-                        while index < descriptor_length {
-                            index += 1;
-                            if descriptor[index] as char == ';' {
-                                break;
-                            }
-                            class_name.push(descriptor[index] as char);
-                        }
-                        DataType::Reference(class_name)
-                    }
-                    'S' => DataType::Short,
-                    'Z' => DataType::Boolean,
-                    _ => {
-                        warn!("Unknown array element type:{:?}", descriptor_char);
-                        return Err("Unknown array element type".to_string());
-                    }
-                };
-                parameters.push(DataType::Array {
-                    element_type: Box::new(element_type),
-                    depth: array_depth,
-                });
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    if parameters.is_empty() {
-        Ok(None)
+        (DataType::Reference(name.to_owned()), rest)
     } else {
-        Ok(Some(parameters))
+        let ty = match base.as_bytes().first()? {
+            b'B' => DataType::Byte,
+            b'C' => DataType::Char,
+            b'D' => DataType::Double,
+            b'F' => DataType::Float,
+            b'I' => DataType::Int,
+            b'J' => DataType::Long,
+            b'S' => DataType::Short,
+            b'Z' => DataType::Boolean,
+            _ => return None,
+        };
+        (ty, &base[1..])
+    };
+    if depth == 0 {
+        Some((ty, rest))
+    } else {
+        Some((DataType::Array { element_type: Box::new(ty), depth }, rest))
     }
 }
 
-pub(crate) fn parse_field_descriptor(descriptor: Vec<u8>) -> Result<DataType, Throwable> {
-    let mut index: usize = 0;
-    let descriptor_length = descriptor.len();
-    let descriptor_char = descriptor[index] as char;
-    //info!("descriptor_char:{:?}", &descriptor_char);
-    match descriptor_char {
-        'B' => Ok(DataType::Byte),
-        'C' => Ok(DataType::Char),
-        'D' => Ok(DataType::Double),
-        'F' => Ok(DataType::Float),
-        'I' => Ok(DataType::Int),
-        'J' => Ok(DataType::Long),
-        'L' => {
-            // Handle reference type parameters
-            let mut class_name = String::new();
-            while index < descriptor_length {
-                index += 1;
-                if descriptor[index] as char == ';' {
-                    break;
-                }
-                class_name.push(descriptor[index] as char);
-            }
-            Ok(DataType::Reference(class_name))
-        }
-        'S' => Ok(DataType::Short),
-        'Z' => Ok(DataType::Boolean),
-        '[' => {
-            // Handle array type parameters
-            let mut array_depth = 1;
-            while index + 1 < descriptor_length && descriptor[index + 1] as char == '[' {
-                array_depth += 1;
-                index += 1;
-            }
-            index = index + 1;
-            let element_type = match descriptor[index] as char {
-                'B' => DataType::Byte,
-                'C' => DataType::Char,
-                'D' => DataType::Double,
-                'F' => DataType::Float,
-                'I' => DataType::Int,
-                'J' => DataType::Long,
-                'L' => {
-                    let mut class_name = String::new();
-                    while index < descriptor_length {
-                        index += 1;
-                        if descriptor[index] as char == ';' {
-                            break;
-                        }
-                        class_name.push(descriptor[index] as char);
-                    }
-                    DataType::Reference(class_name)
-                }
-                'S' => DataType::Short,
-                'Z' => DataType::Boolean,
-                _ => {
-                    return Err(Throwable::Error(
-                        crate::common::error::JvmError::InternalError {
-                            message: "Internal error".to_string(),
-                            line_number: line!(),
-                            file_name: file!().to_string(),
-                        },
-                    ));
-                }
-            };
-            Ok(DataType::Array {
-                element_type: Box::new(element_type),
-                depth: array_depth,
-            })
-        }
-        _ => {
-            return Err(Throwable::Error(
-                crate::common::error::JvmError::InternalError {
-                    message: "Internal error".to_string(),
-                    line_number: line!(),
-                    file_name: file!().to_string(),
-                },
-            ));
-        }
+fn parse_descriptor(desc: &str) -> Option<Vec<DataType>> {
+    let mut rest = desc.strip_prefix('(')?;
+    let mut parameters = Vec::new();
+    while !rest.starts_with(')') {
+        let (ty, next) = read_type(rest)?;
+        parameters.push(ty);
+        rest = next;
+    }
+    let result = &rest[1..];
+    if result != "V" && !read_type(result)?.1.is_empty() {
+        return None;
+    }
+    Some(parameters)
+}
+
+pub(crate) fn parse_field_descriptor(descriptor: &str) -> Result<DataType, Throwable> {
+    match read_type(descriptor) {
+        Some((ty, "")) => Ok(ty),
+        _ => Err(JvmError::class_format("class", "Invalid field descriptor", None).into()),
     }
 }
 
@@ -259,7 +141,7 @@ fn get_class_from_disk(name: &String) -> Result<Vec<u8>, Throwable> {
                             match result {
                                 Some(code) => return Ok(code),
                                 None => {
-                                    println!("从rt.jar中未找到{}", name_with_ext);
+                                    log::debug!("从rt.jar中未找到{}", name_with_ext);
                                     return Err(Throwable::Error(JvmError::NoClassDefFoundError  {
                                         class_name: (name.clone()),
                                         cause: (Some(format!("Class {} not found", name))),
@@ -342,7 +224,6 @@ pub fn load_class(
     Ok(class)
 }
 
-
 pub fn parse_method_field(
     class: &mut Class,
     method_info_map: &mut HashMap<String, MethodInfo>,
@@ -366,22 +247,9 @@ pub fn parse_method_field(
                     }
                 }
                 method_info.descriptor = str.clone();
-                //info!("method_info.descripto:{:?}", &method_info.descriptor);
-                let result = parse_descriptor(&(method_info.descriptor.clone()).into_bytes());
-                match result {
-                    Ok(Some(parameters)) => {
-                        for param in parameters {
-                            method_info.param.push(param);
-                        }
-                    }
-                    Ok(None) => {
-                        //println!("No parameters");
-                    }
-                    Err(error) => {
-                        println!("Error: {}", error);
-                    }
-                }
-                // add_method(method_info.clone());
+                method_info.param = parse_descriptor(str).ok_or_else(|| {
+                    JvmError::class_format(&class.class_name, "Invalid method descriptor", None)
+                })?;
                 let key = format!(
                     "{}{}{}{}{}",
                     method_info.class_name,
@@ -714,11 +582,10 @@ pub fn get_field(
         f.field_name = field_name;
 
         let descriptor = &constant_pool[f.descriptor_index as usize];
-        //info!("{}===={:?}=====",class.class_name,descriptor);
         match descriptor {
             ConstantPoolInfo::Utf8(str) => {
                 f.descriptor = str.clone();
-                f.data_type = parse_field_descriptor(f.descriptor.clone().into_bytes())?;
+                f.data_type = parse_field_descriptor(str)?;
             }
             _ => {
                 return Err(Throwable::Error(
@@ -918,14 +785,6 @@ fn read_constant_pool_info<R: Read>(
                 reader
                     .read_exact(&mut data)
                     .expect("Failed to read UTF-8 data");
-                // let result = String::from_utf8_lossy(&data);
-                // match result {
-                //     Err(e) => {
-                //         warn!("Invalid UTF-8 string:{}", e);
-                //         constant_pool.push(ConstantPoolInfo::Utf8(String::from("..")));
-                //     },
-                // };
-
                 let s = u8c::decode_java_mutf8(&data);
                 constant_pool.push(ConstantPoolInfo::Utf8(s));
                 index += 1;
@@ -1239,4 +1098,39 @@ fn init_default_interfaces(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+
+    #[test]
+    fn truncated_or_oversized_types_are_rejected() {
+        for name in ["", "[", "[[", "L", "L;", "[Lmissing", "[V", "II", "V"] {
+            assert!(matches!(
+                parse_field_descriptor(name),
+                Err(Throwable::Error(JvmError::ClassFormatError { .. }))
+            ));
+        }
+        assert!(parse_field_descriptor(&format!("{}I", "[".repeat(255))).is_ok());
+        assert!(parse_field_descriptor(&format!("{}I", "[".repeat(256))).is_err());
+        for method in ["", "(I", "([", "(Lfoo)V", "(V)V", "()VZ", "()"] {
+            assert!(parse_descriptor(method).is_none());
+        }
+    }
+
+    #[test]
+    fn method_parameters_preserve_unicode_names_and_array_depth() {
+        assert_eq!(
+            parse_descriptor("(I[[Ltest/名字;J)[I"),
+            Some(vec![
+                DataType::Int,
+                DataType::Array {
+                    element_type: Box::new(DataType::Reference("test/名字".into())),
+                    depth: 2,
+                },
+                DataType::Long,
+            ])
+        );
+    }
 }

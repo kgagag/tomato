@@ -25,6 +25,22 @@ pub(crate) struct MethodGuard {
     object: u32,
 }
 
+impl MethodGuard {
+    pub(crate) fn acquire(
+        threads: Arc<Threads>,
+        owner: u32,
+        object: u32,
+        nested: bool,
+    ) -> Result<Self, Throwable> {
+        threads.enter(owner, object, nested)?;
+        Ok(Self {
+            threads,
+            owner,
+            object,
+        })
+    }
+}
+
 impl Drop for MethodGuard {
     fn drop(&mut self) {
         let _ = self.threads.exit(self.owner, self.object);
@@ -37,14 +53,8 @@ pub(crate) fn enter_method(
     threads: Arc<Threads>,
     nested: bool,
 ) -> Result<(), Throwable> {
-    let owner = frame.thread_object;
-    threads.enter(owner, object, nested)?;
     frame.method_lock = MethodLock::Held {
-        _guard: MethodGuard {
-            threads,
-            owner,
-            object,
-        },
+        _guard: MethodGuard::acquire(threads, frame.thread_object, object, nested)?,
     };
     Ok(())
 }

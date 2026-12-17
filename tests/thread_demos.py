@@ -16,9 +16,6 @@ def run(command, work, timeout):
     except subprocess.TimeoutExpired:
         return [], f"timeout after {timeout}s"
     lines = proc.stdout.splitlines()
-    # The local Tomato launcher currently prints this line before the Java entry point.
-    if lines[:1] == ["aaaa"]:
-        lines = lines[1:]
     if proc.returncode or 'Exception in thread ' in proc.stderr:
         error = next((s for s in proc.stderr.splitlines() if 'Exception in thread ' in s),
                      f"exit {proc.returncode}")

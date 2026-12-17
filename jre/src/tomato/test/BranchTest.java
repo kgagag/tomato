@@ -52,8 +52,8 @@ public class BranchTest {
     }
 
     public static void main(String[] args) {
-        if (testIntLoop() != Result.SUCCESS) throw new AssertionError("testIntLoop");
-        if (testReferenceLoop() != Result.SUCCESS) throw new AssertionError("testReferenceLoop");
-        if (testSwitch() != Result.SUCCESS) throw new AssertionError("testSwitch");
+        Result.check("BranchTest", testIntLoop(), "testIntLoop");
+        Result.check("BranchTest", testReferenceLoop(), "testReferenceLoop");
+        Result.check("BranchTest", testSwitch(), "testSwitch");
     }
 }

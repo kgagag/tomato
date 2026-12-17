@@ -12,7 +12,8 @@ public class RegexMatrixTest {
         if (trace || actual != expected) {
             StringHelper.print20240503("@@regex/" + id + "/" + i + "=" + actual);
         }
-        return actual == expected ? Result.SUCCESS : Result.FAILED;
+        int result = actual == expected ? Result.SUCCESS : Result.FAILED;
+        return Result.report("RegexMatrixTest", result);
     }
 
     // 逐个列出应该完整匹配的输入，同一个 Matcher 在不同输入之间反复 reset。

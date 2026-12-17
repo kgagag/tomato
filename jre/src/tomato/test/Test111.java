@@ -4,7 +4,6 @@ public class Test111 {
     public static void main(String[] args) {
 //        SimpleBasicTypeTestRunner runner = new SimpleBasicTypeTestRunner();
 //        runner.tomato.test();
-//          StringHelper.print20240503(   Integer.parseInt("2", 10) + "");
         //Character.digit('2', 10);
 
         String A_DATA =

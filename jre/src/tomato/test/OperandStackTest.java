@@ -26,8 +26,8 @@ public class OperandStackTest {
     }
 
     public static void main(String[] args) {
-        if (testLongAssignment() != Result.SUCCESS) throw new AssertionError("testLongAssignment");
-        if (testFieldIncrement() != Result.SUCCESS) throw new AssertionError("testFieldIncrement");
-        if (testArrayIncrement() != Result.SUCCESS) throw new AssertionError("testArrayIncrement");
+        Result.check("OperandStackTest", testLongAssignment(), "testLongAssignment");
+        Result.check("OperandStackTest", testFieldIncrement(), "testFieldIncrement");
+        Result.check("OperandStackTest", testArrayIncrement(), "testArrayIncrement");
     }
 }

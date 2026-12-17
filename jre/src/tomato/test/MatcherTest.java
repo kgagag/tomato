@@ -14,6 +14,6 @@ public class MatcherTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("MatcherTest", test());
     }
 }

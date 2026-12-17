@@ -16,6 +16,6 @@ public class NullPutFieldTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("NullPutFieldTest", test());
     }
 }

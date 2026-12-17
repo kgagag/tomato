@@ -34,8 +34,8 @@ public class InstanceOfTest {
     }
 
     public static void main(String[] args) {
-        if (testNull() != Result.SUCCESS) throw new AssertionError("testNull");
-        if (testHierarchy() != Result.SUCCESS) throw new AssertionError("testHierarchy");
-        if (testArrays() != Result.SUCCESS) throw new AssertionError("testArrays");
+        Result.check("InstanceOfTest", testNull(), "testNull");
+        Result.check("InstanceOfTest", testHierarchy(), "testHierarchy");
+        Result.check("InstanceOfTest", testArrays(), "testArrays");
     }
 }

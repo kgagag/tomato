@@ -6,6 +6,6 @@ public class Test29 {
     }
 
     public static void main(String[] args) {
-        new Test29().test(new int[][]{{1}}, new int[][]{{2}});
+        Result.report(29, new Test29().test(new int[][]{{1}}, new int[][]{{2}}));
     }
 }

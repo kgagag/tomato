@@ -7,6 +7,6 @@ public class Test28 {
 
     public static void main(String[] args) {
         Test28 test27 = new Test28();
-        System.out.println(test27.test(new int[100][100],new int[50][50]));
+        Result.report(28, test27.test(new int[100][100],new int[50][50]));
     }
 }

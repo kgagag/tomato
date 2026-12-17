@@ -19,6 +19,6 @@ public class ReflectInterfacesTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("ReflectInterfacesTest", test());
     }
 }

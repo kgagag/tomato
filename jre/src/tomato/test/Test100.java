@@ -2,9 +2,8 @@ package tomato.test;
 
 public class Test100 {
     public int test(){
-       StringHelper.print20240503( System.currentTimeMillis() + "");
-       StringHelper.print20240503( System.nanoTime() + "");
-       return Result.SUCCESS;
+        long start = System.nanoTime();
+        long now = System.currentTimeMillis();
+        return now > 0 && System.nanoTime() - start >= 0 ? Result.SUCCESS : Result.FAILED;
     }
-
 }

@@ -1,9 +1,6 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use log::info;
-
 use crate::{
-    classfile::class::MethodInfo,
     common::{
         error::{Exception, Throwable},
         stack_frame::StackFrame,
@@ -12,9 +9,6 @@ use crate::{
     runtime::{heap::Heap, metaspace::Metaspace},
     utils::java,
 };
-
-extern crate env_logger;
-extern crate log;
 
 const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
@@ -101,7 +95,7 @@ pub fn array_copy(frame: &mut StackFrame, heap: &mut Heap, space: &Metaspace) ->
     Ok(())
 }
 
-pub fn current_time_millis(vm_stack: &mut Vec<StackFrame>, heap: &mut Heap, metaspace: &mut Metaspace) {
+pub fn current_time_millis(vm_stack: &mut Vec<StackFrame>, _heap: &mut Heap, _metaspace: &mut Metaspace) {
     let frame_index = vm_stack.len() - 1;
     let frame = &mut vm_stack[frame_index];
     match SystemTime::now().duration_since(UNIX_EPOCH) {

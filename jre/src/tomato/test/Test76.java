@@ -5,8 +5,11 @@ import java.io.IOException;
 
 public class Test76 {
     public int test() throws IOException {
-        File file = new File("e:/data20240519.txt");
-        boolean f = file.createNewFile();
-        return  f ? Result.SUCCESS : Result.FAILED;
+        File file = FileTest.create();
+        try {
+            return file.isFile() && !file.createNewFile() ? Result.SUCCESS : Result.FAILED;
+        } finally {
+            FileTest.remove(file);
+        }
     }
 }

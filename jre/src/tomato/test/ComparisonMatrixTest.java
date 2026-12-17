@@ -30,7 +30,8 @@ public class ComparisonMatrixTest {
         if (trace || actual != expected) {
             StringHelper.print20240503("@@cmp/" + type + "/" + i + "/" + j + "=" + actual);
         }
-        return actual == expected ? Result.SUCCESS : Result.FAILED;
+        int result = actual == expected ? Result.SUCCESS : Result.FAILED;
+        return Result.report("ComparisonMatrixTest", result);
     }
 
     private static void run(boolean trace) {

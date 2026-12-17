@@ -76,7 +76,8 @@ public class TypeMatrixTest {
         if (trace || bits != wanted) {
             StringHelper.print20240503("@@type/" + row + "/" + i + "=" + bits);
         }
-        return bits == wanted ? Result.SUCCESS : Result.FAILED;
+        int result = bits == wanted ? Result.SUCCESS : Result.FAILED;
+        return Result.report("TypeMatrixTest", result);
     }
 
     private static void row(boolean trace, int row, Class<?> target, int... accepted) {

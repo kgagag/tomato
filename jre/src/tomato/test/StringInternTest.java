@@ -41,9 +41,9 @@ public class StringInternTest {
     }
 
     public static void main(String[] args) {
-        if (testLiteral() != Result.SUCCESS) throw new AssertionError("testLiteral");
-        if (testFirstInstance() != Result.SUCCESS) throw new AssertionError("testFirstInstance");
-        if (testUtf16Keys() != Result.SUCCESS) throw new AssertionError("testUtf16Keys");
-        if (testExceptionMessage() != Result.SUCCESS) throw new AssertionError("testExceptionMessage");
+        Result.check("StringInternTest", testLiteral(), "testLiteral");
+        Result.check("StringInternTest", testFirstInstance(), "testFirstInstance");
+        Result.check("StringInternTest", testUtf16Keys(), "testUtf16Keys");
+        Result.check("StringInternTest", testExceptionMessage(), "testExceptionMessage");
     }
 }

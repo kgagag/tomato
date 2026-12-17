@@ -21,7 +21,7 @@ public class ArrayAllocationTest {
     }
 
     public static void main(String[] args) {
-        if (testLargePrimitiveArray() != Result.SUCCESS) throw new AssertionError("testLargePrimitiveArray");
-        if (testLargeReferenceArray() != Result.SUCCESS) throw new AssertionError("testLargeReferenceArray");
+        Result.check("ArrayAllocationTest", testLargePrimitiveArray(), "testLargePrimitiveArray");
+        Result.check("ArrayAllocationTest", testLargeReferenceArray(), "testLargeReferenceArray");
     }
 }

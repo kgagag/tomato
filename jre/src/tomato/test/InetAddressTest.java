@@ -7,7 +7,6 @@ public class InetAddressTest {
     public void test() throws IOException {
 //        InetAddress inetAddress = InetAddress.getLocalHost();
 //        InetAddress address = InetAddress.getByName("www.evimed.com");
-//        System.out.println("IP address: " + address);
         InetAddress[] addresses = InetAddress.getAllByName("www.evimed.com");
         for (InetAddress addr : addresses) {
             System.out.println("IP address: " + addr);
@@ -18,7 +17,6 @@ public class InetAddressTest {
         System.out.println("Reachable: " + reachable);
 
 
-//        System.out.println(inetAddress.getHostAddress());
     }
 
     public static void main(String[] args) throws IOException {

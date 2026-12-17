@@ -13,6 +13,6 @@ public class Base64Test {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("Base64Test", test());
     }
 }

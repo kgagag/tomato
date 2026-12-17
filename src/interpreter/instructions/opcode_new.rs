@@ -1,13 +1,9 @@
-use std::{cell::RefCell, sync::Arc};
-
-use log::info;
-
 use crate::{
     classfile::class::ConstantPoolInfo,
     classloader::class_loader,
     common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue},
     runtime::{
-        heap::{self, Heap},
+        heap::Heap,
         metaspace::Metaspace,
     },
     utils::u8c::u8s_to_u16,

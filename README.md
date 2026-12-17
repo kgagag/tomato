@@ -51,6 +51,8 @@ cd tomato
 ./bin/tomato tomato/test/Test
 ```
 
+省略主类时默认运行 `tomato/test/Test`。使用 `-jar` 或直接传入 JAR 路径时，Tomato 会在标准错误说明暂不支持这种启动方式，并以状态码 2 退出。启动器保留环境中的 `RUST_LOG` 和 `RUST_BACKTRACE` 设置。需要查看运行耗时时可执行 `RUST_LOG=info ./bin/tomato tomato/test/ThreadCounterDemo`。
+
 只改 Rust 时，用 `cargo run --locked -- tomato/test/Test` 编译并运行最新代码。修改 Java 源码后需要重新打包 `rt-mod.jar`，可以重跑 `./build.sh`。
 
 ### 不使用 Maven 构建
@@ -204,6 +206,8 @@ python3 -B tests/thread_demos.py
 | `obj.notify()` / `notifyAll()` | 唤醒一个或全部等待者，调用者继续持有对象锁，等待者需要重新竞争 |
 | `thread.join()` | Java 层循环检查 `isAlive()` 并调用 `wait()`，目标线程结束时唤醒等待者 |
 
+`synchronized native` 实例方法锁住接收者，静态方法锁住声明类的 `Class` 对象。等待监视器时线程会先交出运行时锁。正常返回或抛异常时，Tomato 释放本次调用取得的那一层锁。[SynchronizedNativeTest](jre/src/tomato/test/SynchronizedNativeTest.java) 通过两个线程竞争同一把锁，检查实例锁、类锁和重入时的异常释放。
+
 ## 在本机验证 HTTP
 
 [LoopbackHttpTest](jre/src/tomato/test/LoopbackHttpTest.java) 用系统分配的临时端口，在同一个解释器里完成 TCP 连接、请求、响应和关闭。[ThreadSocketTest](jre/src/tomato/test/ThreadSocketTest.java) 在两个 Java 线程间收发数据。两项都需要允许本地回环连接。
@@ -260,11 +264,11 @@ cargo run --locked -- -Xmx64k tomato/test/FullGcRecoveryTest
 
 ## 运行和增加回归测试
 
-[测试总入口](jre/src/tomato/test/Test.java) 依次调用各个 Java 用例。测试结果单独成行写入标准错误，例如 `tomato/test/Test99 passed`。以下命令列出失败项并汇总结果。
+[测试总入口](jre/src/tomato/test/Test.java) 依次调用各个 Java 用例。[Result.report](jre/src/tomato/test/Result.java) 使用 `System.out.println` 在标准输出中逐行打印测试状态，例如 `tomato/test/Test99 passed`。以下命令列出失败项并汇总结果。
 
 ```sh
 mkdir -p target
-cargo run --locked -- tomato/test/Test > /dev/null 2> target/java-tests.log
+cargo run --locked -- tomato/test/Test > target/java-tests.log
 LC_ALL=C awk '
   /^tomato\/test\/[^ ]+ passed$/ { passed++ }
   /^tomato\/test\/[^ ]+ failed$/ { failed++; print }
@@ -272,7 +276,13 @@ LC_ALL=C awk '
 ' target/java-tests.log
 ```
 
-当前实测 **1077 条结果，1077 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
+当前实测 **1502 条结果，1502 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。[ReflectArrayMatrixTest](jre/src/tomato/test/ReflectArrayMatrixTest.java) 用 16 种元素类型和 25 组维度检查反射创建的数组，包括零长度、负长度和元素本身为数组的情况。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
+
+用 [test_reports.py](tests/test_reports.py) 可以检查控制台输出。脚本使用构建好的 `bin/tomato` 和 `bin/rt-mod.jar`，先运行 `Test` 和旧入口 `Test0`，再逐个启动带有结果检查的独立测试，核对类名和状态行数。两个总入口出现额外的标准输出时，脚本也会报错。默认检查 204 个独立入口，增加 `--loopback` 后还会检查两个需要本机端口的测试。
+
+```sh
+python3 tests/test_reports.py
+```
 
 常用类用例各有独立入口。可以用 `cargo run --locked -- tomato/test/BigDecimalTest` 单独检查金额舍入和科学计数法输出。其他例子包括 [HashMap 的哈希冲突](jre/src/tomato/test/HashMapTest.java)、[内存流的读写和 EOF 异常](jre/src/tomato/test/DataStreamTest.java)、[对象浅拷贝](jre/src/tomato/test/ObjectCloneTest.java)和[浮点特殊值](jre/src/tomato/test/MathSpecialValuesTest.java)。
 
@@ -280,10 +290,10 @@ LC_ALL=C awk '
 
 ### 新增用例
 
-新增用例可参考 [NullArrayAccessTest](jre/src/tomato/test/NullArrayAccessTest.java)。
+测试结果由 Java 代码显式报告。`ireturn` 只传递返回值，普通方法即使返回相同的整数也不会触发打印。统一入口用 `Result.report` 打印每次调用的结果。独立入口可以用 `Result.check`，失败时先打印 `failed`，再抛出 `AssertionError`。
 
-1. 在 `jre/src/tomato/test/` 下新建类，让 `test()` 返回 [Result.SUCCESS 或 Result.FAILED](jre/src/tomato/test/Result.java)。解释器在执行 `ireturn` 时识别这两个值并记录结果。
-2. 为单独运行提供 `main` 方法，并在 [Test.java](jre/src/tomato/test/Test.java) 中注册一次调用。
+1. 在 `jre/src/tomato/test/` 下新建类，让 `test()` 返回 [Result.SUCCESS 或 Result.FAILED](jre/src/tomato/test/Result.java)。
+2. 在 [Test.java](jre/src/tomato/test/Test.java) 中注册调用，例如 `report(99, new Test99().test());` 或 `reportTest("NullArrayAccess", NullArrayAccessTest.test());`。独立入口可参考 [BigDecimalTest.main](jre/src/tomato/test/BigDecimalTest.java) 中的 `Result.check("BigDecimalTest", test());`。
 3. 重新编译 Java 部分，先单独运行新用例，再跑总入口，对比原有用例的结果。
 
 Rust 侧还可以直接构造常量池和栈帧，验证普通 Java 源码不容易表达的字节码场景。
@@ -293,7 +303,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-Rust 测试共 **26 条，全部通过**。[共享运行时测试](tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查持锁期间纯栈指令仍能执行。[动态调用测试](tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)、[操作数栈的槽位宽度](tests/operand_stack.rs)和[宽指令及长跳转](tests/wide.rs)。
+Rust 测试共 **31 条，全部通过**。[数组指令测试](tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引和操作数不足。[共享运行时测试](tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查持锁期间纯栈指令仍能执行。[动态调用测试](tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)、[操作数栈的槽位宽度](tests/operand_stack.rs)和[宽指令及长跳转](tests/wide.rs)。
 
 ## 与 OpenJDK 做差分测试
 
@@ -310,15 +320,16 @@ python3 tests/differential.py
 | ComparisonMatrixTest | 每对输入的六种关系运算结果，覆盖整数边界、正负零、无穷和 NaN | 328 |
 | RegexMatrixTest | Matcher.reset 后的完整匹配结果，覆盖 Unicode、回溯引用、换行与零长度输入 | 196 |
 | TypeMatrixTest | 强转、instanceof、反射类型检查，覆盖接口和多维数组 | 196 |
+| ReflectArrayMatrixTest | 比较反射创建的数组类名或异常类型，检查每层长度、各行独立性和默认值 | 400 |
 | [ArithmeticProbe](tests/java/ArithmeticProbe.java) | int 和 long 的四则运算、取余、位运算和移位的实际值 | 220 |
-| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 221 |
+| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 229 |
 | WideProbe | 临时生成超过 255 个局部变量和超过 32 KiB 跳转距离的方法，检查返回值 | 3 |
-| [StandardStreamsProbe](tests/java/StandardStreamsProbe.java) | UTF-8 输入、对象输出、错误流和格式化 | 4 |
+| [StandardStreamsProbe](tests/java/StandardStreamsProbe.java) | UTF-8 输入、对象输出、错误流和格式化，检查是否存在多余输出 | 4 |
 | [UncaughtProbe](tests/java/UncaughtProbe.java) | 对比未捕获异常的整段堆栈，包含原因链和 suppressed 异常 | 1 |
 
-这 **1169 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
+这 **1577 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
 
-如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **1174 项**。
+如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **1582 项**。
 
 ```sh
 python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
@@ -349,7 +360,7 @@ Tomato 面向 Java 8 字节码的学习和实验。当前按主类名启动，�
 
 Full GC 只回收 Java 堆，不卸载类。线程在访问共享数据时更新栈引用快照，纯计算期间已丢弃的引用可能多保留到下一次更新。暂未实现 Java 弱引用处理和终结器。
 
-`instanceof`、`checkcast`、反射类型检查和引用数组赋值共用[类型兼容性判断](src/interpreter/instructions/opcode_instanceof.rs)。查询尚未加载的接口时只读取类文件。创建引用数组不会初始化元素类。`System.arraycopy` 遇到不兼容的元素时保留已复制的前缀。
+`instanceof`、`checkcast`、反射类型检查和引用数组赋值共用[类型兼容性判断](src/interpreter/instructions/opcode_instanceof.rs)。查询尚未加载的接口时只读取类文件。创建引用数组不会初始化元素类。`Array.newInstance` 支持指定多维长度，已有的元素数组维度也计入 255 维上限。[ArrayDescriptorTest](jre/src/tomato/test/ArrayDescriptorTest.java) 检查维度边界和 `Class.forName` 对非法数组描述符抛出的 `ClassNotFoundException`。`System.arraycopy` 遇到不兼容的元素时保留已复制的前缀。
 
 ## 许可与联系
 

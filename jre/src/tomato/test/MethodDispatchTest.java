@@ -70,10 +70,10 @@ public class MethodDispatchTest {
     }
 
     public static void main(String[] args) {
-        if (testInterfaceSlots() != Result.SUCCESS) throw new AssertionError("testInterfaceSlots");
-        if (testOverloadAndOverride() != Result.SUCCESS) throw new AssertionError("testOverloadAndOverride");
-        if (testNullReceivers() != Result.SUCCESS) throw new AssertionError("testNullReceivers");
-        if (testInterfaceThrow() != Result.SUCCESS) throw new AssertionError("testInterfaceThrow");
-        if (testArrayObjectMethod() != Result.SUCCESS) throw new AssertionError("testArrayObjectMethod");
+        Result.check("MethodDispatchTest", testInterfaceSlots(), "testInterfaceSlots");
+        Result.check("MethodDispatchTest", testOverloadAndOverride(), "testOverloadAndOverride");
+        Result.check("MethodDispatchTest", testNullReceivers(), "testNullReceivers");
+        Result.check("MethodDispatchTest", testInterfaceThrow(), "testInterfaceThrow");
+        Result.check("MethodDispatchTest", testArrayObjectMethod(), "testArrayObjectMethod");
     }
 }

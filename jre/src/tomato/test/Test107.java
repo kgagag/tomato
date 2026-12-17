@@ -10,7 +10,6 @@ public class Test107 extends AbstractTest2{
     }
     public static void main(String[] args) {
         Test107 test107 = new Test107();
-        //System.out.println(test107.tomato.test());
-        test107.test();
+        Result.report(107, test107.test());
     }
 }

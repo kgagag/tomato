@@ -1,5 +1,3 @@
-use log::info;
-
 pub fn u8s_to_u16(bytes: &[u8]) -> u16 {
     u16::from_be_bytes(bytes.try_into().unwrap())
 }
@@ -34,7 +32,6 @@ pub fn u32_tuple_to_f64(tuple: (u32, u32)) -> f64 {
     f64::from_bits(bits) 
 }
 
-
 pub fn i64_to_u32_tuple(value: i64) -> (u32, u32) {
     let lower = value as u32;
     let upper = (value >> 32) as u32;
@@ -53,7 +50,6 @@ pub fn u32_tuple_to_u64(tuple: (u32, u32)) -> u64 {
     lower | upper
 }
 
-
 pub fn char_to_bytes(c: char) -> Vec<u8> {
     //c.encode_utf8(dst)
     let mut buffer = [0; 4];
@@ -63,7 +59,6 @@ pub fn char_to_bytes(c: char) -> Vec<u8> {
 
 pub fn bytes_to_chars(bytes: Vec<u8>) -> Vec<char> {
     let string = String::from_utf8(bytes).expect("Invalid UTF-8 sequence");
-    //info!("{:?}",string);
     string.chars().collect()
 }
 
@@ -79,7 +74,6 @@ pub fn split_u64_to_u8(value: u64) -> [u8; 8] {
         (value & 0xFF) as u8,          // 最低字节（第0字节）
     ]
 }
-
 
 pub fn combine_u8_to_u32(bytes: [u8; 4]) -> u32 {
     (bytes[0] as u32) << 24 |
@@ -97,7 +91,6 @@ pub fn split_i32_to_u8(value: i32) -> [u8; 4] {
     ]
 }
 
-
 pub fn split_u32_to_u8(value: u32) -> [u8; 4] {
     [
         ((value >> 24) & 0xFF) as u8,  // 最高字节
@@ -106,7 +99,6 @@ pub fn split_u32_to_u8(value: u32) -> [u8; 4] {
         (value & 0xFF) as u8,          // 最低字节
     ]
 }
-
 
 pub fn split_i64_to_u8(value: i64) -> [u8; 8] {
     [

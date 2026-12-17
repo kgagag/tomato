@@ -8,6 +8,6 @@ public class Test35 {
     }
 
     public static void main(String[] args) {
-        System.out.println( new Test35().test('1',3,4,5.0f,6d) );
+        Result.report(35, new Test35().test('1',3,4,5.0f,6d));
     }
 }

@@ -6,6 +6,7 @@ public class Test24 {
     }
 
     public static void main(String[] args) {
-        new Test24().test(new int[20240320], new long[5]);
+        Result.report(24, new Test24().test(new int[2025], new long[5]) == 2030
+                ? Result.SUCCESS : Result.FAILED);
     }
 }

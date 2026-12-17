@@ -1,16 +1,14 @@
-use log::info;
-
 use crate::{
-    classfile::class::{Class, ConstantPoolInfo, FieldInfo},
+    classfile::class::{Class, ConstantPoolInfo},
     common::{
         error::{Exception, JvmError, Throwable},
         param::DataType,
         stack_frame::StackFrame,
-        value::{self, number_u64, StackFrameValue},
+        value::{self, StackFrameValue},
     },
     runtime::{
-        heap::{self, Heap},
-        metaspace::{self, Metaspace},
+        heap::Heap,
+        metaspace::Metaspace,
     },
 };
 

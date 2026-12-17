@@ -13,7 +13,6 @@ public class Test110 extends Test109{
     };
     public static void main(String[] args) {
         Test110 test110 = new Test110();
-        //System.out.println(test110.tomato.test());
-        test110.test();
+        Result.report(110, test110.test());
     }
 }

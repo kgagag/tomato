@@ -13,6 +13,6 @@ public class ArraysTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("ArraysTest", test());
     }
 }

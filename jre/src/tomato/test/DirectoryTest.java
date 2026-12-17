@@ -24,6 +24,6 @@ public class DirectoryTest {
     }
 
     public static void main(String[] args) throws IOException {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("DirectoryTest", test());
     }
 }

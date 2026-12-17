@@ -79,10 +79,6 @@ public class MyHashSet<E> implements Iterable<E> {
         // 添加到链表头部
         Node<E> newNode = new Node<>(hash, element, table[index]);
         table[index] = newNode;
-        StringHelper.print20240503("添加元素："+index);
-        if(table[ index] == null){
-            StringHelper.print20240503("失效");
-        }
         size++;
         
         // 检查是否需要扩容
@@ -272,45 +268,6 @@ public class MyHashSet<E> implements Iterable<E> {
         }
     }
     
-    // 测试方法
-//    public static void main(String[] args) {
-//        MyHashSet<String> set = new MyHashSet<>();
-//
-//        // 测试添加
-//        System.out.println("添加元素:");
-//        System.out.println("添加 'apple': " + set.add("apple"));
-//        System.out.println("添加 'banana': " + set.add("banana"));
-//        System.out.println("添加 'apple' 第二次: " + set.add("apple")); // 应该返回false
-//
-//        // 测试包含
-//        System.out.println("\n检查包含:");
-//        System.out.println("包含 'apple': " + set.contains("apple"));
-//        System.out.println("包含 'orange': " + set.contains("orange"));
-//
-//        // 测试大小
-//        System.out.println("\n集合大小: " + set.size());
-//
-//        // 测试迭代器
-//        System.out.println("\n遍历集合:");
-//        for (String fruit : set) {
-//            System.out.println(fruit);
-//        }
-//
-//        // 测试移除
-//        System.out.println("\n移除 'banana': " + set.remove("banana"));
-//        System.out.println("移除后大小: " + set.size());
-//
-//        // 测试转数组
-//        System.out.println("\n转换为数组:");
-//        String[] array = set.toArray();
-//        System.out.println(Arrays.toString(array));
-//
-//        // 测试清空
-//        set.clear();
-//        System.out.println("\n清空后大小: " + set.size());
-//        System.out.println("是否为空: " + set.isEmpty());
-//    }
-
     public static void main(String[] args) {
         MyHashSet<String> set = new MyHashSet<>();
         String a = "apple";

@@ -18,6 +18,6 @@ public class BufferedReaderTest {
     }
 
     public static void main(String[] args) throws IOException {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("BufferedReaderTest", test());
     }
 }

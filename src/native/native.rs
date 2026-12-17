@@ -1,5 +1,5 @@
 use crate::{
-    classfile::class::MethodInfo,
+    classfile::class::{MethodAccessFlag, MethodInfo},
     common::{
         error::{Exception, JvmError, Throwable},
         stack_frame::StackFrame,
@@ -24,6 +24,33 @@ use super::{
 };
 
 pub fn run_native(
+    method: &MethodInfo,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    // Native 没有单独的 Java 栈帧。先保存参数和锁对象，交还 Vm 锁后再竞争监视器。
+    if MethodAccessFlag::Synchronized.is_set(method.access_flag) {
+        let object = if MethodAccessFlag::Static.is_set(method.access_flag) {
+            crate::utils::java::create_class_object(&method.class_name, vm_stack, heap, metaspace)?
+        } else {
+            // 操作数栈上 long / double 各占一个值，接收者在所有实参下方。
+            let frame = vm_stack.last().unwrap();
+            match frame.op_stack.iter().rev().nth(method.param.len()) {
+                Some(StackFrameValue::Reference(id)) => *id,
+                _ => return Err(Exception::null_pointer("Null native receiver").into()),
+            }
+        };
+        vm_stack.last_mut().unwrap().pause = Some(super::native_thread::Pause::SynchronizedNative {
+            method: Box::new(method.clone()),
+            object,
+        });
+        return Ok(());
+    }
+    run_native_body(method, vm_stack, heap, metaspace)
+}
+
+pub(crate) fn run_native_body(
     method: &MethodInfo,
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -292,7 +319,8 @@ pub fn run_native(
         ("java/lang/reflect/Array", "getLength", "(Ljava/lang/Object;)I") => {
             get_length(vm_stack.last_mut().unwrap(), heap)
         }
-        ("java/lang/reflect/Array", "newArray", "(Ljava/lang/Class;I)Ljava/lang/Object;") => {
+        ("java/lang/reflect/Array", "newArray", "(Ljava/lang/Class;I)Ljava/lang/Object;")
+        | ("java/lang/reflect/Array", "multiNewArray", "(Ljava/lang/Class;[I)Ljava/lang/Object;") => {
             new_array(vm_stack, heap, metaspace)
         }
         ("java/lang/String", "intern", "()Ljava/lang/String;") => {

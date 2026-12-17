@@ -8,6 +8,6 @@ public class Test60 {
 
     public static void main(String[] args) {
         Test60 test60 = new Test60();
-        System.out.println(test60.test());
+        Result.report(60, test60.test());
     }
 }

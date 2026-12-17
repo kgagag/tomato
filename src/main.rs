@@ -1,9 +1,10 @@
 use log::info;
-use std::{env, time::Instant};
+use std::time::Instant;
 use tomato::{
+    classfile::class::MethodAccessFlag,
     classloader::class_loader,
     common::{
-        error::{Exception, Throwable},
+        error::{Exception, JvmError, Throwable},
         stack_frame::create_stack_frame,
         value::StackFrameValue::Reference,
     },
@@ -11,8 +12,6 @@ use tomato::{
     utils::java_cmd::JavaCommand,
 };
 fn main() {
-    unsafe { env::set_var("RUST_LOG", "DEBUG") };
-    unsafe { std::env::set_var("RUST_BACKTRACE", "1") }
     env_logger::Builder::from_default_env()
         .format_timestamp(Some(env_logger::TimestampPrecision::Millis))
         .format_module_path(true)
@@ -23,16 +22,16 @@ fn main() {
         std::process::exit(1);
     });
     let trace_gc = cmd.vm_options.iter().any(|s| s == "-verbose:gc");
-    let result = if cmd.main_class.is_none() && cmd.jar_path.is_none() {
-        println!("请指定要执行的类名或jar包路径");
-        run(String::from("tomato/test/Test"), limit, trace_gc)
-    } else if let Some(class) = cmd.main_class {
-        println!("aaaa");
-        run(class, limit, trace_gc)
-    } else {
-        return;
-    };
-    if let Err(error) = result {
+    if let Some(path) = cmd.jar_path {
+        eprintln!("Tomato 暂不支持 -jar 启动 {path}，请指定主类名，例如 tomato/test/Test");
+        std::process::exit(2);
+    }
+    if cmd.vm_options.iter().any(|s| s == "-jar") {
+        eprintln!("-jar 缺少 JAR 文件路径");
+        std::process::exit(2);
+    }
+    let class = cmd.main_class.unwrap_or_else(|| "tomato/test/Test".into());
+    if let Err(error) = run(class, limit, trace_gc) {
         if !matches!(error, Throwable::JavaObject(_)) {
             eprintln!("{}: {}", error.type_name(), error.message());
         }
@@ -69,11 +68,20 @@ fn run(main_class_path: String, limit: usize, trace_gc: bool) -> Result<(), Thro
         class
             .method_info
             .iter()
-            .find(|m| m.method_name == "main" && m.descriptor == "([Ljava/lang/String;)V")
+            .find(|m| {
+                m.method_name == "main"
+                    && m.descriptor == "([Ljava/lang/String;)V"
+                    && MethodAccessFlag::Static.is_set(m.access_flag)
+            })
             .and_then(create_stack_frame)
     };
     let Some(entry) = entry else {
-        return Ok(());
+        return Err(JvmError::no_such_method(
+            main_class_path,
+            "main",
+            "Missing static main(String[])",
+        )
+        .into());
     };
 
     let mut thread = JavaThread::new(runtime, main_thread);

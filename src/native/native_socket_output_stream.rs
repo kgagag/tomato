@@ -1,11 +1,7 @@
-
 use std::io::Write;
-
-use log::{info, warn};
 
 use crate::{common::{reference::Reference, stack_frame::StackFrame, value::StackFrameValue}, runtime::runtime_data_area::{self, get_reference}};
 pub fn write0( frame: &mut StackFrame) {
-    //info!("write .....");
     let reference_id = frame.pop_reference();    
     let reference = get_reference(&reference_id).unwrap();
     let mut bytes:Vec<u8> = Vec::new();
@@ -45,7 +41,6 @@ pub fn write0( frame: &mut StackFrame) {
         _=> panic!()
     }
 }
-
 
 pub fn close0( frame: &mut StackFrame){
     let java_stream = frame.local.get(0).unwrap();

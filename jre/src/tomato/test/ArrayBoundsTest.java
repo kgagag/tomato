@@ -25,6 +25,6 @@ public class ArrayBoundsTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("ArrayBoundsTest", test());
     }
 }

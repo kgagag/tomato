@@ -2,7 +2,7 @@ package sun.util.locale;
 
 import java.util.HashMap;
 
-// Tomato 单线程运行且没有 GC，区域设置缓存直接保存强引用。
+// 区域设置缓存保留强引用。
 public abstract class LocaleObjectCache<K, V> {
     private final HashMap<K, V> entries;
 

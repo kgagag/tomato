@@ -25,8 +25,8 @@ public class MultiArrayTest {
     }
 
     public static void main(String[] args) {
-        if (testZeroDimension() != Result.SUCCESS) throw new AssertionError("testZeroDimension");
-        if (testPartialAllocation() != Result.SUCCESS) throw new AssertionError("testPartialAllocation");
-        if (testIndependentRows() != Result.SUCCESS) throw new AssertionError("testIndependentRows");
+        Result.check("MultiArrayTest", testZeroDimension(), "testZeroDimension");
+        Result.check("MultiArrayTest", testPartialAllocation(), "testPartialAllocation");
+        Result.check("MultiArrayTest", testIndependentRows(), "testIndependentRows");
     }
 }

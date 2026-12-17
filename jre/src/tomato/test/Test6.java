@@ -13,12 +13,10 @@ public class Test6 {
 
     public int test(){
          add(1);
-        // return a == 4951 ? Result.SUCCESS : Result.FAILED ;
-        return a;
+        return a == 499501 ? Result.SUCCESS : Result.FAILED;
     }
 
     public static void main(String[] args) {
-        //System.out.println(new Test6().tomato.test());
-        new Test6().test();
+        Result.report(6, new Test6().test());
     }
 }

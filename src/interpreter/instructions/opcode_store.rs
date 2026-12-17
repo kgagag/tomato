@@ -1,6 +1,3 @@
-
-    use log::info;
-
     use crate::{common::{error::Throwable, stack_frame::StackFrame, value::{StackFrameValue, number_to_u32tuple}}, utils::u8c::{f64_to_u32_tuple, i64_to_u32_tuple}};
 
   
@@ -161,7 +158,6 @@
 
     fn set_u64_frame_local(frame: &mut StackFrame,i:usize){
         let v = frame.op_stack.pop().unwrap();
-        //info!("{:?}",v);
         let u32tuple = number_to_u32tuple(&v);
         frame.local[i] = StackFrameValue::U32(u32tuple.0);
         frame.local[i  + 1] = StackFrameValue::U32(u32tuple.1);

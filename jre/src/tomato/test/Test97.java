@@ -4,8 +4,7 @@ public class Test97 {
     public int test()  {
         try {
             Class<?> clazz = Class.forName("java.lang.String");
-            StringHelper.print20240503(clazz.getName());
-            return Result.SUCCESS;
+            return clazz == String.class && "java.lang.String".equals(clazz.getName()) ? Result.SUCCESS : Result.FAILED;
         }catch (Exception e){
             return Result.FAILED;
         }

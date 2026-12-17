@@ -115,12 +115,12 @@ public class ExceptionFlowTest {
     }
 
     public static void main(String[] args) {
-        if (testRethrow() != Result.SUCCESS) throw new AssertionError("testRethrow");
-        if (testHandlerOrder() != Result.SUCCESS) throw new AssertionError("testHandlerOrder");
-        if (testFinallyReturn() != Result.SUCCESS) throw new AssertionError("testFinallyReturn");
-        if (testFinallyReplacesException() != Result.SUCCESS) throw new AssertionError("testFinallyReplacesException");
-        if (testNullThrow() != Result.SUCCESS) throw new AssertionError("testNullThrow");
-        if (testSynchronizedExit() != Result.SUCCESS) throw new AssertionError("testSynchronizedExit");
-        if (testNullMonitor() != Result.SUCCESS) throw new AssertionError("testNullMonitor");
+        Result.check("ExceptionFlowTest", testRethrow(), "testRethrow");
+        Result.check("ExceptionFlowTest", testHandlerOrder(), "testHandlerOrder");
+        Result.check("ExceptionFlowTest", testFinallyReturn(), "testFinallyReturn");
+        Result.check("ExceptionFlowTest", testFinallyReplacesException(), "testFinallyReplacesException");
+        Result.check("ExceptionFlowTest", testNullThrow(), "testNullThrow");
+        Result.check("ExceptionFlowTest", testSynchronizedExit(), "testSynchronizedExit");
+        Result.check("ExceptionFlowTest", testNullMonitor(), "testNullMonitor");
     }
 }

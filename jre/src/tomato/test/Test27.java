@@ -19,6 +19,6 @@ public class Test27 {
 
     public static void main(String[] args) {
         Test27 test27 = new Test27();
-        System.out.println(test27.test(new int[100][100],new int[50][50]));
+        Result.report(27, test27.test(new int[100][100],new int[50][50]));
     }
 }

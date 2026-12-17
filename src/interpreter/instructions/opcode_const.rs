@@ -1,10 +1,5 @@
 use crate::common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue};
 
-
-
-extern crate log;
-extern crate env_logger;
-
 pub fn iconst_m1(frame: &mut StackFrame) ->Result<(),Throwable> {
     frame.op_stack.push(StackFrameValue::Int(-1));
     frame.pc += 1;
@@ -28,7 +23,6 @@ pub fn iconst_2(frame: &mut StackFrame) ->Result<(),Throwable>{
     frame.pc += 1;
     Ok(())
 }
-
 
 pub fn iconst_3(frame: &mut StackFrame) ->Result<(),Throwable>{
     frame.op_stack.push(StackFrameValue::Int(3));

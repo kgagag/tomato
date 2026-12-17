@@ -12,10 +12,8 @@ public class Test20 {
     }
 
     public static void main(String[] args) {
-        //long t1 =  System.nanoTime();
         Test20 test20 = new Test20();
-        test20.test();
-        //System.out.println(System.nanoTime() - t1);
+        Result.report(20, test20.test());
     }
 
 }

@@ -14,7 +14,6 @@ public class TestList2 {
             stringList.remove(0);
             i --;
         }
-        StringHelper.print20240503("stringList remove 后的容量是 ：" +stringList.size());
 
         if(stringList.size() == 10){
             return Result.SUCCESS;

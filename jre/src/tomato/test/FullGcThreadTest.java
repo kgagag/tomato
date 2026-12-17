@@ -61,6 +61,9 @@ public class FullGcThreadTest implements Runnable {
     }
 
     public static void main(String[] args) throws InterruptedException {
-        if (test() != Result.SUCCESS || testConcurrent() != Result.SUCCESS) throw new AssertionError();
+        if (Result.report("FullGcThreadTest", test()) != Result.SUCCESS)
+            throw new AssertionError("test");
+        if (Result.report("FullGcThreadTest", testConcurrent()) != Result.SUCCESS)
+            throw new AssertionError("testConcurrent");
     }
 }

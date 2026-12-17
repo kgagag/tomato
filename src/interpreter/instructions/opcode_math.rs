@@ -1,9 +1,6 @@
 use std::num::Wrapping;
-use log::info;
 
 use crate::common::{error::{Exception, Throwable}, stack_frame::StackFrame, value::StackFrameValue};
-
-
 
 pub fn iadd(frame: &mut StackFrame) ->Result<(),Throwable>{
     let i1: i32 = frame.popi64() as i32;
@@ -139,7 +136,6 @@ pub fn fdiv(frame: &mut StackFrame) ->Result<(),Throwable>{
     let f2 = frame.popf64() as f32;
     let f1 = frame.popf64() as f32;
     let result = f1 / f2;
-    //warn!("{}", format!("{}{}", "fdiv add result:", result));
     frame.op_stack.push(StackFrameValue::Float(result));
     frame.pc += 1;
     Ok(())
@@ -149,7 +145,6 @@ pub fn ddiv(frame: &mut StackFrame) ->Result<(),Throwable>{
     let d2 = frame.popf64() ;
     let d1 = frame.popf64() ;
     let result = d1 / d2;
-    //warn!("{}", format!("{}{}", "ddiv add result:", result));
     frame.op_stack.push(StackFrameValue::Double(result));
     frame.pc += 1;
     Ok(())
@@ -174,7 +169,6 @@ pub fn irem(frame: &mut StackFrame) ->Result<(),Throwable>{
         return Err(Exception::ArithmeticException("/ by zero".to_string()).into());
     }
     let result = l1.wrapping_rem(l2);
-    //warn!("{}", format!("{}{}", "ldiv add result:", result));
     frame.op_stack.push(StackFrameValue::Int(result));
     frame.pc += 1;
     Ok(())
@@ -184,7 +178,6 @@ pub fn frem(frame: &mut StackFrame) ->Result<(),Throwable>{
     let f2 = frame.popf64() as f32;
     let f1 = frame.popf64() as f32;
     let result = f1 % f2;
-    //warn!("{}", format!("{}{}", "ldiv add result:", result));
     frame.op_stack.push(StackFrameValue::Float(result));
     frame.pc += 1;
     Ok(())
@@ -197,7 +190,6 @@ pub fn lrem(frame: &mut StackFrame) ->Result<(),Throwable>{
         return Err(Exception::ArithmeticException("/ by zero".to_string()).into());
     }
     let result = l1.wrapping_rem(l2);
-    //warn!("{}", format!("{}{}", "ldiv add result:", result));
     frame.op_stack.push(StackFrameValue::Long(result));
     frame.pc += 1;
     Ok(())
@@ -207,7 +199,6 @@ pub fn drem(frame: &mut StackFrame) ->Result<(),Throwable>{
     let d2 = frame.popf64();
     let d1 = frame.popf64();
     let result = d1 % d2;
-    //warn!("{}", format!("{}{}", "ldiv add result:", result));
     frame.op_stack.push(StackFrameValue::Double(result));
     frame.pc += 1;
     Ok(())

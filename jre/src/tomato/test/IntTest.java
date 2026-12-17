@@ -3,11 +3,10 @@ package tomato.test;
 public class IntTest {
     public int test(){
         int i = 1000363634;
-        StringHelper.print20240503((i * i) +"");
-        return i;
+        return i * i == -1213150524 ? Result.SUCCESS : Result.FAILED;
     }
 
     public static void main(String[] args) {
-        new IntTest().test();
+        Result.report("IntTest", new IntTest().test());
     }
 }

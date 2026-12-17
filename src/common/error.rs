@@ -490,6 +490,8 @@ impl Exception {
             Exception::ClassNotFoundException { class_name, cause, message } => {
                 if let Some(c) = cause {
                     format!("{} (class={}, cause={})", message, class_name, c)
+                } else if message == class_name {
+                    message.clone()
                 } else {
                     format!("{} (class={})", message, class_name)
                 }

@@ -13,7 +13,6 @@ public class Test79 {
         Test79 test79 = new Test79();
         test79.sex = "男";
         test79.name = "张三";
-        StringHelper.print20240503(test79.toString());
-        return Result.SUCCESS ;
+        return "张三是男人".equals(test79.toString()) ? Result.SUCCESS : Result.FAILED;
     }
 }

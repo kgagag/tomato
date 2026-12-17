@@ -50,9 +50,9 @@ public class DefaultMethodTest {
     }
 
     public static void main(String[] args) {
-        if (testInherited() != Result.SUCCESS) throw new AssertionError("testInherited");
-        if (testSpecificDefault() != Result.SUCCESS) throw new AssertionError("testSpecificDefault");
-        if (testClassWins() != Result.SUCCESS) throw new AssertionError("testClassWins");
-        if (testExplicitSuper() != Result.SUCCESS) throw new AssertionError("testExplicitSuper");
+        Result.check("DefaultMethodTest", testInherited(), "testInherited");
+        Result.check("DefaultMethodTest", testSpecificDefault(), "testSpecificDefault");
+        Result.check("DefaultMethodTest", testClassWins(), "testClassWins");
+        Result.check("DefaultMethodTest", testExplicitSuper(), "testExplicitSuper");
     }
 }

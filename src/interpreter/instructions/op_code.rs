@@ -85,8 +85,20 @@ pub mod op_code {
             enter_method(stack.last_mut().unwrap(), object, threads, matches!(self, Self::Borrowed(..)))
         }
 
-        fn resume(&mut self, frame: &mut StackFrame, pause: Pause) -> Result<(), Throwable> {
+        fn resume(&mut self, stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
+            let Some(frame) = stack.last_mut() else { return Ok(()); };
+            let Some(pause) = frame.pause.take() else { return Ok(()); };
             match pause {
+                Pause::SynchronizedNative { method, object } => {
+                    let threads = self.with(|_, space| space.threads.clone());
+                    let nested = matches!(self, Self::Borrowed(..));
+                    let _guard = MethodGuard::acquire(threads, frame.thread_object, object, nested)?;
+                    self.execute(stack, |stack, heap, space| {
+                        crate::native::native::run_native_body(&method, stack, heap, space)
+                    })?;
+                    // 阻塞 I/O、sleep 和 wait 完成后才退出同步方法。出错时也由 guard 解锁。
+                    self.resume(stack)?;
+                }
                 Pause::Yield => std::thread::yield_now(),
                 Pause::Io(task) => {
                     let completed = task.run()?;
@@ -168,16 +180,6 @@ pub mod op_code {
             let frame_index = vm_stack.len() - 1;
             vm_stack[frame_index].instruction_pc = vm_stack[frame_index].pc;
             let code = vm_stack[frame_index].code[vm_stack[frame_index].pc];
-            //let frame: &mut StackFrame = &mut vm_stack[frame_index];
-
-            //println!("{:x}--{}--{:?}--{:?}--{:?}--opstack:{:?}--local:{:?}",code,frame.pc,frame.class_name,frame.method_name,frame.descriptor,frame.op_stack,frame.local);
-            // println!(
-            //     "{:x}--{}--{:?}--{:?}--{:?}",
-            //     code, frame.pc, frame.class_name, frame.method_name, frame.descriptor
-            // );
-            // if code == 0xbb || code == 0xbc || code == 0xbd || code == 0xc5 {
-            //     full_gc();
-            // }
             log::trace!("{:x} {}.{}{} pc={}", code, vm_stack[frame_index].class_name,
                 vm_stack[frame_index].method_name, vm_stack[frame_index].descriptor,
                 vm_stack[frame_index].pc);
@@ -391,18 +393,80 @@ pub mod op_code {
                     panic!("Unknown instruction code: 0x{:02X}", code);
                 }
             };
-            let result = result.and_then(|_| {
-                if let Some(frame) = vm_stack.last_mut() {
-                    if let Some(pause) = frame.pause.take() {
-                        return runtime.resume(frame, pause);
-                    }
-                }
-                Ok(())
-            });
+            let result = result.and_then(|_| runtime.resume(vm_stack));
             if let Err(error) = result {
                 runtime.dispatch(error, vm_stack)?;
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::classfile::class::{MethodAccessFlag, MethodInfo};
+        use crate::common::{param::DataType, value::StackFrameValue::Int};
+
+        // 给已绑定的方法加上 ACC_SYNCHRONIZED，验证执行函数体时确实持有锁。
+        fn synchronized_native(owner: &str, name: &str, desc: &str, is_static: bool) -> MethodInfo {
+            MethodInfo {
+                access_flag: MethodAccessFlag::Native as u16
+                    | MethodAccessFlag::Synchronized as u16
+                    | if is_static {
+                        MethodAccessFlag::Static as u16
+                    } else {
+                        0
+                    },
+                name_index: 0,
+                descriptor_index: 0,
+                attributes_count: 0,
+                attributes: vec![],
+                class_id: 0,
+                class_name: owner.into(),
+                method_name: name.into(),
+                descriptor: desc.into(),
+                param: if is_static {
+                    vec![DataType::Reference("java/lang/Object".into())]
+                } else {
+                    vec![]
+                },
+            }
+        }
+
+        #[test]
+        fn synchronized_native_holds_class_or_receiver_until_return() {
+            let mut vm = Vm::create();
+            let threads = vm.metaspace.threads.clone();
+            let object = vm.heap.create_basic_array(10, 1, 1).unwrap() as u32;
+            vm.heap
+                .put_into_class_constant_pool("java/lang/Thread".into(), object);
+            let mut frame =
+                StackFrame::new(0, 2, 0, vec![], "test".into(), "()V".into(), "Test".into());
+            frame.thread_object = 7;
+            let mut stack = vec![frame];
+            let mut runtime = RuntimeAccess::Borrowed(&mut vm.heap, &mut vm.metaspace);
+            for method in [
+                synchronized_native(
+                    "java/lang/Thread",
+                    "holdsLock",
+                    "(Ljava/lang/Object;)Z",
+                    true,
+                ),
+                synchronized_native("java/lang/Object", "notify", "()V", false),
+            ] {
+                stack[0].op_stack.push(Reference(object));
+                runtime
+                    .execute(&mut stack, |stack, heap, space| {
+                        crate::native::native::run_native(&method, stack, heap, space)
+                    })
+                    .unwrap();
+                runtime.resume(&mut stack).unwrap();
+                assert!(!threads.holds(7, object));
+                if method.method_name == "holdsLock" {
+                    assert_eq!(stack[0].op_stack.pop(), Some(Int(1)));
+                }
+                assert!(stack[0].op_stack.is_empty());
+            }
+        }
     }
 }

@@ -25,8 +25,8 @@ public class NumericConversionTest {
     }
 
     public static void main(String[] args) {
-        if (testIntegerToDouble() != Result.SUCCESS) throw new AssertionError("testIntegerToDouble");
-        if (testFraction() != Result.SUCCESS) throw new AssertionError("testFraction");
-        if (testSaturation() != Result.SUCCESS) throw new AssertionError("testSaturation");
+        Result.check("NumericConversionTest", testIntegerToDouble(), "testIntegerToDouble");
+        Result.check("NumericConversionTest", testFraction(), "testFraction");
+        Result.check("NumericConversionTest", testSaturation(), "testSaturation");
     }
 }

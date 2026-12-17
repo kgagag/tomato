@@ -1,6 +1,6 @@
 package java.lang.ref;
 
-// 解释器没有 GC 线程，保留显式清除和入队操作，队列仍使用 rt.jar 的实现。
+// 显式入队使用 rt.jar 中的 ReferenceQueue。
 public abstract class Reference<T> {
     private T referent;
     ReferenceQueue<? super T> queue;

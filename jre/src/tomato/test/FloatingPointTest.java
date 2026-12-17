@@ -27,8 +27,8 @@ public class FloatingPointTest {
     }
 
     public static void main(String[] args) {
-        if (testDivision() != Result.SUCCESS) throw new AssertionError("testDivision");
-        if (testNegation() != Result.SUCCESS) throw new AssertionError("testNegation");
-        if (testRemainder() != Result.SUCCESS) throw new AssertionError("testRemainder");
+        Result.check("FloatingPointTest", testDivision(), "testDivision");
+        Result.check("FloatingPointTest", testNegation(), "testNegation");
+        Result.check("FloatingPointTest", testRemainder(), "testRemainder");
     }
 }

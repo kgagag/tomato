@@ -19,6 +19,6 @@ public class ThreadIsolationTest {
     }
 
     public static void main(String[] args) throws InterruptedException {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("ThreadIsolationTest", test());
     }
 }

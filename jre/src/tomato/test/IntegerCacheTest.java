@@ -11,6 +11,6 @@ public class IntegerCacheTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError("test");
+        Result.check("IntegerCacheTest", test(), "test");
     }
 }

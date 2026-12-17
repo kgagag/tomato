@@ -29,6 +29,6 @@ public class ThreadSocketTest {
     }
 
     public static void main(String[] args) throws Exception {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        if (Result.report("ThreadSocketTest", test()) != Result.SUCCESS) throw new AssertionError();
     }
 }

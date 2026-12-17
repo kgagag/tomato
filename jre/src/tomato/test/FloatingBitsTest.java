@@ -16,7 +16,7 @@ public class FloatingBitsTest {
     }
 
     public static void main(String[] args) {
-        if (testFloatBits() != Result.SUCCESS) throw new AssertionError("testFloatBits");
-        if (testDoubleBits() != Result.SUCCESS) throw new AssertionError("testDoubleBits");
+        Result.check("FloatingBitsTest", testFloatBits(), "testFloatBits");
+        Result.check("FloatingBitsTest", testDoubleBits(), "testDoubleBits");
     }
 }

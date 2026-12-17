@@ -16,8 +16,7 @@ public class WideIncrementTest {
     }
 
     public static void main(String[] args) {
-        if (testSignedDelta() != Result.SUCCESS || testOverflow() != Result.SUCCESS) {
-            throw new AssertionError();
-        }
+        Result.check("WideIncrementTest", testSignedDelta());
+        Result.check("WideIncrementTest", testOverflow());
     }
 }

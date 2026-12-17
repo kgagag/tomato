@@ -30,9 +30,9 @@ public class ArrayValueTest {
     }
 
     public static void main(String[] args) {
-        if (testFloatArray() != Result.SUCCESS) throw new AssertionError("testFloatArray");
-        if (testDoubleArray() != Result.SUCCESS) throw new AssertionError("testDoubleArray");
-        if (testCharArray() != Result.SUCCESS) throw new AssertionError("testCharArray");
-        if (testCharField() != Result.SUCCESS) throw new AssertionError("testCharField");
+        Result.check("ArrayValueTest", testFloatArray(), "testFloatArray");
+        Result.check("ArrayValueTest", testDoubleArray(), "testDoubleArray");
+        Result.check("ArrayValueTest", testCharArray(), "testCharArray");
+        Result.check("ArrayValueTest", testCharField(), "testCharField");
     }
 }

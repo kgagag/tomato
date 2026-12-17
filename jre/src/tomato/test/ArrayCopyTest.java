@@ -69,9 +69,9 @@ public class ArrayCopyTest {
     }
 
     public static void main(String[] args) {
-        if (testOverlap() != Result.SUCCESS) throw new AssertionError("testOverlap");
-        if (testNullElements() != Result.SUCCESS) throw new AssertionError("testNullElements");
-        if (testBounds() != Result.SUCCESS) throw new AssertionError("testBounds");
-        if (testInvalidArrays() != Result.SUCCESS) throw new AssertionError("testInvalidArrays");
+        Result.check("ArrayCopyTest", testOverlap(), "testOverlap");
+        Result.check("ArrayCopyTest", testNullElements(), "testNullElements");
+        Result.check("ArrayCopyTest", testBounds(), "testBounds");
+        Result.check("ArrayCopyTest", testInvalidArrays(), "testInvalidArrays");
     }
 }

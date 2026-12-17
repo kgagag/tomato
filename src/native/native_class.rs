@@ -22,12 +22,20 @@ pub fn for_name(
     initialize: bool,
 ) -> Result<(), Throwable> {
     let frame_index = vm_stack.len() - 1;
-    let sfv = vm_stack[frame_index].op_stack.pop().unwrap();
+    let sfv = vm_stack[frame_index].op_stack.pop()
+        .ok_or_else(|| Exception::null_pointer("Class.forName"))?;
     let rust_string = java::convert_to_rust_string(sfv, vm_stack, heap, metaspace)?;
+    let not_found = || Exception::class_not_found(&rust_string, &rust_string);
+    // forName 接受 Java 二进制名称，不能把外部传入的斜杠当成包分隔符。
+    if rust_string.contains('/') {
+        return Err(not_found().into());
+    }
     let name = rust_string.replace('.', "/");
     // 数组只需解析引用元素的类型，不初始化元素类。
     let target = if name.starts_with('[') {
-        name.trim_start_matches('[').strip_prefix('L').and_then(|s| s.strip_suffix(';'))
+        let (_, _, component) = crate::interpreter::instructions::opcode_array::array_type(&name)
+            .ok_or_else(not_found)?;
+        component
     } else {
         Some(name.as_str())
     };
@@ -35,7 +43,7 @@ pub fn for_name(
         let target = target.to_owned();
         match find_class(&target, vm_stack, heap, metaspace) {
             Err(Throwable::Error(JvmError::NoClassDefFoundError { class_name, .. })) if class_name == target => {
-                return Err(Exception::class_not_found(&rust_string, &rust_string).into());
+                return Err(not_found().into());
             }
             result => { result?; }
         }

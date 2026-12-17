@@ -1,4 +1,3 @@
-use log::info;
 use crate::{common::error::{Exception, Throwable}, utils::u8c::*};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,7 +32,6 @@ pub fn number_to_u32tuple(v: &StackFrameValue) -> (u32, u32) {
     };
     u64_to_u32_tuple(fv)
 }
-
 
 pub fn number_u64(v: &StackFrameValue) -> u64 {
     match v {
@@ -227,7 +225,6 @@ pub fn as_i16(v: &StackFrameValue) -> Result<i16, Throwable> {
 }
 
 pub fn as_u32(v: &StackFrameValue) -> Result<u32, Throwable> {
-    //info!("as_u32:{:?}", v);
     match v {
         StackFrameValue::U32(data) => Ok(*data),
         StackFrameValue::Byte(data) => {

@@ -48,6 +48,6 @@ pub fn jsr(frame: &mut StackFrame) -> Result<(), Throwable> {
     Ok(())
 }
 
-pub fn ret(frame: &mut StackFrame) -> Result<(), Throwable> {
+pub fn ret(_frame: &mut StackFrame) -> Result<(), Throwable> {
     Ok(())
 }

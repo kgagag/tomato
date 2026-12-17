@@ -24,14 +24,6 @@ public class StackTraceDebug {
         Field stackTraceField = Throwable.class.getDeclaredField("stackTrace");
         stackTraceField.setAccessible(true);
         StackTraceElement[] stackTrace = (StackTraceElement[]) stackTraceField.get(e);
-        
-//        Field backtraceField = Throwable.class.getDeclaredField("backtrace");
-//        backtraceField.setAccessible(true);
-//        Object backtrace = backtraceField.get(e);
-        
-//        System.out.println("stackTrace: " +
-//            (stackTrace == Throwable.UNASSIGNED_STACK ? "UNASSIGNED_STACK" :
-//             stackTrace == null ? "null" : "已计算(" + stackTrace.length + "个元素)"));
-      System.out.println("stackTrace: " + stackTrace.length);
+        System.out.println("stackTrace: " + stackTrace.length);
     }
 }

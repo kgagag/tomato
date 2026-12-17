@@ -10,12 +10,11 @@ public class Test11 {
     public static int test(){
         //add(300);
         //add(199);
-        //System.out.println(a);
         a = 300;
         return a == 300 ? Result.SUCCESS : Result.FAILED ;
     }
 
     public static void main(String[] args) {
-        test();
+        Result.report(11, test());
     }
 }

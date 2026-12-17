@@ -1,33 +1,23 @@
-use log::info;
-
 use crate::{common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue}, utils::u8c::u8s_to_i16};
-
-
-
 
 pub fn fcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
     let f2 = frame.popf64();
     let f1 = frame.popf64();
     
-    // 注意：你的虚拟机可能用f32，但原理相同
-    // 关键是进行精确比较
-    
     let result = if f1.is_nan() || f2.is_nan() {
-        1  // fcmpg规则
-    } else if f1 > f2 {  // 这是精确比较！
+        1  // fcmpg 遇到 NaN 返回 1
+    } else if f1 > f2 {
         1
-    } else if f1 < f2 {  // 这是精确比较！
+    } else if f1 < f2 {
         -1
     } else {
-        0  // 只有二进制完全相等才为0
+        0
     };
     
     frame.op_stack.push(StackFrameValue::Int(result));
     frame.pc += 1;
     Ok(())
 }
-
-
 
 pub fn lcmp(frame: &mut StackFrame) ->Result<(),Throwable>{
     let l2 = frame.popi64();
@@ -48,7 +38,6 @@ pub fn fcmpl(frame: &mut StackFrame) -> Result<(), Throwable> {
     let f2 = frame.popf64();
     let f1 = frame.popf64();
     
-    // 简化版：只特殊处理 NaN
     let result = if f1.is_nan() || f2.is_nan() {
         -1  // fcmpl 规则
     } else if f1 > f2 {
@@ -63,7 +52,6 @@ pub fn fcmpl(frame: &mut StackFrame) -> Result<(), Throwable> {
     frame.pc += 1;
     Ok(())
 }
-
 
 pub fn dcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
     let d2 = frame.popf64();
@@ -84,8 +72,6 @@ pub fn dcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
     Ok(())
 }
 
-
-
 pub fn dcmpl(frame: &mut StackFrame) -> Result<(), Throwable> {
     let d2 = frame.popf64();
     let d1 = frame.popf64();
@@ -104,7 +90,6 @@ pub fn dcmpl(frame: &mut StackFrame) -> Result<(), Throwable> {
     frame.pc += 1;
     Ok(())
 }
-
 
 pub fn ifeq(frame: &mut StackFrame) ->Result<(),Throwable>{
     let value = frame.popi64();
@@ -139,7 +124,6 @@ pub fn iflt(frame: &mut StackFrame) ->Result<(),Throwable>{
     Ok(())
 }
 
-
 pub fn ifge(frame: &mut StackFrame) ->Result<(),Throwable>{
     let value = frame.popi64();
     let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
@@ -150,7 +134,6 @@ pub fn ifge(frame: &mut StackFrame) ->Result<(),Throwable>{
     }
     Ok(())
 }
-
 
 pub fn ifgt(frame: &mut StackFrame) ->Result<(),Throwable>{
     let value = frame.popi64();
@@ -174,7 +157,6 @@ pub fn ifle(frame: &mut StackFrame) ->Result<(),Throwable>{
     Ok(())
 }
 
-
 pub fn if_icmpeq(frame: &mut StackFrame) ->Result<(),Throwable>{
     let value2 = frame.popi64();
     let value1 = frame.popi64();
@@ -186,7 +168,6 @@ pub fn if_icmpeq(frame: &mut StackFrame) ->Result<(),Throwable>{
     }
     Ok(())
 }
-
 
 pub fn if_icmpne(frame: &mut StackFrame) ->Result<(),Throwable>{
     let value2 = frame.popi64();
@@ -200,7 +181,6 @@ pub fn if_icmpne(frame: &mut StackFrame) ->Result<(),Throwable>{
     Ok(())
 }
 
-
 pub fn if_icmplt(frame: &mut StackFrame) ->Result<(),Throwable>{
     let value2 = frame.popi64();
     let value1 = frame.popi64();
@@ -213,7 +193,6 @@ pub fn if_icmplt(frame: &mut StackFrame) ->Result<(),Throwable>{
     }
     Ok(())
 }
-
 
 pub fn if_icmpge(frame: &mut StackFrame) ->Result<(),Throwable>{
     let value2 = frame.popi64();
@@ -253,7 +232,6 @@ pub fn if_icmple(frame: &mut StackFrame) ->Result<(),Throwable>{
     Ok(())
 }
 
-
 pub fn if_acmpeq(frame: &mut StackFrame) ->Result<(),Throwable>{
     let value2 = frame.op_stack.pop().unwrap();
     let value1 = frame.op_stack.pop().unwrap();
@@ -281,7 +259,6 @@ pub fn if_acmpne(frame: &mut StackFrame) ->Result<(),Throwable>{
 
 pub fn ifnonnull(frame: &mut StackFrame) ->Result<(),Throwable>{
     let value = frame.op_stack.pop().unwrap();
-    // info!("{:?}",value);
     match value {
         StackFrameValue::Null =>{
             frame.pc += 3; // 跳转失败，继续执行下一条指令
@@ -296,7 +273,6 @@ pub fn ifnonnull(frame: &mut StackFrame) ->Result<(),Throwable>{
 
 pub fn ifnull(frame: &mut StackFrame) ->Result<(),Throwable>{
     let value = frame.op_stack.pop().unwrap();
-    //info!("{:?}",value);
     match value {
         StackFrameValue::Null =>{
             let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
@@ -343,7 +319,6 @@ pub fn lookupswitch(frame: &mut StackFrame) ->Result<(),Throwable>{
     frame.pc = (frame.pc as i32 + default_offset) as usize;
     Ok(())
 }
-
 
 pub fn tableswitch(frame: &mut StackFrame) ->Result<(),Throwable>{
     let mut pc0 = switch_start(frame.pc);

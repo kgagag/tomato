@@ -6,17 +6,10 @@ import java.util.Objects;
 public class Test78 {
 
     public int test(){
-//        Node<String,String> node = new Node(1,"name","zhangsan",null);
-////        tomato.test.StringHelper.print20240503(node.key);
-////        tomato.test.StringHelper.print20240503(node.value);
-//        tomato.test.StringHelper.print20240503(node.toString());
-//        return Result.SUCCESS ;
-
         String str = "hello ";
         String str1 = "world";
         String str3 = str + str1;
-        StringHelper.print20240503(str3);
-        return Result.SUCCESS ;
+        return "hello world".equals(str3) ? Result.SUCCESS : Result.FAILED;
     }
     static class Node<K,V> implements Map.Entry<K,V> {
         final int hash;

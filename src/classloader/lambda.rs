@@ -283,7 +283,7 @@ impl Builder {
             class_name: self.class.class_name.clone(),
             value: StackFrameValue::Null,
             descriptor: desc.into(),
-            data_type: parse_field_descriptor(desc.as_bytes().to_vec())?,
+            data_type: parse_field_descriptor(desc)?,
             field_index: 0,
             offset: 0,
         };

@@ -26,6 +26,6 @@ public class FullGcRecoveryTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        if (Result.report("FullGcRecoveryTest", test()) != Result.SUCCESS) throw new AssertionError();
     }
 }

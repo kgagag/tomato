@@ -14,6 +14,6 @@ public class MainThreadTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        if (Result.report("MainThreadTest", test()) != Result.SUCCESS) throw new AssertionError();
     }
 }

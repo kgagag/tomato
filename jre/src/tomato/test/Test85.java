@@ -3,15 +3,11 @@ package tomato.test;
 public class Test85 {
     public Integer test(){
         int[][] ints = new int[1][1];
-        //StringHelper.print20240503();
-//        if("[[I".equals(ints.getClass().getName())){
-//            return Result.SUCCESS;
-//        }
-        StringHelper.print20240503(ints.getClass().getName());
-        return Result.SUCCESS;
+        String name = ints.getClass().getName();
+        return "[[I".equals(name) ? Result.SUCCESS : Result.FAILED;
     }
 
     public static void main(String[] args) {
-        new Test85().test();
+        Result.report(85, new Test85().test());
     }
 }

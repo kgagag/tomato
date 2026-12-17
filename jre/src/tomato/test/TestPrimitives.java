@@ -179,7 +179,6 @@ public class TestPrimitives {
     // 9. 字符串转换
     public int testParseInt() {
         int i = Integer.parseInt("12345");
-        StringHelper.print20240503(i + "===");
         return i == 12345 ? Result.SUCCESS : Result.FAILED;
     }
     
@@ -199,7 +198,7 @@ public class TestPrimitives {
         return Math.abs(result - 100.0) < 0.000001 ? Result.SUCCESS : Result.FAILED;
     }
     
-    // 11. 你的原始测试
+    // 11. Double.valueOf 自动拆箱
     public int testDoubleValueOf() {
         double d = Double.valueOf(0.1d);
         return d == 0.1d ? Result.SUCCESS : Result.FAILED;

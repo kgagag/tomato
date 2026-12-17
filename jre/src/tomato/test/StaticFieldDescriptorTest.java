@@ -20,6 +20,6 @@ public class StaticFieldDescriptorTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("StaticFieldDescriptorTest", test());
     }
 }

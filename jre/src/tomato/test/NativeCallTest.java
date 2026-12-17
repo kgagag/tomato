@@ -51,9 +51,9 @@ public class NativeCallTest {
     }
 
     public static void main(String[] args) {
-        if (testMissingStatic() != Result.SUCCESS) throw new AssertionError("testMissingStatic");
-        if (testMissingVirtual() != Result.SUCCESS) throw new AssertionError("testMissingVirtual");
-        if (testReservedNames() != Result.SUCCESS) throw new AssertionError("testReservedNames");
-        if (testNativeReturn() != Result.SUCCESS) throw new AssertionError("testNativeReturn");
+        Result.check("NativeCallTest", testMissingStatic(), "testMissingStatic");
+        Result.check("NativeCallTest", testMissingVirtual(), "testMissingVirtual");
+        Result.check("NativeCallTest", testReservedNames(), "testReservedNames");
+        Result.check("NativeCallTest", testNativeReturn(), "testNativeReturn");
     }
 }

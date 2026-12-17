@@ -13,6 +13,6 @@ public class ReflectNestedTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("ReflectNestedTest", test());
     }
 }

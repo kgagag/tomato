@@ -1,10 +1,6 @@
 use crate::{interpreter::instructions::opcode_thread::MethodLock, native::native_thread::Pause};
 
-use log::info;
-use std::cell::UnsafeCell;
-use std::collections::HashMap;
-
-use crate::{classfile::class::{AttributeInfo, Class, CodeAttribute, ConstantPoolInfo, MethodInfo}, utils::u8c::u8s_to_u16};
+use crate::classfile::class::{AttributeInfo, MethodInfo};
 
 use super::{param::DataType, value::{number_to_u32tuple, StackFrameValue}};
 /**
@@ -79,7 +75,6 @@ impl StackFrame {
         for _i in 0..stake_frame.max_locals as usize {
             stake_frame.local.push(StackFrameValue::Byte(0));
         }
-        //info!("{:?}",stake_frame);
         stake_frame
     }
 

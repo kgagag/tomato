@@ -8,7 +8,6 @@ public class Test53 {
     }
 
     public static void main(String[] args) {
-        Test53 test50 = new Test53();
-        test50.test();
+        Result.report(53, new Test53().test() == 1 ? Result.SUCCESS : Result.FAILED);
     }
 }

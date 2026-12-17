@@ -65,7 +65,6 @@ pub fn create_string_object(str_value: String,vm_stack:&mut Vec<StackFrame>,heap
     let obj_id = heap.create_object(class)?;
     for (key,field) in &class.field_info {
         if key == "value" {
-            //info!("######{}.{}.{}.{}####",obj_id,char_array_id,field.offset,str_value.len());
             heap.put_field_reference(obj_id as u32, field.offset, char_array_id as u32 );
         }
     }

@@ -15,6 +15,6 @@ public class TryCatchTest01 {
     }
     public static void main(String[] args) {
         TryCatchTest01 t = new TryCatchTest01();
-        t.test();
+        Result.report("TryCatchTest01", t.test());
     }
 }

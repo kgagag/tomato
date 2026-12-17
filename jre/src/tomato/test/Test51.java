@@ -1,13 +1,13 @@
 package tomato.test;
 
 public class Test51 {
-    public void test(){
+    public int test(){
         char[] c = new char[]{'h','e','l','l','o'};
-       StringHelper.print20240503( new String(c));
+        String s = new String(c);
+        return "hello".equals(s) ? Result.SUCCESS : Result.FAILED;
     }
 
     public static void main(String[] args) {
-        Test51 test50 = new Test51();
-        test50.test();
+        Result.report(51, new Test51().test());
     }
 }

@@ -227,7 +227,6 @@ impl Heap {
     */
     pub fn is_array(&self, object_id: usize) -> bool {
         let start = self.address_map[object_id] as usize;
-        //info!("==============object flag: {:08b}==========", self.memory[start]);
         self.memory[start] & 0b10000000 == 0
     }
 
@@ -339,7 +338,6 @@ impl Heap {
         } else {
             self.memory[start] = REFERENCE_ARRAY_MULTI_FLAG;
         }
-       // info!("####{:#b}####", self.memory[start]);
 
         let lena = u8c::split_u32_to_u8(len);
         self.memory[start + 2] = lena[0];
@@ -449,7 +447,6 @@ impl Heap {
      * 设置引用类型数组元素
      */
     pub fn put_reference_array_element(&mut self, reference_id: u32, index: usize, value: u64) {
-        //info!("========{},{},{}=========",reference_id,index,value);
         let start_index = self.address_map[reference_id as usize] as usize;
         let offset = 11;
         let value: u32 = value as u32;
@@ -509,7 +506,6 @@ impl Heap {
         //0b01100000 为引用类型数组
         //0b00000000 为基本类型数组
         //0b01000000 基本类型多维数组
-        //info!("==={:08b}====", self.memory[start_index]);
        if self.memory[start_index] & 0b00100000 != 0 {
             let cid = [
                 self.memory[start_index + 7],

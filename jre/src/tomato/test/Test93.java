@@ -11,6 +11,6 @@ public class Test93 {
     }
 
     public static void main(String[] args) {
-        System.out.println(new Test93().test());
+        Result.report(93, new Test93().test());
     }
 }

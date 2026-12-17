@@ -4,7 +4,9 @@ use crate::{
         stack_frame::StackFrame,
         value::StackFrameValue,
     },
-    interpreter::instructions::opcode_array::{checked_length, new_reference_array},
+    interpreter::instructions::opcode_array::{
+        allocate_dimensions, checked_length, new_reference_array,
+    },
     runtime::{heap::Heap, metaspace::Metaspace},
     utils::java,
 };
@@ -16,7 +18,9 @@ pub fn get_length(frame: &mut StackFrame, heap: &Heap) -> Result<(), Throwable> 
     if !heap.is_array(id as usize) {
         return Err(Exception::IllegalArgumentException("Argument is not an array".into()).into());
     }
-    frame.op_stack.push(StackFrameValue::Int(heap.get_array_length(id) as i32));
+    frame
+        .op_stack
+        .push(StackFrameValue::Int(heap.get_array_length(id) as i32));
     Ok(())
 }
 
@@ -26,15 +30,45 @@ pub fn new_array(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
-    let length = frame.op_stack.pop().unwrap();
+    let length = frame
+        .op_stack
+        .pop()
+        .ok_or_else(|| Exception::null_pointer("Array length"))?;
     let Some(StackFrameValue::Reference(component)) = frame.op_stack.pop() else {
         return Err(Exception::null_pointer("Null component type").into());
     };
-    let len = checked_length(length)?;
+    // 两个重载分别传入 int 和 int[]。先检查所有维度，即使外层长度为 0。
+    let single;
+    let mut dimensions = Vec::new();
+    let lengths: &[u32] = match length {
+        StackFrameValue::Null => return Err(Exception::null_pointer("Null dimensions").into()),
+        StackFrameValue::Reference(array) => {
+            let count = heap.get_array_length(array);
+            if !(1..=255).contains(&count) {
+                return Err(
+                    Exception::IllegalArgumentException("Invalid array dimensions".into()).into(),
+                );
+            }
+            for i in 0..count as usize {
+                let (_, value) = heap.get_basic_array_element(array, i);
+                let n = value.ok_or_else(|| {
+                    Exception::IllegalArgumentException("Invalid dimension".into())
+                })?;
+                dimensions.push(checked_length(StackFrameValue::Int(n as i32))?);
+            }
+            &dimensions
+        }
+        value => {
+            single = [checked_length(value)?];
+            &single
+        }
+    };
     let class = &metaspace.classes[heap.get_object_class_id(component as usize)? as usize];
-    let name = heap.get_field_ptr(component, class.field_info["name"].offset)
+    let name = heap
+        .get_field_ptr(component, class.field_info["name"].offset)
         .ok_or_else(|| Exception::null_pointer("Missing component name"))?;
-    let name = java::convert_to_rust_string(StackFrameValue::Reference(name), vm_stack, heap, metaspace)?;
+    let name =
+        java::convert_to_rust_string(StackFrameValue::Reference(name), vm_stack, heap, metaspace)?;
     let atype = match name.as_str() {
         "boolean" => 4,
         "char" => 5,
@@ -48,10 +82,14 @@ pub fn new_array(
         _ => 12,
     };
     let id = if atype == 12 {
-        new_reference_array(name.replace('.', "/"), len, heap, metaspace)?
+        new_reference_array(&name.replace('.', "/"), lengths, heap, metaspace)?
     } else {
-        heap.create_basic_array(atype, len, 1)?
+        allocate_dimensions(heap, metaspace, None, lengths.len() as u8, atype, lengths)?
     };
-    vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id as u32));
+    vm_stack
+        .last_mut()
+        .unwrap()
+        .op_stack
+        .push(StackFrameValue::Reference(id as u32));
     Ok(())
 }

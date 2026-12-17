@@ -44,6 +44,6 @@ public class FullGcTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        if (Result.report("FullGcTest", test()) != Result.SUCCESS) throw new AssertionError();
     }
 }

@@ -26,8 +26,8 @@ public class ArrayClassTest {
     }
 
     public static void main(String[] args) {
-        if (testClassIdentity() != Result.SUCCESS) throw new AssertionError("testClassIdentity");
-        if (testArrayRank() != Result.SUCCESS) throw new AssertionError("testArrayRank");
-        if (testCopyOf() != Result.SUCCESS) throw new AssertionError("testCopyOf");
+        Result.check("ArrayClassTest", testClassIdentity(), "testClassIdentity");
+        Result.check("ArrayClassTest", testArrayRank(), "testArrayRank");
+        Result.check("ArrayClassTest", testCopyOf(), "testCopyOf");
     }
 }

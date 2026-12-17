@@ -23,6 +23,6 @@ public class FieldDescriptorTest {
     }
 
     public static void main(String[] args) {
-        if (new FieldDescriptorTest().test() != Result.SUCCESS) throw new AssertionError();
+        Result.check("FieldDescriptorTest", new FieldDescriptorTest().test());
     }
 }

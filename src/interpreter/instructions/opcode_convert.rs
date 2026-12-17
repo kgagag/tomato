@@ -1,11 +1,4 @@
-use log::info;
-
 use crate::common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue};
-
-
-extern crate env_logger;
-extern crate log;
-
 
 pub fn i2l(frame: &mut StackFrame) ->Result<(),Throwable> {
     let v = frame.popi64();

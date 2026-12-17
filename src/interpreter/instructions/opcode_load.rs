@@ -1,9 +1,3 @@
-
-
-extern crate env_logger;
-extern crate log;
-use log::info;
-
 use crate::{common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue}, utils::u8c::{u32_tuple_to_f64, u32_tuple_to_i64}};
 pub fn aload_1(frame: &mut StackFrame) ->Result<(),Throwable>{
     frame.op_stack.push(frame.local[1]);
@@ -38,7 +32,6 @@ pub fn iload(frame: &mut StackFrame) ->Result<(),Throwable>{
 
 pub fn fload(frame: &mut StackFrame) ->Result<(),Throwable>{
     let index = frame.code[frame.pc + 1] as usize;
-    //info!("{:?}",frame);
     frame.op_stack.push(frame.local[index]);
     frame.pc += 2;
     Ok(())
@@ -74,7 +67,6 @@ pub fn dload(frame: &mut StackFrame) ->Result<(),Throwable>{
     };
 
     let d = StackFrameValue::Double(u32_tuple_to_f64((u1, u2)));
-    // info!("{:?}",d);
     frame.op_stack.push(d);
     frame.pc += 2;
     Ok(())
@@ -101,7 +93,6 @@ pub fn lload(frame: &mut StackFrame) ->Result<(),Throwable>{
         _ => panic!(),
     };
     let d = StackFrameValue::Long(u32_tuple_to_i64((u1, u2)));
-    // info!("{:?}",d);
     frame.op_stack.push(d);
     frame.pc += 2;
     Ok(())
@@ -266,7 +257,6 @@ pub fn dload_1(frame: &mut StackFrame) ->Result<(),Throwable>{
 pub fn dload_2(frame: &mut StackFrame) ->Result<(),Throwable>{
     let v1 = frame.local[2];
     let v2 = frame.local[3];
-    //info!("{:?}",frame);
     match v1 {
         StackFrameValue::U32(u1) => match v2 {
             StackFrameValue::U32(u2) => {
@@ -278,7 +268,6 @@ pub fn dload_2(frame: &mut StackFrame) ->Result<(),Throwable>{
         },
         _ => panic!(),
     }
-    //info!("{:?}",frame);
     frame.pc += 1;
     Ok(())
 }

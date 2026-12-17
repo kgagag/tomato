@@ -16,6 +16,6 @@ public class Test7 {
 
     public static void main(String[] args) {
         Test7 test7 = new Test7();
-        test7.test();
+        Result.report(7, test7.test());
     }
 }

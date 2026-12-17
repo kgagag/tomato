@@ -43,8 +43,8 @@ public class ReflectArrayTest {
     }
 
     public static void main(String[] args) {
-        if (testPrimitiveTypes() != Result.SUCCESS) throw new AssertionError("testPrimitiveTypes");
-        if (testReferenceTypes() != Result.SUCCESS) throw new AssertionError("testReferenceTypes");
-        if (testInvalidCreation() != Result.SUCCESS) throw new AssertionError("testInvalidCreation");
+        Result.check("ReflectArrayTest", testPrimitiveTypes(), "testPrimitiveTypes");
+        Result.check("ReflectArrayTest", testReferenceTypes(), "testReferenceTypes");
+        Result.check("ReflectArrayTest", testInvalidCreation(), "testInvalidCreation");
     }
 }

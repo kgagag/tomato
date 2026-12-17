@@ -31,6 +31,6 @@ public class LoopbackHttpTest {
     }
 
     public static void main(String[] args) {
-        if (test() != Result.SUCCESS) throw new AssertionError();
+        if (Result.report("LoopbackHttpTest", test()) != Result.SUCCESS) throw new AssertionError();
     }
 }

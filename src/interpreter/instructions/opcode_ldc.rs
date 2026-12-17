@@ -22,9 +22,13 @@ pub fn ldc(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame_index = vm_stack.len() - 1;
+    let frame = &vm_stack[frame_index];
+    let (index, width) = if frame.code[frame.pc] == 0x13 {
+        (u8s_to_u16(&frame.code[frame.pc + 1..frame.pc + 3]), 3)
+    } else {
+        (u16::from(frame.code[frame.pc + 1]), 2)
+    };
     let (float_value, int_value, class_index, string_index) = {
-        let frame = &mut vm_stack[frame_index];
-        let index = frame.code[frame.pc + 1];
         let this_class = &mut metaspace.classes[frame.class];
         let constant_pool_data = &this_class.constant_pool[index as usize];
         match constant_pool_data {
@@ -119,13 +123,8 @@ pub fn ldc(
             },
         ));
     }
-    vm_stack[frame_index].pc += 2;
+    vm_stack[frame_index].pc += width;
     Ok(())
-}
-
-pub fn ldc_w(frame: &mut StackFrame) {
-    frame.op_stack.push(frame.local.get(1).unwrap().clone());
-    frame.pc += 1;
 }
 
 pub fn ldc2_w(

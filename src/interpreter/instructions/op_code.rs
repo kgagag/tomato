@@ -83,7 +83,7 @@ pub mod op_code {
                 0x0f => dconst_1(&mut vm_stack[frame_index]),
                 0x10 => bipush(&mut vm_stack[frame_index]),
                 0x11 => sipush(&mut vm_stack[frame_index]),
-                0x12 => ldc(vm_stack, heap, metaspace),
+                0x12 | 0x13 => ldc(vm_stack, heap, metaspace),
                 0x14 => ldc2_w(vm_stack, heap, metaspace),
                 0x15 => iload(&mut vm_stack[frame_index]),
                 0x16 => lload(&mut vm_stack[frame_index]),

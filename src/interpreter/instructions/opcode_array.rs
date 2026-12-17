@@ -18,6 +18,14 @@ use crate::{
     utils::u8c::u8s_to_u16,
 };
 
+fn checked_length(value: StackFrameValue) -> Result<u32, Throwable> {
+    let length = as_i32(&value)?;
+    if length < 0 {
+        return Err(Exception::NegativeArraySizeException(length.to_string()).into());
+    }
+    Ok(length as u32)
+}
+
 pub fn newarray(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -25,18 +33,8 @@ pub fn newarray(
 ) -> Result<(), Throwable> {
     let frame_index = vm_stack.len() - 1;
     let frame = &mut vm_stack[frame_index];
-    let v: StackFrameValue = frame.op_stack.pop().unwrap();
+    let len = checked_length(frame.op_stack.pop().unwrap())?;
     let atype = frame.code.get(frame.pc + 1).unwrap();
-    let len: u32 = {
-        match v {
-            StackFrameValue::Byte(l) => l as u32,
-            StackFrameValue::Char(l) => l as u32,
-            StackFrameValue::Int(l) => l as u32,
-            StackFrameValue::Short(l) => l as u32,
-            StackFrameValue::U32(l) => l,
-            _ => panic!(),
-        }
-    };
     let reference = heap.create_basic_array(*atype, len,  1)?;
     frame
         .op_stack
@@ -84,16 +82,7 @@ pub fn anewarray(
     let frame_index = vm_stack.len() - 1;
     let (class_name, len) = {
         let frame = &mut vm_stack[frame_index];
-        let v: StackFrameValue = frame.op_stack.pop().unwrap();
-        let len: u32;
-        match v {
-            StackFrameValue::Byte(l) => len = l as u32,
-            StackFrameValue::Char(l) => len = l as u32,
-            StackFrameValue::Int(l) => len = l as u32,
-            StackFrameValue::Short(l) => len = l as u32,
-            StackFrameValue::U32(l) => len = l,
-            _ => panic!(),
-        }
+        let len = checked_length(frame.op_stack.pop().unwrap())?;
         let this_class: &crate::classfile::class::Class = &metaspace.classes[frame.class];
         let index: u16 = u8s_to_u16(&frame.code[frame.pc + 1..frame.pc + 3]);
         let class_constant = &this_class.constant_pool[index as usize];
@@ -165,25 +154,15 @@ pub fn multianewarray(
         }
     };
 
+    // 分配外层数组前，按从外到内的顺序检查所有维度。
+    let stack = &mut vm_stack[frame_index].op_stack;
+    let first = stack.len() - dimenssion as usize;
+    let lengths = stack
+        .drain(first..)
+        .map(checked_length)
+        .collect::<Result<Vec<_>, _>>()?;
     let mut queue: VecDeque<(u32, usize)> = VecDeque::new();
-    let mut sfv_vec = Vec::new();
-    //全部弹出
-    for _i in 0..dimenssion {
-        // _ = vm_stack[frame_index].op_stack.pop()
-        let sfv = vm_stack[frame_index].op_stack.pop().unwrap();
-        sfv_vec.push(sfv);
-    }
-    for i in 0..dimenssion {
-        let len = {
-            let len_value = sfv_vec.pop().unwrap();
-            match len_value {
-                StackFrameValue::Byte(l) => l as u32,
-                StackFrameValue::Char(l) => l as u32,
-                StackFrameValue::Int(l) => l as u32,
-                StackFrameValue::Short(l) => l as u32,
-                _ => panic!(),
-            }
-        };
+    for (i, len) in (0..dimenssion).zip(lengths) {
         if queue.len() == 0 {
             let reference_id: usize =
              if class_id.is_none() {

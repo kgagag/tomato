@@ -18,7 +18,7 @@ use crate::{
     utils::u8c::u8s_to_u16,
 };
 
-fn checked_length(value: StackFrameValue) -> Result<u32, Throwable> {
+pub(crate) fn checked_length(value: StackFrameValue) -> Result<u32, Throwable> {
     let length = as_i32(&value)?;
     if length < 0 {
         return Err(Exception::NegativeArraySizeException(length.to_string()).into());
@@ -99,21 +99,34 @@ pub fn anewarray(
         }
     };
 
-    // anewarray 的操作数可能已经是数组描述符，例如 new int[2][] 的 [I。
-    let (atype, dimension, name) = if class_name.starts_with('[') {
-        let rank = class_name.bytes().take_while(|&b| b == b'[').count();
-        let (atype, name) = extract_array_base_type_info(&class_name).unwrap();
-        (atype, (rank + 1) as u8, name)
-    } else {
-        (12, 1, Some(class_name))
-    };
-    let class_id = name.as_ref().and_then(|n| metaspace.class_map.get(n)).copied().unwrap_or(0);
-    let reference = heap.create_reference_array(class_id as u32, len, dimension, atype)?;
+    let reference = new_reference_array(class_name, len, heap, metaspace)?;
     vm_stack[frame_index]
         .op_stack
         .push(StackFrameValue::Reference(reference as u32));
     vm_stack[frame_index].pc += 3;
     Ok(())
+}
+
+pub(crate) fn new_reference_array(
+    class_name: String,
+    len: u32,
+    heap: &mut Heap,
+    metaspace: &Metaspace,
+) -> Result<usize, Throwable> {
+    // anewarray 的操作数可能已经是数组描述符，例如 new int[2][] 的 [I。
+    let (atype, dimension, name) = if class_name.starts_with('[') {
+        let rank = class_name.bytes().take_while(|&b| b == b'[').count();
+        if rank >= 255 {
+            return Err(Exception::IllegalArgumentException("Too many array dimensions".into()).into());
+        }
+        let (atype, name) = extract_array_base_type_info(&class_name)
+            .ok_or_else(|| Exception::IllegalArgumentException("Invalid array type".into()))?;
+        (atype, (rank + 1) as u8, name)
+    } else {
+        (12, 1, Some(class_name))
+    };
+    let class_id = name.as_ref().and_then(|n| metaspace.class_map.get(n)).copied().unwrap_or(0);
+    heap.create_reference_array(class_id as u32, len, dimension, atype)
 }
 
 pub fn multianewarray(

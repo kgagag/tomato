@@ -1,52 +1,46 @@
+use crate::{
+    common::{
+        error::{Exception, Throwable},
+        stack_frame::StackFrame,
+        value::StackFrameValue,
+    },
+    interpreter::instructions::opcode_array::{checked_length, new_reference_array},
+    runtime::{heap::Heap, metaspace::Metaspace},
+    utils::java,
+};
 
-use log::info;
-
-use crate::{classfile::class::MethodInfo, common::{error::Throwable, param::DataType, stack_frame::StackFrame, value::StackFrameValue}, runtime::{heap::Heap, metaspace::Metaspace}};
-
-
-
-/*
- * 创建一个一维数组
- */
-pub fn new_array(vm_stack: &mut Vec<StackFrame>, heap: &mut Heap, metaspace: &mut Metaspace) ->Result<(),Throwable>{
-    let frame_index = vm_stack.len() - 1;
-    let frame = &mut vm_stack[frame_index];
-    let len = frame.popi64();
-    let _component_sfv_type_: StackFrameValue = frame.op_stack.pop().unwrap();
-    //let array = create_array(len as u32, DataType::Array { element_type: (Box::new(DataType::Int)), depth: (1) });
-    let id = heap.create_basic_array(10, len as u32, 1)?;
-    frame.op_stack.push(StackFrameValue::Reference(id as u32));
+pub fn new_array(
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let frame = vm_stack.last_mut().unwrap();
+    let length = frame.op_stack.pop().unwrap();
+    let Some(StackFrameValue::Reference(component)) = frame.op_stack.pop() else {
+        return Err(Exception::null_pointer("Null component type").into());
+    };
+    let len = checked_length(length)?;
+    let class = &metaspace.classes[heap.get_object_class_id(component as usize)? as usize];
+    let name = heap.get_field_ptr(component, class.field_info["name"].offset)
+        .ok_or_else(|| Exception::null_pointer("Missing component name"))?;
+    let name = java::convert_to_rust_string(StackFrameValue::Reference(name), vm_stack, heap, metaspace)?;
+    let atype = match name.as_str() {
+        "boolean" => 4,
+        "char" => 5,
+        "float" => 6,
+        "double" => 7,
+        "byte" => 8,
+        "short" => 9,
+        "int" => 10,
+        "long" => 11,
+        "void" => return Err(Exception::IllegalArgumentException("void array".into()).into()),
+        _ => 12,
+    };
+    let id = if atype == 12 {
+        new_reference_array(name, len, heap, metaspace)?
+    } else {
+        heap.create_basic_array(atype, len, 1)?
+    };
+    vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id as u32));
     Ok(())
 }
-
-// fn get_rust_string(id: &u64) -> String {
-//     let reference: &mut Reference = get_reference(&id).unwrap();
-//     let mut string = String::from("");
-//     match reference {
-//         Reference::Object(object) => {
-//             let val = object.field.get("value").unwrap();
-//             match val {
-//                 StackFrameValue::Reference(id) => {
-//                     let reference = get_reference(id).unwrap();
-//                     match reference {
-//                         Reference::Array(array) => {
-//                             for i in 0..array.data.len() {
-//                                 let v: &StackFrameValue = array.data.get(i).unwrap();
-//                                 match v {
-//                                     StackFrameValue::CHARACTER(ch) => {
-//                                         string.push(*ch);
-//                                     }
-//                                     _ => panic!(),
-//                                 }
-//                             }
-//                         }
-//                         _ => panic!(),
-//                     }
-//                 }
-//                 _ => panic!(),
-//             }
-//         }
-//         _ => panic!(),
-//     }
-//     string
-// }

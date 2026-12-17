@@ -56,6 +56,9 @@ public class Test {
         ArrayClassTest.testClassIdentity();
         ArrayClassTest.testArrayRank();
         ArrayClassTest.testCopyOf();
+        ReflectArrayTest.testPrimitiveTypes();
+        ReflectArrayTest.testReferenceTypes();
+        ReflectArrayTest.testInvalidCreation();
         ArrayAllocationTest.testLargePrimitiveArray();
         ArrayAllocationTest.testLargeReferenceArray();
         ArrayValueTest.testFloatArray();

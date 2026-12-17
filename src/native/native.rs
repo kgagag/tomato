@@ -84,8 +84,7 @@ pub fn run_native(method: &MethodInfo, vm_stack: &mut Vec<StackFrame>, heap: &mu
             get_class(vm_stack, heap, metaspace)
         }
         ("java/lang/reflect/Array", "newArray", "(Ljava/lang/Class;I)Ljava/lang/Object;") => {
-            new_array(vm_stack, heap, metaspace);
-            Ok(())
+            new_array(vm_stack, heap, metaspace)
         }
         ("java/lang/StringCoding", "encode0", "([CII)[B") => {
             native_stringcoding::encode0(vm_stack, heap, metaspace)

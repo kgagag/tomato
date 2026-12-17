@@ -562,14 +562,9 @@ public final class Class<T> implements java.io.Serializable,
      * @since JDK1.1
      */
     public boolean isPrimitive() {
-        Class<?> componentType = getComponentType();
-        if (componentType != null && componentType.name != null) {
-            String name = componentType.name;
-            return "int".equals(name) || "boolean".equals(name) || "float".equals(name) ||
-                    "double".equals(name) || "long".equals(name) || "byte".equals(name) ||
-                    "char".equals(name);
-        }
-        return false;
+        return "int".equals(name) || "boolean".equals(name) || "float".equals(name) ||
+                "double".equals(name) || "long".equals(name) || "byte".equals(name) ||
+                "char".equals(name) || "short".equals(name) || "void".equals(name);
     }
 
 
@@ -941,42 +936,21 @@ public final class Class<T> implements java.io.Serializable,
      * @author kgagag
      * 这个方法原来是个native方法,我给改成非native了
      */
-    public Class<?> getComponentType(){
-        if(this.name == null || this.name.charAt(0) != '['){
-            return null;
+    public Class<?> getComponentType() {
+        if (!isArray()) return null;
+        switch (name.charAt(1)) {
+            case 'I': return int.class;
+            case 'Z': return boolean.class;
+            case 'B': return byte.class;
+            case 'J': return long.class;
+            case 'S': return short.class;
+            case 'C': return char.class;
+            case 'F': return float.class;
+            case 'D': return double.class;
+            case '[': return new Class<>(name.substring(1));
+            case 'L': return new Class<>(name.substring(2, name.length() - 1));
+            default: return null;
         }
-        if(this.name.charAt(1) == '['){
-            return new Class<>(name.substring(1));
-        }
-        char flag = this.name.charAt(1);
-        String name0 = null;
-        switch (flag) {
-            case 'I':
-                name0 = "int";
-                break;
-            case 'Z':
-                name0 = "boolean";
-                break;
-            case 'B':
-                name0 = "byte";
-                break;
-            case 'J':
-                name0 = "long";
-                break;
-            case 'S':
-                name0 = "short";
-                break;
-            case 'C':
-                name0 = "char";
-                break;
-            case 'D':
-                name0 = "double";
-                break;
-            default:
-                name0 = name.substring(1,name.length() - 1);
-                break;
-        }
-        return new Class<>(name0);
     }
 
     /**

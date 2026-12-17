@@ -100,7 +100,7 @@ pub fn i2b(frame: &mut StackFrame) ->Result<(),Throwable>{
 
 pub fn i2c(frame: &mut StackFrame) ->Result<(),Throwable>{
     let v = frame.popi64();
-    frame.op_stack.push(StackFrameValue::Char(v as i16));
+    frame.op_stack.push(StackFrameValue::Int(v as u16 as i32));
     frame.pc += 1;
     Ok(())
 }

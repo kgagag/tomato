@@ -71,7 +71,7 @@ pub fn putfield(
                         heap.put_field_i8(object_id, offset, value::as_i8(&value)?);
                     }
                     DataType::Char => {
-                        heap.put_field_i16(object_id, offset, value::as_i16(&value)?);
+                        heap.put_field_i16(object_id, offset, value::as_i32(&value)? as i16);
                     }
                     DataType::Double => {
                         heap.put_field_f64(object_id, offset, value::as_f64(&value)?);
@@ -158,7 +158,7 @@ pub fn getfield(
             }
             DataType::Char => {
                 let value = heap.get_field_i16(object_id, offset);
-                frame.op_stack.push(StackFrameValue::Char(value));
+                frame.op_stack.push(StackFrameValue::Int(value as u16 as i32));
             }
             DataType::Double => {
                 let value = heap.get_field_f64(object_id, offset);

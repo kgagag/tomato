@@ -320,10 +320,10 @@ fn xastore(
                     heap.put_array_element(reference_id, index, val as u64);
                 }
                 StackFrameValue::Double(val) => {
-                    heap.put_array_element(reference_id, index, val as u64);
+                    heap.put_array_element(reference_id, index, val.to_bits());
                 }
                 StackFrameValue::Float(val) => {
-                    heap.put_array_element(reference_id, index, val as u64);
+                    heap.put_array_element(reference_id, index, val.to_bits() as u64);
                 }
                 StackFrameValue::Int(val) => {
                     heap.put_array_element(reference_id, index, val as u64);
@@ -493,10 +493,8 @@ fn xaload(
                             ),
                         ))
                     }
-                    // char
-                    frame.op_stack.push(StackFrameValue::CHARACTER(
-                        char::from_u32(value.unwrap() as u32).unwrap(),
-                    ));
+                    // caload 零扩展一个 UTF-16 码元，包括单独的代理项。
+                    frame.op_stack.push(StackFrameValue::Int(value.unwrap() as u16 as i32));
                 }
                 6 => {
                     if value.is_none() {

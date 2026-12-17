@@ -49,6 +49,10 @@ public class Test {
         NullArrayAccessTest.test();
         ArrayBoundsTest.test();
         NegativeArraySizeTest.test();
+        ArrayValueTest.testFloatArray();
+        ArrayValueTest.testDoubleArray();
+        ArrayValueTest.testCharArray();
+        ArrayValueTest.testCharField();
 
         //   测试多维数组赋值读取
         new Test15().test();

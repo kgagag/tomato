@@ -29,21 +29,20 @@ impl Metaspace {
         }
     }
 
-    /**
-     * 持查找父类字段
-     */
+    /// 从 Fieldref 指定的类向上查找，字段名和描述符必须同时匹配。
     pub fn get_field_tupple(
-        &mut self,
+        &self,
         class_name: &String,
         field_name: &String,
+        descriptor: &str,
     ) -> Result<(u16, u32, DataType, u16, String), Throwable> {
-        //info!("get_field_tupple:{},{}", class_name, field_name);
-        let class_id = self.class_map.get(class_name).unwrap();
-        {
-            let class = &self.classes[*class_id];
-            let field = class.field_info.get(field_name);
-            if field.is_some() {
-                let field = field.unwrap();
+        let mut class = &self.classes[self.class_map[class_name]];
+        loop {
+            if let Some(field) = class
+                .field_info
+                .get(field_name)
+                .filter(|f| f.descriptor == descriptor)
+            {
                 return Ok((
                     field.field_index,
                     field.offset,
@@ -52,35 +51,19 @@ impl Metaspace {
                     field.class_name.clone(),
                 ));
             }
-        }
-
-        let mut class = &self.classes[*class_id];
-        let mut field = class.field_info.get(field_name);
-        while field.is_none() {
-            class = &self.classes[class.super_class_id];
             if class.super_class_name.is_empty() {
                 break;
             }
-            field = class.field_info.get(field_name);
-            if field.is_some() {
-                let field = field.unwrap();
-                return Ok((
-                    field.field_index,
-                    field.offset,
-                    field.data_type.clone(),
-                    field.access_flag,
-                    field.class_name.clone(),
-                ));
-            }
+            class = &self.classes[class.super_class_id];
         }
-        return Err(Throwable::Error(
+        Err(Throwable::Error(
             crate::common::error::JvmError::NoSuchFieldError {
                 class_name: class_name.clone(),
                 field_name: field_name.clone(),
-                field_descriptor: None,
-                message:"NoSuchFieldError".to_string(),
+                field_descriptor: Some(descriptor.to_owned()),
+                message: "NoSuchFieldError".to_string(),
             },
-        ));
+        ))
     }
 
     pub fn get_method_from_pool(

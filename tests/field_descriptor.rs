@@ -1,0 +1,84 @@
+use std::io::Cursor;
+use tomato::{
+    classfile::class::{Class, ConstantPoolInfo as Cp},
+    classloader::class_loader::{get_field, parse_method_field},
+    common::{
+        error::{JvmError, Throwable},
+        stack_frame::StackFrame,
+        value::StackFrameValue::{Int, Reference},
+    },
+    interpreter::instructions::opcode_field::{getfield, putfield},
+    runtime::vm::Vm,
+};
+
+#[test]
+fn fieldref_skips_a_same_named_field_with_the_wrong_descriptor() {
+    let mut vm = Vm::create();
+    let (heap, metaspace) = (&mut vm.heap, &mut vm.metaspace);
+    // Parent.value:I，Child.value:J。旧调用方仍引用 Child.value:I。
+    for (name, descriptor) in [("Parent", "I"), ("Child", "J")] {
+        let mut class = Class::new();
+        class.id = metaspace.classes.len();
+        class.class_name = name.into();
+        if name == "Child" {
+            class.super_class_name = "Parent".into();
+            class.super_class_id = 0;
+            class.instance_size = metaspace.classes[0].instance_size;
+        }
+        let pool = vec![
+            Cp::Integer(0),
+            Cp::Utf8("value".into()),
+            Cp::Utf8(descriptor.into()),
+        ];
+        // field_info: flags=0, name_index=1, descriptor_index=2, attributes_count=0
+        let mut bytes = Cursor::new(vec![0, 0, 0, 1, 0, 2, 0, 0]);
+        class.field_info = get_field(&pool, 1, &mut bytes, &class.class_name).unwrap();
+        parse_method_field(&mut class, &mut metaspace.method_area).unwrap();
+        metaspace.class_map.insert(name.into(), class.id);
+        metaspace.classes.push(class);
+    }
+
+    let child = &mut metaspace.classes[1];
+    child.constant_pool = vec![
+        Cp::Integer(0),
+        Cp::Fieldref(2, 4),
+        Cp::Class(3),
+        Cp::Utf8("Child".into()),
+        Cp::NameAndType(5, 6),
+        Cp::Utf8("value".into()),
+        Cp::Utf8("I".into()),
+        Cp::Fieldref(2, 8),
+        Cp::NameAndType(5, 9),
+        Cp::Utf8("F".into()),
+    ];
+    let id = heap.create_object(child).unwrap() as u32;
+    let parent_offset = metaspace.classes[0].field_info["value"].offset;
+    let child_offset = metaspace.classes[1].field_info["value"].offset;
+    heap.put_field_i32(id, parent_offset, 11);
+    heap.put_field_i64(id, child_offset, 22);
+
+    // getfield Child.value:I, putfield Child.value:I, getfield Child.value:F
+    let code = vec![0xb4, 0, 1, 0xb5, 0, 1, 0xb4, 0, 7];
+    let mut frames = vec![StackFrame::new(
+        1,
+        2,
+        0,
+        code,
+        "test".into(),
+        "()V".into(),
+        "Child".into(),
+    )];
+    frames[0].op_stack.push(Reference(id));
+    getfield(&mut frames, heap, metaspace).unwrap();
+    assert_eq!(frames[0].op_stack.pop(), Some(Int(11)));
+    frames[0].op_stack.extend([Reference(id), Int(33)]);
+    putfield(&mut frames, heap, metaspace).unwrap();
+    assert_eq!(heap.get_field_i32(id, parent_offset), 33);
+    assert_eq!(heap.get_field_i64(id, child_offset), 22);
+
+    frames[0].op_stack.push(Reference(id));
+    assert!(matches!(
+        getfield(&mut frames, heap, metaspace),
+        Err(Throwable::Error(JvmError::NoSuchFieldError { field_descriptor: Some(d), .. })) if d == "F"
+    ));
+}

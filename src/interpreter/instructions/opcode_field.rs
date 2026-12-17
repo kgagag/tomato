@@ -14,6 +14,19 @@ use crate::{
     },
 };
 
+// getfield 和 putfield 都必须使用 NameAndType 中的完整字段描述符。
+fn field_name_and_descriptor(class: &Class, index: u16) -> Result<(&String, &String), Throwable> {
+    let pool = &class.constant_pool;
+    if let Some(ConstantPoolInfo::NameAndType(name, descriptor)) = pool.get(index as usize) {
+        if let (Some(ConstantPoolInfo::Utf8(name)), Some(ConstantPoolInfo::Utf8(descriptor))) =
+            (pool.get(*name as usize), pool.get(*descriptor as usize))
+        {
+            return Ok((name, descriptor));
+        }
+    }
+    Err(JvmError::class_format(&class.class_name, "Invalid field NameAndType", None).into())
+}
+
 pub fn putfield(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -37,26 +50,11 @@ pub fn putfield(
             // 字段解析从 Fieldref 指定的类开始，同名字段不按对象的运行时类型分派。
             let owner = this_class
                 .class_name_at(*class_index)
-                .ok_or_else(|| JvmError::class_format(&frame.class_name, "Invalid field owner", None))?
-                .clone();
-            let field_name = {
-                let name_and_type: &ConstantPoolInfo =
-                    &this_class.constant_pool[*name_and_type_index as usize];
-                match name_and_type {
-                    ConstantPoolInfo::NameAndType(name_index, _descritor_index) => {
-                        let field_name_utf8: &ConstantPoolInfo =
-                            &this_class.constant_pool[*name_index as usize];
-                        match field_name_utf8 {
-                            ConstantPoolInfo::Utf8(field_name) => field_name.clone(),
-                            _ => panic!(),
-                        }
-                    }
-                    _ => panic!(),
-                }
-            };
-
+                .ok_or_else(|| JvmError::class_format(&frame.class_name, "Invalid field owner", None))?;
+            let (field_name, descriptor) =
+                field_name_and_descriptor(this_class, *name_and_type_index)?;
             let (_field_index, offset, data_type, access_flag, class_name) =
-                metaspace.get_field_tupple(&owner, &field_name)?;
+                metaspace.get_field_tupple(owner, field_name, descriptor)?;
             if access_flag & 0x0008 == 0 {
                 match DataType::from(data_type) {
                     DataType::Int => {
@@ -97,11 +95,7 @@ pub fn putfield(
                     DataType::Unknown => todo!(),
                 }
             } else {
-                metaspace.put_field_value_to_root(
-                    &class_name,
-                    &field_name,
-                    value,
-                )?;
+                metaspace.put_field_value_to_root(&class_name, &field_name.clone(), value)?;
             }
         }
         _ => panic!(),
@@ -118,7 +112,7 @@ pub fn getfield(
     let frame_index = vm_stack.len() - 1;
     let frame = &mut vm_stack[frame_index];
     let index: u16 = u16::from_be_bytes([frame.code[frame.pc + 1], frame.code[frame.pc + 2]]);
-    let this_class = &mut metaspace.classes[frame.class];
+    let this_class = &metaspace.classes[frame.class];
     let field_ref: &ConstantPoolInfo = &this_class.constant_pool[index as usize];
     let stack_frame_value: StackFrameValue = frame.op_stack.pop().unwrap();
     let object_id = match stack_frame_value {
@@ -137,34 +131,20 @@ pub fn getfield(
             ));
         }
     };
-    let (owner, field_name) = match field_ref {
+    let (owner, field_name, descriptor) = match field_ref {
         ConstantPoolInfo::Fieldref(class_index, name_and_type_index) => {
             let owner = this_class
                 .class_name_at(*class_index)
                 .ok_or_else(|| JvmError::class_format(&frame.class_name, "Invalid field owner", None))?;
-            let name_and_type: &ConstantPoolInfo =
-                &this_class.constant_pool[*name_and_type_index as usize];
-            let field_name = {
-                match name_and_type {
-                    ConstantPoolInfo::NameAndType(name_index, _descritor_index) => {
-                        let field_name_utf8: &ConstantPoolInfo =
-                            &this_class.constant_pool[*name_index as usize];
-                        match field_name_utf8 {
-                            ConstantPoolInfo::Utf8(field_name) => field_name,
-                            _ => panic!(),
-                        }
-                    }
-                    _ => panic!(),
-                }
-            };
-
-            (owner.clone(), field_name.clone())
+            let (field_name, descriptor) =
+                field_name_and_descriptor(this_class, *name_and_type_index)?;
+            (owner, field_name, descriptor)
         }
         _ => panic!(),
     };
 
     let (_field_index, offset, data_type, access_flag, class_name) =
-        metaspace.get_field_tupple(&owner, &field_name)?;
+        metaspace.get_field_tupple(owner, field_name, descriptor)?;
     if access_flag & 0x0008 == 0 {
         match data_type {
             DataType::Int => {
@@ -229,7 +209,7 @@ pub fn getfield(
     } else {
         frame
             .op_stack
-            .push(metaspace.get_field_value_from_root(&class_name, &field_name)?);
+            .push(metaspace.get_field_value_from_root(&class_name, &field_name.clone())?);
     }
     frame.pc += 3;
     Ok(())

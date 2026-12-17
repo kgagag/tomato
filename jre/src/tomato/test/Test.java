@@ -291,6 +291,22 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // 字符串、包装类、小数和内存流
+        StringTest.test();
+        StringBuilderTest.test();
+        StringBufferTest.test();
+        IntegerTest.test();
+        LongTest.test();
+        BooleanTest.test();
+        CharacterTest.test();
+        ThreadLocalTest.test();
+        BigDecimalTest.test();
+        ByteArrayStreamTest.test();
+        DataStreamTest.test();
+        Base64Test.test();
+        UUIDTest.test();
+        StringTokenizerTest.test();
+
         // 大整数和浮点数学函数
         BigIntegerTest.test();
         MathTest.test();

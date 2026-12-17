@@ -3,7 +3,7 @@ use log::info;
 use crate::{
     classfile::class::{Class, ConstantPoolInfo, FieldInfo},
     common::{
-        error::{JvmError, Throwable},
+        error::{Exception, JvmError, Throwable},
         param::DataType,
         stack_frame::StackFrame,
         value::{self, number_u64, StackFrameValue},
@@ -42,6 +42,7 @@ pub fn putfield(
     let object_id = {
         match stack_frame_value {
             StackFrameValue::Reference(id) => id,
+            StackFrameValue::Null => return Err(Exception::null_pointer("Null pointer exception").into()),
             _ => panic!(),
         }
     };

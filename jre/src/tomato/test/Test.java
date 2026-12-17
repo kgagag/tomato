@@ -41,6 +41,7 @@ public class Test {
 
         // 测试 getfield 指令
         Test13.test();
+        NullPutFieldTest.test();
 
         // 测试一维数组赋值读取
         new Test14().test();

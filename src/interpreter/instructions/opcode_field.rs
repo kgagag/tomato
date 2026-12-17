@@ -3,7 +3,7 @@ use log::info;
 use crate::{
     classfile::class::{Class, ConstantPoolInfo, FieldInfo},
     common::{
-        error::Throwable,
+        error::{JvmError, Throwable},
         param::DataType,
         stack_frame::StackFrame,
         value::{self, number_u64, StackFrameValue},
@@ -33,24 +33,12 @@ pub fn putfield(
         }
     };
     match field_ref {
-        ConstantPoolInfo::Fieldref(_class_index, name_and_type_index) => {
-            // let class_name = {
-            //     let class_constant: &ConstantPoolInfo =
-            //         &this_class.constant_pool[*_class_index as usize];
-            //     match class_constant {
-            //         ConstantPoolInfo::Class(name_index) => {
-            //             let class_name_utf8: &ConstantPoolInfo =
-            //                 &this_class.constant_pool[*name_index as usize];
-            //             match class_name_utf8 {
-            //                 ConstantPoolInfo::Utf8(class_name) => {
-            //                     class_name.clone()
-            //                 }
-            //                 _ => panic!(),
-            //             }
-            //         }
-            //         _ => panic!(),
-            //     }
-            // };
+        ConstantPoolInfo::Fieldref(class_index, name_and_type_index) => {
+            // 字段解析从 Fieldref 指定的类开始，同名字段不按对象的运行时类型分派。
+            let owner = this_class
+                .class_name_at(*class_index)
+                .ok_or_else(|| JvmError::class_format(&frame.class_name, "Invalid field owner", None))?
+                .clone();
             let field_name = {
                 let name_and_type: &ConstantPoolInfo =
                     &this_class.constant_pool[*name_and_type_index as usize];
@@ -67,11 +55,8 @@ pub fn putfield(
                 }
             };
 
-            let (_field_index, offset, data_type, access_flag, class_name) = {
-                let class_id = heap.get_object_class_id(object_id as usize)?;
-                let target_class = &metaspace.classes[class_id as usize];
-                metaspace.get_field_tupple(&(target_class.class_name.clone()), &field_name)?
-            };
+            let (_field_index, offset, data_type, access_flag, class_name) =
+                metaspace.get_field_tupple(&owner, &field_name)?;
             if access_flag & 0x0008 == 0 {
                 match DataType::from(data_type) {
                     DataType::Int => {
@@ -152,26 +137,13 @@ pub fn getfield(
             ));
         }
     };
-    let field_name = match field_ref {
+    let (owner, field_name) = match field_ref {
         ConstantPoolInfo::Fieldref(class_index, name_and_type_index) => {
-            let class_ref: &ConstantPoolInfo = &this_class.constant_pool[*class_index as usize];
+            let owner = this_class
+                .class_name_at(*class_index)
+                .ok_or_else(|| JvmError::class_format(&frame.class_name, "Invalid field owner", None))?;
             let name_and_type: &ConstantPoolInfo =
                 &this_class.constant_pool[*name_and_type_index as usize];
-
-            // let class_name = {
-            //     match class_ref {
-            //         ConstantPoolInfo::Class(class_name_index) => {
-            //             let class_name_utf8: &ConstantPoolInfo =
-            //                 &this_class.constant_pool[*class_name_index as usize];
-            //             match class_name_utf8 {
-            //                 ConstantPoolInfo::Utf8(class_name) => class_name,
-            //                 _ => panic!(),
-            //             }
-            //         }
-            //         _ => panic!(),
-            //     }
-            // };
-
             let field_name = {
                 match name_and_type {
                     ConstantPoolInfo::NameAndType(name_index, _descritor_index) => {
@@ -186,16 +158,13 @@ pub fn getfield(
                 }
             };
 
-            field_name.clone()
+            (owner.clone(), field_name.clone())
         }
         _ => panic!(),
     };
 
-    let (_field_index, offset, data_type, access_flag, class_name) = {
-        let class_id = heap.get_object_class_id(object_id as usize)?;
-        let target_class = &metaspace.classes[class_id as usize];
-        metaspace.get_field_tupple(&(target_class.class_name.clone()), &field_name)?
-    };
+    let (_field_index, offset, data_type, access_flag, class_name) =
+        metaspace.get_field_tupple(&owner, &field_name)?;
     if access_flag & 0x0008 == 0 {
         match data_type {
             DataType::Int => {

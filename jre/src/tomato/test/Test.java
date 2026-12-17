@@ -49,6 +49,8 @@ public class Test {
         NullArrayAccessTest.test();
         ArrayBoundsTest.test();
         NegativeArraySizeTest.test();
+        ArrayAllocationTest.testLargePrimitiveArray();
+        ArrayAllocationTest.testLargeReferenceArray();
         ArrayValueTest.testFloatArray();
         ArrayValueTest.testDoubleArray();
         ArrayValueTest.testCharArray();

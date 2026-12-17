@@ -4,7 +4,7 @@ use dashmap::DashMap;
 use log::info;
 use crate::{
     classfile::class::Class,
-    common::{error::Throwable, param::DataType, value},
+    common::{error::{JvmError, Throwable}, param::DataType, value},
     utils::u8c,
 };
 // 常量定义
@@ -68,7 +68,9 @@ impl Heap {
         }
         let delete_index = match delete_index {
             Some(idx) => idx,
-            None => panic!("heap out of memory"),
+            None => return Err(JvmError::out_of_memory(
+                self.memory.len() as u64, size as u64, "Java heap space",
+            ).into()),
         };
         let (address, block_size) = self.memory_block[delete_index];
         // 分割剩余内存块
@@ -165,6 +167,16 @@ impl Heap {
     }
 
 
+    fn allocate_array(&mut self, header: u32, len: u32, width: u32) -> Result<usize, Throwable> {
+        // 先在 u64 中算出包含对象头和对齐填充的字节数，防止大数组回绕成小分配。
+        let bytes = u64::from(header) + u64::from(len) * u64::from(width);
+        let aligned = (bytes + 7) & !7;
+        let size = u32::try_from(aligned).map_err(|_| {
+            JvmError::out_of_memory(self.memory.len() as u64, aligned, "Requested array size exceeds VM limit")
+        })?;
+        self.malloc(size)
+    }
+
     /**
      * 创建基本类型数组对象
      * 对象头（2个字节，第1位 0,第 2 位 0）+ 数组长度 4 +维度 1个字 + data_type 1个字节 + 数组数据 + 对齐
@@ -200,13 +212,7 @@ impl Heap {
                 panic!("wrong atype");
             }
         };
-        let mut size = ARRAY_HEADER_SIZE_BASIC + size * len;
-        if size <= 8 {
-            size = 8;
-        } else {
-            size = ((size + 7) / 8) * 8;
-        }
-        let object_id = self.malloc(size)?;
+        let object_id = self.allocate_array(ARRAY_HEADER_SIZE_BASIC, len, size)?;
         let start = self.address_map[object_id] as usize;
 
         //设置数组长度
@@ -237,17 +243,7 @@ impl Heap {
         dimension: u8,
         atype: u8,
     ) -> Result<usize, Throwable> {
-        let start_size = ARRAY_HEADER_SIZE_REFERENCE;
-        let mut size = start_size + 4 * len;
-
-        // 确保size是8的倍数
-        if size < 8 {
-            size = 8;
-        } else {
-            size = ((size + 7) / 8) * 8;
-        }
-
-        let object_id = self.malloc(size)?;
+        let object_id = self.allocate_array(ARRAY_HEADER_SIZE_REFERENCE, len, 4)?;
         let start = self.address_map[object_id] as usize;
 
         //第二位必须是1 ，用于区分基本类型数组和引用类型数组
@@ -700,5 +696,24 @@ impl Heap {
     }
     pub fn put_into_string_constant_pool(&mut self, string: String, string_id: u32) {
         self.str_pool.insert(string, string_id);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_allocation_leaves_heap_usable() {
+        let mut heap = Heap::create();
+        for len in [DEFAULT_HEAP_SIZE as u32, 1 << 29, u32::MAX] {
+            assert!(matches!(
+                heap.create_basic_array(11, len, 1),
+                Err(Throwable::Error(JvmError::OutOfMemoryError { .. }))
+            ));
+        }
+        let id = heap.create_basic_array(11, 1, 1).unwrap();
+        assert_eq!(heap.get_array_length(id as u32), 1);
     }
 }

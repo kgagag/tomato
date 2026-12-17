@@ -28,16 +28,11 @@ pub fn convert_to_rust_string(msg: StackFrameValue,vm_stack:&mut Vec<StackFrame>
             let class: &Class = &metaspace.classes[class_id as usize];
             for (key,field) in &class.field_info {
                 if key == "value" {
-                  let str_value_array =  heap.get_field_ptr(id, field.offset);
-                  if str_value_array.is_none() {
-                      return Err(Throwable::Exception(crate::common::error::Exception::NullPointerException("java.lang.NullPointerException".to_string())));
-                  }
-                  let len = heap.get_array_length(str_value_array.unwrap()) as usize;
-                  //info!("===={}.{}.{}.{}=====",id,str_value_array,field.offset,len);
-                  for i in 0..len {
-                      let (_atype,value) = heap.get_array_element(str_value_array.unwrap(), i);
-                      string.push(char::from_u32(value.unwrap() as u32).unwrap());
-                  } 
+                    let array = heap.get_field_ptr(id, field.offset)
+                        .ok_or_else(|| crate::common::error::Exception::null_pointer("String.value"))?;
+                    let units = (0..heap.get_array_length(array) as usize)
+                        .map(|i| heap.get_array_element(array, i).1.unwrap() as u16);
+                    string.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
                 }
             }
         }
@@ -58,12 +53,10 @@ pub fn convert_to_rust_string(msg: StackFrameValue,vm_stack:&mut Vec<StackFrame>
 
 pub fn create_string_object(str_value: String,vm_stack:&mut Vec<StackFrame>,heap:&mut Heap,metaspace:&mut Metaspace) -> Result<u32,Throwable> {
     let char_array_id = {
-        let chars: Vec<char> = str_value.chars().collect();
-       // print!("{:?}",chars);
-        let char_array_id =  heap.create_basic_array(5, chars.len() as u32, 1)?;
-        for (i, c) in chars.iter().enumerate() {
-            let value = StackFrameValue::CHARACTER(*c);
-            heap.put_array_element(char_array_id as u32, i, value::number_u64(&value));
+        let len = str_value.encode_utf16().count();
+        let char_array_id = heap.create_basic_array(5, len as u32, 1)?;
+        for (i, unit) in str_value.encode_utf16().enumerate() {
+            heap.put_array_element(char_array_id as u32, i, u64::from(unit));
         }
         char_array_id
     };

@@ -128,6 +128,10 @@ public class Test {
 
         //创建String 对象
         new Test37().test();
+        StringEncodingTest.testLiteral();
+        StringEncodingTest.testRoundTrip();
+        StringEncodingTest.testSlice();
+        StringEncodingTest.testMalformedInput();
         new Test39().test();
         new Test42().test();
         new Test40().test();

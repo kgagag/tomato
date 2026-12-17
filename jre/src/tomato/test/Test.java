@@ -146,6 +146,10 @@ public class Test {
         StringEncodingTest.testRoundTrip();
         StringEncodingTest.testSlice();
         StringEncodingTest.testMalformedInput();
+        StringInternTest.testLiteral();
+        StringInternTest.testFirstInstance();
+        StringInternTest.testUtf16Keys();
+        StringInternTest.testExceptionMessage();
         new Test39().test();
         new Test42().test();
         new Test40().test();

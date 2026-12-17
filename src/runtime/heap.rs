@@ -31,7 +31,7 @@ pub struct Heap {
     address_map: Vec<u32>,
     address_map_index: usize,
     address_malloc_method: u8,
-    str_pool: HashMap<String, u32>,
+    str_pool: HashMap<Vec<u16>, u32>,
     class_pool: HashMap<String, u32>,
 }
 
@@ -691,11 +691,13 @@ impl Heap {
         self.class_pool.insert(class_name, class_object_id);
     }
 
-    pub fn get_constant_string_pool(&self, string: &String) -> Option<&u32> {
-        self.str_pool.get(string)
+    pub fn get_constant_string_pool(&self, units: &[u16]) -> Option<u32> {
+        self.str_pool.get(units).copied()
     }
-    pub fn put_into_string_constant_pool(&mut self, string: String, string_id: u32) {
-        self.str_pool.insert(string, string_id);
+
+    // 按原始 UTF-16 码元比较，保留单独的代理项和第一次驻留的对象引用。
+    pub fn intern_string(&mut self, units: Vec<u16>, id: u32) -> u32 {
+        *self.str_pool.entry(units).or_insert(id)
     }
 }
 

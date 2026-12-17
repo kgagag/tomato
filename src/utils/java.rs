@@ -1,6 +1,13 @@
-use log::{Metadata, info};
-
-use crate::{classfile::class::{self, Class}, classloader::class_loader, common::{error::{JvmError, Throwable}, param::DataType, stack_frame::StackFrame, value::{self, StackFrameValue}}, runtime::{heap::{self, Heap}, metaspace::{self, Metaspace}}};
+use crate::{
+    classfile::class::Class,
+    classloader::class_loader,
+    common::{
+        error::{Exception, JvmError, Throwable},
+        stack_frame::StackFrame,
+        value::StackFrameValue,
+    },
+    runtime::{heap::Heap, metaspace::Metaspace},
+};
 
 pub fn create_class_object(class_name: &String,vm_stack:&mut Vec<StackFrame>,heap:&mut Heap,metaspace:&mut Metaspace) -> Result<u32,Throwable> {
     if let Some(&id) = heap.get_constant_pool_class(class_name) {
@@ -20,36 +27,29 @@ pub fn create_class_object(class_name: &String,vm_stack:&mut Vec<StackFrame>,hea
     Ok(obj_id as u32)
 }
 
-pub fn convert_to_rust_string(msg: StackFrameValue,vm_stack:&mut Vec<StackFrame>,heap:&mut Heap,metaspace:&mut Metaspace) ->Result<String,Throwable>{
-    let mut string: String = String::from("");
-    match msg {
-        StackFrameValue::Reference(id) => {
-            let class_id = heap.get_object_class_id(id as usize)?;
-            let class: &Class = &metaspace.classes[class_id as usize];
-            for (key,field) in &class.field_info {
-                if key == "value" {
-                    let array = heap.get_field_ptr(id, field.offset)
-                        .ok_or_else(|| crate::common::error::Exception::null_pointer("String.value"))?;
-                    let units = (0..heap.get_array_length(array) as usize)
-                        .map(|i| heap.get_array_element(array, i).1.unwrap() as u16);
-                    string.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
-                }
-            }
-        }
-       // _=> panic!("create_string_object error")
-       _=> {
-          return Err(Throwable::Error(
-            crate::common::error::JvmError::InternalError {
-                message: "Internal error".to_string(),
-                line_number: line!(),
-                file_name: file!().to_string(),
-            },
-        ));
-       }
-    }
-     Ok(string)
+pub fn string_units(id: u32, heap: &Heap, metaspace: &Metaspace) -> Result<Vec<u16>, Throwable> {
+    let class = &metaspace.classes[heap.get_object_class_id(id as usize)? as usize];
+    let field = class.field_info.get("value")
+        .ok_or_else(|| JvmError::no_such_field(&class.class_name, "value", "Missing String.value"))?;
+    let array = heap.get_field_ptr(id, field.offset)
+        .ok_or_else(|| Exception::null_pointer("String.value"))?;
+    let units = (0..heap.get_array_length(array) as usize)
+        .map(|i| heap.get_basic_array_element(array, i).1.unwrap() as u16)
+        .collect();
+    Ok(units)
 }
 
+pub fn convert_to_rust_string(
+    msg: StackFrameValue,
+    _vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<String, Throwable> {
+    let StackFrameValue::Reference(id) = msg else {
+        return Err(Exception::null_pointer("Null string").into());
+    };
+    Ok(String::from_utf16_lossy(&string_units(id, heap, metaspace)?))
+}
 
 pub fn create_string_object(str_value: String,vm_stack:&mut Vec<StackFrame>,heap:&mut Heap,metaspace:&mut Metaspace) -> Result<u32,Throwable> {
     let char_array_id = {
@@ -69,6 +69,5 @@ pub fn create_string_object(str_value: String,vm_stack:&mut Vec<StackFrame>,heap
             heap.put_field_reference(obj_id as u32, field.offset, char_array_id as u32 );
         }
     }
-    heap.put_into_string_constant_pool(str_value, obj_id as u32);
     Ok(obj_id as u32)
 }

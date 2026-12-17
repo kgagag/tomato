@@ -87,18 +87,15 @@ pub fn ldc(
             .op_stack
             .push(StackFrameValue::Int(int_value));
     } else if let Some(string) = string_index {
-        //let string_obj = heap::create_string_object(string_index, vm_stack, heap, metaspace)?;
-        let string_obj = heap.get_constant_string_pool(&string);
-        if string_obj.is_some() {
-            vm_stack[frame_index]
-                .op_stack
-                .push(StackFrameValue::Reference(*string_obj.unwrap()));
-        } else {
-            let string_obj = java::create_string_object(string, vm_stack, heap, metaspace)?;
-            vm_stack[frame_index]
-                .op_stack
-                .push(StackFrameValue::Reference(string_obj));
-        }
+        let units = string.encode_utf16().collect::<Vec<_>>();
+        let id = match heap.get_constant_string_pool(&units) {
+            Some(id) => id,
+            None => {
+                let id = java::create_string_object(string, vm_stack, heap, metaspace)?;
+                heap.intern_string(units, id)
+            }
+        };
+        vm_stack[frame_index].op_stack.push(StackFrameValue::Reference(id));
     } else if let Some(class_name) = class_index {
         //确保这个类已被加载
         //let class_id: usize = (class_loader::find_class(&class_name, vm_stack, heap, metaspace)?).id;

@@ -2,7 +2,7 @@ use log::{error, info, warn};
 
 use crate::{
     classfile::class::MethodInfo, 
-    common::{error::Throwable, stack_frame::StackFrame}, 
+    common::{error::{Exception, Throwable}, stack_frame::StackFrame, value::StackFrameValue},
     native::native_stringcoding, 
     runtime::{heap::Heap, metaspace::Metaspace}
 };
@@ -85,6 +85,16 @@ pub fn run_native(method: &MethodInfo, vm_stack: &mut Vec<StackFrame>, heap: &mu
         }
         ("java/lang/reflect/Array", "newArray", "(Ljava/lang/Class;I)Ljava/lang/Object;") => {
             new_array(vm_stack, heap, metaspace)
+        }
+        ("java/lang/String", "intern", "()Ljava/lang/String;") => {
+            let frame = vm_stack.last_mut().unwrap();
+            let Some(StackFrameValue::Reference(id)) = frame.op_stack.pop() else {
+                return Err(Exception::null_pointer("String.intern").into());
+            };
+            let units = crate::utils::java::string_units(id, heap, metaspace)?;
+            let canonical = heap.intern_string(units, id);
+            frame.op_stack.push(StackFrameValue::Reference(canonical));
+            Ok(())
         }
         ("java/lang/StringCoding", "encode0", "([CII)[B") => {
             native_stringcoding::encode0(vm_stack, heap, metaspace)

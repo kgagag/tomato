@@ -47,9 +47,7 @@ pub fn _new(
             }
             _ => {
                 return Err(Throwable::Error(
-                    crate::common::error::JvmError::ClassFormatError {
-                         class_name: this_class.class_name.clone(), message: "ClassFormatError".to_string() 
-                        }
+                    crate::common::error::JvmError::class_format(this_class.class_name.clone(), "ClassFormatError", None)
                 ));
             }
         }

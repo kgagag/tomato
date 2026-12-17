@@ -187,6 +187,7 @@ pub enum JvmError {
     /// 当 JVM 试图读取类文件并确定文件格式不正确时抛出
     ClassFormatError {
         class_name: String,
+        offset: Option<u32>,
         message: String,
     },
     
@@ -587,9 +588,10 @@ impl JvmError {
                 }
             }
             
-            JvmError::ClassFormatError { class_name, message } => {
-                 format!("{} (class={})", message, class_name)
-            }
+            JvmError::ClassFormatError { class_name, offset, message } => match offset {
+                Some(offset) => format!("{} (class={}, offset={})", message, class_name, offset),
+                None => format!("{} (class={})", message, class_name),
+            },
             
             JvmError::UnsupportedClassVersionError { class_name, version, supported_versions, message } => {
                 if let Some(supported) = supported_versions {
@@ -845,6 +847,7 @@ impl JvmError {
     pub fn class_format(class_name: impl Into<String>, msg: impl Into<String>, offset: Option<u32>) -> Self {
         JvmError::ClassFormatError {
             class_name: class_name.into(),
+            offset,
             message: msg.into(),
         }
     }
@@ -926,6 +929,18 @@ mod tests {
         assert!(cnf.is_checked_exception());
     }
     
+    #[test]
+    fn test_class_format_offset() {
+        assert_eq!(
+            JvmError::class_format("Test", "Invalid tag", Some(42)).message(),
+            "Invalid tag (class=Test, offset=42)"
+        );
+        assert_eq!(
+            JvmError::class_format("Test", "Invalid tag", None).message(),
+            "Invalid tag (class=Test)"
+        );
+    }
+
     #[test]
     fn test_errors() {
         let oom = JvmError::out_of_memory(1024*1024*1024, 512*1024*1024, "Java heap space");

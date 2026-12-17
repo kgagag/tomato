@@ -355,10 +355,7 @@ pub fn parse_method_field(
                     }
                     _ => {
                         return Err(Throwable::Error(
-                            crate::common::error::JvmError::ClassFormatError {
-                                class_name: (class.class_name.clone()),
-                                message: ("class format error".to_string()),
-                            },
+                            crate::common::error::JvmError::class_format(class.class_name.clone(), "class format error", None),
                         ))
                     }
                 }
@@ -392,10 +389,7 @@ pub fn parse_method_field(
             }
             _ => {
                  return Err(Throwable::Error(
-                            crate::common::error::JvmError::ClassFormatError {
-                                class_name: (class.class_name.clone()),
-                                message: ("class format error".to_string()),
-                            },
+                            crate::common::error::JvmError::class_format(class.class_name.clone(), "class format error", None),
                         ))
             }
         }
@@ -455,10 +449,7 @@ pub fn parse_method_field(
             }
             DataType::Unknown => {
                  return Err(Throwable::Error(
-                            crate::common::error::JvmError::ClassFormatError {
-                                class_name: (class.class_name.clone()),
-                                message: ("class format error".to_string()),
-                            },
+                            crate::common::error::JvmError::class_format(class.class_name.clone(), "class format error", None),
                         ))
             }
         }
@@ -710,10 +701,7 @@ pub fn get_field(
             ConstantPoolInfo::Utf8(name) => name.clone(),
             _ => {
                 return Err(Throwable::Error(
-                            crate::common::error::JvmError::ClassFormatError {
-                                class_name: (class_name.clone()),
-                                message: ("class format error".to_string()),
-                            },
+                            crate::common::error::JvmError::class_format(class_name.clone(), "class format error", None),
                         ))
             }
         };
@@ -728,10 +716,7 @@ pub fn get_field(
             }
             _ => {
                 return Err(Throwable::Error(
-                            crate::common::error::JvmError::ClassFormatError {
-                                class_name: (class_name.clone()),
-                                message: ("class format error".to_string()),
-                            },
+                            crate::common::error::JvmError::class_format(class_name.clone(), "class format error", None),
                         ))
             }
         }
@@ -830,10 +815,7 @@ pub fn get_attribute(
             }
             _ => {
                  return Err(Throwable::Error(
-                            crate::common::error::JvmError::ClassFormatError {
-                                class_name: ("class".to_string()),
-                                message: ("class format error".to_string()),
-                            },
+                            crate::common::error::JvmError::class_format("class".to_string(), "class format error", None),
                         ))
             }
         }
@@ -1068,10 +1050,7 @@ fn read_constant_pool_info<R: Read>(
             // 添加更多常量类型的处理
             _ => {
                 return Err(Throwable::Error(
-                            crate::common::error::JvmError::ClassFormatError {
-                                class_name: (class_name.clone()),
-                                message: ("class format error".to_string()),
-                            },
+                            crate::common::error::JvmError::class_format(class_name.clone(), "class format error", None),
                         ))
             }
         }

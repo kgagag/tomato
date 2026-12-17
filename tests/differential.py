@@ -35,9 +35,44 @@ public class RegressionProbe {
     return len(calls)
 
 
+def wide_probe(work):
+    # Keep the very large source out of the repository. Force both directions of goto_w.
+    locals_ = "\n".join(f"int pad{i} = {i};" for i in range(256))
+    body = "n++;\n" * 11000
+    (work / "WideProbe.java").write_text("""
+package tomato.test;
+public class WideProbe {
+    static long locals(int x) {
+        %s
+        int i = x;
+        long l = 4294967297L;
+        float f = 2.5f;
+        double d = -3.25;
+        Object ref = new Object();
+        i += 300;
+        i -= 401;
+        return l + i + (long)(f * 4) + (long)(d * 4) + (ref == null ? 0 : 1) + pad254;
+    }
+    static int jump(int rounds) {
+        int n = 0;
+        while (rounds-- > 0) {
+            %s
+        }
+        return n;
+    }
+    public static void main(String[] args) {
+        StringHelper.print20240503("@@wide/locals=" + locals(23));
+        StringHelper.print20240503("@@wide/skip=" + jump(0));
+        StringHelper.print20240503("@@wide/loop=" + jump(2));
+    }
+}
+""" % (locals_, body), encoding="utf-8")
+    return 3
+
+
 def compile_tests(work):
     suites = {"ComparisonMatrixTest": 328, "ArithmeticProbe": 220,
-              "RegressionProbe": regression_probe(work)}
+              "RegressionProbe": regression_probe(work), "WideProbe": wide_probe(work)}
     classes = work / "classes"
     classes.mkdir()
     shutil.copyfile(ROOT / "jre/lib/rt.jar", work / "rt.jar")

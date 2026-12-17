@@ -260,11 +260,11 @@ pub mod op_code {
                 0xc1 => instanceof(vm_stack, heap, metaspace),
                 0xc2 => monitorenter(&mut vm_stack[frame_index]),
                 0xc3 => monitorexit(&mut vm_stack[frame_index]),
-                // 0xc4 => wide(&mut vm_stack[frame_index]),
+                0xc4 => opcode_wide::wide(&mut vm_stack[frame_index]),
                 0xc5 => multianewarray(vm_stack, heap, metaspace),
                 0xc6 => ifnull(&mut vm_stack[frame_index]),
                 0xc7 => ifnonnull(&mut vm_stack[frame_index]),
-                // 0xc8 => goto_w(&mut vm_stack[frame_index]),
+                0xc8 => goto_w(&mut vm_stack[frame_index]),
                 // 0xc9 => jsr_w(&mut vm_stack[frame_index]),
                 _ => {
                     // 处理未知指令的情况，可以抛出错误或执行默认操作

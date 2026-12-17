@@ -21,6 +21,8 @@ public class Test {
         BranchTest.testIntLoop();
         BranchTest.testReferenceLoop();
         BranchTest.testSwitch();
+        WideIncrementTest.testSignedDelta();
+        WideIncrementTest.testOverflow();
         //递归修改成员变量
         new Test6().test();
 

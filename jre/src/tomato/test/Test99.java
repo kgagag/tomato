@@ -9,19 +9,11 @@ public class Test99 {
         }
         String b = new String(bytes);
         StringHelper.print20240503(b);
-        return Result.SUCCESS;
+        return a.equals(b) ? Result.SUCCESS : Result.FAILED;
     }
 
     public static void main(String[] args) {
-//        Test99 test99 = new Test99();
-//        System.out.println(test99.tomato.test());
-//        Charset defaultCharset = Charset.defaultCharset();
-//        System.out.println("默认字符集: " + defaultCharset.name());
-
-        String str = "默认字符集";
-        //StringHelper.print20240503(str);
-        byte[] bytes = str.getBytes();
-        //StringHelper.print20240503(new String(bytes));
+        if (new Test99().test() != Result.SUCCESS) throw new AssertionError();
     }
 
 }

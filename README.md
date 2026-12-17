@@ -108,16 +108,18 @@ Exception table:
 
 ## 运行和增加回归测试
 
-[测试总入口](jre/src/tomato/test/Test.java) 依次调用各个 Java 用例。默认的逐指令输出量较大，可以只保留标准错误中的结果日志。
+[测试总入口](jre/src/tomato/test/Test.java) 依次调用各个 Java 用例。测试结果单独成行写入标准错误，例如 `tomato/test/Test99 passed`。只看测试结果可用下面的命令。
 
 ```sh
+mkdir -p target
 cargo run --locked -- tomato/test/Test > /dev/null 2> target/java-tests.log
+grep -aE '^tomato/test/[^ ]+ (passed|failed)$' target/java-tests.log
 grep -ac ' passed$' target/java-tests.log
 grep -ac ' failed$' target/java-tests.log
 grep -a ' failed$' target/java-tests.log
 ```
 
-在提交 `b929c8e1` 上，Debug 和 Release 均记录 **191 条结果，191 通过，0 失败**。单个用例返回失败时，整套程序仍可能以 0 退出。检查日志时也要核对结果总数，避免漏掉中途退出的情况。
+当前实测 **189 条结果，189 通过，0 失败**。旧统计还计入了 `Math.min` 和 `Integer.intValue` 返回相同结果码的两次调用。单个用例返回失败时，整套程序仍可能以 0 退出。检查日志时也要核对结果总数，避免漏掉中途退出的情况。
 
 新增用例可参考 [NullArrayAccessTest](jre/src/tomato/test/NullArrayAccessTest.java)。
 
@@ -132,7 +134,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-同一提交的 Rust 测试共 **12 条，全部通过**。集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)和[操作数栈的槽位宽度](tests/operand_stack.rs)。
+Rust 测试共 **13 条，全部通过**。集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)和[操作数栈的槽位宽度](tests/operand_stack.rs)。
 
 ## 当前边界
 

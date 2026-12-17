@@ -17,6 +17,8 @@ pub struct Class {
     pub interface_count: u16,
     pub interfaces: Vec<u16>,
     pub fields_count: u16,
+    /// Bytes occupied by inherited and declared instance fields.
+    pub instance_size: u32,
     pub field_info: LinkedHashMap<String,FieldInfo>,
     pub methods_count: u16,
     pub method_info: Vec<MethodInfo>,
@@ -29,6 +31,14 @@ pub struct Class {
 }
 
 impl Class {
+    pub fn class_name_at(&self, index: u16) -> Option<&String> {
+        let ConstantPoolInfo::Class(name) = self.constant_pool.get(index as usize)? else { return None };
+        match self.constant_pool.get(*name as usize)? {
+            ConstantPoolInfo::Utf8(name) => Some(name),
+            _ => None,
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             magic: 0,
@@ -42,6 +52,7 @@ impl Class {
             interface_count: 0,
             interfaces: Vec::new(),
             fields_count: 0,
+            instance_size: 0,
             field_info: LinkedHashMap::new(),
             methods_count: 0,
             method_info: Vec::new(),

@@ -9,6 +9,8 @@ pub enum Throwable {
     Exception(Exception),
     /// 系统错误（不可恢复）
     Error(JvmError),
+    /// Heap identity of an already constructed Java throwable.
+    JavaObject(u32),
 }
 
 /// 程序异常类型
@@ -390,6 +392,7 @@ impl Throwable {
         match self {
             Throwable::Exception(e) => e.message(),
             Throwable::Error(e) => e.message(),
+            Throwable::JavaObject(id) => format!("Java throwable #{}", id),
         }
     }
     
@@ -435,6 +438,7 @@ impl Throwable {
         match self {
             Throwable::Exception(e) => e.type_name(),
             Throwable::Error(e) => e.type_name(),
+            Throwable::JavaObject(_) => "Throwable",
         }
     }
 }
@@ -738,6 +742,7 @@ impl std::fmt::Display for Throwable {
         match self {
             Throwable::Exception(e) => write!(f, "Exception in thread: {}", e.message()),
             Throwable::Error(e) => write!(f, "Error: {}", e.message()),
+            Throwable::JavaObject(_) => f.write_str(&self.message()),
         }
     }
 }

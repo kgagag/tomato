@@ -14,11 +14,18 @@ fn main() {
         .format_module_path(true)
         .init();
     let cmd = JavaCommand::parse();
-    if cmd.main_class.is_none() && cmd.jar_path.is_none() {
-       // panic!("请指定要执行的类名或jar包路径");ca
-       let _ = run(String::from("tomato/test/TryCatchTest01"));
-    }else if  cmd.main_class.is_some(){
-       let _ = run(cmd.main_class.unwrap());
+    let result = if cmd.main_class.is_none() && cmd.jar_path.is_none() {
+        run(String::from("tomato/test/TryCatchTest01"))
+    } else if let Some(class) = cmd.main_class {
+        run(class)
+    } else {
+        return;
+    };
+    if let Err(error) = result {
+        if !matches!(error, Throwable::JavaObject(_)) {
+            eprintln!("{}: {}", error.type_name(), error.message());
+        }
+        std::process::exit(1);
     }
 }
 
@@ -41,7 +48,12 @@ pub fn run(main_class_path: String) -> Result<(), Throwable> {
             let heap = &mut vm.heap;
             let metaspace: &mut metaspace::Metaspace = &mut vm.metaspace;
             let start = Instant::now();
-            do_opcode(vm_stack, heap, metaspace);
+            let result = do_opcode(vm_stack, heap, metaspace);
+            if let Err(Throwable::JavaObject(id)) = &result {
+                let class = &metaspace.classes[heap.get_class(*id) as usize];
+                eprintln!("Exception in thread \"main\" {}", class.class_name.replace('/', "."));
+            }
+            result?;
             let duration = start.elapsed();
             info!("执行时间: {:?}", duration.as_nanos());
             break;

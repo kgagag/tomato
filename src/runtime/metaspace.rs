@@ -218,7 +218,6 @@ impl Metaspace {
         if class_id.is_some(){
             let mut class_id = class_id.unwrap();
             while self.classes[*class_id].super_class_name != "" {
-                println!("{:?}",self.classes[*class_id].super_class_name);
                 if self.classes[*class_id].super_class_name == sub_class_name{
                     return true;
                 }

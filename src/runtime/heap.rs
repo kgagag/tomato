@@ -121,45 +121,7 @@ impl Heap {
     //非数组
     // 对象头（2个字节，第1位 1） class_id（4个字节）+ 对象数据 + 对齐
     pub fn create_object(&mut self, class: & Class) -> Result<usize,Throwable> {
-        let mut size: u32 = OBJECT_HEADER_SIZE;
-        for (_key, value) in &class.field_info {
-            match &value.data_type {
-                DataType::Byte => {
-                    size += 1;
-                }
-                DataType::Char => {
-                    size += 2;
-                }
-                DataType::Float => {
-                    size += 4;
-                }
-                DataType::Double => {
-                    size += 8;
-                }
-                DataType::Int => {
-                    size += 4;
-                }
-                DataType::Long => {
-                    size += 8;
-                }
-                DataType::Reference(_id) => {
-                    // 修正：使用正确的格式化语法
-                    //info!("Reference id: {}", id);
-                    size += 4;
-                },
-               DataType::Array {depth: _depth, element_type: _element_type } => {
-                    size += 4;
-                }
-                DataType::Short => {
-                    size += 2;
-                }
-                DataType::Boolean => {
-                    size += 1;
-                }
-                _ => panic!(),
-            }
-        }
-
+        let mut size = OBJECT_HEADER_SIZE + class.instance_size;
         // 确保size是8的倍数
         if size < 8 {
             size = 8;

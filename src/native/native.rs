@@ -94,7 +94,7 @@ pub fn run_native(method: &MethodInfo, vm_stack: &mut Vec<StackFrame>, heap: &mu
         ("java/lang/StringCoding", "decode0", "([BII)[C") => {
             native_stringcoding::decode0(vm_stack, heap, metaspace)
         }
-        ("java/lang/Throwable", "fillInStackTrace", "()Ljava/lang/Throwable;") => {
+        ("java/lang/Throwable", "fillInStackTrace", "(I)Ljava/lang/Throwable;") => {
             native_throwable::fill_in_stack_trace(vm_stack, heap, metaspace)
         }
         _ => {

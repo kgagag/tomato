@@ -6,3 +6,4 @@ pub mod memory;
 pub mod native;
 pub mod utils;
 pub mod common;
+pub mod exception;

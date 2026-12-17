@@ -1,10 +1,18 @@
+use crate::common::{
+    error::{Exception, JvmError, Throwable},
+    stack_frame::StackFrame,
+    value::StackFrameValue,
+};
 
-use crate::common::{error::Throwable, stack_frame::StackFrame};
-extern crate log;
-extern crate env_logger;
-
-pub fn athrow(frame: &mut StackFrame) ->Result<(),Throwable>{
-    //frame.op_stack.push(frame.op_stack.last().unwrap().clone());
-    frame.pc += 1;
-    Ok(())
+pub fn athrow(frame: &mut StackFrame) -> Result<(), Throwable> {
+    match frame.op_stack.pop() {
+        Some(StackFrameValue::Reference(id)) => Err(Throwable::JavaObject(id)),
+        Some(StackFrameValue::Null) => Err(Exception::null_pointer("throw null").into()),
+        _ => Err(JvmError::class_format(
+            &frame.class_name,
+            "athrow requires a reference",
+            Some(frame.instruction_pc as u32),
+        )
+        .into()),
+    }
 }

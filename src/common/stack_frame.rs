@@ -39,6 +39,8 @@ pub struct StackFrame {
 
     pub class_name:String,
 
+    // 调用指令已推进 pc，异常表匹配仍要用调用指令的起始位置。
+    pub instruction_pc: usize,
     pub throwable_id: u32
 }
 
@@ -66,6 +68,7 @@ impl StackFrame {
             method_name,
             descriptor,
             class_name,
+            instruction_pc: 0,
             throwable_id: 0
         };
         for _i in 0..stake_frame.max_locals as usize {

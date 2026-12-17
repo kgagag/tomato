@@ -26,7 +26,7 @@ pub fn invoke(
                     stack_frame.vm_stack_id = 0;
                     vm_stack.push(stack_frame);
                     // 转换为可变引用（需要 unsafe）
-                    let _ = do_opcode(&mut vm_stack, heap, metaspace);
+                    do_opcode(&mut vm_stack, heap, metaspace)?;
                     //execute(vm_stack_id,&mut vm);
                     break;
                 }

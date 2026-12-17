@@ -92,7 +92,7 @@ pub fn invokespecial(
         }
         vm_stack.push(new_frame);
     } else {
-        run_native(&mut method.clone(), vm_stack, heap, metaspace);
+        run_native(&mut method.clone(), vm_stack, heap, metaspace)?;
     }
     Ok(())
 }
@@ -259,7 +259,7 @@ pub fn invokevirtual(
         new_frame.local[0] = vm_stack[frame_index].op_stack.pop().unwrap();
         vm_stack.push(new_frame);
     } else {
-        let _ = run_native(&mut method.clone(), vm_stack, heap, metaspace);
+        run_native(&mut method.clone(), vm_stack, heap, metaspace)?;
     }
     vm_stack[frame_index].pc += 3;
     Ok(())
@@ -322,7 +322,7 @@ pub fn invokestatic(
     };
 
     //确保加载
-    class_loader::find_class(&target_class_name, vm_stack, heap, metaspace);
+    class_loader::find_class(&target_class_name, vm_stack, heap, metaspace)?;
     let (method, class) =
         metaspace.get_method_from_root(&target_class_name, &method_name, &descriptor);
     let method = method.unwrap();
@@ -336,7 +336,7 @@ pub fn invokestatic(
         let new_frame = init_stack_frame(&mut vm_stack[frame_index], &method, 0);
         vm_stack.push(new_frame);
     } else {
-        run_native(&method.clone(), vm_stack, heap, metaspace);
+        run_native(&method.clone(), vm_stack, heap, metaspace)?;
     }
     Ok(())
 }

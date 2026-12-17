@@ -325,59 +325,14 @@ pub fn load_class(
         get_attribute(&class.constant_pool, class.attributes_count, &mut cursor)?;
     class.class_name = name.clone();
     if class.super_class != 0x00 {
-        let class_constant = &class.constant_pool[class.super_class as usize];
-        match class_constant {
-            ConstantPoolInfo::Class(index) => {
-                let name_constant = &class.constant_pool[*index as usize];
-                match name_constant {
-                    ConstantPoolInfo::Utf8(class_name) => {
-                        let super_class_op = metaspace.class_map.get(class_name);
-                        if super_class_op.is_none() {
-                            let super_class = find_class(&class_name, vm_stack, heap, metaspace)?;
-                            class.super_class_id = super_class.id;
-                            class.super_class_name = super_class.class_name.clone();
-                            for (key, value) in &super_class.field_info {
-                                let key_ref: &String = key;
-                                /*
-                                 * 过滤掉父类中的静态变量和私有变量
-                                 */
-                                if !class.field_info.contains_key(key_ref)
-                                    && value.access_flag & 0x0008 != 0
-                                    && value.access_flag & 0x0002 != 0
-                                {
-                                    class.field_info.insert(key.clone(), value.clone());
-                                }
-                            }
-                        } else {
-                            let super_class = &metaspace.classes[*super_class_op.unwrap()];
-                            class.super_class_id = super_class.id;
-                            class.super_class_name = super_class.class_name.clone();
-                        }
-                    }
-                    _ => {
-                        return Err(Throwable::Error(
-                            crate::common::error::JvmError::ClassFormatError {
-                                class_name: (name.clone()),
-                                message: ("class format error".to_string()),
-                            },
-                        ))
-                    }
-                }
-            }
-            _ => {
-                 return Err(Throwable::Error(
-                            crate::common::error::JvmError::ClassFormatError {
-                                class_name: (name.clone()),
-                                message: ("class format error".to_string()),
-                            },
-                        ))
-            }
-        }
-        // load_class(name)
+        let parent = class.class_name_at(class.super_class)
+            .ok_or_else(|| JvmError::class_format(name, "Invalid superclass", None))?.clone();
+        let super_class = find_class(&parent, vm_stack, heap, metaspace)?;
+        class.super_class_id = super_class.id;
+        // 子类必须为父类的实例字段预留空间，包括 Throwable 的私有字段。
+        class.instance_size = super_class.instance_size;
+        class.super_class_name = parent;
     }
-    //do_after_load(&mut class);
-    //init_class_id(&mut class);
-    //init(name, "<clinit>".to_string(), heap, metaspace);
     Ok(class)
 }
 
@@ -447,7 +402,7 @@ pub fn parse_method_field(
     }
 
     let mut field_index = 0;
-    let mut field_offset: u32 = 0;
+    let mut field_offset = class.instance_size;
 
     //补充方法方法参数解析后信息
     for (_key, field_info) in class.field_info.iter_mut() {
@@ -507,7 +462,12 @@ pub fn parse_method_field(
                         ))
             }
         }
+        // 静态字段不占对象空间。
+        if field_info.access_flag & 0x0008 != 0 {
+            field_offset = field_info.offset;
+        }
     }
+    class.instance_size = field_offset;
     Ok(())
 }
 
@@ -853,6 +813,7 @@ pub fn get_attribute(
                         let handler_pc = u8s_to_u16(&attr_info[index..index + 2]);
                         index += 2;
                         let catch_type = u8s_to_u16(&attr_info[index..index + 2]);
+                        index += 2;
                         exception_table.push(ExceptionTable::new(
                             start_pc, end_pc, handler_pc, catch_type,
                         ));
@@ -1137,7 +1098,7 @@ pub fn find_class<'a, 'b>(
             metaspace.classes.push(class);
             let _ = parse_method_field(&mut metaspace.classes[id], &mut metaspace.method_area);
             metaspace.class_map.insert(class_name.clone(), id);
-            let _ = invoke::invoke(class_name, "<clinit>".to_string(), heap, metaspace);
+            invoke::invoke(class_name, "<clinit>".to_string(), heap, metaspace)?;
             (&mut metaspace.classes[id], true)
         } else {
             (&mut metaspace.classes[class_op.unwrap().clone()], false)

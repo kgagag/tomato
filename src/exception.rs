@@ -1,3 +1,118 @@
-pub fn handle_exception(frame: &mut StackFrame){
-    // 调用到这个方法说明一定发生了异常
+//! Java exceptions retain one heap identity throughout stack unwinding.
+use crate::{
+    classfile::class::{AttributeInfo, CodeAttribute},
+    classloader::class_loader::find_class,
+    common::{
+        error::{Exception, JvmError, Throwable},
+        stack_frame::StackFrame,
+        value::StackFrameValue,
+    },
+    runtime::{heap::Heap, metaspace::Metaspace},
+    utils::java,
+};
+
+fn code<'a>(frame: &StackFrame, metaspace: &'a Metaspace) -> Option<&'a CodeAttribute> {
+    let class = &metaspace.classes[frame.class];
+    class
+        .method_info
+        .iter()
+        .find(|m| m.method_name == frame.method_name && m.descriptor == frame.descriptor)?
+        .attributes
+        .iter()
+        .find_map(|a| match a {
+            AttributeInfo::Code(c) => Some(c),
+        })
+}
+
+// Most built-in exceptions are in java.lang; keep package exceptions here.
+fn class_name(error: &Throwable) -> String {
+    let package = match error {
+        Throwable::Exception(
+            Exception::IOException { .. } | Exception::FileNotFoundException { .. },
+        )
+        | Throwable::Error(JvmError::IOError { .. }) => "java/io",
+        Throwable::Exception(Exception::ConcurrentModificationException(_)) => "java/util",
+        Throwable::Exception(Exception::TimeoutException(_)) => "java/util/concurrent",
+        Throwable::Exception(Exception::ParseException { .. }) => "java/text",
+        Throwable::Exception(Exception::SQLException { .. }) => "java/sql",
+        _ => "java/lang",
+    };
+    format!("{}/{}", package, error.type_name())
+}
+
+fn materialize(
+    error: Throwable,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<u32, Throwable> {
+    if let Throwable::JavaObject(id) = error {
+        return Ok(id);
+    }
+    let name = class_name(&error);
+    let class = find_class(&name, stack, heap, metaspace)?;
+    let id = heap.create_object(class)? as u32;
+    // An implicit exception has no Java constructor frame. Initialize Throwable's
+    // message, cause sentinel and lazy stack trace just as its constructor would.
+    let message = java::create_string_object(error.message(), stack, heap, metaspace)?;
+    let fields = &metaspace.classes[metaspace.class_map["java/lang/Throwable"]].field_info;
+    heap.put_field_u32(id, fields["detailMessage"].offset, message);
+    heap.put_field_u32(id, fields["cause"].offset, id);
+    for (field, sentinel) in [
+        ("stackTrace", "UNASSIGNED_STACK"),
+        ("suppressedExceptions", "SUPPRESSED_SENTINEL"),
+    ] {
+        if let StackFrameValue::Reference(value) = fields[sentinel].value {
+            heap.put_field_u32(id, fields[field].offset, value);
+        }
+    }
+    Ok(id)
+}
+
+fn handler(
+    frame: &StackFrame,
+    thrown: &str,
+    metaspace: &Metaspace,
+) -> Result<Option<usize>, Throwable> {
+    let Some(code) = code(frame, metaspace) else {
+        return Ok(None);
+    };
+    let class = &metaspace.classes[frame.class];
+    for entry in &code.exception_table {
+        if !(entry.start_pc as usize..entry.end_pc as usize).contains(&frame.instruction_pc) {
+            continue;
+        }
+        // catch_type == 0 is the catch-all used for finally and synchronized blocks.
+        if entry.catch_type != 0 {
+            let name = class.class_name_at(entry.catch_type).ok_or_else(|| {
+                JvmError::class_format(&frame.class_name, "Invalid catch type", None)
+            })?;
+            if name != thrown && !metaspace.is_subclass(thrown, name) {
+                continue;
+            }
+        }
+        return Ok(Some(entry.handler_pc as usize));
+    }
+    Ok(None)
+}
+
+pub fn dispatch(
+    error: Throwable,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let id = materialize(error, stack, heap, metaspace)?;
+    let thrown = &metaspace.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
+    while let Some(frame) = stack.last_mut() {
+        if let Some(pc) = handler(frame, thrown, metaspace)? {
+            frame.op_stack.clear();
+            frame.op_stack.push(StackFrameValue::Reference(id));
+            frame.pc = pc;
+            return Ok(());
+        }
+        stack.pop();
+    }
+    // A nested interpreter (e.g. <clinit>) may still have a caller.
+    Err(Throwable::JavaObject(id))
 }

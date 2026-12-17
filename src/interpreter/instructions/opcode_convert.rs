@@ -22,7 +22,7 @@ pub fn i2f(frame: &mut StackFrame) ->Result<(),Throwable>{
 }
 
 pub fn i2d(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v = frame.popf64();
+    let v = frame.popi64() as f64;
     frame.op_stack.push(StackFrameValue::Double(v));
     frame.pc += 1;
     Ok(())
@@ -50,43 +50,43 @@ pub fn l2d(frame: &mut StackFrame)->Result<(),Throwable> {
 }
 
 pub fn f2i(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v = frame.popi64();
+    let v = frame.popf64();
     frame.op_stack.push(StackFrameValue::Int(v as i32));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn f2l(frame: &mut StackFrame)->Result<(),Throwable> {
-    let v = frame.popi64();
+    let v = frame.popf64();
     frame.op_stack.push(StackFrameValue::Long(v as i64));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn f2d(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v = frame.popi64();
-    frame.op_stack.push(StackFrameValue::Double(v as f64));
+    let v = frame.popf64();
+    frame.op_stack.push(StackFrameValue::Double(v));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn d2i(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v = frame.popi64();
+    let v = frame.popf64();
     frame.op_stack.push(StackFrameValue::Int(v as i32));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn d2f(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v = frame.popi64();
+    let v = frame.popf64();
     frame.op_stack.push(StackFrameValue::Float(v as f32));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn d2l(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v = frame.popi64();
-    frame.op_stack.push(StackFrameValue::Long(v));
+    let v = frame.popf64();
+    frame.op_stack.push(StackFrameValue::Long(v as i64));
     frame.pc += 1;
     Ok(())
 }

@@ -113,7 +113,7 @@ pub fn run_native(
             "(Ljava/security/PrivilegedAction;)Ljava/lang/Object;",
         ) => do_privileged(vm_stack, heap, metaspace),
         ("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V") => {
-            array_copy(vm_stack.last_mut().unwrap(), heap)
+            array_copy(vm_stack.last_mut().unwrap(), heap, metaspace)
         }
         ("java/lang/System", "currentTimeMillis", "()J") => {
             native_system::current_time_millis(vm_stack, heap, metaspace);
@@ -125,6 +125,10 @@ pub fn run_native(
         }
         ("sun/reflect/Reflection", "getCallerClass", "()Ljava/lang/Class;") => {
             native_reflect::caller_class(vm_stack, heap, metaspace)
+        }
+        ("java/lang/Class", "isInstance", "(Ljava/lang/Object;)Z")
+        | ("java/lang/Class", "isAssignableFrom", "(Ljava/lang/Class;)Z") => {
+            super::native_class::test_type(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
         }
         ("java/lang/Class", "isInterface", "()Z")
         | ("java/lang/Class", "getSuperclass", "()Ljava/lang/Class;")
@@ -139,7 +143,7 @@ pub fn run_native(
             desired_assertion_status0(&mut vm_stack[frame_index]);
             Ok(())
         }
-        ("java/lang/Class", "forName", "(Ljava/lang/String;)Ljava/lang/Class;") => {
+        ("java/lang/Class", "forName" | "componentClass", "(Ljava/lang/String;)Ljava/lang/Class;") => {
             for_name(vm_stack, heap, metaspace)
         }
         ("java/lang/Class", "getPrimitiveClass", "(Ljava/lang/String;)Ljava/lang/Class;") => {

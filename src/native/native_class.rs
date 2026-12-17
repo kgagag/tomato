@@ -44,3 +44,33 @@ pub fn get_primitive_class(
     vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id));
     Ok(())
 }
+
+pub fn test_type(
+    frame: &mut StackFrame,
+    heap: &Heap,
+    space: &Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    use crate::interpreter::instructions::opcode_instanceof::{assignable, reference_name};
+    let mirror = |id| -> Result<String, Throwable> {
+        let fields = &space.classes[space.class_map["java/lang/Class"]].field_info;
+        let name = heap.get_field_ptr(id, fields["name"].offset)
+            .ok_or_else(|| Exception::null_pointer("Class.name"))?;
+        Ok(String::from_utf16_lossy(&java::string_units(name, heap, space)?).replace('.', "/"))
+    };
+    let arg = frame.op_stack.pop().unwrap();
+    let Some(StackFrameValue::Reference(owner)) = frame.op_stack.pop() else {
+        return Err(Exception::null_pointer("Class").into());
+    };
+    let target = mirror(owner)?;
+    let result = match arg {
+        StackFrameValue::Reference(id) => {
+            let actual = if op == "isInstance" { reference_name(id, heap, space)? } else { mirror(id)? };
+            assignable(&actual, &target, space)?
+        }
+        StackFrameValue::Null if op == "isInstance" => false,
+        _ => return Err(Exception::null_pointer("Class.isAssignableFrom").into()),
+    };
+    frame.op_stack.push(StackFrameValue::Int(result as i32));
+    Ok(())
+}

@@ -33,6 +33,8 @@ pub struct Heap {
     address_malloc_method: u8,
     str_pool: HashMap<Vec<u16>, u32>,
     class_pool: HashMap<String, u32>,
+    // 仅记录分配数组时尚无 class ID 的引用类型，避免丢失数组元素类型。
+    pub(crate) unresolved_components: HashMap<u32, String>,
     // 按 FileDescriptor 对象 ID 共享文件位置。堆释放时一并关闭未显式关闭的文件。
     pub(crate) files: HashMap<u32, std::fs::File>,
     pub(crate) listeners: HashMap<u32, std::net::TcpListener>,
@@ -54,6 +56,7 @@ impl Heap {
             address_malloc_method: 0,
             str_pool: HashMap::new(),
             class_pool: HashMap::new(),
+            unresolved_components: HashMap::new(),
             files: HashMap::new(),
             listeners: HashMap::new(),
             sockets: HashMap::new(),

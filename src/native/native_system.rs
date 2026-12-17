@@ -52,7 +52,7 @@ pub fn property(
     Ok(())
 }
 
-pub fn array_copy(frame: &mut StackFrame, heap: &mut Heap) -> Result<(), Throwable> {
+pub fn array_copy(frame: &mut StackFrame, heap: &mut Heap, space: &Metaspace) -> Result<(), Throwable> {
     let len = as_i32(&frame.op_stack.pop().unwrap())?;
     let dst_pos = as_i32(&frame.op_stack.pop().unwrap())?;
     let dst = frame.op_stack.pop().unwrap();
@@ -85,10 +85,17 @@ pub fn array_copy(frame: &mut StackFrame, heap: &mut Heap) -> Result<(), Throwab
         }
     }
 
+    let check = src != dst && primitive(dst).is_none();
     let backwards = src == dst && src_pos < dst_pos && dst_pos - src_pos < len;
     for i in 0..len {
         let offset = if backwards { len - 1 - i } else { i };
         let (_, value) = heap.get_array_element(src, (src_pos + offset) as usize);
+        // 按顺序逐个检查。失败时，之前已经写入的前缀必须保留。
+        if check {
+            if let Some(id) = value.filter(|&v| v != 0) {
+                crate::interpreter::instructions::opcode_instanceof::check_store(dst, id as u32, heap, space)?;
+            }
+        }
         heap.put_array_element(dst, (dst_pos + offset) as usize, value.unwrap_or(0));
     }
     Ok(())

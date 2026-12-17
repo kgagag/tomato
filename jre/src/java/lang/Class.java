@@ -868,6 +868,8 @@ public final class Class<T> implements java.io.Serializable,
 
     private native Class<?>[] getInterfaces0();
 
+    private static native Class<?> componentClass(String name);
+
     /**
      * Returns the {@code Type}s representing the interfaces
      * directly implemented by the class or interface represented by
@@ -947,8 +949,8 @@ public final class Class<T> implements java.io.Serializable,
             case 'C': return char.class;
             case 'F': return float.class;
             case 'D': return double.class;
-            case '[': return new Class<>(name.substring(1));
-            case 'L': return new Class<>(name.substring(2, name.length() - 1));
+            case '[': return componentClass(name.substring(1));
+            case 'L': return componentClass(name.substring(2, name.length() - 1));
             default: return null;
         }
     }

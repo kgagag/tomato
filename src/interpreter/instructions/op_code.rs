@@ -252,7 +252,7 @@ pub mod op_code {
                 0xbd => anewarray(vm_stack, heap, metaspace),
                 0xbe => arraylength(vm_stack, heap),
                 0xbf => athrow(&mut vm_stack[frame_index]),
-                0xc0 => checkcast(&mut vm_stack[frame_index]),
+                0xc0 => checkcast(&mut vm_stack[frame_index], heap, metaspace),
                 0xc1 => instanceof(vm_stack, heap, metaspace),
                 0xc2 => monitorenter(&mut vm_stack[frame_index]),
                 0xc3 => monitorexit(&mut vm_stack[frame_index]),

@@ -72,6 +72,7 @@ public class WideProbe {
 
 def compile_tests(work):
     suites = {"ComparisonMatrixTest": 328, "RegexMatrixTest": 196,
+              "TypeMatrixTest": 196,
               "ArithmeticProbe": 220,
               "RegressionProbe": regression_probe(work), "WideProbe": wide_probe(work)}
     classes = work / "classes"

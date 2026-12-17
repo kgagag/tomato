@@ -291,6 +291,14 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // 引用类型、强转和数组协变
+        TypeMatrixTest.test();
+        ArrayStoreTest.test();
+        ArrayCopyPrefixTest.test();
+        ArrayCovarianceTest.test();
+        ArrayInitializationTest.test();
+        PrimitiveClassTest.test();
+
         // 标准流与 UTF-8 输出
         StandardStreamsTest.test();
         PrintStreamTest.test();

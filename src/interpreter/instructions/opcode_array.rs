@@ -4,7 +4,6 @@ use log::info;
 
 use crate::{
     classfile::class::ConstantPoolInfo,
-    classloader::{self, class_loader},
     common::{
         error::{Exception, Throwable},
         param::DataType,
@@ -125,8 +124,21 @@ pub(crate) fn new_reference_array(
     } else {
         (12, 1, Some(class_name))
     };
-    let class_id = name.as_ref().and_then(|n| metaspace.class_map.get(n)).copied().unwrap_or(0);
-    heap.create_reference_array(class_id as u32, len, dimension, atype)
+    allocate_array(heap, metaspace, name.as_deref(), len, dimension, atype)
+}
+
+fn allocate_array(
+    heap: &mut Heap, space: &Metaspace, name: Option<&str>, len: u32, depth: u8, atype: u8,
+) -> Result<usize, Throwable> {
+    if depth == 1 && atype != 12 {
+        return heap.create_basic_array(atype, len, depth);
+    }
+    let class_id = name.and_then(|n| space.class_map.get(n)).copied();
+    let array = heap.create_reference_array(class_id.unwrap_or(0) as u32, len, depth, atype)?;
+    if let (Some(name), None) = (name, class_id) {
+        heap.unresolved_components.insert(array as u32, name.to_owned());
+    }
+    Ok(array)
 }
 
 pub fn multianewarray(
@@ -170,16 +182,8 @@ pub fn multianewarray(
         .drain(first..)
         .map(checked_length)
         .collect::<Result<Vec<_>, _>>()?;
-    let class_id = match array_class_name {
-        Some(name) => class_loader::find_class(&name, vm_stack, heap, metaspace)?.id as u32,
-        None => 0,
-    };
     let allocate = |heap: &mut Heap, depth: u8, len: u32| {
-        if depth == 1 && atype != 12 {
-            heap.create_basic_array(atype, len, depth)
-        } else {
-            heap.create_reference_array(class_id, len, depth, atype)
-        }
+        allocate_array(heap, metaspace, array_class_name.as_deref(), len, depth, atype)
     };
 
     let root = allocate(heap, rank, lengths[0])?;
@@ -290,7 +294,7 @@ fn checked_index(heap: &Heap, array: u32, index: StackFrameValue) -> Result<usiz
 fn xastore(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
-    _metaspace: &mut Metaspace,
+    metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame_index = vm_stack.len() - 1;
     let frame = &mut vm_stack[frame_index];
@@ -339,6 +343,7 @@ fn xastore(
                     heap.put_array_element(reference_id, index, val as u64);
                 }
                 StackFrameValue::Reference(val) => {
+                    super::opcode_instanceof::check_store(reference_id, val, heap, metaspace)?;
                     heap.put_array_element(reference_id, index, val as u64);
                 }
                 StackFrameValue::Null => {

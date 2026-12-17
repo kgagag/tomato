@@ -1,54 +1,33 @@
-use std::array;
-use std::f32::consts::E;
-use std::thread::panicking;
+use super::opcode_instanceof::{assignable, reference_name, target_name};
+use crate::{
+    common::{
+        error::{Exception, JvmError, Throwable},
+        stack_frame::StackFrame,
+        value::StackFrameValue,
+    },
+    runtime::{heap::Heap, metaspace::Metaspace},
+};
 
-use crate::common::error::Throwable;
-use crate::common::stack_frame::StackFrame;
-
-
-
-pub fn checkcast(frame: &mut StackFrame) ->Result<(),Throwable> {
-    // let sfv =frame.op_stack.pop().unwrap();
-    // let this_class_name = get_class_name(&frame.class);
-    // let this_class = get_or_load_class(&this_class_name);
-
-    // let object_class = match sfv {
-    //     StackFrameValue::Reference(id) =>{
-    //        let reference =  get_reference(&id).unwrap();
-    //        match reference {
-    //            Reference::Object(object) =>{
-    //                 object.class
-    //            }
-    //            Reference::Array(array) =>{
-    //                 //todo 处理数组的情况
-    //                 0
-    //            }
-    //        }
-    //     }
-    //     _=> panic!()
-    // };
-
-    // let target_class_constant: &crate::class::ConstantPoolInfo = this_class
-    //     .constant_pool
-    //     .get(&u8s_to_u16(&frame.code[(frame.pc + 1)..(frame.pc + 3)])).unwrap();
-    // match target_class_constant {
-    //     ConstantPoolInfo::Class(utf8_index) =>{
-    //         let target_class_utf8_constant = this_class.constant_pool.get(utf8_index).unwrap();
-    //         match target_class_utf8_constant {
-    //             ConstantPoolInfo::Utf8(utf8) =>{
-    //                let class =  get_or_load_class(utf8);
-    //                if object_class == class.id {
-    //                     frame.op_stack.push(sfv)
-    //                }else {
-    //                    panic!();
-    //                }
-    //             }
-    //             _=> panic!()
-    //         }
-    //     }
-    //     _=> panic!()
-    // }
-    
+pub fn checkcast(frame: &mut StackFrame, heap: &Heap, space: &Metaspace) -> Result<(), Throwable> {
+    let target = target_name(frame, space)?;
+    // 成功时保留原引用，null 也可转换为任意引用类型。
+    match frame.op_stack.last() {
+        Some(StackFrameValue::Null) => {}
+        Some(StackFrameValue::Reference(id)) => {
+            let actual = reference_name(*id, heap, space)?;
+            if !assignable(&actual, target, space)? {
+                return Err(Exception::class_cast(actual, target, "Incompatible cast").into());
+            }
+        }
+        _ => {
+            return Err(JvmError::class_format(
+                &frame.class_name,
+                "checkcast requires a reference",
+                Some(frame.pc as u32),
+            )
+            .into())
+        }
+    }
     frame.pc += 3;
     Ok(())
 }

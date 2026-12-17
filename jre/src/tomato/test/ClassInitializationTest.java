@@ -1,0 +1,122 @@
+package tomato.test;
+
+public class ClassInitializationTest {
+    private static int parentCalls, childCalls;
+
+    static class Parent {
+        static int value = ++parentCalls;
+        static int read() { return value; }
+    }
+
+    static class Child extends Parent {
+        static { childCalls++; }
+    }
+
+    static class Writer extends Parent {
+        static { childCalls++; }
+    }
+
+    static class Caller extends Parent {
+        static { childCalls++; }
+    }
+
+    public static int testRead() {
+        return Child.value == 1 && parentCalls == 1 && childCalls == 0
+                ? Result.SUCCESS : Result.FAILED;
+    }
+
+    public static int testWrite() {
+        Writer.value = 42;
+        return Parent.value == 42 && parentCalls == 1 && childCalls == 0
+                ? Result.SUCCESS : Result.FAILED;
+    }
+
+    public static int testInvoke() {
+        if (Caller.read() != Parent.value || parentCalls != 1 || childCalls != 0)
+            return Result.FAILED;
+        new Caller();
+        new Caller();
+        return childCalls == 1 && parentCalls == 1 ? Result.SUCCESS : Result.FAILED;
+    }
+
+    private static int order;
+
+    static int mark(int digit) {
+        order = order * 10 + digit;
+        return digit;
+    }
+
+    interface Plain {
+        int value = mark(9);
+    }
+
+    interface WithDefault {
+        int value = mark(2);
+        default int read() { return value; }
+    }
+
+    interface Sub extends WithDefault {}
+    static class Base {
+        static { mark(1); }
+    }
+
+    static class Impl extends Base implements Plain, Sub {
+        static { mark(3); }
+    }
+
+    public static int testOrder() {
+        new Impl();
+        return order == 123 && Plain.value == 9 && order == 1239 ? Result.SUCCESS : Result.FAILED;
+    }
+
+    private static int lookups;
+    static class Target {
+        static int value = ++lookups;
+    }
+
+    public static int testForName() {
+        try {
+            String name = "tomato.test.ClassInitializationTest$Target";
+            if (Class.forName("[L" + name + ";") != Target[].class) return Result.FAILED;
+            Class<?> type = Class.forName(name, false, Target.class.getClassLoader());
+            if (type != Target.class || !name.equals(type.getName())
+                    || type.getDeclaredFields().length != 1 || lookups != 0)
+                return Result.FAILED;
+            return Class.forName(name) == type && lookups == 1 && Target.value == 1
+                    ? Result.SUCCESS : Result.FAILED;
+        } catch (ClassNotFoundException e) {
+            return Result.FAILED;
+        }
+    }
+
+    private static int attempts;
+    static class Broken {
+        static int value = fail();
+        static int fail() {
+            attempts++;
+            throw new IllegalStateException();
+        }
+    }
+
+    public static int testFailure() {
+        try {
+            return Broken.value;
+        } catch (ExceptionInInitializerError first) {
+            if (!(first.getCause() instanceof IllegalStateException)) return Result.FAILED;
+        } catch (Throwable wrong) {
+            return Result.FAILED;
+        }
+        try {
+            new Broken();
+            return Result.FAILED;
+        } catch (NoClassDefFoundError expected) {
+            return attempts == 1 ? Result.SUCCESS : Result.FAILED;
+        }
+    }
+
+    public static void main(String[] args) {
+        if (testRead() != Result.SUCCESS || testWrite() != Result.SUCCESS
+                || testInvoke() != Result.SUCCESS || testForName() != Result.SUCCESS
+                || testOrder() != Result.SUCCESS || testFailure() != Result.SUCCESS) throw new AssertionError();
+    }
+}

@@ -45,7 +45,7 @@ fn run(main_class_path: String, limit: usize, trace_gc: bool) -> Result<(), Thro
     vm.heap.trace_gc = trace_gc;
     let mut bootstrap = Vec::new();
     for name in ["java/lang/TomatoStreams", "java/lang/Thread"] {
-        class_loader::find_class(
+        class_loader::init_class(
             &name.into(),
             &mut bootstrap,
             &mut vm.heap,
@@ -65,7 +65,7 @@ fn run(main_class_path: String, limit: usize, trace_gc: bool) -> Result<(), Thro
     let entry = {
         let mut guard = runtime.lock().expect("runtime lock poisoned");
         let Vm { heap, metaspace } = &mut *guard;
-        let class = class_loader::find_class(&main_class_path, &mut bootstrap, heap, metaspace)?;
+        let class = class_loader::init_class(&main_class_path, &mut bootstrap, heap, metaspace)?;
         class
             .method_info
             .iter()

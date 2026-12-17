@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    classfile::class::{Class, ConstantPoolInfo as Cp},
+    classfile::class::{ConstantPoolInfo as Cp, InitState},
     classloader::class_loader,
     common::{
         error::{ClassChangeType, Exception, JvmError, Throwable},
@@ -56,14 +56,6 @@ fn method_ref(
     Ok((owner.clone(), name.clone(), desc.clone()))
 }
 
-fn interfaces(class: &Class) -> Vec<String> {
-    class
-        .interfaces
-        .iter()
-        .filter_map(|&i| class.class_name_at(i).cloned())
-        .collect()
-}
-
 // 只有类及其父类都没有实现时才搜索接口。子接口的声明会遮蔽父接口的声明。
 fn default_owner(
     receiver: &str,
@@ -76,7 +68,7 @@ fn default_owner(
     let mut pending = Vec::new();
     let mut class = &metaspace.classes[metaspace.class_map[receiver]];
     loop {
-        pending.extend(interfaces(class));
+        pending.extend(class.interface_names());
         if class.super_class_name.is_empty() {
             break;
         }
@@ -90,15 +82,8 @@ fn default_owner(
         if parents.contains_key(&owner) {
             continue;
         }
-        // 先读声明，避免仅为查找候选方法而初始化所有接口。
-        let unloaded;
-        let interface = if let Some(&id) = metaspace.class_map.get(&owner) {
-            &metaspace.classes[id]
-        } else {
-            unloaded = class_loader::load_class(&owner, stack, heap, metaspace)?;
-            &unloaded
-        };
-        let supers = interfaces(interface);
+        let interface = class_loader::find_class(&owner, stack, heap, metaspace)?;
+        let supers = interface.interface_names();
         let pool = &interface.constant_pool;
         if let Some(method) = interface.method_info.iter().find(|m| {
             m.access_flag & (0x0002 | 0x0008) == 0
@@ -181,14 +166,21 @@ fn invoke(
     // 构造方法不继承。普通方法按名称和完整描述符沿父类查找。
     let method = if name == "<init>" {
         metaspace.get_method_from_pool(&lookup, &name, &descriptor)
-    } else if let Some(method) = metaspace
-        .get_method_from_root(&lookup, &name, &descriptor)
-        .0
+    } else if let (Some(method), declaring) =
+        metaspace.get_method_from_root(&lookup, &name, &descriptor)
     {
-        Some(method)
+        // Child.read() 可能继承自 Parent，只初始化声明 read 的类。
+        if is_static && method.access_flag & 8 != 0
+            && declaring.init_state != InitState::Initialized
+        {
+            let owner = declaring.class_name.clone();
+            class_loader::init_class(&owner, stack, heap, metaspace)?;
+            metaspace.get_method_from_pool(&owner, &name, &descriptor)
+        } else {
+            Some(method)
+        }
     } else if !is_static {
         if let Some(owner) = default_owner(&lookup, &name, &descriptor, stack, heap, metaspace)? {
-            class_loader::find_class(&owner, stack, heap, metaspace)?;
             metaspace.get_method_from_pool(&owner, &name, &descriptor)
         } else {
             None

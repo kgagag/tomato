@@ -1,11 +1,11 @@
 use crate::classfile::class;
 use crate::classfile::class::AttributeInfo;
-use crate::classfile::class::Class;
+use crate::classfile::class::{Class, InitState};
 use crate::classfile::class::CodeAttribute;
 use crate::classfile::class::ConstantPoolInfo;
 use crate::classfile::class::ExceptionTable;
 use crate::classfile::class::FieldInfo;
-use crate::classfile::class::MethodInfo;
+use crate::classfile::class::{MethodAccessFlag, MethodInfo};
 use crate::common::error::JvmError;
 use crate::common::error::Throwable;
 use crate::common::param::DataType;
@@ -294,7 +294,7 @@ fn get_class_from_disk(name: &String) -> Result<Vec<u8>, Throwable> {
     }
 }
 
-// 反射只读取 class 文件，不注册类或执行静态初始化。
+// 只读 class 文件，不注册类或执行静态初始化。
 pub(crate) fn read_class_file(name: &String) -> Result<Class, Throwable> {
     let buffer: Vec<u8> = get_class_from_disk(name)?;
     let mut cursor = io::Cursor::new(buffer);
@@ -1110,31 +1110,96 @@ fn read_constant_pool_info<R: Read>(
     Ok(constant_pool)
 }
 
-pub fn find_class<'a, 'b>(
-    class_name: &'a String,
-    vm_stack: &'b mut Vec<StackFrame>,
-    heap: &'b mut Heap,
+// 只加载并缓存类信息。查字段、查方法、读反射信息都不执行 Java 代码。
+pub fn find_class<'a>(
+    class_name: &String,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
     metaspace: &'a mut Metaspace,
 ) -> Result<&'a mut Class, Throwable> {
-    let (class, flag) = {
-        let class_op = metaspace.class_map.get(class_name);
-        if class_op.is_none() {
-            let mut class = load_class(class_name, vm_stack, heap, metaspace)?;
-            let id = metaspace.classes.len();
-            class.id = id;
-            //class.class_name = class_name.clone();
-            metaspace.classes.push(class);
-            let _ = parse_method_field(&mut metaspace.classes[id], &mut metaspace.method_area);
-            heap.register_class(&metaspace.classes[id]);
-            metaspace.class_map.insert(class_name.clone(), id);
-            let thread_object = vm_stack.last()
-                .map_or_else(|| metaspace.threads.main_id(), |frame| frame.thread_object);
-            invoke::invoke(class_name, "<clinit>".to_string(), thread_object, heap, metaspace)?;
-            (&mut metaspace.classes[id], true)
-        } else {
-            (&mut metaspace.classes[class_op.unwrap().clone()], false)
+    if let Some(&id) = metaspace.class_map.get(class_name) {
+        return Ok(&mut metaspace.classes[id]);
+    }
+
+    let mut class = load_class(class_name, vm_stack, heap, metaspace)?;
+    let id = metaspace.classes.len();
+    class.id = id;
+    parse_method_field(&mut class, &mut metaspace.method_area)?;
+    heap.register_class(&class);
+    metaspace.classes.push(class);
+    metaspace.class_map.insert(class_name.clone(), id);
+    Ok(&mut metaspace.classes[id])
+}
+
+// new、访问静态字段、调用静态方法时才主动初始化声明类。
+pub fn init_class<'a>(
+    class_name: &String,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &'a mut Metaspace,
+) -> Result<&'a mut Class, Throwable> {
+    let class = find_class(class_name, vm_stack, heap, metaspace)?;
+    let id = class.id;
+    match class.init_state {
+        // 当前执行 <clinit> 时仍持有 Vm 锁，只有本线程能递归进入。
+        InitState::Initialized | InitState::Initializing => return Ok(&mut metaspace.classes[id]),
+        InitState::Failed => {
+            return Err(JvmError::no_class_def_found(class_name, "Could not initialize class", None).into());
         }
-    };
-    if flag {}
-    Ok(class)
+        InitState::Loaded => class.init_state = InitState::Initializing,
+    }
+
+    // 先标记再初始化父类，父类的静态代码也可能访问当前类。
+    let result = run_clinit(class_name, vm_stack, heap, metaspace);
+    if let Err(error) = result {
+        metaspace.classes[id].init_state = InitState::Failed;
+        return Err(error);
+    }
+    metaspace.classes[id].init_state = InitState::Initialized;
+    Ok(&mut metaspace.classes[id])
+}
+
+fn run_clinit(
+    class_name: &String,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let class = &metaspace.classes[metaspace.class_map[class_name]];
+    if class.access_flags & 0x0200 == 0 && !class.super_class_name.is_empty() {
+        let parent = class.super_class_name.clone();
+        let id = class.id;
+        init_class(&parent, vm_stack, heap, metaspace)?;
+        init_default_interfaces(id, vm_stack, heap, metaspace)?;
+    }
+
+    let thread_object = vm_stack.last()
+        .map_or_else(|| metaspace.threads.main_id(), |frame| frame.thread_object);
+    match invoke::invoke(class_name, "<clinit>".into(), thread_object, heap, metaspace) {
+        Err(Throwable::JavaObject(id)) => crate::exception::initialization_error(id, vm_stack, heap, metaspace),
+        result => result,
+    }
+}
+
+// Java 8 初始化一个类时，按父接口优先的顺序初始化声明了 default 方法的接口。
+// 直接使用一个接口的静态成员时，不会连带初始化它的父接口。
+fn init_default_interfaces(
+    id: usize,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    for name in metaspace.classes[id].interface_names() {
+        let interface = find_class(&name, vm_stack, heap, metaspace)?;
+        let has_default = interface.method_info.iter().any(|method| {
+            !MethodAccessFlag::Static.is_set(method.access_flag)
+                && !MethodAccessFlag::Abstract.is_set(method.access_flag)
+                && !MethodAccessFlag::Private.is_set(method.access_flag)
+        });
+        init_default_interfaces(interface.id, vm_stack, heap, metaspace)?;
+        if has_default {
+            init_class(&name, vm_stack, heap, metaspace)?;
+        }
+    }
+    Ok(())
 }

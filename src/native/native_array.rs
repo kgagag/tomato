@@ -48,7 +48,7 @@ pub fn new_array(
         _ => 12,
     };
     let id = if atype == 12 {
-        new_reference_array(name, len, heap, metaspace)?
+        new_reference_array(name.replace('.', "/"), len, heap, metaspace)?
     } else {
         heap.create_basic_array(atype, len, 1)?
     };

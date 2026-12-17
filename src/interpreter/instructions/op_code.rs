@@ -30,7 +30,7 @@ pub mod op_code {
     use crate::runtime::{heap::Heap, metaspace::Metaspace, vm::Vm};
     use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
-    // find_class 会同步执行 <clinit>。嵌套解释器借用调用者已有的访问权，
+    // init_class 会同步执行 <clinit>。嵌套解释器借用调用者已有的访问权，
     // 不能在同一线程上再次获取同一把 Mutex。
     enum RuntimeAccess<'a> {
         Shared {

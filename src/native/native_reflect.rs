@@ -1,6 +1,6 @@
 use crate::{
     classfile::class::{AttributeInfo, Class, ConstantPoolInfo},
-    classloader::class_loader::{find_class, read_class_file},
+    classloader::class_loader::{find_class, init_class},
     common::{
         error::{Exception, JvmError, Throwable},
         stack_frame::StackFrame,
@@ -221,15 +221,10 @@ pub fn query(
         name.as_str(),
         "void" | "boolean" | "byte" | "short" | "char" | "int" | "long" | "float" | "double"
     );
-    // 优先使用已加载类。类字面量可能只有 Class 镜像，此时只读取元数据。
-    let parsed;
-    let class = if array || primitive {
+    let class: Option<&Class> = if array || primitive {
         None
-    } else if let Some(&id) = space.class_map.get(&name) {
-        Some(&space.classes[id])
     } else {
-        parsed = read_class_file(&name)?;
-        Some(&parsed)
+        Some(find_class(&name, stack, heap, space)?)
     };
     let interface = class.is_some_and(|c| c.access_flags & 0x0200 != 0);
     let value = match op {
@@ -313,7 +308,7 @@ pub fn query(
                 None => Vec::new(),
             };
             let member_class =
-                find_class(&format!("java/lang/reflect/{kind}"), stack, heap, space)?.id;
+                init_class(&format!("java/lang/reflect/{kind}"), stack, heap, space)?.id;
             let result =
                 heap.create_reference_array(member_class as u32, items.len() as u32, 1, 12)? as u32;
             for (i, item) in items.into_iter().enumerate() {
@@ -329,7 +324,7 @@ pub fn query(
                 } else if kind == "Field" {
                     // 未声明运行时注解时，直接缓存空结果，避免为解析空字节调用 SharedSecrets。
                     let collections = "java/util/Collections".to_owned();
-                    let c = find_class(&collections, stack, heap, space)?;
+                    let c = init_class(&collections, stack, heap, space)?;
                     if let Reference(empty) = c.field_info["EMPTY_MAP"].value {
                         refs.push(("declaredAnnotations", empty));
                     }

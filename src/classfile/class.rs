@@ -4,8 +4,17 @@ use linked_hash_map::LinkedHashMap;
 
 use crate::common::{param::DataType, value::StackFrameValue};
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InitState {
+    Loaded,
+    Initializing,
+    Initialized,
+    Failed,
+}
+
 #[derive(Debug, Clone)]
 pub struct Class {
+    pub init_state: InitState,
     pub magic: u32,
     pub minor_version: u16,
     pub major_version: u16,
@@ -31,6 +40,12 @@ pub struct Class {
 }
 
 impl Class {
+    pub fn interface_names(&self) -> Vec<String> {
+        self.interfaces.iter()
+            .filter_map(|&index| self.class_name_at(index).cloned())
+            .collect()
+    }
+
     pub fn class_name_at(&self, index: u16) -> Option<&String> {
         let ConstantPoolInfo::Class(name) = self.constant_pool.get(index as usize)? else { return None };
         match self.constant_pool.get(*name as usize)? {
@@ -41,6 +56,7 @@ impl Class {
 
     pub fn new() -> Self {
         Self {
+            init_state: InitState::Loaded,
             magic: 0,
             minor_version: 0,
             major_version: 0,

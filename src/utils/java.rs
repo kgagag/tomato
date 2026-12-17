@@ -13,9 +13,9 @@ pub fn create_class_object(class_name: &String,vm_stack:&mut Vec<StackFrame>,hea
     if let Some(&id) = heap.get_constant_pool_class(class_name) {
         return Ok(id);
     }
-    let id = create_string_object(class_name.clone(),vm_stack,heap,metaspace)?;
+    let id = create_string_object(class_name.replace('/', "."),vm_stack,heap,metaspace)?;
     let mirror_class = String::from("java/lang/Class");
-    let class0 = class_loader::find_class(&mirror_class, vm_stack, heap, metaspace)?;
+    let class0 = class_loader::init_class(&mirror_class, vm_stack, heap, metaspace)?;
     let obj_id: u32 = heap.create_object(class0)? as u32;
     for(key,v) in &class0.field_info {
        if key == "name" {
@@ -61,7 +61,7 @@ pub fn create_string_object(str_value: String,vm_stack:&mut Vec<StackFrame>,heap
         char_array_id
     };
     let class_name = String::from("java/lang/String");
-    let class: &mut Class = class_loader::find_class(&class_name,vm_stack,heap,metaspace)?;
+    let class: &mut Class = class_loader::init_class(&class_name,vm_stack,heap,metaspace)?;
     let obj_id = heap.create_object(class)?;
     for (key,field) in &class.field_info {
         if key == "value" {

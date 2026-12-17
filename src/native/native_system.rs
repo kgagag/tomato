@@ -24,7 +24,7 @@ pub fn init_properties(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let owner = "java/lang/TomatoProperties".to_owned();
-    crate::classloader::class_loader::find_class(&owner, stack, heap, metaspace)?;
+    crate::classloader::class_loader::init_class(&owner, stack, heap, metaspace)?;
     let props = metaspace.get_field_value_from_root(&owner, &"defaults".into())?;
     let system = "java/lang/System".to_owned();
     metaspace.put_field_value_to_root(&system, &"props".into(), props)?;

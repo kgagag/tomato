@@ -1,7 +1,7 @@
 //! Java exceptions retain one heap identity throughout stack unwinding.
 use crate::{
     classfile::class::{AttributeInfo, CodeAttribute},
-    classloader::class_loader::find_class,
+    classloader::class_loader::init_class,
     common::{
         error::{Exception, JvmError, Throwable},
         stack_frame::StackFrame,
@@ -44,12 +44,38 @@ fn class_name(error: &Throwable) -> String {
 // 堆完全耗尽时，创建异常本身也会失败。启动时预留一个无栈轨迹的实例。
 pub fn reserve_oom(heap: &mut Heap, metaspace: &mut Metaspace) -> Result<(), Throwable> {
     let name = "java/lang/OutOfMemoryError".into();
-    let class = find_class(&name, &mut Vec::new(), heap, metaspace)?;
+    let class = init_class(&name, &mut Vec::new(), heap, metaspace)?;
     let id = heap.create_object(class)? as u32;
     let fields = &metaspace.classes[metaspace.class_map["java/lang/Throwable"]].field_info;
     heap.put_field_u32(id, fields["cause"].offset, id);
     heap.roots.emergency = Some(id);
     Ok(())
+}
+
+// <clinit> 抛出的 Error 原样传播，其他异常保留为包装异常的 cause。
+pub(crate) fn initialization_error(
+    cause: u32,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let name = &metaspace.classes[heap.get_class(cause) as usize].class_name;
+    if name == "java/lang/Error" || metaspace.is_subclass(name, "java/lang/Error") {
+        return Err(Throwable::JavaObject(cause));
+    }
+
+    // 嵌套解释器的栈已经退出，创建包装异常时仍需保活原异常。
+    let base = heap.roots.enter(stack);
+    heap.roots.temporary.push(cause);
+    let result = (|| {
+        let class = init_class(&"java/lang/ExceptionInInitializerError".into(), stack, heap, metaspace)?;
+        let id = heap.create_object(class)? as u32;
+        heap.put_field_reference(id, class.field_info["exception"].offset, cause);
+        crate::native::native_throwable::capture(id, stack, heap, metaspace, false)?;
+        Err(Throwable::JavaObject(id))
+    })();
+    heap.roots.leave(base);
+    result
 }
 
 fn materialize(
@@ -62,7 +88,7 @@ fn materialize(
         return Ok(id);
     }
     let name = class_name(&error);
-    let class = find_class(&name, stack, heap, metaspace)?;
+    let class = init_class(&name, stack, heap, metaspace)?;
     let id = heap.create_object(class)? as u32;
     // An implicit exception has no Java constructor frame. Initialize Throwable's
     // message, cause sentinel and lazy stack trace just as its constructor would.

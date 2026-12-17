@@ -53,7 +53,7 @@ pub fn _new(
         }
     };
     let target_class: &crate::classfile::class::Class =
-        { class_loader::find_class(&mut target_class_name, vm_stack, heap, metaspace)? };
+        { class_loader::init_class(&mut target_class_name, vm_stack, heap, metaspace)? };
     let obj: usize = heap.create_object(target_class)?;
     //初始化属性
     vm_stack[frame_index]

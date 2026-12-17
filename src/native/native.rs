@@ -181,8 +181,8 @@ pub fn run_native(
             desired_assertion_status0(&mut vm_stack[frame_index]);
             Ok(())
         }
-        ("java/lang/Class", "forName" | "componentClass", "(Ljava/lang/String;)Ljava/lang/Class;") => {
-            for_name(vm_stack, heap, metaspace)
+        ("java/lang/Class", "forName" | "lookupClass", "(Ljava/lang/String;)Ljava/lang/Class;") => {
+            for_name(vm_stack, heap, metaspace, key.1 == "forName")
         }
         ("java/lang/Class", "getPrimitiveClass", "(Ljava/lang/String;)Ljava/lang/Class;") => {
             get_primitive_class(vm_stack, heap, metaspace)

@@ -1,6 +1,7 @@
 use crate::{
+    classloader::class_loader::{find_class, init_class},
     common::{
-        error::{Exception, Throwable},
+        error::{Exception, JvmError, Throwable},
         stack_frame::StackFrame,
         value::StackFrameValue,
     },
@@ -18,11 +19,31 @@ pub fn for_name(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
+    initialize: bool,
 ) -> Result<(), Throwable> {
     let frame_index = vm_stack.len() - 1;
     let sfv = vm_stack[frame_index].op_stack.pop().unwrap();
     let rust_string = java::convert_to_rust_string(sfv, vm_stack, heap, metaspace)?;
-    let class_reference_id = java::create_class_object(&rust_string, vm_stack, heap, metaspace)?;
+    let name = rust_string.replace('.', "/");
+    // 数组只需解析引用元素的类型，不初始化元素类。
+    let target = if name.starts_with('[') {
+        name.trim_start_matches('[').strip_prefix('L').and_then(|s| s.strip_suffix(';'))
+    } else {
+        Some(name.as_str())
+    };
+    if let Some(target) = target {
+        let target = target.to_owned();
+        match find_class(&target, vm_stack, heap, metaspace) {
+            Err(Throwable::Error(JvmError::NoClassDefFoundError { class_name, .. })) if class_name == target => {
+                return Err(Exception::class_not_found(&rust_string, &rust_string).into());
+            }
+            result => { result?; }
+        }
+        if initialize && !name.starts_with('[') {
+            init_class(&target, vm_stack, heap, metaspace)?;
+        }
+    }
+    let class_reference_id = java::create_class_object(&name, vm_stack, heap, metaspace)?;
     vm_stack[frame_index]
         .op_stack
         .push(StackFrameValue::Reference(class_reference_id));

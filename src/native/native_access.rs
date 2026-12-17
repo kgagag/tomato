@@ -1,5 +1,5 @@
 use crate::{
-    classloader::class_loader::find_class,
+    classloader::class_loader::{find_class, init_class},
     common::{
         error::{Exception, JvmError, Throwable},
         param::DataType,
@@ -89,6 +89,9 @@ pub fn field(
         .ok_or_else(invalid)?
         .clone();
     let is_static = f.access_flag & 8 != 0;
+    if is_static {
+        init_class(&name, stack, heap, space)?;
+    }
     if let Some(value) = value {
         let value = unbox_value(value, &f.data_type, heap, space)?;
         if is_static {
@@ -103,7 +106,7 @@ pub fn field(
     };
     if let Some(wrapper) = wrapper(&f.data_type) {
         let wrapper = wrapper.to_owned();
-        find_class(&wrapper, stack, heap, space)?;
+        init_class(&wrapper, stack, heap, space)?;
         // 使用 JDK 的 valueOf，保留 Integer 和 Boolean 等包装类缓存。
         let descriptor = format!("({})L{};", f.descriptor, wrapper);
         let method = space
@@ -126,7 +129,7 @@ pub fn allocate(
 ) -> Result<(), Throwable> {
     let mirror = reference(stack.last_mut().unwrap().op_stack.pop().unwrap())?;
     let name = class_name(mirror, heap, space)?;
-    let class = find_class(&name, stack, heap, space)?;
+    let class = init_class(&name, stack, heap, space)?;
     let id = heap.create_object(class)?;
     stack
         .last_mut()
@@ -148,6 +151,9 @@ pub fn call(
     let class = find_class(&name, stack, heap, space)?;
     let mut method = class.method_info.get(slot).ok_or_else(invalid)?.clone();
     let is_static = method.access_flag & 8 != 0;
+    if is_static {
+        init_class(&name, stack, heap, space)?;
+    }
     if !is_static && method.access_flag & 2 == 0 && method.method_name != "<init>" {
         let id = reference(receiver)?;
         if !heap.is_array(id as usize) {

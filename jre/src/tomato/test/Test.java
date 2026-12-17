@@ -394,6 +394,12 @@ public class Test {
         CharacterTest.test();
         MainThreadTest.test();
         NestedInitializationTest.test();
+        ClassInitializationTest.testRead();
+        ClassInitializationTest.testWrite();
+        ClassInitializationTest.testInvoke();
+        ClassInitializationTest.testForName();
+        ClassInitializationTest.testOrder();
+        ClassInitializationTest.testFailure();
         ThreadLocalTest.test();
         ThreadLifecycleTest.test();
         ThreadInterruptTest.test();

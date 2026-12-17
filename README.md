@@ -1,19 +1,48 @@
 # Tomato
 
-Tomato 是一个用 Rust 从头实现的 Java 字节码解释器，目标是把 Java 8 程序从加载到执行的过程拆开来看。你可以从一行 Java 代码出发，跟着它走过常量池、栈帧和堆，最后找到执行这条指令的 Rust 函数。
+Tomato 是用 Rust 编写的 Java 8 虚拟机。它读取 `.class` 文件，逐条解释字节码，用自己的堆管理 Java 对象。你可以在上面运行一个 [HTTP 服务器](jre/src/tomato/test/MyHttpServer2.java)，也可以把堆限制到 64 KiB，观察两个 Java 线程分配对象时如何触发 Full GC。
 
-例如，执行 `1 / 0` 时，解释器怎么知道应该跳到哪个 `catch`？下面用 [TryCatchTest01](jre/src/tomato/test/TryCatchTest01.java) 的字节码和异常表来追踪这次跳转。
+| 想看什么 | 可以从这里开始 |
+| --- | --- |
+| 字节码和异常 | [跟踪一次异常跳转](#跟踪一次异常跳转)，看 `1 / 0` 怎样进入 `catch` |
+| 多线程 | [运行多线程示例](#运行多线程示例)，看操作系统线程如何执行 Java 代码、竞争对象锁 |
+| 内存管理 | [Full GC](#full-gc)，看独立 GC 线程如何暂停解释器、广度优先标记并压缩堆 |
+| 网络和标准库 | [在本机验证 HTTP](#在本机验证-http)，用浏览器或 curl 访问 Java 返回的中文页面 |
+| 兼容性 | [与 OpenJDK 做差分测试](#与-openjdk-做差分测试)，用同一份 Java 8 字节码比较执行结果 |
 
 ## 快速运行
 
-准备 Rust 稳定版工具链（含 Cargo）和 JDK（含 `javac`、`jar`、`javap`）。下面的命令在 macOS 上用 JDK 17 验证过，生成 Java 8 字节码。仓库已包含 JDK 8u131 的 `jre/lib/rt.jar`。
+需要 Rust 稳定版工具链、JDK 和 Maven。仓库自带 Java 8 的 [rt.jar](jre/lib/rt.jar)，可以使用 JDK 17 编译 Java 8 字节码。以下命令已在 macOS 和 OpenJDK 17 上验证。
 
 ```sh
 git clone https://gitee.com/dogqin/tomato.git
 cd tomato
+./build.sh
+./bin/tomato tomato/test/ThreadCounterDemo
 ```
 
-在项目根目录编译 Java 类库和测试程序。修改 Java 源码后，需要重新执行这一段。
+[ThreadCounterDemo](jre/src/tomato/test/ThreadCounterDemo.java) 启动两个线程，各调用 1000 次同一个实例的同步方法。主线程用 `join()` 等待它们结束，成功时会看到 `synchronized count=2000`。
+
+[build.sh](build.sh) 把解释器和两个运行库 JAR 放进 `bin/`。macOS 也可以在 Finder 中双击 [build.command](build.command)。Windows 用户可在项目根目录运行 [build.bat](build.bat)，然后执行 `bin\tomato.exe tomato/test/ThreadCounterDemo`。
+
+构建完成后，在项目根目录运行以下命令。主类名用 `/` 分隔，虚拟机参数放在主类前面。
+
+```sh
+# 捕获除零异常
+./bin/tomato tomato/test/TryCatchTest01
+
+# 在 64 KiB 堆上观察等待线程和并发分配
+./bin/tomato -Xmx64k -verbose:gc tomato/test/FullGcThreadTest
+
+# 运行全部已注册的 Java 回归用例
+./bin/tomato tomato/test/Test
+```
+
+只改 Rust 时，用 `cargo run --locked -- tomato/test/Test` 编译并运行最新代码。修改 Java 源码后需要重新打包 `rt-mod.jar`，可以重跑 `./build.sh`。
+
+### 不使用 Maven 构建
+
+准备好 Cargo 和 JDK，在项目根目录执行以下命令。这个流程用 Cargo 直接启动解释器，后续示例中的 `./bin/tomato` 可替换为 `cargo run --locked --`。
 
 ```sh
 mkdir -p bin target/java-classes
@@ -23,15 +52,8 @@ javac -encoding UTF-8 -source 8 -target 8 \
   -d target/java-classes @target/java-sources.txt
 jar cf bin/rt-mod.jar -C target/java-classes .
 cp jre/lib/rt.jar bin/
+cargo run --locked -- tomato/test/ThreadCounterDemo
 ```
-
-用 Cargo 编译并启动 Tomato，传入主类的 JVM 内部名称，包名用 `/` 分隔。
-
-```sh
-cargo run --locked -- tomato/test/TryCatchTest01
-```
-
-看到 `tomato/test/TryCatchTest01 passed` 就说明解释器已执行除法、捕获异常并返回成功。Windows 用户也可以用 JDK 8 和 Maven 在项目根目录运行 [build.bat](build.bat)，然后执行同一条 Cargo 命令。
 
 ### 为什么有两个 JAR？
 
@@ -68,12 +90,7 @@ Exception table:
       3     7    10   Class java/lang/Exception
 ```
 
-在 Tomato 的指令日志里，可以看到同一方法的执行位置从 5 跳到了 10。第一列是十六进制操作码，第二列是十进制字节码偏移量。
-
-```text
-6c--5--"tomato/test/TryCatchTest01"--"test"--"()I"
-4d--10--"tomato/test/TryCatchTest01"--"test"--"()I"
-```
+正常运行时，Tomato 默认关闭逐条指令日志。对照上面的异常表，可以从源码追踪执行位置为什么从偏移量 5 跳到 10。
 
 1. [`idiv`](src/interpreter/instructions/opcode_math.rs) 从操作数栈取出两个整数，发现除数为零，返回 `ArithmeticException`。
 2. [解释器](src/interpreter/instructions/op_code.rs) 把错误交给 [异常分发器](src/exception.rs)。偏移量 5 落在保护区间 `[3, 7)`，而 `ArithmeticException` 是 `Exception` 的子类，因此命中这条记录。
@@ -83,7 +100,20 @@ Exception table:
 
 ## 运行时怎么组织
 
-[Vm 和 JavaThread](src/runtime/vm.rs) 分别保存共享数据和线程私有数据。每个 JavaThread 持有自己的虚拟机栈，通过 `Arc<Mutex<Vm>>` 共享堆和元空间。纯栈指令无需获取运行时锁。类加载器递归执行 `<clinit>` 时复用外层对堆和元空间的借用，避免同一线程重复加锁。
+每个 Java 线程都有自己的虚拟机栈。线程可以同时执行局部计算，读写堆或元空间时需要取得同一把运行时锁。
+
+```text
+JavaThread A                  JavaThread B
+  栈帧、局部变量、操作数栈       栈帧、局部变量、操作数栈
+       │                           │
+       └─────────────┬─────────────┘
+                     ▼
+              Arc<Mutex<Vm>>
+               ├── Metaspace   类、方法、静态字段
+               └── Heap        对象、数组、对象 ID 到地址的映射
+```
+
+在 [vm.rs](src/runtime/vm.rs) 里，`Arc` 让多个线程持有同一个 `Vm`，`Mutex` 保证每次只有一个线程能操作它。Java 的 `synchronized` 由[对象监视器](src/runtime/threads.rs)实现。线程可以在持有 Java 对象锁时交出运行时锁，例如在同步方法中调用 `Thread.sleep()`。
 
 以 `obj.value = 42` 为例，`putfield` 需要分别确定写入哪个对象，以及写入对象内的哪一个字段。
 
@@ -108,45 +138,15 @@ Exception table:
 | 实例字段和静态字段如何读写 | [opcode_field.rs](src/interpreter/instructions/opcode_field.rs) · [opcode_static.rs](src/interpreter/instructions/opcode_static.rs) |
 | Native 方法怎样映射到 Rust 函数 | [native.rs](src/native/native.rs) 按类名、方法名和方法描述符分发 |
 
-## Full GC
+### 加载一个类时会执行静态代码吗？
 
-默认堆上限为 4 MiB。把 `-Xmx` 写在主类前面，大小可以用字节数或 `k`、`m`、`g` 后缀表示，大小写均可。堆地址为 32 位，上限必须小于 4 GiB。用小堆和 `-verbose:gc` 可以观察每次回收前后的字节数、存活对象数和 GC 线程名。
+[类加载器](src/classloader/class_loader.rs) 的 `find_class` 只加载并缓存类信息。`init_class` 在首次主动使用时执行 `<clinit>`。例如 `Child.value` 继承自 `Parent`，读取它只初始化 `Parent`。之后执行 `new Child()` 才初始化 `Child`。
 
-```sh
-cargo run --locked -- -Xmx64k -verbose:gc tomato/test/FullGcTest
-cargo run --locked -- -Xmx64k -verbose:gc tomato/test/FullGcThreadTest
-cargo run --locked -- -Xmx512k -verbose:gc tomato/test/Test
-```
+[ClassInitializationTest](jre/src/tomato/test/ClassInitializationTest.java) 验证静态字段读写、静态方法调用、`Class.forName` 的初始化参数、父类和默认接口方法的初始化顺序，以及静态代码抛出异常后再次访问该类的行为。Tomato 目前使用同一份类缓存，没有实现自定义类加载器隔离。
 
-1. [分配器](src/runtime/heap.rs)在对象刚好填满堆，或下一次分配将超出上限时，唤醒独立的 `tomato-full-gc` 线程。第一次请求时才创建该线程，后续复用。单个对象超过整个堆的容量时直接抛出 `OutOfMemoryError`。
-2. 分配线程持有运行时锁并等待回收。其余线程无法访问堆。[解释器](src/interpreter/instructions/op_code.rs)让纯计算线程每隔最多 256 条字节码交出读锁，GC 线程取得写锁后，所有 Java 线程暂停执行字节码。等待运行时锁或阻塞于 I/O 的线程不持有读锁。解释器循环不检查堆大小。
-3. [收集器](src/memory/gc.rs)从各线程的栈引用、静态字段、存活线程、监视器、类镜像、字符串字面量和临时引用出发，用队列广度优先标记。只沿引用字段和引用数组向下查找。标记结束后按地址顺序压缩堆，更新 `address_map`，存活对象的 ID 保持不变。
-4. 回收后若空间仍然不足，分配器抛出 `OutOfMemoryError`。启动时预留一个异常实例，供堆已满且无法再创建异常时使用。
+## 运行多线程示例
 
-[FullGcTest](jre/src/tomato/test/FullGcTest.java) 检查继承字段、循环引用、多维数组和对象身份。[FullGcThreadTest](jre/src/tomato/test/FullGcThreadTest.java) 检查等待线程的局部变量和两个线程同时分配的结果。[FullGcRecoveryTest](jre/src/tomato/test/FullGcRecoveryTest.java) 在不超过 4 MiB 的堆上主动耗尽空间，捕获异常并重新分配。
-
-## 运行和增加回归测试
-
-[测试总入口](jre/src/tomato/test/Test.java) 依次调用各个 Java 用例。测试结果单独成行写入标准错误，例如 `tomato/test/Test99 passed`。只看测试结果可用下面的命令。
-
-```sh
-mkdir -p target
-cargo run --locked -- tomato/test/Test > /dev/null 2> target/java-tests.log
-grep -aE '^tomato/test/[^ ]+ (passed|failed)$' target/java-tests.log
-grep -ac ' passed$' target/java-tests.log
-grep -ac ' failed$' target/java-tests.log
-grep -a ' failed$' target/java-tests.log
-```
-
-当前实测 **1053 条结果，1053 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
-
-常用类用例各有独立入口。可以用 `cargo run --locked -- tomato/test/BigDecimalTest` 单独检查金额舍入和科学计数法输出。其他例子包括 [HashMap 的哈希冲突](jre/src/tomato/test/HashMapTest.java)、[内存流的读写和 EOF 异常](jre/src/tomato/test/DataStreamTest.java)、[对象浅拷贝](jre/src/tomato/test/ObjectCloneTest.java)和[浮点特殊值](jre/src/tomato/test/MathSpecialValuesTest.java)。
-
-[文件测试](jre/src/tomato/test/FileTest.java) 在系统临时目录中独占创建文件，测试结束时删除。运行时需要临时目录的写权限。普通回归不监听端口。
-
-### 运行多线程示例
-
-[Thread.start()](jre/src/java/lang/Thread.java) 通过 [Native 入口](src/native/native_thread.rs) 启动操作系统线程。每个线程独立执行 Java 栈上的字节码。主线程退出后，进程等待其他非守护线程结束。
+直接调用 `run()` 会在当前线程执行。调用 [Thread.start()](jre/src/java/lang/Thread.java) 时，Java 层先检查重复启动，再通过 [Native 方法 start0](src/native/native_thread.rs) 创建入口栈帧。[Threads::start](src/runtime/threads.rs) 启动操作系统线程，由新线程执行 `Thread.execute()` 并调用 `run()`。主线程退出后，进程等待其他非守护线程结束。
 
 ```sh
 cargo run --locked -- tomato/test/OddEvenPrinter
@@ -156,9 +156,16 @@ python3 -B tests/thread_demos.py
 
 [OddEvenPrinter](jre/src/tomato/test/OddEvenPrinter.java) 用两个 Runnable 交替打印 1 到 100。[差分脚本](tests/thread_demos.py) 分别运行 7 个 demo，比较 OpenJDK 和 Tomato 的输出。每个进程默认限时 10 秒，可通过 `--timeout` 调整。
 
-[线程表和监视器](src/runtime/threads.rs) 按 Java 对象 ID 维护状态。同步方法在栈帧退出时释放锁。普通方法中的 `wait` 会释放目标对象的全部重入层数，唤醒后先恢复锁再返回或抛出 `InterruptedException`。`sleep` 保留对象锁。两者等待期间均释放运行时锁。线程退出通知在同一套监视器中处理，支持多个 `join` 等待者。
+[线程表和监视器](src/runtime/threads.rs) 按 Java 对象 ID 维护状态。同步方法退出时释放锁，异常导致栈帧弹出时也一样。下面几种调用在普通 Java 方法中对锁的影响不同。
 
-### 在本机验证 HTTP
+| 调用 | 对锁和线程的影响 |
+| --- | --- |
+| `Thread.sleep(ms)` | 释放运行时锁，保留已持有的 Java 对象锁 |
+| `obj.wait()` | 释放运行时锁和 `obj` 的全部重入层数，返回或抛出中断异常前先恢复持锁状态 |
+| `obj.notify()` / `notifyAll()` | 唤醒一个或全部等待者，调用者继续持有对象锁，等待者需要重新竞争 |
+| `thread.join()` | Java 层循环检查 `isAlive()` 并调用 `wait()`，目标线程结束时唤醒等待者 |
+
+## 在本机验证 HTTP
 
 [LoopbackHttpTest](jre/src/tomato/test/LoopbackHttpTest.java) 用系统分配的临时端口，在同一个解释器里完成 TCP 连接、请求、响应和关闭。[ThreadSocketTest](jre/src/tomato/test/ThreadSocketTest.java) 在两个 Java 线程间收发数据。两项都需要允许本地回环连接。
 
@@ -167,11 +174,70 @@ cargo run --locked -- tomato/test/LoopbackHttpTest
 cargo run --locked -- tomato/test/ThreadSocketTest
 ```
 
-[MyHttpServer2](jre/src/tomato/test/MyHttpServer2.java) 提供中文示例页面，按 UTF-8 字节数设置 `Content-Length`。用下面的命令启动，在另一个终端执行 `curl -i http://127.0.0.1:8080/` 验证，按 Ctrl+C 停止服务。
+[MyHttpServer2](jre/src/tomato/test/MyHttpServer2.java) 在一个线程里依次处理请求，返回中文页面并按 UTF-8 字节数设置 `Content-Length`。用下面的命令启动，在另一个终端执行 `curl -i http://127.0.0.1:8080/` 验证，按 Ctrl+C 停止服务。
 
 ```sh
 cargo run --locked -- tomato/test/MyHttpServer2
 ```
+
+## Full GC
+
+Tomato 使用独立线程执行 **Stop the World（STW）全堆标记与压缩**。默认 Java 堆上限为 4 MiB。`-Xmx` 接受字节数或带 `k`、`m`、`g` 的整数，后缀不区分大小写。堆地址为 32 位，上限必须小于 4 GiB。这个限制只适用于 Java 堆，Rust 侧的元空间、线程栈和 GC 辅助数据另占内存。
+
+```sh
+cargo run --locked -- -Xmx64k -verbose:gc tomato/test/FullGcThreadTest
+```
+
+下面是一次运行中标准错误流里的第一条 GC 日志。具体数值会随线程调度变化。
+
+```text
+[Full GC #1] 65496 -> 48976 bytes, Xmx=65536, live=134, thread=tomato-full-gc
+```
+
+这次回收前堆里还剩 40 字节，下一次分配已经放不下了。GC 回收了 16,520 字节，保留了 134 个对象。日志中的 `thread` 是实际执行回收的线程名。
+
+### 一次回收如何完成
+
+1. **触发**。[分配器](src/runtime/heap.rs)只在分配时检查容量。对象恰好填满堆时，先写好对象头再触发回收。下一次分配将越界时，先回收再重试。第一次请求会创建 `tomato-full-gc` 线程，后续请求复用该线程。
+2. **暂停**。发起请求的线程持有运行时锁，把堆交给 GC 线程并等待结果。其他访问堆的线程会等待运行时锁。纯计算线程在[解释器安全点](src/interpreter/instructions/op_code.rs)交出读锁，间隔最多 256 条字节码。GC 线程拿到写锁后，所有 Java 线程都暂停执行字节码。解释器循环无需读取堆大小。
+3. **广度优先标记**。[收集器](src/memory/gc.rs)把 GC Roots 中的引用加入队列，出队时沿实例引用字段和数组中的引用查找下一层对象。每个对象首次入队时就标记，因此循环引用不会导致重复遍历。
+4. **压缩与恢复**。收集器按地址顺序把存活对象移到堆前部，更新 `address_map`，保留对象 ID，清零腾出的空间，然后交还堆并恢复执行。回收后仍放不下的分配会抛出 `OutOfMemoryError`。单个对象超过整个堆容量时直接抛出同一类型的异常。虚拟机启动时会预留一个异常实例，以便堆耗尽时仍能抛出异常。
+
+### 哪些引用能让对象存活
+
+GC Roots 包括各线程栈里的引用、静态引用字段、存活的线程对象、监视器、类镜像、字符串字面量，以及 Native 调用和多步分配暂时持有的对象。动态调用 `String.intern()` 登记的字符串如果失去其他强引用，可以被回收。
+
+[FullGcThreadTest](jre/src/tomato/test/FullGcThreadTest.java) 的第一个用例把一个数组只留在等待线程的局部变量里。主线程反复分配对象触发 GC，再唤醒等待线程。等待线程要读回原值，还要确认自己重新持有对象锁。第二个用例让两个线程同时分配数组，分别校验计算结果。因此单独运行这个类会看到两行 `tomato/test/FullGcThreadTest passed`。
+
+另外两个用例可以单独运行。
+
+```sh
+# 验证继承字段、循环引用、多维数组和压缩后的对象身份
+cargo run --locked -- -Xmx64k tomato/test/FullGcTest
+
+# 用存活对象填满小堆，捕获 OutOfMemoryError 后再次分配
+cargo run --locked -- -Xmx64k tomato/test/FullGcRecoveryTest
+```
+
+## 运行和增加回归测试
+
+[测试总入口](jre/src/tomato/test/Test.java) 依次调用各个 Java 用例。测试结果单独成行写入标准错误，例如 `tomato/test/Test99 passed`。以下命令列出失败项并汇总结果。
+
+```sh
+mkdir -p target
+cargo run --locked -- tomato/test/Test > /dev/null 2> target/java-tests.log
+LC_ALL=C awk '
+  /^tomato\/test\/[^ ]+ passed$/ { passed++ }
+  /^tomato\/test\/[^ ]+ failed$/ { failed++; print }
+  END { printf "%d passed, %d failed\n", passed, failed }
+' target/java-tests.log
+```
+
+当前实测 **1059 条结果，1059 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
+
+常用类用例各有独立入口。可以用 `cargo run --locked -- tomato/test/BigDecimalTest` 单独检查金额舍入和科学计数法输出。其他例子包括 [HashMap 的哈希冲突](jre/src/tomato/test/HashMapTest.java)、[内存流的读写和 EOF 异常](jre/src/tomato/test/DataStreamTest.java)、[对象浅拷贝](jre/src/tomato/test/ObjectCloneTest.java)和[浮点特殊值](jre/src/tomato/test/MathSpecialValuesTest.java)。
+
+[文件测试](jre/src/tomato/test/FileTest.java) 在系统临时目录中独占创建文件，测试结束时删除。运行时需要临时目录的写权限。普通回归不监听端口。
 
 ### 新增用例
 
@@ -206,14 +272,14 @@ python3 tests/differential.py
 | RegexMatrixTest | Matcher.reset 后的完整匹配结果，覆盖 Unicode、回溯引用、换行与零长度输入 | 196 |
 | TypeMatrixTest | 强转、instanceof、反射类型检查，覆盖接口和多维数组 | 196 |
 | [ArithmeticProbe](tests/java/ArithmeticProbe.java) | int 和 long 的四则运算、取余、位运算和移位的实际值 | 220 |
-| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 197 |
+| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 203 |
 | WideProbe | 临时生成超过 255 个局部变量和超过 32 KiB 跳转距离的方法，检查返回值 | 3 |
 | [StandardStreamsProbe](tests/java/StandardStreamsProbe.java) | UTF-8 输入、对象输出、错误流和格式化 | 4 |
 | [UncaughtProbe](tests/java/UncaughtProbe.java) | 对比未捕获异常的整段堆栈，包含原因链和 suppressed 异常 | 1 |
 
-这 **1145 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
+这 **1151 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
 
-如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **1150 项**。
+如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **1156 项**。
 
 ```sh
 python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
@@ -227,7 +293,7 @@ Tomato 面向 Java 8 字节码的学习和实验。当前按主类名启动，�
 
 线程支持覆盖启动、状态查询、守护线程、子线程异常处理、睡眠、等待、唤醒、中断、限时 join、同步块以及实例和静态同步方法。共享堆和元空间的访问目前由一把运行时锁串行化。尚未完整实现 Java 内存模型、线程组和 JUC。
 
-类加载和静态初始化仍然耦合。嵌套执行 `<clinit>` 时外层会一直持有运行时锁。此时执行 `wait`（含需要等待的 `join`）或竞争其他线程持有的监视器会抛出 `UnsupportedOperationException`。在静态初始化中执行长时间睡眠或阻塞 I/O 也会影响其他线程。
+类加载与初始化已分开，但目前仍通过运行时锁串行执行初始化。嵌套执行 `<clinit>` 时外层会一直持有运行时锁。此时执行 `wait`（含需要等待的 `join`）或竞争其他线程持有的监视器会抛出 `UnsupportedOperationException`。在静态初始化中执行长时间睡眠或阻塞 I/O 也会影响其他线程。
 
 [ThreadLocal](jre/src/java/lang/ThreadLocal.java) 把值保存在当前 Thread 对象上，按 ThreadLocal 对象身份查找，供 `BigDecimal` 等类使用。`AccessController.doPrivileged(PrivilegedAction)` 只执行 Java 回调并传递返回值或异常，Tomato 没有实现安全上下文。
 

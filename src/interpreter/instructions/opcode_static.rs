@@ -35,6 +35,7 @@ fn resolve_static_field(
 
     class_loader::find_class(&owner, vm_stack, heap, metaspace)?;
     let (_, _, _, _, declaring_class) = metaspace.get_field_tupple(&owner, &name, &descriptor)?;
+    class_loader::init_class(&declaring_class, vm_stack, heap, metaspace)?;
     Ok((declaring_class, name))
 }
 

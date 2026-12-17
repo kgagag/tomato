@@ -1,6 +1,6 @@
 use crate::{
     classfile::class::AttributeInfo,
-    classloader::class_loader::find_class,
+    classloader::class_loader::init_class,
     common::{
         error::{Exception, JvmError, Throwable},
         stack_frame::StackFrame,
@@ -112,7 +112,7 @@ pub fn trace(
         .map(|file| java::create_string_object(file, stack, heap, space))
         .transpose()?;
     let element_name = "java/lang/StackTraceElement".to_owned();
-    let element = find_class(&element_name, stack, heap, space)?;
+    let element = init_class(&element_name, stack, heap, space)?;
     let object = heap.create_object(element)? as u32;
     let fields = &element.field_info;
     heap.put_field_reference(object, fields["declaringClass"].offset, class_name);

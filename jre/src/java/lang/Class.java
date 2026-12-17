@@ -346,7 +346,7 @@ public final class Class<T> implements java.io.Serializable,
 //            }
 //        }
 //        return forName0(name, initialize, loader, caller);
-        return forName(name);
+        return initialize ? forName(name) : lookupClass(name);
     }
 
     /** Called after security check for system loader access checks have been made. */
@@ -868,7 +868,7 @@ public final class Class<T> implements java.io.Serializable,
 
     private native Class<?>[] getInterfaces0();
 
-    private static native Class<?> componentClass(String name);
+    private static native Class<?> lookupClass(String name);
 
     /**
      * Returns the {@code Type}s representing the interfaces
@@ -949,8 +949,8 @@ public final class Class<T> implements java.io.Serializable,
             case 'C': return char.class;
             case 'F': return float.class;
             case 'D': return double.class;
-            case '[': return componentClass(name.substring(1));
-            case 'L': return componentClass(name.substring(2, name.length() - 1));
+            case '[': return lookupClass(name.substring(1));
+            case 'L': return lookupClass(name.substring(2, name.length() - 1));
             default: return null;
         }
     }

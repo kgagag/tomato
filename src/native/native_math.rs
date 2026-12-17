@@ -1,62 +1,34 @@
-use core::num;
+use crate::common::{stack_frame::StackFrame, value::StackFrameValue};
 
-use byteorder::LE;
-use log::info;
-
-use crate::{classfile::class::MethodInfo, common::{stack_frame::StackFrame, value::StackFrameValue}};
-
-
+// Java 的位转换方法返回有符号 int/long，保留符号位和 NaN 载荷。
 pub fn float_to_raw_int_bits(frame: &mut StackFrame) {
-   let f = frame.op_stack.pop().unwrap();
-   match f {
-       StackFrameValue::Float(ff) =>{
-        frame.op_stack.push(StackFrameValue::U32(ff.to_bits()))
-       }
-       _=> panic!()
-   }
+    let Some(StackFrameValue::Float(value)) = frame.op_stack.pop() else {
+        panic!("floatToRawIntBits requires a float");
+    };
+    frame
+        .op_stack
+        .push(StackFrameValue::Int(value.to_bits() as i32));
 }
 
 pub fn int_bits_to_float(frame: &mut StackFrame) {
-    let f = frame.op_stack.pop().unwrap();
-   // info!("{:?}",f);
-    match f {
-        StackFrameValue::Int(ff) =>{
-         frame.op_stack.push(StackFrameValue::Float(f32::from_bits(ff as u32)))
-        }
-        StackFrameValue::U32(ff) =>{
-            frame.op_stack.push(StackFrameValue::Float(f32::from_bits(ff)))
-           }
-        _=> panic!()
-    }
-  //  info!("{:?}",frame);
- }
+    let bits = frame.popi64() as u32;
+    frame
+        .op_stack
+        .push(StackFrameValue::Float(f32::from_bits(bits)));
+}
 
-pub fn double_to_raw_long_bits( frame: &mut StackFrame) {
-    let f = frame.op_stack.pop().unwrap();
-    match f {
-        StackFrameValue::Double(ff) =>{
-         frame.op_stack.push(StackFrameValue::U64(ff.to_bits()))
-        }
-        _=> panic!()
-    }
- }
+pub fn double_to_raw_long_bits(frame: &mut StackFrame) {
+    let Some(StackFrameValue::Double(value)) = frame.op_stack.pop() else {
+        panic!("doubleToRawLongBits requires a double");
+    };
+    frame
+        .op_stack
+        .push(StackFrameValue::Long(value.to_bits() as i64));
+}
 
- pub fn long_bits_to_double( frame: &mut StackFrame) {
-    let f = frame.op_stack.pop().unwrap();
-    //info!("{:?}",f);
-    match f {
-        StackFrameValue::Long(num) =>{
-         frame.op_stack.push(StackFrameValue::Double(f64::from_bits( num as u64)))
-        }
-        StackFrameValue::Short(num) => {
-            frame.op_stack.push(StackFrameValue::Double(f64::from_bits( num as u64)))
-        },
-        StackFrameValue::U32(num) => {
-            frame.op_stack.push(StackFrameValue::Double(f64::from_bits( num as u64)))
-        }
-        StackFrameValue::U64(num) => {
-            frame.op_stack.push(StackFrameValue::Double(f64::from_bits( num )))
-        }
-        _=> panic!()
-    }
- }
+pub fn long_bits_to_double(frame: &mut StackFrame) {
+    let bits = frame.popi64() as u64;
+    frame
+        .op_stack
+        .push(StackFrameValue::Double(f64::from_bits(bits)));
+}

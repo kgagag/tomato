@@ -251,6 +251,8 @@ public class Test {
         FloatingPointTest.testDivision();
         FloatingPointTest.testNegation();
         FloatingPointTest.testRemainder();
+        FloatingBitsTest.testFloatBits();
+        FloatingBitsTest.testDoubleBits();
         //new SimpleHttpServer().tomato.test();
         new Test99().test();
         new Test100().test();

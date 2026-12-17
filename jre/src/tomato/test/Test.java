@@ -26,6 +26,9 @@ public class Test {
 
         // 修改成员变量
         new Test7().test();
+        OperandStackTest.testLongAssignment();
+        OperandStackTest.testFieldIncrement();
+        OperandStackTest.testArrayIncrement();
 
         // for 循环执行 100次 invokeVirtual
         new Test8().test();

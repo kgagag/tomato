@@ -119,7 +119,7 @@ grep -ac ' failed$' target/java-tests.log
 grep -a ' failed$' target/java-tests.log
 ```
 
-当前实测 **189 条结果，189 通过，0 失败**。旧统计还计入了 `Math.min` 和 `Integer.intValue` 返回相同结果码的两次调用。单个用例返回失败时，整套程序仍可能以 0 退出。检查日志时也要核对结果总数，避免漏掉中途退出的情况。
+当前实测 **543 条结果，543 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 为 328 组输入分别记录结果。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
 
 新增用例可参考 [NullArrayAccessTest](jre/src/tomato/test/NullArrayAccessTest.java)。
 
@@ -134,11 +134,32 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-Rust 测试共 **13 条，全部通过**。集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)和[操作数栈的槽位宽度](tests/operand_stack.rs)。
+Rust 测试共 **16 条，全部通过**。集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)、[操作数栈的槽位宽度](tests/operand_stack.rs)和[宽指令及长跳转](tests/wide.rs)。
+
+## 与 OpenJDK 做差分测试
+
+在项目根目录运行 [tests/differential.py](tests/differential.py)。需要 Python 3、Cargo 和 JDK，已用 OpenJDK 17 验证。
+
+```sh
+python3 tests/differential.py
+```
+
+脚本先构建 Tomato，再在临时目录里编译一次 Java 8 字节码。OpenJDK 用自己的标准库运行测试类，Tomato 使用项目的运行库。两边从同一份 JAR 读取测试类，脚本按标识逐项比较输出。也可以用 `--tomato target/release/tomato` 指定已构建的程序。每个程序每组默认限时 30 秒，可用 `--timeout 60` 调整。
+
+| 组别 | 比较内容 | 当前项数 |
+|---|---|---:|
+| ComparisonMatrixTest | 每对输入的六种关系运算结果，覆盖整数边界、正负零、无穷和 NaN | 328 |
+| [ArithmeticProbe](tests/java/ArithmeticProbe.java) | int 和 long 的四则运算、取余、位运算和移位的实际值 | 220 |
+| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 79 |
+| WideProbe | 临时生成超过 255 个局部变量和超过 32 KiB 跳转距离的方法，检查返回值 | 3 |
+
+这 **630 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
 
 ## 当前边界
 
-Tomato 面向 Java 8 字节码的学习和实验。当前按主类名启动，尚未接通通用的 `-jar` 启动流程。部分字节码和 Native 方法仍未实现，例如 `invokedynamic` 和完整的异常堆栈采集。未支持的指令和 Native 调用仍可能触发 Rust `panic`，请用小型、可信的程序进行实验。
+Tomato 面向 Java 8 字节码的学习和实验。当前按主类名启动，尚未接通通用的 `-jar` 启动流程。未绑定的 Native 方法会抛出 `UnsatisfiedLinkError`。暂未实现 `invokedynamic`、旧式 `jsr` / `ret` 子例程和完整的异常堆栈采集。未支持的指令仍可能触发 Rust `panic`，请用小型、可信的程序进行实验。
+
+当前按单线程执行。`monitorenter` 和 `monitorexit` 处理栈操作和空引用，尚未跟踪锁所有权。类加载与静态初始化仍然耦合，接口默认方法的分派测试没有覆盖所有初始化顺序。
 
 堆默认大小为 1 MiB，当前执行路径没有启用垃圾回收。超大数组请求可以抛出 `OutOfMemoryError`，但堆完全耗尽时可能连异常对象也无法分配。
 

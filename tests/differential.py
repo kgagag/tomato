@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Compile once for Java 8, then compare named observations from OpenJDK and Tomato."""
+
+import argparse
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "jre/src"
+TESTS = SRC / "tomato/test"
+
+
+def regression_probe(work):
+    # Cover the public static int tests actually registered in the shared entry point.
+    calls = []
+    entry = (TESTS / "Test.java").read_text(encoding="utf-8")
+    for cls, method in re.findall(r"^\s*(\w+Test)\.(test\w*)\(\);", entry, re.M):
+        source = (TESTS / (cls + ".java")).read_text(encoding="utf-8")
+        if re.search(rf"public\s+static\s+int\s+{method}\s*\(\s*\)", source):
+            calls.append(f"{cls}.{method}")
+    lines = [f'emit("{name}", {name}());' for name in calls]
+    (work / "RegressionProbe.java").write_text("""
+package tomato.test;
+public class RegressionProbe {
+    static void emit(String name, int result) {
+        StringHelper.print20240503("@@test/" + name + "=" + result);
+        if (result != Result.SUCCESS) throw new AssertionError(name);
+    }
+    public static void main(String[] args) throws Exception {
+""" + "\n".join(lines) + "\n    }\n}\n", encoding="utf-8")
+    return len(calls)
+
+
+def compile_tests(work):
+    suites = {"ComparisonMatrixTest": 328, "ArithmeticProbe": 220,
+              "RegressionProbe": regression_probe(work)}
+    classes = work / "classes"
+    classes.mkdir()
+    shutil.copyfile(ROOT / "jre/lib/rt.jar", work / "rt.jar")
+    sources = [str(p) for path in (SRC, ROOT / "tests/java", work)
+               for p in sorted(path.rglob("*.java"))]
+    subprocess.run(["javac", "-encoding", "UTF-8", "-source", "8", "-target", "8",
+                    "-bootclasspath", "rt.jar", "-d", "classes", *sources],
+                   cwd=work, check=True)
+    subprocess.run(["jar", "cf", "rt-mod.jar", "-C", "classes", "."], cwd=work, check=True)
+    return suites
+
+
+def observe(work, command, timeout):
+    # A trace-enabled interpreter can print millions of instruction lines.
+    with tempfile.TemporaryFile() as out:
+        proc = subprocess.run(command, cwd=work, stdout=out, stderr=subprocess.PIPE,
+                              timeout=timeout)
+        if proc.returncode or re.search(rb" failed$", proc.stderr, re.M):
+            raise RuntimeError(f"{command[-1]} exited {proc.returncode}\n"
+                               + proc.stderr.decode(errors="replace")[-1800:])
+        out.seek(0)
+        result = {}
+        for raw in out:
+            if not raw.startswith(b"@@"):
+                continue
+            key, sep, value = raw[2:].decode("utf-8").rstrip("\r\n").partition("=")
+            if not key or not sep or not value or key in result:
+                raise RuntimeError(f"Malformed or duplicate observation: {raw!r}")
+            result[key] = value
+        return result
+
+
+def compare(work, binary, suite, count, timeout):
+    name = "tomato.test." + suite
+    expected = observe(work, ["java", "-cp", "rt-mod.jar", name], timeout)
+    if not expected or len(expected) != count:
+        raise RuntimeError(f"{suite}: expected {count} OpenJDK observations, got {len(expected)}")
+    actual = observe(work, [binary, name.replace(".", "/")], timeout)
+    for key in dict.fromkeys([*expected, *actual]):
+        if expected.get(key) != actual.get(key):
+            raise RuntimeError(f"{suite} {key}: OpenJDK={expected.get(key)!r}, "
+                               f"Tomato={actual.get(key)!r}")
+    print(f"{suite}: {count} matched")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tomato", type=Path, help="use an existing Tomato executable")
+    parser.add_argument("--timeout", type=int, default=30, help="seconds per VM per suite")
+    args = parser.parse_args()
+    binary = args.tomato
+    if not binary:
+        subprocess.run(["cargo", "build", "--locked", "--bin", "tomato", "--target-dir", "target"],
+                       cwd=ROOT, check=True)
+        binary = ROOT / "target/debug/tomato"
+    binary = binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="tomato-diff-") as directory:
+        work = Path(directory)
+        suites = compile_tests(work)
+        for suite, count in suites.items():
+            compare(work, binary, suite, count, args.timeout)
+        print(f"Total: {sum(suites.values())} matched")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, subprocess.SubprocessError, OSError) as error:
+        sys.exit(str(error))

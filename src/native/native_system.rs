@@ -5,7 +5,9 @@ use log::info;
 use crate::{
     classfile::class::MethodInfo,
     common::{
-         stack_frame::StackFrame, value::StackFrameValue,
+        error::{Exception, Throwable},
+        stack_frame::StackFrame,
+        value::{as_i32, StackFrameValue},
     },
     runtime::{heap::Heap, metaspace::Metaspace},
 };
@@ -13,73 +15,46 @@ use crate::{
 extern crate env_logger;
 extern crate log;
 
-pub fn array_copy(vm_stack: &mut Vec<StackFrame>, heap: &mut Heap, metaspace: &mut Metaspace) {
-    let frame_index = vm_stack.len() - 1;
-    let frame = &mut vm_stack[frame_index];
-    let len = frame.op_stack.pop().unwrap();
-    // info!("{:?}",len);
-    let des_ops = frame.op_stack.pop().unwrap();
-    //info!("{:?}",des_ops);
-    let des = frame.op_stack.pop().unwrap();
-    // info!("{:?}",des);
-    let src_ops = frame.op_stack.pop().unwrap();
-    // info!("{:?}",src_ops);
+pub fn array_copy(frame: &mut StackFrame, heap: &mut Heap) -> Result<(), Throwable> {
+    let len = as_i32(&frame.op_stack.pop().unwrap())?;
+    let dst_pos = as_i32(&frame.op_stack.pop().unwrap())?;
+    let dst = frame.op_stack.pop().unwrap();
+    let src_pos = as_i32(&frame.op_stack.pop().unwrap())?;
     let src = frame.op_stack.pop().unwrap();
-    // info!("{:?}",src);
 
-    let src_array_id = match src {
-        StackFrameValue::Reference(reference_id) => {
-           reference_id
-        }
-        _ => panic!(),
+    let (StackFrameValue::Reference(src), StackFrameValue::Reference(dst)) = (src, dst) else {
+        return Err(Exception::null_pointer("arraycopy on null").into());
     };
-
-    let des_array_id = match des {
-        StackFrameValue::Reference(reference_id) => {
-           reference_id
-        }
-        _ => panic!(),
-    };
-
-    let src_start = match src_ops {
-        StackFrameValue::Int(i) => i,
-        StackFrameValue::Byte(i) => i as i32,
-        StackFrameValue::Char(i) => i as i32,
-        StackFrameValue::Long(i) => i as i32,
-        StackFrameValue::Short(i) => i as i32,
-        StackFrameValue::U32(i) => i as i32,
-        _ => panic!(),
-    };
-
-    let des_start = match des_ops {
-        StackFrameValue::Int(i) => i,
-        StackFrameValue::Byte(i) => i as i32,
-        StackFrameValue::Char(i) => i as i32,
-        StackFrameValue::Long(i) => i as i32,
-        StackFrameValue::Short(i) => i as i32,
-        StackFrameValue::U32(i) => i as i32,
-        _ => panic!(),
-    };
-
-    let length: i32 = match len {
-        StackFrameValue::Int(i) => i,
-        StackFrameValue::Byte(i) => i as i32,
-        StackFrameValue::Char(i) => i as i32,
-        StackFrameValue::Long(i) => i as i32,
-        StackFrameValue::Short(i) => i as i32,
-        StackFrameValue::U32(i) => i as i32,
-        _ => panic!(),
-    };
-
-    for i in 0..length {
-        // des_array.data[(des_start + i) as usize] = src_array
-        //     .data
-        //     .get((src_start + i) as usize)
-        //     .unwrap()
-        //     .clone();
-        let (_atype,value) = heap.get_array_element(src_array_id, (src_start + i) as usize);
-        heap.put_array_element(des_array_id, (des_start + i) as usize, value.unwrap());
+    if !heap.is_array(src as usize) || !heap.is_array(dst as usize) {
+        return Err(Exception::ArrayStoreException("arraycopy requires arrays".into()).into());
     }
+
+    // 多维数组的直接元素是引用，只有一维基本类型数组要求元素类型完全一致。
+    let primitive = |id| {
+        let (_, atype, depth) = heap.get_array_info(id);
+        (depth == 1 && atype != 12).then_some(atype)
+    };
+    if primitive(src) != primitive(dst) {
+        return Err(Exception::ArrayStoreException("Incompatible array types".into()).into());
+    }
+
+    // 两端都检查完再开始写，避免 start + len 溢出或只复制一部分。
+    for (id, start) in [(src, src_pos), (dst, dst_pos)] {
+        let capacity = heap.get_array_length(id) as i32;
+        if len < 0 || start < 0 || start > capacity - len {
+            return Err(Exception::array_index_out_of_bounds(
+                start, capacity, "Invalid arraycopy range",
+            ).into());
+        }
+    }
+
+    let backwards = src == dst && src_pos < dst_pos && dst_pos - src_pos < len;
+    for i in 0..len {
+        let offset = if backwards { len - 1 - i } else { i };
+        let (_, value) = heap.get_array_element(src, (src_pos + offset) as usize);
+        heap.put_array_element(dst, (dst_pos + offset) as usize, value.unwrap_or(0));
+    }
+    Ok(())
 }
 
 pub fn current_time_millis(vm_stack: &mut Vec<StackFrame>, heap: &mut Heap, metaspace: &mut Metaspace) {

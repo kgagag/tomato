@@ -29,8 +29,7 @@ pub fn run_native(method: &MethodInfo, vm_stack: &mut Vec<StackFrame>, heap: &mu
 
     match key {
         ("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V") => {
-            native_system::array_copy(vm_stack, heap, metaspace);
-            Ok(())
+            array_copy(vm_stack.last_mut().unwrap(), heap)
         }
         ("java/lang/System", "currentTimeMillis", "()J") => {
             native_system::current_time_millis(vm_stack, heap, metaspace);

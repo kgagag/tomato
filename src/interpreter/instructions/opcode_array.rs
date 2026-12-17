@@ -99,17 +99,16 @@ pub fn anewarray(
         }
     };
 
-    let class_id = {
-        if metaspace.class_map.contains_key(&class_name) {
-            let class = class_loader::find_class(&class_name, vm_stack, heap, metaspace)?;
-            class.id
-        } else {
-            0
-        }
+    // anewarray 的操作数可能已经是数组描述符，例如 new int[2][] 的 [I。
+    let (atype, dimension, name) = if class_name.starts_with('[') {
+        let rank = class_name.bytes().take_while(|&b| b == b'[').count();
+        let (atype, name) = extract_array_base_type_info(&class_name).unwrap();
+        (atype, (rank + 1) as u8, name)
+    } else {
+        (12, 1, Some(class_name))
     };
-    //let class_id = class_loader::find_class(&class_name, vm_stack, heap, metaspace).id;
-    //12 = 引用类型数组
-    let reference = heap.create_reference_array(class_id as u32, len, 0, 12)?;
+    let class_id = name.as_ref().and_then(|n| metaspace.class_map.get(n)).copied().unwrap_or(0);
+    let reference = heap.create_reference_array(class_id as u32, len, dimension, atype)?;
     vm_stack[frame_index]
         .op_stack
         .push(StackFrameValue::Reference(reference as u32));

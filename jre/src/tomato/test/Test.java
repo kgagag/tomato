@@ -49,6 +49,13 @@ public class Test {
         NullArrayAccessTest.test();
         ArrayBoundsTest.test();
         NegativeArraySizeTest.test();
+        ArrayCopyTest.testOverlap();
+        ArrayCopyTest.testNullElements();
+        ArrayCopyTest.testBounds();
+        ArrayCopyTest.testInvalidArrays();
+        ArrayClassTest.testClassIdentity();
+        ArrayClassTest.testArrayRank();
+        ArrayClassTest.testCopyOf();
         ArrayAllocationTest.testLargePrimitiveArray();
         ArrayAllocationTest.testLargeReferenceArray();
         ArrayValueTest.testFloatArray();

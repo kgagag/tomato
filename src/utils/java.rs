@@ -3,9 +3,12 @@ use log::{Metadata, info};
 use crate::{classfile::class::{self, Class}, classloader::class_loader, common::{error::{JvmError, Throwable}, param::DataType, stack_frame::StackFrame, value::{self, StackFrameValue}}, runtime::{heap::{self, Heap}, metaspace::{self, Metaspace}}};
 
 pub fn create_class_object(class_name: &String,vm_stack:&mut Vec<StackFrame>,heap:&mut Heap,metaspace:&mut Metaspace) -> Result<u32,Throwable> {
+    if let Some(&id) = heap.get_constant_pool_class(class_name) {
+        return Ok(id);
+    }
     let id = create_string_object(class_name.clone(),vm_stack,heap,metaspace)?;
-    let class_name = &String::from("java/lang/Class");
-    let class0 =class_loader::find_class(class_name, vm_stack, heap, metaspace)?;
+    let mirror_class = String::from("java/lang/Class");
+    let class0 = class_loader::find_class(&mirror_class, vm_stack, heap, metaspace)?;
     let obj_id: u32 = heap.create_object(class0)? as u32;
     for(key,v) in &class0.field_info {
        if key == "name" {

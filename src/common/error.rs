@@ -35,6 +35,9 @@ pub enum Exception {
         message: String,
     },
     
+    /// 数组存储类型不兼容
+    ArrayStoreException(String),
+
     /// 类转换异常
     /// 试图将对象强制转换为不是实例的子类时抛出
     ClassCastException {
@@ -453,6 +456,7 @@ impl Exception {
             | Exception::IllegalArgumentException(msg)
             | Exception::IllegalStateException(msg)
             | Exception::IndexOutOfBoundsException(msg)
+            | Exception::ArrayStoreException(msg)
             | Exception::NegativeArraySizeException(msg)
             | Exception::NumberFormatException(msg)
             | Exception::ConcurrentModificationException(msg)
@@ -521,6 +525,7 @@ impl Exception {
             Exception::IllegalArgumentException(_) => "IllegalArgumentException",
             Exception::IllegalStateException(_) => "IllegalStateException",
             Exception::IndexOutOfBoundsException(_) => "IndexOutOfBoundsException",
+            Exception::ArrayStoreException(_) => "ArrayStoreException",
             Exception::NegativeArraySizeException(_) => "NegativeArraySizeException",
             Exception::NumberFormatException(_) => "NumberFormatException",
             Exception::ConcurrentModificationException(_) => "ConcurrentModificationException",
@@ -548,6 +553,7 @@ impl Exception {
                 | Exception::IllegalArgumentException(_)
                 | Exception::IllegalStateException(_)
                 | Exception::IndexOutOfBoundsException(_)
+                | Exception::ArrayStoreException(_)
                 | Exception::NegativeArraySizeException(_)
                 | Exception::NumberFormatException(_)
                 | Exception::ConcurrentModificationException(_)

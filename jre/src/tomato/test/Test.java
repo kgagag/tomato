@@ -291,6 +291,13 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // 日期和时间
+        DateTest.test();
+        InstantTest.test();
+        LocalDateTest.test();
+        LocalDateTimeTest.test();
+        LocalTimeTest.test();
+
         // UTF-8 文件读取和跨字节解码
         FileLinesTest.test();
         Utf8ReaderTest.test();

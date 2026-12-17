@@ -291,6 +291,22 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // UTF-8 文件读取和跨字节解码
+        FileLinesTest.test();
+        Utf8ReaderTest.test();
+
+        // 文件、共享描述符和缓冲流
+        FileTest.test();
+        FileInputTest.test();
+        FileOutputTest.test();
+        FileDescriptorTest.test();
+        FileBoundsTest.test();
+        MissingFileTest.test();
+        BufferedFileTest.test();
+        BufferedReaderTest.test();
+        DirectoryTest.test();
+        BufferedInputTest.test();
+
         // 正则、格式化和系统属性
         RegexTest.test();
         MatcherTest.test();

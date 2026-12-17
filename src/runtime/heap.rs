@@ -33,6 +33,8 @@ pub struct Heap {
     address_malloc_method: u8,
     str_pool: HashMap<Vec<u16>, u32>,
     class_pool: HashMap<String, u32>,
+    // 按 FileDescriptor 对象 ID 共享文件位置。堆释放时一并关闭未显式关闭的文件。
+    pub(crate) files: HashMap<u32, std::fs::File>,
 }
 
 impl Heap {
@@ -50,6 +52,7 @@ impl Heap {
             address_malloc_method: 0,
             str_pool: HashMap::new(),
             class_pool: HashMap::new(),
+            files: HashMap::new(),
         }
     }
 

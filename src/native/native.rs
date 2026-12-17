@@ -13,6 +13,7 @@ use super::{
     native_access_controller::do_privileged,
     native_array::{get_length, new_array},
     native_class::{desired_assertion_status0, for_name, get_primitive_class},
+    native_io,
     native_math::{
         self, double_to_raw_long_bits, float_to_raw_int_bits, int_bits_to_float, long_bits_to_double,
     },
@@ -35,6 +36,36 @@ pub fn run_native(
     );
 
     match key {
+        ("java/io/FileInputStream" | "java/io/FileOutputStream", "initIDs", "()V") => Ok(()),
+        ("java/io/File", "createFileExclusively", "(Ljava/lang/String;)Z") => {
+            native_io::create_file_exclusively(vm_stack.last_mut().unwrap(), heap, metaspace)
+        }
+        ("java/io/File", "getBooleanAttributes", "(Ljava/lang/String;)I")
+        | ("java/io/File", "getLength", "(Ljava/lang/String;)J")
+        | ("java/io/File", "delete0" | "mkdir0", "(Ljava/lang/String;)Z") => {
+            native_io::file_op(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
+        }
+        ("java/io/FileDescriptor", "valid" | "sync0", "()Z") => {
+            native_io::descriptor_op(vm_stack.last_mut().unwrap(), heap, key.1)
+        }
+        ("java/io/FileInputStream", "open0", "(Ljava/lang/String;)V")
+        | ("java/io/FileOutputStream", "open0", "(Ljava/lang/String;Z)V") => {
+            native_io::open(
+                vm_stack.last_mut().unwrap(),
+                heap,
+                metaspace,
+                key.0 == "java/io/FileOutputStream",
+            )
+        }
+        ("java/io/FileInputStream" | "java/io/FileOutputStream", "close0", "()V")
+        | ("java/io/FileInputStream", "available", "()I")
+        | ("java/io/FileInputStream", "skip", "(J)J")
+        | ("java/io/FileInputStream", "read0", "()I")
+        | ("java/io/FileInputStream", "readBytes", "([BII)I")
+        | ("java/io/FileOutputStream", "write", "(IZ)V")
+        | ("java/io/FileOutputStream", "writeBytes", "([BIIZ)V") => {
+            native_io::stream_op(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
+        }
         // Tomato 的内建方法由此表静态注册，普通用户类的同名方法仍要走查找失败路径。
         (
             "java/lang/Object" | "java/lang/Class" | "java/lang/Thread",

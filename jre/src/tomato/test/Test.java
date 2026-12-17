@@ -46,6 +46,7 @@ public class Test {
 
         // 测试一维数组赋值读取
         new Test14().test();
+        NullArrayAccessTest.test();
 
         //   测试多维数组赋值读取
         new Test15().test();

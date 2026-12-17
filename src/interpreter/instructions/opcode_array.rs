@@ -6,7 +6,7 @@ use crate::{
     classfile::class::ConstantPoolInfo,
     classloader::{self, class_loader},
     common::{
-        error::Throwable,
+        error::{Exception, Throwable},
         param::DataType,
         stack_frame::StackFrame,
         value::StackFrameValue,
@@ -314,6 +314,9 @@ fn xastore(
     let v: StackFrameValue = frame.op_stack.pop().unwrap();
     let index = frame.op_stack.pop().unwrap();
     let array = frame.op_stack.pop().unwrap();
+    if array == StackFrameValue::Null {
+        return Err(Exception::null_pointer("Null pointer exception").into());
+    }
     let index = {
         match index {
             StackFrameValue::Byte(i) => i as usize,
@@ -478,6 +481,9 @@ fn xaload(
     let frame = &mut vm_stack[frame_index];
     let index = frame.op_stack.pop().unwrap();
     let array = frame.op_stack.pop().unwrap();
+    if array == StackFrameValue::Null {
+        return Err(Exception::null_pointer("Null pointer exception").into());
+    }
     let i;
     match index {
         StackFrameValue::Byte(l) => i = l as usize,

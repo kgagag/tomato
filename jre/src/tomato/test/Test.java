@@ -56,6 +56,9 @@ public class Test {
 
         //   测试多维数组赋值读取
         new Test15().test();
+        MultiArrayTest.testZeroDimension();
+        MultiArrayTest.testPartialAllocation();
+        MultiArrayTest.testIndependentRows();
 
         new Test16().test();
 

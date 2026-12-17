@@ -123,7 +123,7 @@ pub fn multianewarray(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame_index = vm_stack.len() - 1;
-    let (atype, dimenssion, array_class_name) = {
+    let (atype, rank, dimensions, array_class_name) = {
         let frame = &mut vm_stack[frame_index];
         let index = u8s_to_u16(&frame.code[frame.pc + 1..frame.pc + 3]);
         let this_class = &metaspace.classes[frame.class];
@@ -135,7 +135,8 @@ pub fn multianewarray(
                     ConstantPoolInfo::Utf8(class_name_str) => {
                         let (atype, array_class_name) =
                             extract_array_base_type_info(&class_name_str).unwrap();
-                        (atype, frame.code[frame.pc + 3], array_class_name)
+                        let rank = class_name_str.bytes().take_while(|&b| b == b'[').count() as u8;
+                        (atype, rank, frame.code[frame.pc + 3], array_class_name)
                     }
                     _ => panic!(),
                 }
@@ -144,70 +145,49 @@ pub fn multianewarray(
         }
     };
 
-    let class_id = {
-        if atype == 12 {
-            let class_name = &array_class_name.unwrap();
-            let class = class_loader::find_class(class_name, vm_stack, heap, metaspace)?;
-            Some(class.id)
-        } else {
-            None
-        }
-    };
-
-    // 分配外层数组前，按从外到内的顺序检查所有维度。
+    if dimensions == 0 || dimensions > rank {
+        let frame = &vm_stack[frame_index];
+        return Err(crate::common::error::JvmError::class_format(
+            &frame.class_name, "Invalid multianewarray dimensions", Some(frame.pc as u32),
+        ).into());
+    }
+    // 描述符决定数组类型，指令只指定实际分配的前几维。
     let stack = &mut vm_stack[frame_index].op_stack;
-    let first = stack.len() - dimenssion as usize;
+    let first = stack.len() - dimensions as usize;
     let lengths = stack
         .drain(first..)
         .map(checked_length)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut queue: VecDeque<(u32, usize)> = VecDeque::new();
-    for (i, len) in (0..dimenssion).zip(lengths) {
-        if queue.len() == 0 {
-            let reference_id: usize =
-             if class_id.is_none() {
-                heap.create_reference_array(0, len, dimenssion - i, atype)?
-            } else {
-                heap.create_reference_array(class_id.unwrap() as u32, len, dimenssion - i, atype)?
-            };
-            // heap.create_reference_array(0, len, dimenssion - i, atype);
-            //info!("create array reference:{}", reference_id);
-            vm_stack[frame_index]
-                .op_stack
-                .push(StackFrameValue::Reference(reference_id as u32));
-            queue.push_back((len, reference_id));
+    let class_id = match array_class_name {
+        Some(name) => class_loader::find_class(&name, vm_stack, heap, metaspace)?.id as u32,
+        None => 0,
+    };
+    let allocate = |heap: &mut Heap, depth: u8, len: u32| {
+        if depth == 1 && atype != 12 {
+            heap.create_basic_array(atype, len, depth)
         } else {
-            let size = queue.len();
-            for _j in 0..size {
-                let (plen, reference) = queue.pop_front().unwrap();
-                //在这个reference中创建新的数组,个数为len
-                for index in 0..plen {
-                    //不是引用类型
-                    if atype != 12 {
-                        if i == dimenssion - 1 {
-                            let id = heap.create_basic_array(atype, len, dimenssion - i)?;
-                            heap.put_array_element(reference as u32, index as usize, id as u64);
-                            queue.push_back((len, id));
-                        } else {
-                            let id: usize =
-                                heap.create_reference_array(0, len, dimenssion - i, atype)?;
-                            heap.put_array_element(reference as u32, index as usize, id as u64);
-                            queue.push_back((len, id));
-                        }
-                    } else {
-                        let id = heap.create_reference_array(
-                            class_id.unwrap() as u32,
-                            len,
-                            dimenssion - i,
-                            atype,
-                        )?;
-                        heap.put_array_element(reference as u32, index as usize, id as u64);
-                        queue.push_back((len, id));
-                    }
+            heap.create_reference_array(class_id, len, depth, atype)
+        }
+    };
+
+    let root = allocate(heap, rank, lengths[0])?;
+    let mut queue = VecDeque::from([root]);
+    for i in 1..dimensions as usize {
+        if queue.is_empty() {
+            break;
+        }
+        for _ in 0..queue.len() {
+            let parent = queue.pop_front().unwrap();
+            for index in 0..lengths[i - 1] {
+                let child = allocate(heap, rank - i as u8, lengths[i])?;
+                heap.put_array_element(parent as u32, index as usize, child as u64);
+                if i + 1 < lengths.len() {
+                    queue.push_back(child);
                 }
             }
         }
     }
+    vm_stack[frame_index].op_stack.push(StackFrameValue::Reference(root as u32));
     vm_stack[frame_index].pc += 4;
     Ok(())
 }

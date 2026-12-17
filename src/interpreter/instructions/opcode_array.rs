@@ -9,7 +9,7 @@ use crate::{
         error::{Exception, Throwable},
         param::DataType,
         stack_frame::StackFrame,
-        value::StackFrameValue,
+        value::{as_i32, StackFrameValue},
     },
     runtime::{
         heap::{self, Heap},
@@ -304,6 +304,18 @@ pub fn sastore(
     Ok(())
 }
 
+fn checked_index(heap: &Heap, array: u32, index: StackFrameValue) -> Result<usize, Throwable> {
+    // 先用 Java 的有符号下标检查边界，避免负数转成巨大的 usize。
+    let index = as_i32(&index)?;
+    let length = heap.get_array_length(array) as i32;
+    if index < 0 || index >= length {
+        return Err(
+            Exception::array_index_out_of_bounds(index, length, "Array index out of bounds").into(),
+        );
+    }
+    Ok(index as usize)
+}
+
 fn xastore(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -317,17 +329,9 @@ fn xastore(
     if array == StackFrameValue::Null {
         return Err(Exception::null_pointer("Null pointer exception").into());
     }
-    let index = {
-        match index {
-            StackFrameValue::Byte(i) => i as usize,
-            StackFrameValue::Char(i) => i as usize,
-            StackFrameValue::Int(i) => i as usize,
-            StackFrameValue::Short(i) => i as usize,
-            _ => panic!(),
-        }
-    };
     match array {
         StackFrameValue::Reference(reference_id) => {
+            let index = checked_index(heap, reference_id, index)?;
             //todo 实现不同类型的put_basic_array_element
             match v {
                 StackFrameValue::Byte(val) => {
@@ -484,18 +488,10 @@ fn xaload(
     if array == StackFrameValue::Null {
         return Err(Exception::null_pointer("Null pointer exception").into());
     }
-    let i;
-    match index {
-        StackFrameValue::Byte(l) => i = l as usize,
-        StackFrameValue::Char(l) => i = l as usize,
-        StackFrameValue::Int(l) => i = l as usize,
-        StackFrameValue::Short(l) => i = l as usize,
-        StackFrameValue::CHARACTER(l) => i = l as usize,
-        _ => panic!(),
-    }
     match array {
         StackFrameValue::Reference(reference_id) => {
-            let (atype, value) = heap.get_array_element(reference_id, i);
+            let index = checked_index(heap, reference_id, index)?;
+            let (atype, value) = heap.get_array_element(reference_id, index);
             match atype {
                 4 => {
                     if value.is_none() {

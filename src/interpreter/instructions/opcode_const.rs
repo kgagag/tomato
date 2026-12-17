@@ -97,7 +97,7 @@ pub fn dconst_0(frame: &mut StackFrame) ->Result<(),Throwable>{
 }
 
 pub fn dconst_1(frame: &mut StackFrame) ->Result<(),Throwable>{
-    frame.op_stack.push(StackFrameValue::Double(0.0));
+    frame.op_stack.push(StackFrameValue::Double(1.0));
     frame.pc += 1;
     Ok(())
 }

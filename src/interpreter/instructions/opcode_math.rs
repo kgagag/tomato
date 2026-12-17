@@ -148,7 +148,7 @@ pub fn fdiv(frame: &mut StackFrame) ->Result<(),Throwable>{
 pub fn ddiv(frame: &mut StackFrame) ->Result<(),Throwable>{
     let d2 = frame.popf64() ;
     let d1 = frame.popf64() ;
-    let result = d1 - d2;
+    let result = d1 / d2;
     //warn!("{}", format!("{}{}", "ddiv add result:", result));
     frame.op_stack.push(StackFrameValue::Double(result));
     frame.pc += 1;
@@ -178,8 +178,8 @@ pub fn irem(frame: &mut StackFrame) ->Result<(),Throwable>{
 }
 
 pub fn frem(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let f2 = frame.popi64() as f32;
-    let f1 = frame.popi64() as f32;
+    let f2 = frame.popf64() as f32;
+    let f1 = frame.popf64() as f32;
     let result = f1 % f2;
     //warn!("{}", format!("{}{}", "ldiv add result:", result));
     frame.op_stack.push(StackFrameValue::Float(result));
@@ -198,8 +198,8 @@ pub fn lrem(frame: &mut StackFrame) ->Result<(),Throwable>{
 }
 
 pub fn drem(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let d2 = frame.popi64() as f64;
-    let d1 = frame.popi64() as f64;
+    let d2 = frame.popf64();
+    let d1 = frame.popf64();
     let result = d1 % d2;
     //warn!("{}", format!("{}{}", "ldiv add result:", result));
     frame.op_stack.push(StackFrameValue::Double(result));
@@ -223,15 +223,15 @@ pub fn lneg(frame: &mut StackFrame) ->Result<(),Throwable>{
 }
 
 pub fn fneg(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let f = frame.popi64() as f32;
-    frame.op_stack.push(StackFrameValue::Float(0.0 - f));
+    let f = frame.popf64() as f32;
+    frame.op_stack.push(StackFrameValue::Float(-f));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn dneg(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let d = frame.popi64() as f64;
-    frame.op_stack.push(StackFrameValue::Double(0.0 - d));
+    let d = frame.popf64();
+    frame.op_stack.push(StackFrameValue::Double(-d));
     frame.pc += 1;
     Ok(())
 }

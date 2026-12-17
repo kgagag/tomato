@@ -79,7 +79,8 @@ public class TestPrimitives {
         float f1 = 0.1f;
         float f2 = 0.2f;
         float f3 = 0.3f;
-        return (f1 + f2) == f3 ? Result.FAILED : Result.SUCCESS; // 应该不相等
+        // 单精度加法舍入后，结果与 0.3f 相同。
+        return (f1 + f2) == f3 ? Result.SUCCESS : Result.FAILED;
     }
     
     // 3. 包装类缓存测试（Integer缓存-128到127）

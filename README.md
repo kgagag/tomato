@@ -1,68 +1,145 @@
-# Rust编写的Java虚拟机
+# Tomato
 
-这是一个用Rust编写的简单Java虚拟机。它允许你加载和运行Java字节码文件，并模拟了Java虚拟机的一些基本功能。
+Tomato 是一个用 Rust 从头实现的 Java 字节码解释器，目标是把 Java 8 程序从加载到执行的过程拆开来看。你可以从一行 Java 代码出发，跟着它走过常量池、栈帧和堆，最后找到执行这条指令的 Rust 函数。
 
-## 功能
+例如，执行 `1 / 0` 时，解释器怎么知道应该跳到哪个 `catch`？跑一下仓库里的 [TryCatchTest01](jre/src/tomato/test/TryCatchTest01.java)，就能从指令日志里看到答案。
 
-- 加载和解释Java字节码文件（.class文件）。
-- 支持常见的Java字节码指令。
-- 基本的类加载和方法解析。
-- 一个基于广度优先搜索算法垃圾回收器。
-- 一些native方法实现
-- java标准库基于jdk1.8.0_131版本
+## 快速运行
 
-## 快速入门
+准备 Rust 稳定版工具链（含 Cargo）和 JDK（含 `javac`、`jar`、`javap`）。下面的命令在 macOS 上用 JDK 17 验证过，生成 Java 8 字节码。仓库已包含 JDK 8u131 的 `jre/lib/rt.jar`。
 
-1. **安装Rust**: 如果你还没有安装Rust，你需要首先安装它。你可以在 [Rust 官方网站](https://www.rust-lang.org/tools/install) 上找到安装指南。
+```sh
+git clone https://gitee.com/dogqin/tomato.git
+cd tomato
+```
 
-2. **克隆项目**: 使用Git克隆这个项目到本地：
+在项目根目录编译 Java 类库和测试程序。修改 Java 源码后，需要重新执行这一段。
 
-   ```sh
-   git clone https://github.com/kgagag/tomato.git
-   cd tomato
-   ```
+```sh
+mkdir -p bin target/java-classes
+find jre/src -name '*.java' > target/java-sources.txt
+javac -encoding UTF-8 -source 8 -target 8 \
+  -bootclasspath jre/lib/rt.jar \
+  -d target/java-classes @target/java-sources.txt
+jar cf bin/rt-mod.jar -C target/java-classes .
+cp jre/lib/rt.jar bin/
+```
 
-3. **构建项目**: 在项目根目录运行以下命令以构建项目：
+用 Cargo 编译并启动 Tomato，传入主类的 JVM 内部名称，包名用 `/` 分隔。
 
-   ```sh
-   cargo build
-   ```
+```sh
+cargo run --locked -- tomato/test/TryCatchTest01
+```
 
-4. **编写测试用例**:java测试代码写在jre/src/test/Test类里面进行调用，注意执行前先编译。
+看到 `tomato/test/TryCatchTest01 passed` 就说明解释器已执行除法、捕获异常并返回成功。Windows 用户也可以用 JDK 8 和 Maven 在项目根目录运行 [build.bat](build.bat)，然后执行同一条 Cargo 命令。
 
+### 为什么有两个 JAR？
 
-5. **运行虚拟机**: 你可以使用以下命令运行Java虚拟机。
+[类加载器](src/classloader/class_loader.rs) 先在当前工作目录查找每个 JAR，找不到时再到 `bin/` 查找。加载类时按以下顺序搜索。
 
-   ```sh
-   cargo run 
-   ```
+| 文件 | 内容 |
+| --- | --- |
+| `rt-mod.jar` | [项目改造的 Java 类](jre/src/java/lang)，包括 `Class`、`Integer`、`StringCoding`、`Throwable`，以及 [Java 测试程序](jre/src/tomato/test) |
+| `rt.jar` | Java 8 标准库，提供其余类 |
 
-## 许可
+如果改了 Java 代码却仍看到旧结果，检查项目根目录是否有旧的 `rt-mod.jar` 遮住了 `bin/` 下的新文件。Cargo 只负责编译 Rust 部分。
 
-这个项目根据 MIT 许可证授权。有关详细信息，请查看 [LICENSE](LICENSE) 文件。
+## 跟踪一次异常跳转
 
-## 联系我们
+先看 `javac` 为 `TryCatchTest01.test()` 生成了什么。
 
-如果您有任何疑问或反馈，可以通过以下方式联系我们：kgagag@163.com
+```sh
+javap -classpath bin/rt-mod.jar -c tomato.test.TryCatchTest01
+```
 
-## 致谢
+下面节选了这个方法的关键指令和异常表。
 
-我们要感谢所有为这个项目做出贡献的人和开源社区的支持。
+```text
+ 3: iconst_1
+ 4: iconst_0
+ 5: idiv
+ 6: istore_2
+ 7: goto          15
+10: astore_2
+11: sipush        200
 
-## 常见问题
+Exception table:
+   from    to  target type
+      3     7    10   Class java/lang/Exception
+```
 
-你可以在我们的 [FAQ](FAQ.md) 中找到一些常见问题和答案。
+在 Tomato 的指令日志里，可以看到同一方法的执行位置从 5 跳到了 10。第一列是十六进制操作码，第二列是十进制字节码偏移量。
 
-## Roadmap
+```text
+6c--5--"tomato/test/TryCatchTest01"--"test"--"()I"
+4d--10--"tomato/test/TryCatchTest01"--"test"--"()I"
+```
 
-我们计划在未来添加以下功能：
+1. [`idiv`](src/interpreter/instructions/opcode_math.rs) 从操作数栈取出两个整数，发现除数为零，返回 `ArithmeticException`。
+2. [解释器](src/interpreter/instructions/op_code.rs) 把错误交给 [异常分发器](src/exception.rs)。偏移量 5 落在保护区间 `[3, 7)`，而 `ArithmeticException` 是 `Exception` 的子类，因此命中这条记录。
+3. 分发器清空当前帧的操作数栈，压入异常对象引用，把 `pc` 设为 10。`astore_2` 将异常引用存进局部变量表，随后执行 `catch` 块中的赋值。
 
-- 支持更多native方法。
-- 增加性能优化。
-- 添加对Java类库的更多支持。
+如果当前方法没有匹配的处理器，分发器就弹出栈帧，带着同一个异常对象继续向上查找。调用者的 `pc` 可能已经指向下一条指令，所以 [栈帧](src/common/stack_frame.rs) 单独保留了 `instruction_pc`，用它判断调用指令是否位于 `try` 范围内。
 
-请查看我们的 [Roadmap](ROADMAP.md) 以获取更多详细信息。
+## 运行时怎么组织
 
-## 版本历史
+[Vm](src/runtime/vm.rs) 管理虚拟机栈、堆和元空间。以 `obj.value = 42` 为例，`putfield` 需要分别确定写入哪个对象，以及写入对象内的哪一个字段。
 
-0.0.1 
+```text
+操作数栈中的对象 ID  →  address_map[id]  →  对象在堆中的起始位置
+常量池中的 Fieldref  →  类名、字段名、描述符  →  字段偏移量
+
+字段位置 = 对象起始位置 + 6 字节对象头 + 字段偏移量
+```
+
+- [堆](src/runtime/heap.rs) 用 `Vec<u8>` 存放对象和数组。普通对象的头部包含 2 字节标记区和 4 字节类 ID，分配大小按 8 字节对齐。引用值 0 表示 `null`。
+- [类加载器](src/classloader/class_loader.rs) 从父类的 `instance_size` 开始为子类分配字段偏移，保留父类私有字段的空间。静态字段的值保存在类元数据中。
+- [元空间](src/runtime/metaspace.rs) 从 `Fieldref` 指定的类开始，沿继承链匹配字段名和描述符。可以用 [FieldHidingTest](jre/src/tomato/test/FieldHidingTest.java) 和 [FieldDescriptorTest](jre/src/tomato/test/FieldDescriptorTest.java) 分别观察同名字段和同名异型字段的行为。
+
+继续读源码时，可以按感兴趣的问题选择入口。
+
+| 想看什么 | 从哪里开始 |
+| --- | --- |
+| 如何找到并执行 `main(String[])` | [main.rs](src/main.rs) |
+| 常量池、方法、字段和异常表如何表示 | [class.rs](src/classfile/class.rs) |
+| 方法调用怎样传参、创建栈帧、返回结果 | [opcode_invoke.rs](src/interpreter/instructions/opcode_invoke.rs) · [opcode_return.rs](src/interpreter/instructions/opcode_return.rs) |
+| 实例字段和静态字段如何读写 | [opcode_field.rs](src/interpreter/instructions/opcode_field.rs) · [opcode_static.rs](src/interpreter/instructions/opcode_static.rs) |
+| Native 方法怎样映射到 Rust 函数 | [native.rs](src/native/native.rs) 按类名、方法名和方法描述符分发 |
+
+## 运行和增加回归测试
+
+[测试总入口](jre/src/tomato/test/Test.java) 依次调用各个 Java 用例。默认的逐指令输出量较大，可以只保留标准错误中的结果日志。
+
+```sh
+cargo run --locked -- tomato/test/Test > /dev/null 2> target/java-tests.log
+grep -ac ' passed$' target/java-tests.log
+grep -ac ' failed$' target/java-tests.log
+grep -a ' failed$' target/java-tests.log
+```
+
+在提交 `d92fa2bb` 上实测共 **142 条结果，139 通过，3 失败**。已知失败项是 [TestPrimitives](jre/src/tomato/test/TestPrimitives.java) 中的 `testFloatPrecision`、`testIntegerCache` 和 `testDoubleZero`。单个用例返回失败时，整套程序仍可能以 0 退出，因此要查看日志。
+
+新增用例可参考 [NullArrayAccessTest](jre/src/tomato/test/NullArrayAccessTest.java)。
+
+1. 在 `jre/src/tomato/test/` 下新建类，让 `test()` 返回 [Result.SUCCESS 或 Result.FAILED](jre/src/tomato/test/Result.java)。解释器在执行 `ireturn` 时识别这两个值并记录结果。
+2. 为单独运行提供 `main` 方法，并在 [Test.java](jre/src/tomato/test/Test.java) 中注册一次调用。
+3. 重新编译 Java 部分，先单独运行新用例，再跑总入口，对比原有用例的结果。
+
+Rust 侧还可以直接构造常量池和栈帧，验证普通 Java 源码不容易表达的字节码场景。
+
+```sh
+cargo test --locked --test field_descriptor
+cargo test --locked --lib
+```
+
+[字段描述符集成测试](tests/field_descriptor.rs) 可以独立运行。当前 Rust 单元测试中，`common::error::tests::test_errors` 对 `ClassFormatError` 消息中的 `offset` 有一处已知断言失败。
+
+## 当前边界
+
+Tomato 面向 Java 8 字节码的学习和实验。当前按主类名启动，尚未接通通用的 `-jar` 启动流程。部分字节码和 Native 方法仍未实现，例如 `invokedynamic` 和完整的异常堆栈采集。堆默认大小为 1 MiB，当前执行路径没有启用垃圾回收。未支持的指令、Native 调用或堆耗尽都可能触发 Rust `panic`，请用小型、可信的程序进行实验。
+
+## 许可与联系
+
+Tomato 项目代码采用 MIT 许可。Java 运行库和第三方代码的许可信息请查看各自的声明。
+
+项目联系邮箱为 <kgagag@163.com>。

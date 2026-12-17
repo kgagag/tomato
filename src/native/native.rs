@@ -18,7 +18,7 @@ use super::{
         self, double_to_raw_long_bits, float_to_raw_int_bits, int_bits_to_float, long_bits_to_double,
     },
     native_object::{clone_object, get_class, hash_code},
-    native_reflect,
+    native_reflect, native_socket,
     native_system::{self, array_copy},
     native_throwable,
 };
@@ -37,6 +37,17 @@ pub fn run_native(
     );
 
     match key {
+        ("java/net/ServerSocket", "bind0", "(I)I")
+        | ("java/net/ServerSocket", "accept0", "(Ljava/net/Socket;)I")
+        | ("java/net/ServerSocket", "close0", "()V") => {
+            native_socket::server(vm_stack.last_mut().unwrap(), heap, key.1)
+        }
+        ("java/net/Socket", "connect0", "(Ljava/lang/String;I)I")
+        | ("java/net/Socket", "read0", "([BII)I")
+        | ("java/net/Socket", "write0", "([BII)V")
+        | ("java/net/Socket", "close0", "()V") => {
+            native_socket::socket(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
+        }
         ("java/io/FileInputStream" | "java/io/FileOutputStream", "initIDs", "()V") => Ok(()),
         ("java/io/File", "createFileExclusively", "(Ljava/lang/String;)Z") => {
             native_io::create_file_exclusively(vm_stack.last_mut().unwrap(), heap, metaspace)

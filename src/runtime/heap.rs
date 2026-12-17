@@ -35,6 +35,8 @@ pub struct Heap {
     class_pool: HashMap<String, u32>,
     // 按 FileDescriptor 对象 ID 共享文件位置。堆释放时一并关闭未显式关闭的文件。
     pub(crate) files: HashMap<u32, std::fs::File>,
+    pub(crate) listeners: HashMap<u32, std::net::TcpListener>,
+    pub(crate) sockets: HashMap<u32, std::net::TcpStream>,
 }
 
 impl Heap {
@@ -53,6 +55,8 @@ impl Heap {
             str_pool: HashMap::new(),
             class_pool: HashMap::new(),
             files: HashMap::new(),
+            listeners: HashMap::new(),
+            sockets: HashMap::new(),
         }
     }
 

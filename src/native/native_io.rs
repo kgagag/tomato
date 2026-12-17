@@ -15,11 +15,11 @@ use crate::{
     utils::java,
 };
 
-fn io_error(error: io::Error) -> Throwable {
+pub(super) fn io_error(error: io::Error) -> Throwable {
     Exception::io_error(IOErrorKind::Other, error.to_string(), None).into()
 }
 
-fn pop_ref(frame: &mut StackFrame) -> Result<u32, Throwable> {
+pub(super) fn pop_ref(frame: &mut StackFrame) -> Result<u32, Throwable> {
     match frame.op_stack.pop() {
         Some(Reference(id)) => Ok(id),
         _ => Err(Exception::null_pointer("Missing file argument").into()),
@@ -142,7 +142,7 @@ pub fn open(
     Ok(())
 }
 
-fn byte_range(frame: &mut StackFrame, heap: &Heap) -> Result<(u32, Range<usize>), Throwable> {
+pub(super) fn byte_range(frame: &mut StackFrame, heap: &Heap) -> Result<(u32, Range<usize>), Throwable> {
     let len = frame.popi64() as i32;
     let off = frame.popi64() as i32;
     let id = pop_ref(frame)?;

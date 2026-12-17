@@ -291,6 +291,9 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // Socket 生命周期，实际 TCP 收发由 LoopbackHttpTest 单独验证
+        SocketTest.test();
+
         // 反射查询和静态初始化边界
         ReflectTest.test();
         ReflectFieldsTest.test();

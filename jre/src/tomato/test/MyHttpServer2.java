@@ -47,19 +47,17 @@ public class MyHttpServer2 {
         MyHttpServer2 myHttpServer2 = new MyHttpServer2();
         int port = 8080;
         try (ServerSocket serverSocket = new ServerSocket(port)) {
-            System.out.println("Server is listening on port " + port);
+            StringHelper.print20240503("Server is listening on port " + port);
 
             while (true) {
                 try (Socket socket = serverSocket.accept()) {
                     myHttpServer2.handleClient(socket);
                 } catch (IOException e) {
-                    System.out.println("Server exception: " + e.getMessage());
-                    e.printStackTrace();
+                    StringHelper.print20240503("Server exception: " + e.getMessage());
                 }
             }
         } catch (IOException e) {
-            System.out.println("Could not listen on port " + port);
-            e.printStackTrace();
+            StringHelper.print20240503("Could not listen on port " + port + " " + e.getMessage());
         }
     }
 
@@ -70,7 +68,8 @@ public class MyHttpServer2 {
 
         // Read the request line (e.g., "GET / HTTP/1.1")
         String requestLine = reader.readLine();
-        System.out.println(requestLine);
+        if (requestLine == null) return;
+        StringHelper.print20240503(requestLine);
 
         // Read and discard the rest of the request headers
         while (true) {
@@ -81,14 +80,16 @@ public class MyHttpServer2 {
         }
 
         // Prepare the response
-        String httpResponse = "HTTP/1.1 200 OK\r\n" +
-                "Content-Type: text/html\r\n" +
-                "Content-Length: " + response.length() + "\r\n" +
-                "\r\n" +
-                response;
+        byte[] body = response.getBytes("UTF-8");
+        String headers = "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: text/html; charset=UTF-8\r\n" +
+                "Connection: close\r\n" +
+                "Content-Length: " + body.length + "\r\n" +
+                "\r\n";
 
         // Send the response
-        output.write(httpResponse.getBytes());
+        output.write(headers.getBytes("UTF-8"));
+        output.write(body);
         output.flush();
     }
 }

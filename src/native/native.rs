@@ -18,6 +18,7 @@ use super::{
         self, double_to_raw_long_bits, float_to_raw_int_bits, int_bits_to_float, long_bits_to_double,
     },
     native_object::{clone_object, get_class, hash_code},
+    native_reflect,
     native_system::{self, array_copy},
     native_throwable,
 };
@@ -100,6 +101,17 @@ pub fn run_native(
         ("java/lang/System", "nanoTime", "()J") => {
             native_system::nano_time(vm_stack, heap, metaspace);
             Ok(())
+        }
+        ("sun/reflect/Reflection", "getCallerClass", "()Ljava/lang/Class;") => {
+            native_reflect::caller_class(vm_stack, heap, metaspace)
+        }
+        ("java/lang/Class", "isInterface", "()Z")
+        | ("java/lang/Class", "getSuperclass", "()Ljava/lang/Class;")
+        | ("java/lang/Class", "getInterfaces0", "()[Ljava/lang/Class;")
+        | ("java/lang/Class", "getDeclaredMethods0", "(Z)[Ljava/lang/reflect/Method;")
+        | ("java/lang/Class", "getDeclaredConstructors0", "(Z)[Ljava/lang/reflect/Constructor;")
+        | ("java/lang/Class", "getDeclaredFields0", "(Z)[Ljava/lang/reflect/Field;") => {
+            native_reflect::query(vm_stack, heap, metaspace, key.1)
         }
         ("java/lang/Class", "desiredAssertionStatus0", "(Ljava/lang/Class;)Z") => {
             let frame_index = vm_stack.len() - 1;

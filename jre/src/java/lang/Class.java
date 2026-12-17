@@ -2484,7 +2484,8 @@ public final class Class<T> implements java.io.Serializable,
      */
 
     // Caches for certain reflective results
-    private static boolean useCaches = true;
+    // 单线程解释器不需要通过 Unsafe 原子更新反射缓存。
+    private static boolean useCaches = false;
 
     // reflection data that might get invalidated when JVM TI RedefineClasses() is called
     private static class ReflectionData<T> {

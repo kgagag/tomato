@@ -143,6 +143,7 @@ pub struct FieldInfo {
 #[derive(Debug, Clone)]
 pub enum AttributeInfo {
     Code(CodeAttribute),
+    Exceptions(Vec<u16>),
 }
 
 #[derive(Debug, Clone)]

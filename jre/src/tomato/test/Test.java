@@ -291,6 +291,13 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // 反射查询和静态初始化边界
+        ReflectTest.test();
+        ReflectFieldsTest.test();
+        ReflectInterfacesTest.test();
+        ReflectMethodsTest.test();
+        ReflectConstructorTest.test();
+
         // 日期和时间
         DateTest.test();
         InstantTest.test();

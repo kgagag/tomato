@@ -294,15 +294,8 @@ fn get_class_from_disk(name: &String) -> Result<Vec<u8>, Throwable> {
     }
 }
 
-/***
- * 类加载
- */
-pub fn load_class(
-    name: &String,
-    vm_stack: &mut Vec<StackFrame>,
-    heap: &mut Heap,
-    metaspace: &mut Metaspace,
-) -> Result<Class, Throwable> {
+// 反射只读取 class 文件，不注册类或执行静态初始化。
+pub(crate) fn read_class_file(name: &String) -> Result<Class, Throwable> {
     let buffer: Vec<u8> = get_class_from_disk(name)?;
     let mut cursor = io::Cursor::new(buffer);
     let mut class: Class = Class::new();
@@ -324,6 +317,19 @@ pub fn load_class(
     class.attribute_info =
         get_attribute(&class.constant_pool, class.attributes_count, &mut cursor)?;
     class.class_name = name.clone();
+    Ok(class)
+}
+
+/***
+ * 类加载
+ */
+pub fn load_class(
+    name: &String,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<Class, Throwable> {
+    let mut class = read_class_file(name)?;
     if class.super_class != 0x00 {
         let parent = class.class_name_at(class.super_class)
             .ok_or_else(|| JvmError::class_format(name, "Invalid superclass", None))?.clone();
@@ -777,7 +783,14 @@ pub fn get_attribute(
         let cons = &constant_pool[attribute_name_index as usize];
         match cons {
             ConstantPoolInfo::Utf8(attr_name) => {
-                if "Code" == attr_name {
+                if attr_name == "Exceptions" {
+                    // throws 声明使用 CONSTANT_Class 索引，与 Code 内的异常处理表相互独立。
+                    if attr_info.len() < 2 || attr_info.len() != 2 + 2 * u8s_to_u16(&attr_info[..2]) as usize {
+                        return Err(JvmError::class_format("class", "Invalid Exceptions length", None).into());
+                    }
+                    let indices = attr_info[2..].chunks_exact(2).map(u8s_to_u16).collect();
+                    ans.push(AttributeInfo::Exceptions(indices));
+                } else if "Code" == attr_name {
                     let max_stack = u8s_to_u16(&attr_info[0..2]);
                     let max_locals: u16 = u8s_to_u16(&attr_info[2..4]);
                     let code_length: u32 = u8s_to_u32(&attr_info[4..8]);

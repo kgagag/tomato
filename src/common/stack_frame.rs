@@ -216,6 +216,7 @@ pub fn update_stack_frame(frame: &mut StackFrame, method_info: &MethodInfo) {
                 frame.class_name = method_info.class_name.clone();
                 frame.class = method_info.class_id as usize;
             }
+            AttributeInfo::Exceptions(_) => continue,
         }
     }
 }

@@ -14,7 +14,7 @@ use super::{
     native_array::new_array,
     native_class::{desired_assertion_status0, for_name, get_primitive_class},
     native_math::{
-        double_to_raw_long_bits, float_to_raw_int_bits, int_bits_to_float, long_bits_to_double,
+        self, double_to_raw_long_bits, float_to_raw_int_bits, int_bits_to_float, long_bits_to_double,
     },
     native_object::{get_class, hash_code},
     native_system::{self, array_copy},
@@ -67,6 +67,66 @@ pub fn run_native(
         }
         ("java/lang/Class", "getPrimitiveClass", "(Ljava/lang/String;)Ljava/lang/Class;") => {
             get_primitive_class(vm_stack, heap, metaspace)
+        }
+        ("java/lang/StrictMath", "sin", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::sin)
+        }
+        ("java/lang/StrictMath", "cos", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::cos)
+        }
+        ("java/lang/StrictMath", "tan", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::tan)
+        }
+        ("java/lang/StrictMath", "asin", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::asin)
+        }
+        ("java/lang/StrictMath", "acos", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::acos)
+        }
+        ("java/lang/StrictMath", "atan", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::atan)
+        }
+        ("java/lang/StrictMath", "exp", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::exp)
+        }
+        ("java/lang/StrictMath", "log", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::ln)
+        }
+        ("java/lang/StrictMath", "log10", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::log10)
+        }
+        ("java/lang/StrictMath", "sqrt", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::sqrt)
+        }
+        ("java/lang/StrictMath", "cbrt", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::cbrt)
+        }
+        ("java/lang/StrictMath", "sinh", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::sinh)
+        }
+        ("java/lang/StrictMath", "cosh", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::cosh)
+        }
+        ("java/lang/StrictMath", "tanh", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::tanh)
+        }
+        ("java/lang/StrictMath", "expm1", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::exp_m1)
+        }
+        ("java/lang/StrictMath", "log1p", "(D)D") => {
+            native_math::unary(vm_stack.last_mut().unwrap(), f64::ln_1p)
+        }
+        ("java/lang/StrictMath", "atan2", "(DD)D") => {
+            native_math::binary(vm_stack.last_mut().unwrap(), f64::atan2)
+        }
+        ("java/lang/StrictMath", "pow", "(DD)D") => {
+            native_math::binary(vm_stack.last_mut().unwrap(), native_math::pow)
+        }
+        ("java/lang/StrictMath", "hypot", "(DD)D") => {
+            native_math::binary(vm_stack.last_mut().unwrap(), f64::hypot)
+        }
+        ("java/lang/StrictMath", "IEEEremainder", "(DD)D") => {
+            native_math::binary(vm_stack.last_mut().unwrap(), native_math::ieee_remainder)
         }
         ("java/lang/Float", "floatToRawIntBits", "(F)I") => {
             let frame_index = vm_stack.len() - 1;

@@ -291,6 +291,13 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // 大整数和浮点数学函数
+        BigIntegerTest.test();
+        MathTest.test();
+        StrictMathTest.test();
+        MathSpecialValuesTest.test();
+        MathRemainderTest.test();
+
         // 集合、排序与常用工具类
         ArrayListTest.test();
         LinkedListTest.test();

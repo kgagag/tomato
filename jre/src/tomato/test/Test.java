@@ -286,6 +286,10 @@ public class Test {
         ExceptionFlowTest.testNullThrow();
         ExceptionFlowTest.testSynchronizedExit();
         ExceptionFlowTest.testNullMonitor();
+        NativeCallTest.testMissingStatic();
+        NativeCallTest.testMissingVirtual();
+        NativeCallTest.testReservedNames();
+        NativeCallTest.testNativeReturn();
         //long t1 = System.nanoTime();
         //new Test103().tomato.test();
         //long t2 = System.nanoTime();

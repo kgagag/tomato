@@ -1,16 +1,17 @@
-use log::{error, info, warn};
-
 use crate::{
-    classfile::class::MethodInfo, 
-    common::{error::{Exception, Throwable}, stack_frame::StackFrame, value::StackFrameValue},
-    native::native_stringcoding, 
-    runtime::{heap::Heap, metaspace::Metaspace}
+    classfile::class::MethodInfo,
+    common::{
+        error::{Exception, JvmError, Throwable},
+        stack_frame::StackFrame,
+        value::StackFrameValue,
+    },
+    native::native_stringcoding,
+    runtime::{heap::Heap, metaspace::Metaspace},
 };
 
 use super::{
     native_array::new_array,
     native_class::{desired_assertion_status0, for_name, get_primitive_class},
-    native_io::create_file_exclusively,
     native_math::{
         double_to_raw_long_bits, float_to_raw_int_bits, int_bits_to_float, long_bits_to_double,
     },
@@ -19,15 +20,26 @@ use super::{
     native_throwable,
 };
 
-pub fn run_native(method: &MethodInfo, vm_stack: &mut Vec<StackFrame>, heap: &mut Heap, metaspace: &mut Metaspace) -> Result<(), Throwable> {
-    if "registerNatives" == method.method_name {
-        return Ok(());
-    }
-
+pub fn run_native(
+    method: &MethodInfo,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
     // 构造方法标识符，用于匹配
-    let key = (method.class_name.as_str(), method.method_name.as_str(), method.descriptor.as_str());
+    let key = (
+        method.class_name.as_str(),
+        method.method_name.as_str(),
+        method.descriptor.as_str(),
+    );
 
     match key {
+        // Tomato 的内建方法由此表静态注册，普通用户类的同名方法仍要走查找失败路径。
+        (
+            "java/lang/Object" | "java/lang/System" | "java/lang/Class" | "java/lang/Thread",
+            "registerNatives",
+            "()V",
+        ) => Ok(()),
         ("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V") => {
             array_copy(vm_stack.last_mut().unwrap(), heap)
         }
@@ -70,11 +82,6 @@ pub fn run_native(method: &MethodInfo, vm_stack: &mut Vec<StackFrame>, heap: &mu
             int_bits_to_float(&mut vm_stack[frame_index]);
             Ok(())
         }
-        ("java/io/WinNTFileSystem", "createFileExclusively", "(Ljava/lang/String;)Z") => {
-            let frame_index = vm_stack.len() - 1;
-            create_file_exclusively(&mut vm_stack[frame_index]);
-            Ok(())
-        }
         ("java/lang/Object", "hashCode", "()I") => {
             let frame_index = vm_stack.len() - 1;
             hash_code(&mut vm_stack[frame_index]);
@@ -105,11 +112,12 @@ pub fn run_native(method: &MethodInfo, vm_stack: &mut Vec<StackFrame>, heap: &mu
         ("java/lang/Throwable", "fillInStackTrace", "(I)Ljava/lang/Throwable;") => {
             native_throwable::fill_in_stack_trace(vm_stack, heap, metaspace)
         }
-        _ => {
-            panic!(
-                "unknown native method: {}, {}, {}",
-                method.method_name, method.descriptor, method.class_name
-            );
+        _ => Err(JvmError::UnsatisfiedLinkError {
+            library_name: method.class_name.clone(),
+            function_name: Some(format!("{}{}", method.method_name, method.descriptor)),
+            os_error: None,
+            message: "Native method not found".into(),
         }
+        .into()),
     }
 }

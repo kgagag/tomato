@@ -221,7 +221,11 @@ fn invoke(
 
     let frame = stack.last_mut().unwrap();
     frame.pc += if kind == Kind::Interface { 5 } else { 3 };
-    if is_static && method.class_name == "tomato/test/StringHelper" && name == "print20240503" {
+    if is_static
+        && method.class_name == "tomato/test/StringHelper"
+        && name == "print20240503"
+        && descriptor == "(Ljava/lang/String;)V"
+    {
         let value = frame.op_stack.pop().unwrap();
         return dprint(value, stack, heap, metaspace);
     }

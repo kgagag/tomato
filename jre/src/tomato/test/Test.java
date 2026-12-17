@@ -79,6 +79,7 @@ public class Test {
         new Test31().test();
         FieldHidingTest.test();
         new FieldDescriptorTest().test();
+        StaticFieldDescriptorTest.test();
         // 先实现接口后继承
         new Test33().test(20240320, 5);
 

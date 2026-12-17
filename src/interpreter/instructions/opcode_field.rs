@@ -14,8 +14,8 @@ use crate::{
     },
 };
 
-// getfield 和 putfield 都必须使用 NameAndType 中的完整字段描述符。
-fn field_name_and_descriptor(class: &Class, index: u16) -> Result<(&String, &String), Throwable> {
+// 实例字段和静态字段都必须使用 NameAndType 中的完整字段描述符。
+pub(super) fn field_name_and_descriptor(class: &Class, index: u16) -> Result<(&String, &String), Throwable> {
     let pool = &class.constant_pool;
     if let Some(ConstantPoolInfo::NameAndType(name, descriptor)) = pool.get(index as usize) {
         if let (Some(ConstantPoolInfo::Utf8(name)), Some(ConstantPoolInfo::Utf8(descriptor))) =

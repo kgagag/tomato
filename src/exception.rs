@@ -21,7 +21,7 @@ fn code<'a>(frame: &StackFrame, metaspace: &'a Metaspace) -> Option<&'a CodeAttr
         .iter()
         .find_map(|a| match a {
             AttributeInfo::Code(c) => Some(c),
-            AttributeInfo::Exceptions(_) => None,
+            AttributeInfo::Exceptions(_) | AttributeInfo::SourceFile(_) => None,
         })
 }
 
@@ -67,6 +67,7 @@ fn materialize(
             heap.put_field_u32(id, fields[field].offset, value);
         }
     }
+    crate::native::native_throwable::capture(id, stack, heap, metaspace, false)?;
     Ok(id)
 }
 

@@ -12,4 +12,9 @@ final class TomatoStreams {
         System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true));
         System.setErr(new PrintStream(new FileOutputStream(FileDescriptor.err), true));
     }
+
+    static void uncaught(Throwable error) {
+        System.err.print("Exception in thread \"main\" ");
+        error.printStackTrace();
+    }
 }

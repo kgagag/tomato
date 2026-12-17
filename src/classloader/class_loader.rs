@@ -766,6 +766,29 @@ pub fn get_attribute_count(cursor: &mut Cursor<Vec<u8>>) -> u16 {
     cursor.read_u16::<BigEndian>().unwrap()
 }
 
+// Code 的嵌套属性在异常表之后。没有调试信息时保留空行号表。
+fn line_numbers(mut data: &[u8], pool: &[ConstantPoolInfo]) -> Result<Vec<(u16, u16)>, Throwable> {
+    let invalid = || JvmError::class_format("class", "Invalid Code attribute", None);
+    let count = data.read_u16::<BigEndian>().map_err(|_| invalid())?;
+    let mut lines = Vec::new();
+    for _ in 0..count {
+        let index = data.read_u16::<BigEndian>().map_err(|_| invalid())? as usize;
+        let len = data.read_u32::<BigEndian>().map_err(|_| invalid())? as usize;
+        let mut body = data.get(..len).ok_or_else(invalid)?;
+        data = &data[len..];
+        if matches!(pool.get(index), Some(ConstantPoolInfo::Utf8(name)) if name == "LineNumberTable") {
+            let n = body.read_u16::<BigEndian>().map_err(|_| invalid())?;
+            for _ in 0..n {
+                let pc = body.read_u16::<BigEndian>().map_err(|_| invalid())?;
+                let line = body.read_u16::<BigEndian>().map_err(|_| invalid())?;
+                lines.push((pc, line));
+            }
+        }
+    }
+    lines.sort_unstable_by_key(|&(pc, _)| pc);
+    Ok(lines)
+}
+
 pub fn get_attribute(
     constant_pool: &Vec<ConstantPoolInfo>,
     cnt: u16,
@@ -783,7 +806,16 @@ pub fn get_attribute(
         let cons = &constant_pool[attribute_name_index as usize];
         match cons {
             ConstantPoolInfo::Utf8(attr_name) => {
-                if attr_name == "Exceptions" {
+                if attr_name == "SourceFile" {
+                    if attr_info.len() != 2 {
+                        return Err(JvmError::class_format("class", "Invalid SourceFile length", None).into());
+                    }
+                    let idx = u8s_to_u16(&attr_info) as usize;
+                    let Some(ConstantPoolInfo::Utf8(name)) = constant_pool.get(idx) else {
+                        return Err(JvmError::class_format("class", "Invalid SourceFile index", None).into());
+                    };
+                    ans.push(AttributeInfo::SourceFile(name.clone()));
+                } else if attr_name == "Exceptions" {
                     // throws 声明使用 CONSTANT_Class 索引，与 Code 内的异常处理表相互独立。
                     if attr_info.len() < 2 || attr_info.len() != 2 + 2 * u8s_to_u16(&attr_info[..2]) as usize {
                         return Err(JvmError::class_format("class", "Invalid Exceptions length", None).into());
@@ -816,14 +848,16 @@ pub fn get_attribute(
                             start_pc, end_pc, handler_pc, catch_type,
                         ));
                     }
-                    ans.push(AttributeInfo::Code(CodeAttribute::new(
+                    let mut code = CodeAttribute::new(
                         max_stack,
                         max_locals,
                         code_length,
                         code,
                         exception_table_length,
                         exception_table,
-                    )));
+                    );
+                    code.line_numbers = line_numbers(&attr_info[index..], constant_pool)?;
+                    ans.push(AttributeInfo::Code(code));
                 }
             }
             _ => {

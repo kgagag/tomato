@@ -53,8 +53,19 @@ pub fn run(main_class_path: String) -> Result<(), Throwable> {
             let start = Instant::now();
             let result = do_opcode(vm_stack, heap, metaspace);
             if let Err(Throwable::JavaObject(id)) = &result {
-                let class = &metaspace.classes[heap.get_class(*id) as usize];
-                eprintln!("Exception in thread \"main\" {}", class.class_name.replace('/', "."));
+                let report = metaspace.get_method_from_pool(
+                    &"java/lang/TomatoStreams".into(), &"uncaught".into(),
+                    &"(Ljava/lang/Throwable;)V".into(),
+                ).and_then(create_stack_frame);
+                let printed = report.is_some_and(|mut frame| {
+                    frame.local[0] = tomato::common::value::StackFrameValue::Reference(*id);
+                    do_opcode(&mut vec![frame], heap, metaspace).is_ok()
+                });
+                if !printed {
+                    // 当堆空间不足以格式化堆栈时，至少保留异常类型。
+                    let class = &metaspace.classes[heap.get_class(*id) as usize];
+                    eprintln!("Exception in thread \"main\" {}", class.class_name.replace('/', "."));
+                }
             }
             result?;
             let duration = start.elapsed();

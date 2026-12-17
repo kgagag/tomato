@@ -476,7 +476,7 @@ public class Throwable implements Serializable {
      * @return a string representation of this throwable.
      */
     public String toString() {
-        String s = getClass().getName();
+        String s = getClass().getName().replace('/', '.');
         String message = getLocalizedMessage();
         return (message != null) ? (s + ": " + message) : s;
     }

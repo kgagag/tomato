@@ -144,6 +144,7 @@ pub struct FieldInfo {
 pub enum AttributeInfo {
     Code(CodeAttribute),
     Exceptions(Vec<u16>),
+    SourceFile(String),
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +155,7 @@ pub struct CodeAttribute {
     pub code: Vec<u8>,
     pub exception_table_length: u16,
     pub exception_table: Vec<ExceptionTable>,
+    pub line_numbers: Vec<(u16, u16)>,
 }
 
 impl CodeAttribute {
@@ -172,6 +174,7 @@ impl CodeAttribute {
             code,
             exception_table_length,
             exception_table,
+            line_numbers: Vec::new(),
         }
     }
 }

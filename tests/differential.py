@@ -137,6 +137,21 @@ def compare_streams(work, binary, timeout):
     return 4
 
 
+def compare_uncaught(work, binary, timeout):
+    def trace(command):
+        result = subprocess.run(command, cwd=work, capture_output=True, timeout=timeout)
+        if result.returncode != 1 or not result.stderr.startswith(b'Exception in thread "main"'):
+            raise RuntimeError(f"Expected uncaught exception, got {result.stderr[-1000:]!r}")
+        return result.stderr.splitlines()
+
+    expected = trace(["java", "-cp", "rt-mod.jar", "tomato.test.UncaughtProbe"])
+    actual = trace([binary, "tomato/test/UncaughtProbe"])
+    if expected != actual:
+        raise RuntimeError(f"UncaughtProbe: OpenJDK={expected!r}, Tomato={actual!r}")
+    print("UncaughtProbe: 1 matched")
+    return 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tomato", type=Path, help="use an existing Tomato executable")
@@ -154,7 +169,8 @@ def main():
         for suite, count in suites.items():
             compare(work, binary, suite, count, args.timeout)
         streams = compare_streams(work, binary, args.timeout)
-        print(f"Total: {sum(suites.values()) + streams} matched")
+        uncaught = compare_uncaught(work, binary, args.timeout)
+        print(f"Total: {sum(suites.values()) + streams + uncaught} matched")
 
 
 if __name__ == "__main__":

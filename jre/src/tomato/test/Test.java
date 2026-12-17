@@ -291,6 +291,12 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // 异常堆栈、重抛和打印
+        ImplicitTraceTest.test();
+        RethrowTraceTest.test();
+        PrintTraceTest.test();
+        TraceOverrideTest.test();
+
         // 引用类型、强转和数组协变
         TypeMatrixTest.test();
         ArrayStoreTest.test();

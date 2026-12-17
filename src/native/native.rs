@@ -268,6 +268,10 @@ pub fn run_native(
         ("java/lang/StringCoding", "decode0", "([BII)[C") => {
             native_stringcoding::decode0(vm_stack, heap, metaspace)
         }
+        ("java/lang/Throwable", "getStackTraceDepth", "()I")
+        | ("java/lang/Throwable", "getStackTraceElement", "(I)Ljava/lang/StackTraceElement;") => {
+            native_throwable::trace(vm_stack, heap, metaspace, key.1)
+        }
         ("java/lang/Throwable", "fillInStackTrace", "(I)Ljava/lang/Throwable;") => {
             native_throwable::fill_in_stack_trace(vm_stack, heap, metaspace)
         }

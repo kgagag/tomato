@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "jre/src"
@@ -70,7 +71,7 @@ public class WideProbe {
     return 3
 
 
-def compile_tests(work):
+def compile_tests(work, gson):
     suites = {"ComparisonMatrixTest": 328, "RegexMatrixTest": 196,
               "TypeMatrixTest": 196,
               "ArithmeticProbe": 220,
@@ -78,12 +79,25 @@ def compile_tests(work):
     classes = work / "classes"
     classes.mkdir()
     shutil.copyfile(ROOT / "jre/lib/rt.jar", work / "rt.jar")
-    sources = [str(p) for path in (SRC, ROOT / "tests/java", work)
+    roots = [SRC, ROOT / "tests/java", work]
+    classpath = []
+    if gson:
+        roots.append(ROOT / "tests/gson")
+        classpath = ["-cp", str(gson)]
+        suites.update(GsonProbe=2, GsonObjectProbe=3)
+    sources = [str(p) for path in roots
                for p in sorted(path.rglob("*.java"))]
     subprocess.run(["javac", "-encoding", "UTF-8", "-source", "8", "-target", "8",
-                    "-bootclasspath", "rt.jar", "-d", "classes", *sources],
+                    "-bootclasspath", "rt.jar", "-d", "classes", *classpath, *sources],
                    cwd=work, check=True)
     subprocess.run(["jar", "cf", "rt-mod.jar", "-C", "classes", "."], cwd=work, check=True)
+    if gson:
+        # Both VMs read the same library classes from the temporary runtime.
+        with ZipFile(gson) as library, ZipFile(work / "rt-mod.jar", "a") as runtime:
+            for entry in library.infolist():
+                name = entry.filename
+                if name.startswith("com/google/gson/") and name.endswith(".class"):
+                    runtime.writestr(name, library.read(entry))
     return suites
 
 
@@ -156,6 +170,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tomato", type=Path, help="use an existing Tomato executable")
     parser.add_argument("--timeout", type=int, default=30, help="seconds per VM per suite")
+    parser.add_argument("--gson", type=Path, help="run optional probes with a local Gson 2.9.0 jar")
     args = parser.parse_args()
     binary = args.tomato
     if not binary:
@@ -165,7 +180,7 @@ def main():
     binary = binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="tomato-diff-") as directory:
         work = Path(directory)
-        suites = compile_tests(work)
+        suites = compile_tests(work, args.gson.resolve(strict=True) if args.gson else None)
         for suite, count in suites.items():
             compare(work, binary, suite, count, args.timeout)
         streams = compare_streams(work, binary, args.timeout)

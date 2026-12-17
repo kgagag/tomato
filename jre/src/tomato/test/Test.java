@@ -291,6 +291,12 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // 单线程缓存、配置文件和固定种子随机序列
+        ConcurrentMapTest.test();
+        PropertiesTest.test();
+        RandomTest.test();
+        RandomGaussianTest.test();
+
         // 反射访问、参数转换、方法分派和嵌套类
         FieldAccessTest.test();
         InvokeTest.test();

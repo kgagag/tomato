@@ -49,7 +49,7 @@ pub fn ladd(frame: &mut StackFrame) ->Result<(),Throwable>{
 pub fn isub(frame: &mut StackFrame) ->Result<(),Throwable>{
     let i2 = frame.popi64() as i32;
     let i1 = frame.popi64() as i32;
-    let result = i1 - i2;
+    let result = i1.wrapping_sub(i2);
     frame.op_stack.push(StackFrameValue::Int(result));
     frame.pc += 1;
     Ok(())
@@ -76,7 +76,7 @@ pub fn dsub(frame: &mut StackFrame) ->Result<(),Throwable>{
 pub fn lsub(frame: &mut StackFrame) ->Result<(),Throwable>{
     let l2 = frame.popi64() ;
     let l1 = frame.popi64() ;
-    let result = l1 - l2;
+    let result = l1.wrapping_sub(l2);
     frame.op_stack.push(StackFrameValue::Long(result));
     frame.pc += 1;
     Ok(())
@@ -126,9 +126,9 @@ pub fn idiv(frame: &mut StackFrame) ->Result<(),Throwable>{
     let i2 = frame.popi64() as i32;
     let i1 = frame.popi64() as i32;
     if i2 == 0 {
-        return Err(Throwable::Exception(Exception::ArithmeticException("div by zero".to_string())));
+        return Err(Exception::ArithmeticException("/ by zero".to_string()).into());
     }
-    let result = i1 / i2;
+    let result = i1.wrapping_div(i2);
     
     frame.op_stack.push(StackFrameValue::Int(result));
     frame.pc += 1;
@@ -159,9 +159,9 @@ pub fn ldiv(frame: &mut StackFrame) ->Result<(),Throwable>{
     let l2 = frame.popi64() ;
     let l1 = frame.popi64() ;
     if l2 == 0 {
-        return Err(Throwable::Exception(Exception::ArithmeticException("div by zero".to_string())));
+        return Err(Exception::ArithmeticException("/ by zero".to_string()).into());
     }
-    let result = l1 / l2;
+    let result = l1.wrapping_div(l2);
     frame.op_stack.push(StackFrameValue::Long(result));
     frame.pc += 1;
     Ok(())
@@ -170,7 +170,10 @@ pub fn ldiv(frame: &mut StackFrame) ->Result<(),Throwable>{
 pub fn irem(frame: &mut StackFrame) ->Result<(),Throwable>{
     let l2 = frame.popi64() as i32;
     let l1 = frame.popi64() as i32;
-    let result = l1 % l2;
+    if l2 == 0 {
+        return Err(Exception::ArithmeticException("/ by zero".to_string()).into());
+    }
+    let result = l1.wrapping_rem(l2);
     //warn!("{}", format!("{}{}", "ldiv add result:", result));
     frame.op_stack.push(StackFrameValue::Int(result));
     frame.pc += 1;
@@ -190,7 +193,10 @@ pub fn frem(frame: &mut StackFrame) ->Result<(),Throwable>{
 pub fn lrem(frame: &mut StackFrame) ->Result<(),Throwable>{
     let l2 = frame.popi64() ;
     let l1 = frame.popi64() ;
-    let result = l1 % l2;
+    if l2 == 0 {
+        return Err(Exception::ArithmeticException("/ by zero".to_string()).into());
+    }
+    let result = l1.wrapping_rem(l2);
     //warn!("{}", format!("{}{}", "ldiv add result:", result));
     frame.op_stack.push(StackFrameValue::Long(result));
     frame.pc += 1;
@@ -210,14 +216,14 @@ pub fn drem(frame: &mut StackFrame) ->Result<(),Throwable>{
 // 取负
 pub fn ineg(frame: &mut StackFrame) ->Result<(),Throwable>{
     let i = frame.popi64() as i32;
-    frame.op_stack.push(StackFrameValue::Int(0 - i));
+    frame.op_stack.push(StackFrameValue::Int(i.wrapping_neg()));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn lneg(frame: &mut StackFrame) ->Result<(),Throwable>{
     let l = frame.popi64() ;
-    frame.op_stack.push(StackFrameValue::Long(0 - l));
+    frame.op_stack.push(StackFrameValue::Long(l.wrapping_neg()));
     frame.pc += 1;
     Ok(())
 }
@@ -237,51 +243,55 @@ pub fn dneg(frame: &mut StackFrame) ->Result<(),Throwable>{
 }
 
 pub fn ishl(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let i2 = frame.popi64() as i32;
-    let i1 = frame.popi64() as i32;
-    frame.op_stack.push(StackFrameValue::Int(i1 << i2));
+    let distance = frame.popi64() as u32;
+    let value = frame.popi64() as i32;
+    let result = value.wrapping_shl(distance);
+    frame.op_stack.push(StackFrameValue::Int(result));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn lshl(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let l2 = frame.popi64() ;
-    let l1 = frame.popi64() ;
-    frame.op_stack.push(StackFrameValue::Long(l1 << l2));
+    let distance = frame.popi64() as u32;
+    let value = frame.popi64();
+    let result = value.wrapping_shl(distance);
+    frame.op_stack.push(StackFrameValue::Long(result));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn ishr(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let i2 = frame.popi64() as i32;
-    let i1 = frame.popi64() as i32;
-    frame.op_stack.push(StackFrameValue::Int(i1 >> i2));
+    let distance = frame.popi64() as u32;
+    let value = frame.popi64() as i32;
+    let result = value.wrapping_shr(distance);
+    frame.op_stack.push(StackFrameValue::Int(result));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn lshr(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let l2 = frame.popi64() ;
-    let l1 = frame.popi64() ;
-    frame.op_stack.push(StackFrameValue::Long(l1 >> l2));
+    let distance = frame.popi64() as u32;
+    let value = frame.popi64();
+    let result = value.wrapping_shr(distance);
+    frame.op_stack.push(StackFrameValue::Long(result));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn iushr(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let l2 = frame.popi64() as u32;
-    let l1 = frame.popi64() as u32;
-    frame.op_stack.push(StackFrameValue::Int((l1 >> l2) as i32));
+    let distance = frame.popi64() as u32;
+    let value = frame.popi64() as u32;
+    let result = value.wrapping_shr(distance) as i32;
+    frame.op_stack.push(StackFrameValue::Int(result));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn lushr(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let l2 = frame.popi64() ;
-    let l1 = frame.popi64() ;
-    frame
-        .op_stack
-        .push(StackFrameValue::Long(l1 >> l2));
+    let distance = frame.popi64() as u32;
+    let value = frame.popi64() as u64;
+    let result = value.wrapping_shr(distance) as i64;
+    frame.op_stack.push(StackFrameValue::Long(result));
     frame.pc += 1;
     Ok(())
 }
@@ -347,7 +357,7 @@ pub fn iinc(frame: &mut StackFrame) ->Result<(),Throwable>{
         StackFrameValue::U32(data) =>  *data as i64,
         _ => panic!(),
     };
-    frame.local[index as usize] =  StackFrameValue::Int((i as i32) + i32::from(_const));
+    frame.local[index as usize] =  StackFrameValue::Int((i as i32).wrapping_add(i32::from(_const)));
     frame.pc += 3;
     Ok(())
 }

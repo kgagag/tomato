@@ -214,6 +214,11 @@ public class Test {
         new Test95().test();
         new Test97().test();
         new SimpleBasicTypeTestRunner().test();
+        IntegerArithmeticTest.testZeroDivisor();
+        IntegerArithmeticTest.testDivisionOverflow();
+        IntegerArithmeticTest.testWraparound();
+        IntegerArithmeticTest.testIntShifts();
+        IntegerArithmeticTest.testLongShifts();
         IntegerCacheTest.test();
         FloatingPointTest.testDivision();
         FloatingPointTest.testNegation();

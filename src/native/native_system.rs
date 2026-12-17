@@ -10,10 +10,47 @@ use crate::{
         value::{as_i32, StackFrameValue},
     },
     runtime::{heap::Heap, metaspace::Metaspace},
+    utils::java,
 };
 
 extern crate env_logger;
 extern crate log;
+
+const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
+pub fn init_properties(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let owner = "java/lang/TomatoProperties".to_owned();
+    crate::classloader::class_loader::find_class(&owner, stack, heap, metaspace)?;
+    let props = metaspace.get_field_value_from_root(&owner, &"defaults".into())?;
+    let system = "java/lang/System".to_owned();
+    metaspace.put_field_value_to_root(&system, &"props".into(), props)?;
+    let line = java::create_string_object(NEWLINE.into(), stack, heap, metaspace)?;
+    metaspace.put_field_value_to_root(&system, &"lineSeparator".into(), StackFrameValue::Reference(line))
+}
+
+pub fn property(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let arg = stack.last_mut().unwrap().op_stack.pop().unwrap();
+    let key = java::convert_to_rust_string(arg, stack, heap, metaspace)?;
+    let value = match key.as_str() {
+        "file.separator" => std::path::MAIN_SEPARATOR.to_string(),
+        "path.separator" => if cfg!(windows) { ";" } else { ":" }.to_owned(),
+        "line.separator" => NEWLINE.to_owned(),
+        "user.dir" => std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned(),
+        "java.io.tmpdir" => std::env::temp_dir().to_string_lossy().into_owned(),
+        _ => return Err(Exception::IllegalArgumentException(key).into()),
+    };
+    let id = java::create_string_object(value, stack, heap, metaspace)?;
+    stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id));
+    Ok(())
+}
 
 pub fn array_copy(frame: &mut StackFrame, heap: &mut Heap) -> Result<(), Throwable> {
     let len = as_i32(&frame.op_stack.pop().unwrap())?;

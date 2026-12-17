@@ -291,6 +291,23 @@ public class Test {
         NativeCallTest.testReservedNames();
         NativeCallTest.testNativeReturn();
 
+        // 正则、格式化和系统属性
+        RegexTest.test();
+        MatcherTest.test();
+        RegexReplaceTest.test();
+        RegexSplitTest.test();
+        RegexSyntaxTest.test();
+        RegexBoundaryTest.test();
+        FloatingTextTest.test();
+        SystemPropertiesTest.test();
+        FormatTest.test();
+        FormatterTest.test();
+        LocaleTest.test();
+        ReferenceTest.test();
+        FormatFlagsTest.test();
+        FormatExceptionTest.test();
+        RegexMatrixTest.test();
+
         // 对象身份、数组反射和浅拷贝
         SystemIdentityTest.test();
         ReflectArrayLengthTest.test();

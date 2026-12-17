@@ -37,10 +37,23 @@ pub fn run_native(
     match key {
         // Tomato 的内建方法由此表静态注册，普通用户类的同名方法仍要走查找失败路径。
         (
-            "java/lang/Object" | "java/lang/System" | "java/lang/Class" | "java/lang/Thread",
+            "java/lang/Object" | "java/lang/Class" | "java/lang/Thread",
             "registerNatives",
             "()V",
         ) => Ok(()),
+        ("java/lang/System", "registerNatives", "()V") => {
+            native_system::init_properties(vm_stack, heap, metaspace)
+        }
+        ("java/lang/TomatoProperties", "get", "(Ljava/lang/String;)Ljava/lang/String;") => {
+            native_system::property(vm_stack, heap, metaspace)
+        }
+        ("java/lang/Runtime", "availableProcessors", "()I") => {
+            let frame = vm_stack.last_mut().unwrap();
+            frame.op_stack.pop();
+            let count = std::thread::available_parallelism().map_or(1, |n| n.get());
+            frame.op_stack.push(StackFrameValue::Int(count as i32));
+            Ok(())
+        }
         (
             "java/security/AccessController",
             "doPrivileged",
@@ -146,6 +159,11 @@ pub fn run_native(
         ("java/lang/Float", "intBitsToFloat", "(I)F") => {
             let frame_index = vm_stack.len() - 1;
             int_bits_to_float(&mut vm_stack[frame_index]);
+            Ok(())
+        }
+        // 与 monitorenter 一致，单线程模式只消费接收者，没有等待线程。
+        ("java/lang/Object", "notifyAll", "()V") => {
+            vm_stack.last_mut().unwrap().op_stack.pop();
             Ok(())
         }
         ("java/lang/Object", "clone", "()Ljava/lang/Object;") => {

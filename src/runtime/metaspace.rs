@@ -113,7 +113,7 @@ impl Metaspace {
             }
             curr_class_name = class.super_class_name.clone();
         }
-        panic!("method not found");
+        (None, &self.classes[self.class_map[class_name]])
     }
 
     /**

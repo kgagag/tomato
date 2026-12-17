@@ -93,6 +93,11 @@ public class Test {
         InterfaceTest interfaceTest = new Test22();
         interfaceTest.test(20240320, 5);
         new Test23().test();
+        MethodDispatchTest.testInterfaceSlots();
+        MethodDispatchTest.testOverloadAndOverride();
+        MethodDispatchTest.testNullReceivers();
+        MethodDispatchTest.testInterfaceThrow();
+        MethodDispatchTest.testArrayObjectMethod();
         InstanceOfTest.testNull();
         InstanceOfTest.testHierarchy();
         InstanceOfTest.testArrays();

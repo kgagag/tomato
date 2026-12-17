@@ -1,344 +1,183 @@
-use std::fmt::format;
-use std::u32;
+use crate::{
+    classfile::class::ConstantPoolInfo as Cp,
+    classloader::class_loader,
+    common::{
+        error::{ClassChangeType, Exception, JvmError, Throwable},
+        stack_frame::{init_stack_frame, StackFrame},
+        value::StackFrameValue,
+    },
+    native::native::run_native,
+    runtime::{heap::Heap, metaspace::Metaspace},
+    utils::{debug::dprint, u8c::u8s_to_u16},
+};
 
-use crate::classfile::class;
-use crate::classfile::class::ConstantPoolInfo;
-use crate::classfile::class::MethodInfo;
-use crate::classloader::class_loader;
-use crate::common::error::Throwable;
-use crate::common::param::DataType;
-use crate::common::stack_frame;
-use crate::common::stack_frame::create_stack_frame;
-use crate::common::stack_frame::init_stack_frame;
-use crate::common::stack_frame::StackFrame;
-use crate::common::value::StackFrameValue;
-use crate::native::native::run_native;
-use crate::runtime::heap::Heap;
-use crate::runtime::metaspace::Metaspace;
-use crate::utils::debug::dprint;
-use crate::utils::u8c::u8s_to_u16;
-use log::info;
-use log::warn;
-
-pub fn invokespecial(
-    vm_stack: &mut Vec<StackFrame>,
-    heap: &mut Heap,
-    metaspace: &mut Metaspace,
-) -> Result<(), Throwable> {
-    let frame_index = vm_stack.len() - 1;
-    let (target_class_name, method_name, descriptor) = {
-        let this_class = &metaspace.classes[vm_stack[frame_index].class];
-        let (class_index, name_and_type_index) = match &this_class.constant_pool[u8s_to_u16(
-            &vm_stack[frame_index].code
-                [(vm_stack[frame_index].pc + 1)..(vm_stack[frame_index].pc + 3)],
-        ) as usize]
-        {
-            ConstantPoolInfo::Methodref(class_index, name_and_type_index) => {
-                (class_index, name_and_type_index)
-            }
-            _ => panic!(),
-        };
-        // 通过链式调用减少嵌套
-        let target_class_name = Some(&this_class.constant_pool[*class_index as usize])
-            .and_then(|cp_info| match cp_info {
-                ConstantPoolInfo::Class(name_index) => {
-                    Some(&this_class.constant_pool[*name_index as usize])
-                }
-                _ => None,
-            })
-            .and_then(|name_info| match name_info {
-                ConstantPoolInfo::Utf8(target_class_name) => Some(target_class_name),
-                _ => None,
-            });
-
-        // 继续减少嵌套并简化逻辑
-        let (method_name, descriptor) =
-            match &this_class.constant_pool[*name_and_type_index as usize] {
-                ConstantPoolInfo::NameAndType(name_index, descriptor_index) => {
-                    let method_name = match &this_class.constant_pool[*name_index as usize] {
-                        ConstantPoolInfo::Utf8(name) => name,
-                        _ => panic!(),
-                    };
-                    let descriptor = match &this_class.constant_pool[*descriptor_index as usize] {
-                        ConstantPoolInfo::Utf8(desc) => desc,
-                        _ => panic!(),
-                    };
-                    (method_name, descriptor)
-                }
-                _ => panic!(),
-            };
-        (
-            target_class_name.unwrap().clone(),
-            method_name.clone(),
-            descriptor.clone(),
-        )
-    };
-    //let target_class: &mut class::Class = class_loader::find_class(&target_class_name, vm_stack, heap, metaspace);
-    let (method, class) =
-        metaspace.get_method_from_root(&target_class_name, &method_name, &descriptor);
-    //先移动
-    vm_stack[frame_index].pc += 3;
-    let method = method.unwrap();
-    if method.access_flag & 0x0100 == 0 {
-        let mut new_frame = init_stack_frame(&mut vm_stack[frame_index], &method, 1);
-        let v = vm_stack[frame_index].op_stack.pop();
-        match v {
-            Some(obj) => {
-                new_frame.local[0] = obj;
-            }
-            None => {
-                panic!("error");
-            }
-        }
-        vm_stack.push(new_frame);
-    } else {
-        run_native(&mut method.clone(), vm_stack, heap, metaspace)?;
-    }
-    Ok(())
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Virtual,
+    Interface,
+    Special,
+    Static,
 }
 
-pub fn invokeinterface(
-    vm_stack: &mut Vec<StackFrame>,
+fn method_ref(
+    frame: &StackFrame,
+    metaspace: &Metaspace,
+    kind: Kind,
+) -> Result<(String, String, String), Throwable> {
+    let class = &metaspace.classes[frame.class];
+    let invalid = || {
+        JvmError::class_format(
+            &class.class_name,
+            "Invalid method reference",
+            Some(frame.pc as u32),
+        )
+    };
+    let pool = &class.constant_pool;
+    let index = u8s_to_u16(&frame.code[frame.pc + 1..frame.pc + 3]) as usize;
+    let (owner, signature) = match pool.get(index) {
+        Some(Cp::Methodref(owner, signature)) if kind != Kind::Interface => (owner, signature),
+        // Java 8 的静态接口方法和 Interface.super.method() 也使用 InterfaceMethodref。
+        Some(Cp::InterfaceMethodref(owner, signature)) if kind != Kind::Virtual => {
+            (owner, signature)
+        }
+        _ => return Err(invalid().into()),
+    };
+    let owner = class.class_name_at(*owner).ok_or_else(invalid)?;
+    let Some(Cp::NameAndType(name, desc)) = pool.get(*signature as usize) else {
+        return Err(invalid().into());
+    };
+    let (Some(Cp::Utf8(name)), Some(Cp::Utf8(desc))) =
+        (pool.get(*name as usize), pool.get(*desc as usize))
+    else {
+        return Err(invalid().into());
+    };
+    Ok((owner.clone(), name.clone(), desc.clone()))
+}
+
+fn invoke(
+    kind: Kind,
+    stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let frame_index: usize = vm_stack.len() - 1;
-    let mut new_frame = {
-        let frame = &mut vm_stack[frame_index];
-        //let class_name =metaspace.classes[];
-        let cnt = frame.code[frame.pc + 3];
-        let mut tmp: Vec<StackFrameValue> = Vec::new();
-        for _i in 1..cnt {
-            tmp.push(frame.op_stack.pop().unwrap());
-        }
-        let v = frame.op_stack.pop().unwrap();
-        for _i in 1..cnt {
-            frame.op_stack.push(tmp.pop().unwrap());
-        }
-
-        let (method_name, descriptor) = {
-            let this_class: &mut class::Class = &mut metaspace.classes[frame.class];
-            let (_class_index, name_and_type_index) = match &this_class.constant_pool
-                [u8s_to_u16(&frame.code[(frame.pc + 1)..(frame.pc + 3)]) as usize]
-            {
-                ConstantPoolInfo::InterfaceMethodref(class_index, name_and_type_index) => {
-                    (class_index, name_and_type_index)
-                }
-                _ => panic!(),
-            };
-
-            let (method_name, descriptor) = match &this_class.constant_pool
-                [*name_and_type_index as usize]
-            {
-                ConstantPoolInfo::NameAndType(name_index, descriptor_index) => {
-                    let method_name = match &this_class.constant_pool[*name_index as usize] {
-                        ConstantPoolInfo::Utf8(name) => name,
-                        _ => panic!(),
-                    };
-                    let descriptor = match &this_class.constant_pool[*descriptor_index as usize] {
-                        ConstantPoolInfo::Utf8(desc) => desc,
-                        _ => panic!(),
-                    };
-                    (method_name, descriptor)
-                }
-                _ => panic!(),
-            };
-
-            (method_name.clone(), descriptor.clone())
-        };
-
-        let class_name = {
-            match v {
-                StackFrameValue::Reference(id) => {
-                    let class_id = heap.get_class(id);
-                    metaspace.classes[class_id as usize].class_name.clone()
-                }
-                _ => panic!(),
+    let frame = stack.last().unwrap();
+    let (owner, name, descriptor) = method_ref(frame, metaspace, kind)?;
+    let is_static = kind == Kind::Static;
+    let lookup = if is_static {
+        owner
+    } else {
+        // invokeinterface 的 count 按槽计数，Tomato 操作数栈中 long/double 各占一个值。
+        let depth = get_parameter_count(&descriptor) + 1;
+        let receiver = frame
+            .op_stack
+            .len()
+            .checked_sub(depth)
+            .and_then(|i| frame.op_stack.get(i));
+        let id = match receiver {
+            Some(StackFrameValue::Reference(id)) => *id,
+            Some(StackFrameValue::Null) => {
+                return Err(Exception::null_pointer("Null receiver").into())
+            }
+            _ => {
+                return Err(JvmError::class_format(
+                    &frame.class_name,
+                    "Invalid receiver",
+                    Some(frame.pc as u32),
+                )
+                .into())
             }
         };
-        let (method, class) =
-            metaspace.get_method_from_root(&class_name, &method_name, &descriptor);
-        let mut new_frame: StackFrame = init_stack_frame(frame, &method.unwrap(), 1);
-        new_frame.local[0] = v;
-        new_frame
+        if kind == Kind::Special {
+            owner
+        } else if heap.is_array(id as usize) {
+            "java/lang/Object".to_owned()
+        } else {
+            let id = heap.get_object_class_id(id as usize)?;
+            metaspace.classes[id as usize].class_name.clone()
+        }
     };
-    //push_stack_frame(new_frame);
-    vm_stack.push(new_frame);
-    vm_stack[frame_index].pc += 4;
+
+    if is_static || kind == Kind::Special {
+        class_loader::find_class(&lookup, stack, heap, metaspace)?;
+    }
+    // 构造方法不继承。普通方法按名称和完整描述符沿父类查找。
+    let method = if name == "<init>" {
+        metaspace.get_method_from_pool(&lookup, &name, &descriptor)
+    } else {
+        metaspace
+            .get_method_from_root(&lookup, &name, &descriptor)
+            .0
+    };
+    let method = method.ok_or_else(|| JvmError::NoSuchMethodError {
+        class_name: lookup.clone(),
+        method_name: name.clone(),
+        method_descriptor: Some(descriptor.clone()),
+        message: "Method not found".into(),
+    })?;
+    if (method.access_flag & 0x0008 != 0) != is_static {
+        return Err(JvmError::IncompatibleClassChangeError {
+            class_name: lookup,
+            change_type: ClassChangeType::StaticNonStaticChanged,
+            message: name,
+        }
+        .into());
+    }
+    if method.access_flag & 0x0400 != 0 {
+        return Err(JvmError::AbstractMethodError {
+            class_name: lookup,
+            method_name: name,
+            message: descriptor,
+        }
+        .into());
+    }
+
+    let frame = stack.last_mut().unwrap();
+    frame.pc += if kind == Kind::Interface { 5 } else { 3 };
+    if is_static && method.class_name == "tomato/test/StringHelper" && name == "print20240503" {
+        let value = frame.op_stack.pop().unwrap();
+        return dprint(value, stack, heap, metaspace);
+    }
+    if method.access_flag & 0x0100 != 0 {
+        return run_native(&method.clone(), stack, heap, metaspace);
+    }
+    let mut callee = init_stack_frame(frame, method, usize::from(!is_static));
+    if !is_static {
+        callee.local[0] = frame.op_stack.pop().unwrap();
+    }
+    stack.push(callee);
     Ok(())
 }
 
 pub fn invokevirtual(
-    vm_stack: &mut Vec<StackFrame>,
+    stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let frame_index = vm_stack.len() - 1;
-    let (method_name, descriptor) = {
-        let this_class = &metaspace.classes[vm_stack[frame_index].class];
-        let (class_index, name_and_type_index) = match &this_class.constant_pool[u8s_to_u16(
-            &vm_stack[frame_index].code
-                [(vm_stack[frame_index].pc + 1)..(vm_stack[frame_index].pc + 3)],
-        ) as usize]
-        {
-            ConstantPoolInfo::Methodref(class_index, name_and_type_index) => {
-                (class_index, name_and_type_index)
-            }
-            _ => panic!(),
-        };
+    invoke(Kind::Virtual, stack, heap, metaspace)
+}
 
-        // 通过链式调用减少嵌套
-        let target_class_name = Some(&this_class.constant_pool[*class_index as usize])
-            .and_then(|cp_info| match cp_info {
-                ConstantPoolInfo::Class(name_index) => {
-                    Some(&this_class.constant_pool[*name_index as usize])
-                }
-                _ => None,
-            })
-            .and_then(|name_info| match name_info {
-                ConstantPoolInfo::Utf8(target_class_name) => Some(target_class_name),
-                _ => None,
-            });
+pub fn invokeinterface(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    invoke(Kind::Interface, stack, heap, metaspace)
+}
 
-        // 继续减少嵌套并简化逻辑
-        let (method_name, descriptor) =
-            match &this_class.constant_pool[*name_and_type_index as usize] {
-                ConstantPoolInfo::NameAndType(name_index, descriptor_index) => {
-                    let method_name = match &this_class.constant_pool[*name_index as usize] {
-                        ConstantPoolInfo::Utf8(name) => name,
-                        _ => panic!(),
-                    };
-                    let descriptor = match &this_class.constant_pool[*descriptor_index as usize] {
-                        ConstantPoolInfo::Utf8(desc) => desc,
-                        _ => panic!(),
-                    };
-                    //
-                    (method_name, descriptor)
-                }
-                _ => panic!(),
-            };
-        (method_name.clone(), descriptor.clone())
-    };
-    let parem_len = get_parameter_count(&descriptor);
-    let sfv = vm_stack[frame_index].op_stack[vm_stack[frame_index].op_stack.len() - parem_len - 1];
-    let method = {
-        let mut method: Option<&MethodInfo> = None;
-        match sfv {
-            StackFrameValue::Reference(id) => {
-                let class_id = heap.get_object_class_id(id as usize)?;
-                let (m, c) = metaspace.get_method_from_root(
-                    &metaspace.classes[class_id as usize].class_name.clone(),
-                    &method_name,
-                    &descriptor,
-                );
-                if m.is_none() {
-                    return Err(Throwable::Error(
-                        crate::common::error::JvmError::NoSuchMethodError {
-                            class_name: metaspace.classes[class_id as usize].class_name.clone(),
-                            method_name: method_name.clone(),
-                            method_descriptor: Some(descriptor.clone()),
-                            message: "method not fund error".to_string(),
-                        },
-                    ));
-                }
-                method = m;
-            }
-            _ => {
-                return Err(Throwable::Exception(
-                    crate::common::error::Exception::NullPointerException(
-                        "Null pointer exception".to_string(),
-                    ),
-                ))
-            }
-        }
-        method
-    };
-    let method = method.unwrap();
-    if method.access_flag & 0x0100 == 0 {
-        let mut new_frame = stack_frame::init_stack_frame(&mut vm_stack[frame_index], &method, 1);
-        new_frame.local[0] = vm_stack[frame_index].op_stack.pop().unwrap();
-        vm_stack.push(new_frame);
-    } else {
-        run_native(&mut method.clone(), vm_stack, heap, metaspace)?;
-    }
-    vm_stack[frame_index].pc += 3;
-    Ok(())
+pub fn invokespecial(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    invoke(Kind::Special, stack, heap, metaspace)
 }
 
 pub fn invokestatic(
-    vm_stack: &mut Vec<StackFrame>,
+    stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let frame_index = vm_stack.len() - 1;
-    let (target_class_name, method_name, descriptor) = {
-        let this_class = &metaspace.classes[vm_stack[frame_index].class];
-        let (class_index, name_and_type_index) = match &this_class.constant_pool[u8s_to_u16(
-            &vm_stack[frame_index].code
-                [(vm_stack[frame_index].pc + 1)..(vm_stack[frame_index].pc + 3)],
-        ) as usize]
-        {
-            ConstantPoolInfo::Methodref(class_index, name_and_type_index) => {
-                (class_index, name_and_type_index)
-            }
-            _ => panic!(),
-        };
-
-        // 通过链式调用减少嵌套
-        let target_class_name = Some(&this_class.constant_pool[*class_index as usize])
-            .and_then(|cp_info| match cp_info {
-                ConstantPoolInfo::Class(name_index) => {
-                    Some(&this_class.constant_pool[*name_index as usize])
-                }
-                _ => None,
-            })
-            .and_then(|name_info| match name_info {
-                ConstantPoolInfo::Utf8(target_class_name) => Some(target_class_name),
-                _ => None,
-            });
-
-        // 继续减少嵌套并简化逻辑
-        let (method_name, descriptor) =
-            match &this_class.constant_pool[*name_and_type_index as usize] {
-                ConstantPoolInfo::NameAndType(name_index, descriptor_index) => {
-                    let method_name = match &this_class.constant_pool[*name_index as usize] {
-                        ConstantPoolInfo::Utf8(name) => name,
-                        _ => panic!(),
-                    };
-                    let descriptor = match &this_class.constant_pool[*descriptor_index as usize] {
-                        ConstantPoolInfo::Utf8(desc) => desc,
-                        _ => panic!(),
-                    };
-                    //metaspace.get_method_from_root(class_name, method_name, descriptor)
-                    (method_name, descriptor)
-                }
-                _ => panic!(),
-            };
-        (
-            target_class_name.unwrap().clone(),
-            method_name.clone(),
-            descriptor.clone(),
-        )
-    };
-
-    //确保加载
-    class_loader::find_class(&target_class_name, vm_stack, heap, metaspace)?;
-    let (method, class) =
-        metaspace.get_method_from_root(&target_class_name, &method_name, &descriptor);
-    let method = method.unwrap();
-    //先移动
-    vm_stack[frame_index].pc += 3;
-    //我写的辅助调试输出的工具
-    if method.method_name == "print20240503" {
-        let v = vm_stack[frame_index].op_stack.pop().unwrap();
-        dprint(v, vm_stack, heap, metaspace);
-    } else if method.access_flag & 0x0100 == 0 {
-        let new_frame = init_stack_frame(&mut vm_stack[frame_index], &method, 0);
-        vm_stack.push(new_frame);
-    } else {
-        run_native(&method.clone(), vm_stack, heap, metaspace)?;
-    }
-    Ok(())
+    invoke(Kind::Static, stack, heap, metaspace)
 }
 
 pub fn get_parameter_count(descriptor: &str) -> usize {

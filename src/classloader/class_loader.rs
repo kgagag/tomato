@@ -85,7 +85,7 @@ thread_local! {
     static ARCHIVE_CACHE: Mutex<HashMap<String, ZipArchive<BufReader<std::fs::File>>>> = Mutex::new(HashMap::new());
 }
 
-fn read_class_from_jar(jar_path: &str, class_name: &str) -> Option<Vec<u8>> {
+fn read_jar_entry(jar_path: &str, name: &str) -> Option<Vec<u8>> {
     ARCHIVE_CACHE.with(|cache| {
         let mut cache_lock = cache.lock().unwrap();
 
@@ -100,85 +100,93 @@ fn read_class_from_jar(jar_path: &str, class_name: &str) -> Option<Vec<u8>> {
             }
         };
 
-        // 读取类文件
-        let mut entry = archive.by_name(class_name).ok()?;
+        let mut entry = archive.by_name(name).ok()?;
         let mut buffer = Vec::new();
         entry.read_to_end(&mut buffer).ok()?;
         Some(buffer)
     })
 }
 
-fn get_class_from_disk(name: &String) -> Result<Vec<u8>, Throwable> {
-    let mut name_with_ext = name.to_string();
-    name_with_ext.push_str(".class");
+pub(crate) fn runtime_jar(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    if path.exists() { return path; }
+    let bin = dir.join("bin").join(name);
+    if bin.exists() { return bin; }
+    env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(name)))
+        .filter(|jar| jar.exists()).unwrap_or(bin)
+}
 
-    match env::current_dir() {
-        Ok(path) => {
-            // 构建路径（默认）
-            let mut mod_jre_jar_path = path.join("rt-mod.jar");
-            let mut rt_jar_path = path.join("rt.jar");
+// 命令行启动一次只运行一个应用，所有 Java 线程共享相同的入口 JAR。
+static APPLICATION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-            //为了兼容在vscode中运行
-            if !mod_jre_jar_path.exists() {
-                mod_jre_jar_path = path.join("bin/rt-mod.jar");
+pub fn open_application(path: String) -> Result<String, String> {
+    let manifest = read_jar_entry(&path, "META-INF/MANIFEST.MF")
+        .ok_or_else(|| format!("-jar 无法读取 {path} 或缺少 META-INF/MANIFEST.MF"))?;
+    // 续行的第一个空格不属于属性值。只查主段，忽略各条目的属性。
+    let text = String::from_utf8(manifest).map_err(|_| "-jar 清单编码无效")?;
+    let text = text.replace("\r\n", "\n").replace('\r', "\n").replace("\n ", "");
+    let main = text.lines().take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.eq_ignore_ascii_case("Main-Class"))
+        .map(|(_, value)| value.trim().replace('.', "/"))
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("-jar {path} 的清单缺少 Main-Class"))?;
+    APPLICATION.set(path).map_err(|_| "-jar 重复设置应用路径")?;
+    Ok(main)
+}
+
+// 与 sun.misc.Launcher 的资源顺序一致，应用不能覆盖运行库的实现。
+pub(crate) fn read_resource(name: &str, source: i64) -> Option<Vec<u8>> {
+    match source {
+        0 | 1 => {
+            let jar = if source == 0 { "rt-mod.jar" } else { "rt.jar" };
+            let path = runtime_jar(&env::current_dir().ok()?, jar);
+            if source == 0 {
+                return read_jar_entry(&path.to_string_lossy(), name);
             }
 
-            if !rt_jar_path.exists() {
-                rt_jar_path = path.join("bin/rt.jar");
+            // 可选的 Java 8 运行库必须配套使用，不能把不同版本的 JSSE 和 rt.jar 混用。
+            let lib = path.parent()?.join("lib");
+            let installed = lib.join("rt.jar");
+            let full = installed.is_file();
+            let rt = if full { installed } else { path };
+            if let Some(data) = read_jar_entry(&rt.to_string_lossy(), name) {
+                return Some(data);
             }
-
-            // 先从rt-mod.jar中查找
-            if mod_jre_jar_path.exists() {
-                let result =
-                    read_class_from_jar(&mod_jre_jar_path.to_string_lossy(), &name_with_ext);
-                match result {
-                    Some(code) => return Ok(code),
-                    None => {
-                        // 从rt.jar中查找
-                        if rt_jar_path.exists() {
-                            let result =
-                                read_class_from_jar(&rt_jar_path.to_string_lossy(), &name_with_ext);
-                            match result {
-                                Some(code) => return Ok(code),
-                                None => {
-                                    log::debug!("从rt.jar中未找到{}", name_with_ext);
-                                    return Err(Throwable::Error(JvmError::NoClassDefFoundError  {
-                                        class_name: (name.clone()),
-                                        cause: (Some(format!("Class {} not found", name))),
-                                        message: (format!("Class {} not found", name)),
-                                    }));
-                                }
-                            }
-                        } else {
-                            return Err(Throwable::Error(JvmError::NoClassDefFoundError {
-                                class_name: (name.clone()),
-                                cause: (Some(format!("rt.jar not found"))),
-                                message: (format!("Class {} not found", name)),
-                            }));
-                        }
-                    }
-                }
+            let jar = if name.starts_with("javax/crypto/") {
+                "jce.jar"
+            } else if name.starts_with("com/sun/crypto/") {
+                "ext/sunjce_provider.jar"
+            } else if full && !name.ends_with(".class") {
+                "resources.jar"
+            } else if full && (name.starts_with("sun/security/") || name.starts_with("com/sun/net/ssl/")) {
+                "jsse.jar"
             } else {
-                return Err(Throwable::Error(JvmError::NoClassDefFoundError {
-                    class_name: (name.clone()),
-                    cause: (Some(format!("rt-mod.jar not found"))),
-                    message: (format!("Class {} not found", name)),
-                }));
-            }
+                return None;
+            };
+            read_jar_entry(&lib.join(jar).to_string_lossy(), name)
         }
-        Err(_e) => {
-            return Err(Throwable::Error(JvmError::NoClassDefFoundError {
-                class_name: (name.clone()),
-                cause: (Some(format!("Class {} not found", name))),
-                message: (format!("Class {} not found", name)),
-            }))
-        }
+        2 => read_jar_entry(APPLICATION.get()?, name),
+        _ => None,
     }
+}
+
+fn get_class_from_disk(name: &str) -> Result<Vec<u8>, Throwable> {
+    let entry = format!("{name}.class");
+    (0..3).find_map(|source| read_resource(&entry, source)).ok_or_else(|| {
+        JvmError::no_class_def_found(name, format!("Class {name} not found"), None).into()
+    })
 }
 
 // 只读 class 文件，不注册类或执行静态初始化。
 pub(crate) fn read_class_file(name: &String) -> Result<Class, Throwable> {
-    let buffer: Vec<u8> = get_class_from_disk(name)?;
+    parse_class(name, get_class_from_disk(name)?)
+}
+
+fn parse_class(name: &String, buffer: Vec<u8>) -> Result<Class, Throwable> {
+    if buffer.len() < 24 || !buffer.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
+        return Err(JvmError::class_format(name, "Invalid class file header", None).into());
+    }
     let mut cursor = io::Cursor::new(buffer);
     let mut class: Class = Class::new();
     class.magic = get_magic(&mut cursor);
@@ -211,7 +219,29 @@ pub fn load_class(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<Class, Throwable> {
-    let mut class = read_class_file(name)?;
+    link_parent(read_class_file(name)?, vm_stack, heap, metaspace)
+}
+
+// 运行时生成的类与 JAR 中的类共用解析、父类布局和注册过程。
+pub(crate) fn define_class(
+    name: &String, bytes: Vec<u8>, stack: &mut Vec<StackFrame>, heap: &mut Heap, space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    if space.class_map.contains_key(name) {
+        return Err(JvmError::class_format(name, "Invalid or duplicate class", None).into());
+    }
+    let class = parse_class(name, bytes)?;
+    if class.class_name_at(class.this_class) != Some(name) || class.super_class == class.this_class {
+        return Err(JvmError::class_format(name, "Invalid class name or superclass", None).into());
+    }
+    let class = link_parent(class, stack, heap, space)?;
+    register_class(class, heap, space)?;
+    Ok(())
+}
+
+fn link_parent(
+    mut class: Class, vm_stack: &mut Vec<StackFrame>, heap: &mut Heap, metaspace: &mut Metaspace,
+) -> Result<Class, Throwable> {
+    let name = &class.class_name;
     if class.super_class != 0x00 {
         let parent = class.class_name_at(class.super_class)
             .ok_or_else(|| JvmError::class_format(name, "Invalid superclass", None))?.clone();
@@ -695,7 +725,7 @@ pub fn get_attribute(
         let cons = constant_pool.get(attribute_name_index as usize).ok_or_else(invalid)?;
         match cons {
             ConstantPoolInfo::Utf8(attr_name) => {
-                if matches!(attr_name.as_str(), "InnerClasses" | "EnclosingMethod" | "Signature" | "RuntimeVisibleAnnotations") {
+                if matches!(attr_name.as_str(), "InnerClasses" | "EnclosingMethod" | "Signature" | "RuntimeVisibleAnnotations" | "RuntimeVisibleParameterAnnotations" | "AnnotationDefault" | "MethodParameters") {
                     ans.push(AttributeInfo::Reflection(attr_name.clone(), attr_info));
                 } else if attr_name == "BootstrapMethods" {
                     if ans.iter().any(|a| matches!(a, AttributeInfo::BootstrapMethods(_))) {

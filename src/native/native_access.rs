@@ -3,7 +3,7 @@ use crate::{
     common::{
         error::{Exception, JvmError, Throwable},
         param::DataType,
-        stack_frame::{init_stack_frame, StackFrame},
+        stack_frame::{push_stack_frame, StackFrame},
         value::StackFrameValue::{self, Null, Reference},
     },
     interpreter::instructions::opcode_field::{read_value, write_value},
@@ -22,7 +22,7 @@ fn reference(value: StackFrameValue) -> Result<u32, Throwable> {
     }
 }
 
-fn class_name(mirror: u32, heap: &Heap, space: &Metaspace) -> Result<String, Throwable> {
+pub(super) fn class_name(mirror: u32, heap: &Heap, space: &Metaspace) -> Result<String, Throwable> {
     let class = &space.classes[space.class_map["java/lang/Class"]];
     let name = heap
         .get_field_ptr(mirror, class.field_info["name"].offset)
@@ -31,7 +31,7 @@ fn class_name(mirror: u32, heap: &Heap, space: &Metaspace) -> Result<String, Thr
 }
 
 // slot 是声明类中原始字段表或方法表的序号，不能按接收者的同名字段查找。
-fn member(id: u32, heap: &Heap, space: &Metaspace) -> Result<(String, usize), Throwable> {
+pub(super) fn member(id: u32, heap: &Heap, space: &Metaspace) -> Result<(String, usize), Throwable> {
     let fields = &space.classes[heap.get_object_class_id(id as usize)? as usize].field_info;
     let owner = heap
         .get_field_ptr(id, fields["clazz"].offset)
@@ -114,8 +114,7 @@ pub fn field(
             .ok_or_else(invalid)?;
         let frame = stack.last_mut().unwrap();
         frame.op_stack.push(result);
-        let next = init_stack_frame(frame, method, 0);
-        stack.push(next);
+        push_stack_frame(stack, method)?;
     } else {
         stack.last_mut().unwrap().op_stack.push(result);
     }
@@ -191,10 +190,5 @@ pub fn call(
     if method.access_flag & 0x0100 != 0 {
         return super::native::run_native(&method, stack, heap, space);
     }
-    let mut callee = init_stack_frame(frame, &method, usize::from(!is_static));
-    if !is_static {
-        callee.local[0] = frame.op_stack.pop().unwrap();
-    }
-    stack.push(callee);
-    Ok(())
+    push_stack_frame(stack, &method)
 }

@@ -1,8 +1,12 @@
 use std::process::Command;
 
 #[test]
-fn jar_launch_never_silently_runs_the_default_suite_or_exits_successfully() {
-    for args in [&["-jar"][..], &["-jar", "demo.jar"], &["demo.jar"]] {
+fn missing_jar_never_silently_runs_the_default_suite_or_exits_successfully() {
+    for args in [
+        &["-jar"][..],
+        &["-jar", "Cargo.toml/missing.jar"],
+        &["Cargo.toml/missing.jar"],
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_tomato"))
             .args(args)
             .output()

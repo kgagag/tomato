@@ -55,7 +55,7 @@ pub(super) fn invoke(
             };
             frame.pause = Some(Pause::Park { object, millis });
         }
-        "interrupt" => space.threads.interrupt(receiver(frame)?),
+        "interrupt0" => space.threads.interrupt(receiver(frame)?),
         "interrupted0" => {
             let clear = frame.popi64() != 0;
             let target = receiver(frame)?;

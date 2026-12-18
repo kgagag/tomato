@@ -2,6 +2,7 @@ package tomato.test;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Parameter;
 
 public class ReflectConstructorTest {
     static class Sample {
@@ -21,7 +22,21 @@ public class ReflectConstructorTest {
         }
     }
 
+    public static int testParameters() {
+        try {
+            Constructor<?> ctor = Sample.class.getDeclaredConstructor(String.class, int[].class);
+            Parameter[] params = ctor.getParameters();
+            return params.length == 2 && params[0].getType() == String.class
+                    && params[1].getType() == int[].class && params[1].getDeclaringExecutable() == ctor
+                    && (params[1].isNamePresent() || "arg1".equals(params[1].getName()))
+                    ? Result.SUCCESS : Result.FAILED;
+        } catch (NoSuchMethodException e) {
+            return Result.FAILED;
+        }
+    }
+
     public static void main(String[] args) {
         Result.check("ReflectConstructorTest", test());
+        Result.check("ReflectConstructorTest", testParameters(), "testParameters");
     }
 }

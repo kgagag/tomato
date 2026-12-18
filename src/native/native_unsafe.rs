@@ -1,0 +1,394 @@
+use super::native_access::{class_name, member};
+use crate::{
+    common::{
+        error::{Exception, Throwable},
+        param::DataType,
+        stack_frame::StackFrame,
+        value::StackFrameValue::{Int, Long, Null, Reference},
+    },
+    interpreter::instructions::{
+        opcode_field::{read_value, write_value},
+        opcode_instanceof::check_store,
+    },
+    runtime::{
+        heap::{Heap, ARRAY_HEADER_SIZE_BASIC, ARRAY_HEADER_SIZE_REFERENCE},
+        metaspace::Metaspace,
+    },
+};
+
+fn invalid() -> Exception {
+    Exception::IllegalArgumentException("Invalid Unsafe type or offset".into())
+}
+
+pub(super) fn layout(
+    frame: &mut StackFrame,
+    heap: &Heap,
+    space: &Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    let stack = &mut frame.op_stack;
+    if op == "addressSize" {
+        stack.pop();
+        stack.push(Int(4)); // Tomato 堆地址为 32 位
+        return Ok(());
+    }
+    let Some(Reference(arg)) = stack.pop() else {
+        return Err(Exception::null_pointer("Unsafe layout").into());
+    };
+    stack.pop();
+    if op == "objectFieldOffset" {
+        let (owner, slot) = member(arg, heap, space)?;
+        let field = space.classes[space.class_map[&owner]]
+            .field_info
+            .values()
+            .nth(slot)
+            .filter(|f| f.access_flag & 8 == 0)
+            .ok_or_else(invalid)?;
+        stack.push(Long(field.offset as i64));
+        return Ok(());
+    }
+    let (base, scale) = match class_name(arg, heap, space)?.as_str() {
+        "[Z" | "[B" => (ARRAY_HEADER_SIZE_BASIC, 1),
+        "[S" | "[C" => (ARRAY_HEADER_SIZE_BASIC, 2),
+        "[I" | "[F" => (ARRAY_HEADER_SIZE_BASIC, 4),
+        "[J" | "[D" => (ARRAY_HEADER_SIZE_BASIC, 8),
+        name if name.starts_with("[L") || name.starts_with("[[") => {
+            (ARRAY_HEADER_SIZE_REFERENCE, 4)
+        }
+        _ => return Err(invalid().into()),
+    };
+    stack.push(Int(if op == "arrayBaseOffset" {
+        base as i32
+    } else {
+        scale
+    }));
+    Ok(())
+}
+
+// 偏移只在目标对象内有效。沿继承链核对实例字段，不能越过对象边界。
+fn field_type(space: &Metaspace, class_id: usize, offset: u32) -> Result<&DataType, Throwable> {
+    let mut class = &space.classes[class_id];
+    loop {
+        if let Some(field) = class
+            .field_info
+            .values()
+            .find(|f| f.offset == offset && f.access_flag & 8 == 0)
+        {
+            return Ok(&field.data_type);
+        }
+        if class.super_class_name.is_empty() {
+            return Err(invalid().into());
+        }
+        class = &space.classes[class.super_class_id];
+    }
+}
+
+enum Slot<'a> {
+    Field(&'a DataType),
+    Primitive(usize),
+    Object(usize),
+}
+
+// 数组偏移必须落在对应类型的元素起点，禁止越界和跨类型访问。
+fn array_slot(heap: &Heap, id: u32, offset: u32, op: &str) -> Result<Slot<'static>, Throwable> {
+    let (_, kind, depth) = heap.get_array_info(id);
+    let (base, scale) = match (kind, depth) {
+        (10, 1) if op.contains("Int") => (ARRAY_HEADER_SIZE_BASIC, 4),
+        (11, 1) if op.contains("Long") => (ARRAY_HEADER_SIZE_BASIC, 8),
+        _ if (kind == 12 || depth > 1) && op.contains("Object") => (ARRAY_HEADER_SIZE_REFERENCE, 4),
+        _ => return Err(invalid().into()),
+    };
+    let bytes = offset.checked_sub(base).ok_or_else(invalid)?;
+    if bytes % scale != 0 || bytes / scale >= heap.get_array_length(id) {
+        return Err(invalid().into());
+    }
+    let index = (bytes / scale) as usize;
+    Ok(if base == ARRAY_HEADER_SIZE_BASIC {
+        Slot::Primitive(index)
+    } else {
+        Slot::Object(index)
+    })
+}
+
+// 普通 int/long 读写允许非对齐访问 byte[] 和 char[]。先检查整个区间，
+// 避免跨对象或只写入一部分。volatile 和 CAS 仍要求类型匹配。
+fn byte_range(heap: &Heap, id: u32, offset: u32, len: usize) -> Result<(usize, usize), Throwable> {
+    let start = offset
+        .checked_sub(ARRAY_HEADER_SIZE_BASIC)
+        .ok_or_else(invalid)? as usize;
+    let width = match heap.get_array_info(id) {
+        (None, 8, 1) => 1,
+        (None, 5, 1) => 2,
+        _ => return Err(invalid().into()),
+    };
+    if start.checked_add(len).ok_or_else(invalid)? > heap.get_array_length(id) as usize * width {
+        return Err(invalid().into());
+    }
+    Ok((start, width))
+}
+
+fn put_bytes(heap: &mut Heap, id: u32, offset: u32, data: &[u8]) -> Result<(), Throwable> {
+    let (start, width) = byte_range(heap, id, offset, data.len())?;
+    for (i, &byte) in data.iter().enumerate() {
+        let pos = start + i;
+        if width == 1 {
+            heap.put_basic_array_element(id, pos, byte.into());
+        } else {
+            let unit = heap.get_basic_array_element(id, pos / 2).1.unwrap() as u16;
+            let mut pair = unit.to_ne_bytes();
+            pair[pos % 2] = byte;
+            heap.put_basic_array_element(id, pos / 2, u16::from_ne_bytes(pair).into());
+        }
+    }
+    Ok(())
+}
+
+fn bytes<const N: usize>(heap: &Heap, id: u32, offset: u32) -> Result<[u8; N], Throwable> {
+    let (start, width) = byte_range(heap, id, offset, N)?;
+    Ok(std::array::from_fn(|i| {
+        let pos = start + i;
+        let unit = heap.get_basic_array_element(id, pos / width).1.unwrap();
+        if width == 1 {
+            unit as u8
+        } else {
+            (unit as u16).to_ne_bytes()[pos % 2]
+        }
+    }))
+}
+
+// 整个 Native 调用持有运行时锁，比较和写入之间不会切换到另一个堆访问者。
+pub(super) fn atomic(
+    frame: &mut StackFrame,
+    heap: &mut Heap,
+    space: &Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    let stack = &mut frame.op_stack;
+    let cas = op.starts_with("compareAndSwap");
+    // bipush、sipush 等指令可能保留了窄整数类型，CAS 必须按 Java int 比较。
+    let mut operand = || {
+        let value = stack.pop().ok_or_else(invalid)?;
+        match value {
+            _ if op.contains("Int") => crate::common::value::as_i32(&value).map(Int),
+            Long(_) if op.contains("Long") => Ok(value),
+            Reference(_) | Null if op.contains("Object") => Ok(value),
+            _ => Err(invalid().into()),
+        }
+    };
+    let update = if cas || op.starts_with("put") {
+        Some(operand()?)
+    } else {
+        None
+    };
+    let expected = if cas { Some(operand()?) } else { None };
+    let Some(Long(offset)) = stack.pop() else {
+        return Err(invalid().into());
+    };
+    let offset = u32::try_from(offset).map_err(|_| invalid())?;
+    let Some(Reference(id)) = stack.pop() else {
+        return Err(Exception::null_pointer("Unsafe receiver").into());
+    };
+    stack.pop();
+
+    let slot = if heap.is_array(id as usize) {
+        if matches!(heap.get_array_info(id), (None, 8 | 5, 1)) {
+            match (op, update) {
+                ("getInt", _) => stack.push(Int(i32::from_ne_bytes(bytes(heap, id, offset)?))),
+                ("getLong", _) => stack.push(Long(i64::from_ne_bytes(bytes(heap, id, offset)?))),
+                ("putInt", Some(Int(n))) => put_bytes(heap, id, offset, &n.to_ne_bytes())?,
+                ("putLong", Some(Long(n))) => put_bytes(heap, id, offset, &n.to_ne_bytes())?,
+                _ => return Err(invalid().into()),
+            }
+            return Ok(());
+        }
+        array_slot(heap, id, offset, op)?
+    } else {
+        let ty = field_type(
+            space,
+            heap.get_object_class_id(id as usize)? as usize,
+            offset,
+        )?;
+        match ty {
+            DataType::Int if op.contains("Int") => (),
+            DataType::Long if op.contains("Long") => (),
+            DataType::Reference(_) | DataType::Array { .. } if op.contains("Object") => (),
+            _ => return Err(invalid().into()),
+        }
+        Slot::Field(ty)
+    };
+    let old = match slot {
+        Slot::Field(ty) => read_value(heap, id, offset, ty),
+        Slot::Object(i) => heap
+            .get_reference_array_element(id, i)
+            .map_or(Null, |v| Reference(v as u32)),
+        Slot::Primitive(i) => {
+            let (kind, value) = heap.get_basic_array_element(id, i);
+            let value = value.ok_or_else(invalid)?;
+            if kind == 10 {
+                Int(value as i32)
+            } else {
+                Long(value as i64)
+            }
+        }
+    };
+    let Some(new) = update else {
+        stack.push(old);
+        return Ok(());
+    };
+    if let Some(expected) = expected {
+        stack.push(Int((old == expected) as i32));
+        if old != expected {
+            return Ok(());
+        }
+    }
+    match (slot, new) {
+        (Slot::Field(ty), _) => write_value(heap, id, offset, ty, new)?,
+        (Slot::Primitive(i), Int(v)) => heap.put_basic_array_element(id, i, v as u64),
+        (Slot::Primitive(i), Long(v)) => heap.put_basic_array_element(id, i, v as u64),
+        (Slot::Object(i), Null) => heap.put_reference_array_element(id, i, 0),
+        (Slot::Object(i), Reference(v)) => {
+            check_store(id, v, heap, space)?;
+            heap.put_reference_array_element(id, i, v.into());
+        }
+        _ => return Err(invalid().into()),
+    }
+    Ok(())
+}
+
+// java.nio.Bits 通过写入 long 再读取第一个字节判断本机字节序。
+// 地址是 32 位的虚拟偏移，0 表示空指针，堆外缓冲区总量单独限制为 Xmx。
+pub(super) fn memory(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Result<(), Throwable> {
+    let value = if op == "putLong" {
+        Some(frame.popi64().to_ne_bytes())
+    } else {
+        None
+    };
+    let arg = u32::try_from(frame.popi64()).map_err(|_| invalid())?;
+    frame.op_stack.pop();
+    match op {
+        "allocateMemory" if arg == 0 => frame.op_stack.push(Long(0)),
+        "allocateMemory" => {
+            let limit = heap.capacity();
+            let oom = || {
+                crate::common::error::JvmError::out_of_memory(
+                    limit as u64,
+                    arg.into(),
+                    "Native buffer",
+                )
+            };
+            let used: usize = heap.buffers.values().map(Vec::len).sum();
+            if arg as usize > limit - used {
+                return Err(oom().into());
+            }
+            let base = match heap.buffers.last_key_value() {
+                None => 8,
+                Some((&start, bytes)) => (start + bytes.len() as u32)
+                    .checked_next_multiple_of(8)
+                    .ok_or_else(oom)?,
+            };
+            base.checked_add(arg).ok_or_else(oom)?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(arg as usize).map_err(|_| oom())?;
+            bytes.resize(arg as usize, 0);
+            heap.buffers.insert(base, bytes);
+            frame.op_stack.push(Long(base.into()));
+        }
+        "freeMemory" => {
+            if arg != 0 && heap.buffers.remove(&arg).is_none() {
+                return Err(invalid().into());
+            }
+        }
+        _ => {
+            let (&base, bytes) = heap
+                .buffers
+                .range_mut(..=arg)
+                .next_back()
+                .ok_or_else(invalid)?;
+            let offset = (arg - base) as usize;
+            if let Some(data) = value {
+                bytes
+                    .get_mut(offset..)
+                    .and_then(|tail| tail.get_mut(..8))
+                    .ok_or_else(invalid)?
+                    .copy_from_slice(&data);
+            } else {
+                frame
+                    .op_stack
+                    .push(Int(*bytes.get(offset).ok_or_else(invalid)? as i8 as i32));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_array_reads_are_unaligned_and_bounded() {
+        let mut heap = Heap::with_limit(128);
+        let id = heap.create_basic_array(8, 9, 1).unwrap() as u32;
+        for i in 0..9 {
+            heap.put_basic_array_element(id, i, i as u64);
+        }
+        let base = ARRAY_HEADER_SIZE_BASIC;
+        assert_eq!(bytes::<4>(&heap, id, base + 1).unwrap(), [1, 2, 3, 4]);
+        assert_eq!(
+            bytes::<8>(&heap, id, base + 1).unwrap(),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert!(bytes::<4>(&heap, id, base - 1).is_err());
+        assert!(bytes::<8>(&heap, id, base + 2).is_err());
+        let chars = heap.create_basic_array(5, 2, 1).unwrap() as u32;
+        heap.put_basic_array_element(chars, 0, 0x4e2d);
+        heap.put_basic_array_element(chars, 1, 0x6587);
+        let expected = [0x4e2du16.to_ne_bytes(), 0x6587u16.to_ne_bytes()].concat();
+        assert_eq!(bytes::<4>(&heap, chars, base).unwrap().as_slice(), expected);
+        assert!(bytes::<4>(&heap, chars, base + 1).is_err());
+        put_bytes(&mut heap, chars, base + 1, &[5, 9]).unwrap();
+        assert!(put_bytes(&mut heap, chars, base + 2, &[1, 2, 3, 4]).is_err());
+        assert_eq!(
+            bytes::<4>(&heap, chars, base).unwrap(),
+            [expected[0], 5, 9, expected[3]]
+        );
+    }
+
+    #[test]
+    fn array_offsets_must_match_element_type_and_bounds() {
+        let mut heap = Heap::with_limit(256);
+        let id = heap.create_basic_array(11, 2, 1).unwrap() as u32;
+        let base = ARRAY_HEADER_SIZE_BASIC;
+        assert!(matches!(
+            array_slot(&heap, id, base + 8, "getLongVolatile"),
+            Ok(Slot::Primitive(1))
+        ));
+        for offset in [base - 1, base + 1, base + 16] {
+            assert!(array_slot(&heap, id, offset, "getLongVolatile").is_err());
+        }
+        assert!(array_slot(&heap, id, base, "putObject").is_err());
+        assert!(array_slot(&heap, id, base, "compareAndSwapInt").is_err());
+    }
+
+    #[test]
+    fn native_buffers_reject_overflow_and_access_after_free() {
+        let mut heap = Heap::with_limit(16);
+        let mut frame =
+            StackFrame::new(0, 4, 0, vec![], String::new(), String::new(), String::new());
+        frame.op_stack = vec![Reference(1), Long(8)];
+        memory(&mut frame, &mut heap, "allocateMemory").unwrap();
+        let Some(Long(base)) = frame.op_stack.pop() else {
+            panic!()
+        };
+        frame.op_stack = vec![Reference(1), Long(9)];
+        assert!(memory(&mut frame, &mut heap, "allocateMemory").is_err());
+        frame.op_stack = vec![Reference(1), Long(base + 1), Long(1)];
+        assert!(memory(&mut frame, &mut heap, "putLong").is_err());
+        frame.op_stack = vec![Reference(1), Long(base + 8)];
+        assert!(memory(&mut frame, &mut heap, "getByte").is_err());
+        frame.op_stack = vec![Reference(1), Long(base)];
+        memory(&mut frame, &mut heap, "freeMemory").unwrap();
+        frame.op_stack = vec![Reference(1), Long(base)];
+        assert!(memory(&mut frame, &mut heap, "getByte").is_err());
+    }
+}

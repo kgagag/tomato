@@ -6,35 +6,89 @@ public class Thread implements Runnable {
     private static int nextName;
     private static final Thread main = new Thread("main");
 
-    private final long id;
+    private final long tid;
     private String name;
     private Runnable target;
+    private ThreadGroup group;
+
+    // 主线程由 VM 引导。延迟创建根组，避免在 Thread 初始化时递归初始化反射。
+    private static class Groups {
+        static final ThreadGroup main = new ThreadGroup(root(), "main");
+        private static ThreadGroup root() {
+            try {
+                java.lang.reflect.Constructor<ThreadGroup> ctor = ThreadGroup.class.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                return ctor.newInstance();
+            } catch (ReflectiveOperationException ex) {
+                throw new ExceptionInInitializerError(ex);
+            }
+        }
+    }
+
+    public final ThreadGroup getThreadGroup() {
+        if (started && !isAlive()) return null;
+        return group == null ? Groups.main : group;
+    }
     private boolean started;
     private boolean daemon;
+    private ClassLoader contextClassLoader;
     ThreadLocal.Entry locals;
+    // JDK 8 的 ThreadLocalRandom 和 ConcurrentSkipListMap 按字段名取得偏移。
+    long threadLocalRandomSeed;
+    int threadLocalRandomProbe;
+    int threadLocalRandomSecondarySeed;
 
     private static synchronized long newId() { return ++nextId; }
     private static synchronized String newName() { return "Thread-" + nextName++; }
 
-    public Thread() { this(null, newName()); }
-    public Thread(String name) { this(null, name); }
+    public Thread() { this(null, null, newName()); }
+    public Thread(String name) { this(null, null, name); }
     public Thread(Runnable target) { this(target, newName()); }
 
-    public Thread(Runnable target, String name) {
+    public Thread(Runnable target, String name) { this(null, target, name); }
+    public Thread(ThreadGroup group, String name) { this(group, null, name); }
+    public Thread(ThreadGroup group, Runnable target) { this(group, target, newName()); }
+    // stackSize 是提示值，Tomato 的解释器栈仍使用统一的帧数上限。
+    public Thread(ThreadGroup group, Runnable target, String name, long stackSize) {
+        this(group, target, name);
+    }
+    public Thread(ThreadGroup group, Runnable target, String name) {
         if (name == null) throw new NullPointerException();
         this.target = target;
         this.name = name;
-        this.id = newId();
-        if (main != null) daemon = currentThread().isDaemon();
+        this.tid = newId();
+        if (main != null) {
+            Thread parent = currentThread();
+            this.group = group == null ? parent.group : group;
+            daemon = parent.isDaemon();
+            contextClassLoader = parent.contextClassLoader;
+        }
     }
 
     public static native Thread currentThread();
+    public ClassLoader getContextClassLoader() { return contextClassLoader; }
+    public void setContextClassLoader(ClassLoader loader) { contextClassLoader = loader; }
     private native void start0(boolean daemon);
     private native int state0();
     public static native void yield();
     public static native boolean holdsLock(Object obj);
     public static native void sleep(long millis) throws InterruptedException;
-    public native void interrupt();
+    private native void interrupt0();
+    private final Object blockerLock = new Object();
+    private sun.nio.ch.Interruptible blocker;
+
+    // AbstractInterruptibleChannel 在阻塞操作前后注册和清除中断回调。
+    void blockedOn(sun.nio.ch.Interruptible channel) {
+        synchronized (blockerLock) { blocker = channel; }
+    }
+
+    public void interrupt() {
+        synchronized (blockerLock) {
+            interrupt0();
+            if (blocker != null) blocker.interrupt(this);
+        }
+    }
+
     private native boolean interrupted0(boolean clear);
 
     public synchronized void start() {
@@ -96,7 +150,7 @@ public class Thread implements Runnable {
     public boolean isInterrupted() { return interrupted0(false); }
 
     public final boolean isAlive() { return state0() != 0; }
-    public long getId() { return id; }
+    public long getId() { return tid; }
     public final String getName() { return name; }
     public final synchronized void setName(String name) {
         if (name == null) throw new NullPointerException();

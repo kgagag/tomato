@@ -43,7 +43,15 @@ public class FullGcTest {
         return ok ? Result.SUCCESS : Result.FAILED;
     }
 
+    public static int testExplicit() {
+        Object live = new Object();
+        Object[] array = { live };
+        System.gc();
+        return array[0] == live ? Result.SUCCESS : Result.FAILED;
+    }
+
     public static void main(String[] args) {
         if (Result.report("FullGcTest", test()) != Result.SUCCESS) throw new AssertionError();
+        Result.check("FullGcTest", testExplicit(), "testExplicit");
     }
 }

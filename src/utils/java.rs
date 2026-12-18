@@ -13,7 +13,16 @@ pub fn create_class_object(class_name: &String,vm_stack:&mut Vec<StackFrame>,hea
     if let Some(&id) = heap.get_constant_pool_class(class_name) {
         return Ok(id);
     }
-    let id = create_string_object(class_name.replace('/', "."),vm_stack,heap,metaspace)?;
+    // Class.getName 和字节码中的同名字符串常量共享驻留对象。
+    let name = class_name.replace('/', ".");
+    let units = name.encode_utf16().collect::<Vec<_>>();
+    let id = match heap.get_constant_string_pool(&units) {
+        Some(id) => id,
+        None => {
+            let id = create_string_object(name, vm_stack, heap, metaspace)?;
+            heap.intern_string(units, id)
+        }
+    };
     let mirror_class = String::from("java/lang/Class");
     let class0 = class_loader::init_class(&mirror_class, vm_stack, heap, metaspace)?;
     let obj_id: u32 = heap.create_object(class0)? as u32;
@@ -69,4 +78,24 @@ pub fn create_string_object(str_value: String,vm_stack:&mut Vec<StackFrame>,heap
         }
     }
     Ok(obj_id as u32)
+}
+// 构造实参期间可能触发 GC，先保护尚未交给 main 栈帧的数组和字符串。
+pub fn main_args(
+    args: Vec<String>,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<u32, Throwable> {
+    let base = heap.roots.enter(stack);
+    let result = (|| {
+        let class = class_loader::find_class(&"java/lang/String".into(), stack, heap, space)?;
+        let array = heap.create_reference_array(class.id as u32, args.len() as u32, 1, 12)? as u32;
+        for (i, arg) in args.into_iter().enumerate() {
+            let id = create_string_object(arg, stack, heap, space)?;
+            heap.put_reference_array_element(array, i, id.into());
+        }
+        Ok(array)
+    })();
+    heap.roots.leave(base);
+    result
 }

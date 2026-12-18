@@ -1,6 +1,7 @@
 use crate::{interpreter::instructions::opcode_thread::MethodLock, native::native_thread::Pause};
 
-use crate::classfile::class::{AttributeInfo, MethodInfo};
+use crate::classfile::class::{AttributeInfo, MethodAccessFlag, MethodInfo};
+use crate::common::error::{JvmError, Throwable};
 
 use super::{param::DataType, value::{number_to_u32tuple, StackFrameValue}};
 /**
@@ -110,6 +111,33 @@ impl StackFrame {
             }
         }
     }
+}
+
+const MAX_STACK_FRAMES: usize = 1024;
+
+// 普通调用和 native 回调 Java 都从这里入栈。栈满时保留调用者，交给异常分发处理。
+pub(crate) fn push_stack_frame(
+    stack: &mut Vec<StackFrame>,
+    method: &MethodInfo,
+) -> Result<(), Throwable> {
+    if stack.len() >= MAX_STACK_FRAMES {
+        let thread = std::thread::current();
+        return Err(JvmError::stack_overflow(
+            thread.name().unwrap_or("main"),
+            stack.len(),
+            "Stack overflow",
+        )
+        .into());
+    }
+
+    let caller = stack.last_mut().unwrap();
+    let is_static = MethodAccessFlag::Static.is_set(method.access_flag);
+    let mut callee = init_stack_frame(caller, method, usize::from(!is_static));
+    if !is_static {
+        callee.local[0] = caller.op_stack.pop().unwrap();
+    }
+    stack.push(callee);
+    Ok(())
 }
 
 pub fn init_stack_frame(

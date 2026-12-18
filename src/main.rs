@@ -22,16 +22,18 @@ fn main() {
         std::process::exit(1);
     });
     let trace_gc = cmd.vm_options.iter().any(|s| s == "-verbose:gc");
-    if let Some(path) = cmd.jar_path {
-        eprintln!("Tomato 暂不支持 -jar 启动 {path}，请指定主类名，例如 tomato/test/Test");
-        std::process::exit(2);
-    }
-    if cmd.vm_options.iter().any(|s| s == "-jar") {
-        eprintln!("-jar 缺少 JAR 文件路径");
-        std::process::exit(2);
-    }
-    let class = cmd.main_class.unwrap_or_else(|| "tomato/test/Test".into());
-    if let Err(error) = run(class, limit, trace_gc) {
+    let class = match cmd.jar_path {
+        Some(path) => class_loader::open_application(path).unwrap_or_else(|message| {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }),
+        None if cmd.vm_options.iter().any(|s| s == "-jar") => {
+            eprintln!("-jar 缺少 JAR 文件路径");
+            std::process::exit(2);
+        }
+        None => cmd.main_class.unwrap_or_else(|| "tomato/test/Test".into()).replace('.', "/"),
+    };
+    if let Err(error) = run(class, cmd.app_args, limit, trace_gc) {
         if !matches!(error, Throwable::JavaObject(_)) {
             eprintln!("{}: {}", error.type_name(), error.message());
         }
@@ -39,7 +41,7 @@ fn main() {
     }
 }
 
-fn run(main_class_path: String, limit: usize, trace_gc: bool) -> Result<(), Throwable> {
+fn run(main_class_path: String, args: Vec<String>, limit: usize, trace_gc: bool) -> Result<(), Throwable> {
     let mut vm = Vm::with_limit(limit);
     vm.heap.trace_gc = trace_gc;
     let mut bootstrap = Vec::new();
@@ -75,7 +77,7 @@ fn run(main_class_path: String, limit: usize, trace_gc: bool) -> Result<(), Thro
             })
             .and_then(create_stack_frame)
     };
-    let Some(entry) = entry else {
+    let Some(mut entry) = entry else {
         return Err(JvmError::no_such_method(
             main_class_path,
             "main",
@@ -84,6 +86,13 @@ fn run(main_class_path: String, limit: usize, trace_gc: bool) -> Result<(), Thro
         .into());
     };
 
+    {
+        let mut guard = runtime.lock().expect("runtime lock poisoned");
+        let Vm { heap, metaspace } = &mut *guard;
+        let slot = entry.local.first_mut()
+            .ok_or_else(|| JvmError::class_format(&main_class_path, "Missing main argument slot", None))?;
+        *slot = Reference(tomato::utils::java::main_args(args, &mut bootstrap, heap, metaspace)?);
+    }
     let mut thread = JavaThread::new(runtime, main_thread);
     let start = Instant::now();
     let result = thread.run(entry);

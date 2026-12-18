@@ -8,7 +8,7 @@ fail() {
     exit 1
 }
 
-for tool in cargo mvn; do
+for tool in cargo mvn java javac; do
     command -v "$tool" >/dev/null || fail "找不到 ${tool}，请检查安装和 PATH。"
 done
 for file in Cargo.toml jre/pom.xml jre/lib/rt.jar; do
@@ -27,11 +27,13 @@ mvn -f jre/pom.xml clean package
 
 echo '[3/3] 安装到 bin/'
 mkdir -p bin
+javac -encoding UTF-8 -d jre/target jre/tools/RuntimeData.java
 # 先完成所有复制，避免编译或复制失败时覆盖上次构建的文件。
 stage=$(mktemp -d "bin/.tomato-build.XXXXXXXX")
 trap 'rm -f "$stage/tomato" "$stage/rt.jar" "$stage/rt-mod.jar"; rmdir "$stage"' EXIT
 install -m 755 "$tomato" "$stage/tomato"
 install -m 644 jre/lib/rt.jar jre/target/rt-mod.jar "$stage/"
+java -cp jre/target RuntimeData bin/lib "$stage/rt-mod.jar"
 mv -f "$stage/rt.jar" "$stage/rt-mod.jar" "$stage/tomato" bin/
 
 printf '构建完成，产物位于 %s/bin/\n' "$PWD"

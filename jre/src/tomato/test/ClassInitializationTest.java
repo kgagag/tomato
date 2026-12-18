@@ -74,6 +74,17 @@ public class ClassInitializationTest {
         static int value = ++lookups;
     }
 
+    public static int testLoadClass() {
+        try {
+            ClassLoader loader = Target.class.getClassLoader();
+            return loader != null && loader.loadClass(Target.class.getName()) == Target.class
+                    && Target[].class.getClassLoader() == loader && int[].class.getClassLoader() == null
+                    && lookups == 0 ? Result.SUCCESS : Result.FAILED;
+        } catch (ClassNotFoundException e) {
+            return Result.FAILED;
+        }
+    }
+
     public static int testForName() {
         try {
             String name = "tomato.test.ClassInitializationTest$Target";
@@ -121,6 +132,7 @@ public class ClassInitializationTest {
             throw new AssertionError("testWrite");
         if (Result.report("ClassInitializationTest", testInvoke()) != Result.SUCCESS)
             throw new AssertionError("testInvoke");
+        Result.check("ClassInitializationTest", testLoadClass(), "testLoadClass");
         if (Result.report("ClassInitializationTest", testForName()) != Result.SUCCESS)
             throw new AssertionError("testForName");
         if (Result.report("ClassInitializationTest", testOrder()) != Result.SUCCESS)

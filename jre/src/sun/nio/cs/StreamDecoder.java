@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
 import java.io.UnsupportedEncodingException;
+import java.nio.charset.Charset;
 
 // InputStreamReader 的 UTF-8 适配。复用 StringCoding.decode0，避免反射创建字符集提供者。
 public final class StreamDecoder extends Reader {
@@ -24,6 +25,11 @@ public final class StreamDecoder extends Reader {
             throw new UnsupportedEncodingException(name);
         }
         return new StreamDecoder(in, lock);
+    }
+
+    public static StreamDecoder forInputStreamReader(InputStream in, Object lock, Charset charset)
+            throws UnsupportedEncodingException {
+        return forInputStreamReader(in, lock, charset.name());
     }
 
     public String getEncoding() { return source == null ? null : "UTF8"; }

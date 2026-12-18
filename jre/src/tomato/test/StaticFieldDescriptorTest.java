@@ -19,7 +19,19 @@ public class StaticFieldDescriptorTest {
         return Parent.$assertionsDisabled == 33 ? Result.SUCCESS : Result.FAILED;
     }
 
+    interface Values { Object VALUE = new Object(); }
+    interface Inherited extends Values {}
+    static class Implementation implements Inherited {
+        static { initialized = true; }
+    }
+    static boolean initialized;
+
+    public static int testInterface() {
+        return Implementation.VALUE == Values.VALUE && !initialized ? Result.SUCCESS : Result.FAILED;
+    }
+
     public static void main(String[] args) {
         Result.check("StaticFieldDescriptorTest", test());
+        Result.check("StaticFieldDescriptorTest", testInterface(), "testInterface");
     }
 }

@@ -117,10 +117,13 @@ pub enum Exception {
     
     /// 超时异常
     /// 阻塞操作超时时抛出
+    SocketTimeoutException(String),
+    ConnectException(String),
     TimeoutException(String),
     
     /// 解析异常
     /// 解析字符串或数据时发生错误
+    DataFormatException(String),
     ParseException {
         target: String,
         position: usize,
@@ -457,6 +460,7 @@ impl Exception {
             Exception::NullPointerException(msg)
             | Exception::CloneNotSupportedException(msg)
             | Exception::ArithmeticException(msg)
+            | Exception::DataFormatException(msg)
             | Exception::IllegalArgumentException(msg)
             | Exception::IllegalStateException(msg)
             | Exception::IllegalMonitorStateException(msg)
@@ -468,6 +472,8 @@ impl Exception {
             | Exception::UnsupportedOperationException(msg)
             | Exception::InterruptedException(msg)
             | Exception::SecurityException(msg)
+            | Exception::SocketTimeoutException(msg)
+            | Exception::ConnectException(msg)
             | Exception::TimeoutException(msg)
             | Exception::ReflectiveOperationException(msg) => msg.clone(),
             
@@ -544,7 +550,10 @@ impl Exception {
             Exception::FileNotFoundException { .. } => "FileNotFoundException",
             Exception::InterruptedException(_) => "InterruptedException",
             Exception::SecurityException(_) => "SecurityException",
+            Exception::SocketTimeoutException(_) => "SocketTimeoutException",
+            Exception::ConnectException(_) => "ConnectException",
             Exception::TimeoutException(_) => "TimeoutException",
+            Exception::DataFormatException(_) => "DataFormatException",
             Exception::ParseException { .. } => "ParseException",
             Exception::SQLException { .. } => "SQLException",
             Exception::ReflectiveOperationException(_) => "ReflectiveOperationException",

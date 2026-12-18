@@ -5,7 +5,7 @@ use crate::{
     classloader::class_loader,
     common::{
         error::{ClassChangeType, Exception, JvmError, Throwable},
-        stack_frame::{init_stack_frame, StackFrame},
+        stack_frame::{push_stack_frame, StackFrame},
         value::StackFrameValue,
     },
     native::native::run_native,
@@ -216,12 +216,7 @@ fn invoke(
     if method.access_flag & 0x0100 != 0 {
         return run_native(&method.clone(), stack, heap, metaspace);
     }
-    let mut callee = init_stack_frame(frame, method, usize::from(!is_static));
-    if !is_static {
-        callee.local[0] = frame.op_stack.pop().unwrap();
-    }
-    stack.push(callee);
-    Ok(())
+    push_stack_frame(stack, method)
 }
 
 pub fn invokevirtual(

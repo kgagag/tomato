@@ -132,15 +132,10 @@ public final class Class<T> implements java.io.Serializable,
      * This constructor is not used and prevents the default constructor being
      * generated.
      */
-    private Class(ClassLoader loader) {
-        // Initialize final field for classLoader.  The initialization value of non-null
-        // prevents future JIT optimizations from assuming this final field is null.
-        classLoader = loader;
-    }
+    private Class(ClassLoader loader) {}
 
     public Class (String name){
         this.name = name;
-        classLoader = null;
     }
 
     /**
@@ -398,57 +393,28 @@ public final class Class<T> implements java.io.Serializable,
             checkMemberAccess(Member.PUBLIC, Reflection.getCallerClass(), false);
         }
 
-        // NOTE: the following code may not be strictly correct under
-        // the current Java memory model.
-
-        // Constructor lookup
-        if (cachedConstructor == null) {
-            if (this == Class.class) {
-                throw new IllegalAccessException(
-                    "Can not call newInstance() on the java.lang.Class for java.lang.java.lang.Class"
-                );
-            }
-            try {
-                Class<?>[] empty = {};
-                final Constructor<T> c = getConstructor0(empty, Member.DECLARED);
-                // Disable accessibility checks on the constructor
-                // since we have to do the security check here anyway
-                // (the stack depth is wrong for the Constructor's
-                // security check to work)
-                AccessController.doPrivileged(
-                    new PrivilegedAction<Void>() {
-                        public Void run() {
-                                c.setAccessible(true);
-                                return null;
-                            }
-                        });
-                cachedConstructor = c;
-            } catch (NoSuchMethodException e) {
-                throw (InstantiationException)
-                    new InstantiationException(getName()).initCause(e);
-            }
+        // 小堆下避免每个 Class 都保留构造器和上次调用者，按需查找并检查权限。
+        if (this == Class.class) throw new IllegalAccessException("Cannot instantiate java.lang.Class");
+        final Constructor<T> constructor;
+        try {
+            constructor = getConstructor0(new Class<?>[0], Member.DECLARED);
+        } catch (NoSuchMethodException e) {
+            throw (InstantiationException) new InstantiationException(getName()).initCause(e);
         }
-        Constructor<T> tmpConstructor = cachedConstructor;
-        // Security check (same as in java.lang.reflect.Constructor)
-        int modifiers = tmpConstructor.getModifiers();
+        int modifiers = constructor.getModifiers();
         if (!Reflection.quickCheckMemberAccess(this, modifiers)) {
-            Class<?> caller = Reflection.getCallerClass();
-            if (newInstanceCallerCache != caller) {
-                Reflection.ensureMemberAccess(caller, this, null, modifiers);
-                newInstanceCallerCache = caller;
-            }
+            Reflection.ensureMemberAccess(Reflection.getCallerClass(), this, null, modifiers);
         }
+        constructor.setAccessible(true);
         // Run constructor
         try {
-            return tmpConstructor.newInstance((Object[])null);
+            return constructor.newInstance((Object[])null);
         } catch (InvocationTargetException e) {
             Unsafe.getUnsafe().throwException(e.getTargetException());
             // Not reached
             return null;
         }
     }
-    private volatile transient Constructor<T> cachedConstructor;
-    private volatile transient Class<?>       newInstanceCallerCache;
 
 
     /**
@@ -685,8 +651,7 @@ public final class Class<T> implements java.io.Serializable,
     @CallerSensitive
     public ClassLoader getClassLoader() {
         ClassLoader cl = getClassLoader0();
-        if (cl == null)
-            return null;
+        if (cl == null) return null;
         SecurityManager sm = System.getSecurityManager();
         if (sm != null) {
             ClassLoader.checkClassLoaderPermission(cl, Reflection.getCallerClass());
@@ -694,13 +659,16 @@ public final class Class<T> implements java.io.Serializable,
         return cl;
     }
 
-    // Package-private to allow ClassLoader access
-    ClassLoader getClassLoader0() { return classLoader; }
-
-    // Initialized in JVM not by private constructor
-    // This field is filtered from reflection access, i.e. getDeclaredField
-    // will throw NoSuchFieldException
-    private final ClassLoader classLoader;
+    // Tomato 只有一个应用类加载器，数组沿用元素类型的加载器。
+    ClassLoader getClassLoader0() {
+        if (isArray()) return getComponentType().getClassLoader0();
+        String name = getName();
+        if (isPrimitive() || name.startsWith("java.") || name.startsWith("javax.")
+                || name.startsWith("sun.") || name.startsWith("com.sun.") || name.startsWith("jdk.")) {
+            return null;
+        }
+        return ClassLoader.getSystemClassLoader();
+    }
 
     /**
      * Returns an array of {@code TypeVariable} objects that represent the
@@ -802,7 +770,27 @@ public final class Class<T> implements java.io.Serializable,
      *         information is available from the archive or codebase.
      */
     public Package getPackage() {
-        return Package.getPackage(this);
+        if (isPrimitive() || isArray()) return null;
+        String name = getName();
+        int end = name.lastIndexOf('.');
+        if (end < 0) return null;
+        return Packages.lookup(name.substring(0, end), getClassLoader0());
+    }
+
+    // 同一加载器、同一包的类共用 Package。合并后的运行库没有各依赖的版本清单。
+    private static final class Packages {
+        private static final java.util.Map<String, Package> bootstrap = new java.util.HashMap<>();
+        private static final java.util.Map<String, Package> application = new java.util.HashMap<>();
+
+        static synchronized Package lookup(String name, ClassLoader loader) {
+            java.util.Map<String, Package> packages = loader == null ? bootstrap : application;
+            Package result = packages.get(name);
+            if (result == null) {
+                result = new Package(name, null, null, null, null, null, null, null, loader);
+                packages.put(name, result);
+            }
+            return result;
+        }
     }
 
 
@@ -2512,14 +2500,13 @@ public final class Class<T> implements java.io.Serializable,
 
     private volatile transient SoftReference<ReflectionData<T>> reflectionData;
 
-    // Incremented by the VM on each call to JVM TI RedefineClasses()
-    // that redefines this class or a superclass.
-    private volatile transient int classRedefinedCount = 0;
+    // Tomato 不支持运行时重定义类，所有 Class 共享版本号 0。
+    private static final int classRedefinedCount = 0;
 
     // Lazily create and cache ReflectionData
     private ReflectionData<T> reflectionData() {
         SoftReference<ReflectionData<T>> reflectionData = this.reflectionData;
-        int classRedefinedCount = this.classRedefinedCount;
+        int classRedefinedCount = Class.classRedefinedCount;
         ReflectionData<T> rd;
         if (useCaches &&
             reflectionData != null &&
@@ -2544,7 +2531,7 @@ public final class Class<T> implements java.io.Serializable,
             }
             // else retry
             oldReflectionData = this.reflectionData;
-            classRedefinedCount = this.classRedefinedCount;
+            classRedefinedCount = Class.classRedefinedCount;
             if (oldReflectionData != null &&
                 (rd = oldReflectionData.get()) != null &&
                 rd.redefinedCount == classRedefinedCount) {

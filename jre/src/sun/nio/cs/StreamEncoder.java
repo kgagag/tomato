@@ -3,6 +3,7 @@ package sun.nio.cs;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UnsupportedEncodingException;
+import java.nio.charset.Charset;
 import java.io.Writer;
 
 // OutputStreamWriter 的 UTF-8 适配，复用 StringCoding.encode0。
@@ -22,6 +23,11 @@ public final class StreamEncoder extends Writer {
             throw new UnsupportedEncodingException(name);
         }
         return new StreamEncoder(out, lock);
+    }
+
+    public static StreamEncoder forOutputStreamWriter(OutputStream out, Object lock, Charset charset)
+            throws UnsupportedEncodingException {
+        return forOutputStreamWriter(out, lock, charset.name());
     }
 
     public String getEncoding() { return out == null ? null : "UTF8"; }

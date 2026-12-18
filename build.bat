@@ -44,6 +44,11 @@ if exist "jre\build.bat" (
     echo Warning: jre\build.bat not found in root directory
 )
 
+javac -encoding UTF-8 -d target jre\tools\RuntimeData.java
+if errorlevel 1 goto :error
+java -cp target RuntimeData bin\lib bin\rt-mod.jar
+if errorlevel 1 goto :error
+
 echo.
 echo ==============================
 echo Build completed successfully!

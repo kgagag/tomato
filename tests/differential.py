@@ -2,13 +2,14 @@
 """Compile once for Java 8, then compare named observations from OpenJDK and Tomato."""
 
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "jre/src"
@@ -72,32 +73,48 @@ public class WideProbe {
     return 3
 
 
-def compile_tests(work, gson):
+def compile_tests(work, gson, spring=None):
     suites = {"ComparisonMatrixTest": 328, "RegexMatrixTest": 196,
               "TypeMatrixTest": 196, "ReflectArrayMatrixTest": 400,
-              "ArithmeticProbe": 220,
+              "NetworkProbe": 14, "AnnotationProbe": 8, "NioProbe": 412, "ZipProbe": 31,
+              "ArithmeticProbe": 220, "RuntimeApiProbe": 22,
               "RegressionProbe": regression_probe(work), "WideProbe": wide_probe(work)}
     classes = work / "classes"
     classes.mkdir()
     shutil.copyfile(ROOT / "jre/lib/rt.jar", work / "rt.jar")
+    subprocess.run(["javac", "-encoding", "UTF-8", "-d", work, ROOT / "jre/tools/RuntimeData.java"], check=True)
     roots = [SRC, ROOT / "tests/java", work]
-    classpath = []
+    libraries = []
     if gson:
         roots.append(ROOT / "tests/gson")
-        classpath = ["-cp", str(gson)]
+        libraries.append(gson)
         suites.update(GsonProbe=2, GsonObjectProbe=3)
+    if spring:
+        for module in ("core", "jcl", "beans", "aop", "expression", "context"):
+            libraries.append((spring / f"spring-{module}-5.3.39.jar").resolve(strict=True))
+        suites["SpringProbe"] = 13
+    classpath = ["-cp", os.pathsep.join(map(str, libraries))] if libraries else []
     sources = [str(p) for path in roots
                for p in sorted(path.rglob("*.java"))]
     subprocess.run(["javac", "-encoding", "UTF-8", "-source", "8", "-target", "8",
                     "-bootclasspath", "rt.jar", "-d", "classes", *classpath, *sources],
                    cwd=work, check=True)
+    if spring:
+        # Exercise MethodParameters without changing the bytecode of the default suites.
+        subprocess.run(["javac", "-encoding", "UTF-8", "-source", "8", "-target", "8",
+                        "-bootclasspath", "rt.jar", "-parameters", "-d", "classes", *classpath,
+                        str(ROOT / "tests/spring/SpringProbe.java")], cwd=work, check=True)
     subprocess.run(["jar", "cf", "rt-mod.jar", "-C", "classes", "."], cwd=work, check=True)
-    if gson:
-        # Both VMs read the same library classes from the temporary runtime.
-        with ZipFile(gson) as library, ZipFile(work / "rt-mod.jar", "a") as runtime:
+    subprocess.run(["java", "-cp", work, "RuntimeData", work / "lib", work / "rt-mod.jar"], check=True)
+    # Both VMs use the same Java 8 classes and Spring factory declarations.
+    for path in libraries:
+        with ZipFile(path) as library, ZipFile(work / "rt-mod.jar", "a") as runtime:
             for entry in library.infolist():
                 name = entry.filename
-                if name.startswith("com/google/gson/") and name.endswith(".class"):
+                if name == "META-INF/spring.factories" or (
+                    name.startswith(("com/google/gson/", "org/springframework/", "org/apache/commons/logging/"))
+                    and name.endswith(".class")
+                ):
                     runtime.writestr(name, library.read(entry))
     return suites
 
@@ -137,6 +154,38 @@ def compare(work, binary, suite, count, timeout):
     print(f"{suite}: {count} matched")
 
 
+def compare_jar(work, binary, timeout):
+    source = ROOT / "tests/launcher/JarProbe.java"
+    classes = work / "app"
+    classes.mkdir()
+    subprocess.run(["javac", "--release", "8", "-d", classes, source], check=True)
+    with ZipFile(work / "app.jar", "w") as jar:
+        jar.writestr("META-INF/MANIFEST.MF",
+                     "Manifest-Version: 1.0\r\nMain-Class: demo.Jar\r\n Probe\r\n\r\n")
+        jar.writestr("demo/value.txt", b"T")
+        jar.writestr("demo/中文.txt", bytes(range(256)) * 4, compress_type=ZIP_DEFLATED)
+        for file in classes.rglob("*.class"):
+            jar.write(file, file.relative_to(classes).as_posix())
+    for args in ([], ["番茄", "", "-Xmx4m", "two words"]):
+        options = ["-jar", "app.jar", *args]
+        expected = observe(work, ["java", *options], timeout)
+        for invocation in (options, options[1:]):
+            actual = observe(work, [binary, *invocation], timeout)
+            if len(expected) != 7 or actual != expected:
+                raise RuntimeError(f"JarProbe {invocation}: OpenJDK={expected!r}, Tomato={actual!r}")
+
+    # A per-entry attribute must never be used as the application entry point.
+    with ZipFile(work / "invalid.jar", "w") as jar:
+        jar.writestr("META-INF/MANIFEST.MF",
+                     "Manifest-Version: 1.0\r\n\r\nName: demo/Other.class\r\nMain-Class: demo.Other\r\n\r\n")
+    invalid = subprocess.run([binary, "-jar", "invalid.jar"], cwd=work,
+                             capture_output=True, timeout=timeout)
+    if invalid.returncode != 2 or invalid.stdout or b"Main-Class" not in invalid.stderr:
+        raise RuntimeError(f"JarProbe: unexpected manifest handling: {invalid!r}")
+    print("JarProbe: 14 matched")
+    return 14
+
+
 def compare_streams(work, binary, timeout):
     def read(command):
         result = subprocess.run(command, cwd=work, input="你好🍅\n".encode(),
@@ -173,6 +222,7 @@ def main():
     parser.add_argument("--tomato", type=Path, help="use an existing Tomato executable")
     parser.add_argument("--timeout", type=int, default=30, help="seconds per VM per suite")
     parser.add_argument("--gson", type=Path, help="run optional probes with a local Gson 2.9.0 jar")
+    parser.add_argument("--spring", type=Path, help="directory containing Spring 5.3.39 jars")
     args = parser.parse_args()
     binary = args.tomato
     if not binary:
@@ -182,12 +232,13 @@ def main():
     binary = binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="tomato-diff-") as directory:
         work = Path(directory)
-        suites = compile_tests(work, args.gson.resolve(strict=True) if args.gson else None)
+        suites = compile_tests(work, args.gson.resolve(strict=True) if args.gson else None, args.spring)
         for suite, count in suites.items():
             compare(work, binary, suite, count, args.timeout)
+        jar = compare_jar(work, binary, args.timeout)
         streams = compare_streams(work, binary, args.timeout)
         uncaught = compare_uncaught(work, binary, args.timeout)
-        print(f"Total: {sum(suites.values()) + streams + uncaught} matched")
+        print(f"Total: {sum(suites.values()) + streams + uncaught + jar} matched")
 
 
 if __name__ == "__main__":

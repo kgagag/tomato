@@ -15,3 +15,6 @@ pub mod native_system;
 // pub mod native_socket_input_stream;
 pub mod native_throwable;
 pub(crate) mod native_thread;
+mod native_unsafe;
+pub(crate) mod native_zipfile;
+pub(crate) mod native_zip;

@@ -26,11 +26,36 @@ pub(super) fn pop_ref(frame: &mut StackFrame) -> Result<u32, Throwable> {
     }
 }
 
-fn path(id: u32, heap: &Heap, metaspace: &Metaspace) -> Result<String, Throwable> {
+pub(super) fn path(id: u32, heap: &Heap, metaspace: &Metaspace) -> Result<String, Throwable> {
     // 不用替换字符修复非法路径，避免写到另一个同名文件。
     String::from_utf16(&java::string_units(id, heap, metaspace)?).map_err(|_| {
         Exception::io_error(IOErrorKind::InvalidInput, "Invalid file name", None).into()
     })
+}
+
+pub fn canonicalize(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let name = path(pop_ref(stack.last_mut().unwrap())?, heap, space)?;
+    // 解析已存在的路径和符号链接，允许末尾的目录或文件尚未创建。
+    let mut full = std::path::PathBuf::new();
+    for part in Path::new(&name).components() {
+        match part {
+            std::path::Component::ParentDir => { full.pop(); }
+            std::path::Component::CurDir => {}
+            _ => {
+                full.push(part);
+                if full.is_symlink() {
+                    full = fs::canonicalize(&full).map_err(io_error)?;
+                }
+            }
+        }
+    }
+    let id = java::create_string_object(full.to_string_lossy().into_owned(), stack, heap, space)?;
+    stack.last_mut().unwrap().op_stack.push(Reference(id));
+    Ok(())
 }
 
 pub fn create_file_exclusively(
@@ -175,6 +200,19 @@ pub(super) fn byte_range(
     Ok((id, off as usize..(off + len) as usize))
 }
 
+pub fn crc32(frame: &mut StackFrame, heap: &Heap, op: &str) -> Result<(), Throwable> {
+    let bytes = if op == "update" {
+        vec![frame.popi64() as u8]
+    } else {
+        let (id, range) = byte_range(frame, heap)?;
+        range.map(|i| heap.get_basic_array_element(id, i).1.unwrap() as u8).collect()
+    };
+    let mut crc = crc32fast::Hasher::new_with_initial(frame.popi64() as u32);
+    crc.update(&bytes);
+    frame.op_stack.push(Int(crc.finalize() as i32));
+    Ok(())
+}
+
 fn opened(heap: &mut Heap, id: u32) -> Result<&mut File, Throwable> {
     heap.files
         .get_mut(&id)
@@ -182,7 +220,7 @@ fn opened(heap: &mut Heap, id: u32) -> Result<&mut File, Throwable> {
 }
 
 // 在锁内复制句柄及 Java 参数，锁外执行系统调用，再把结果写回栈和堆。
-pub(crate) struct BlockingIo(Box<dyn FnOnce() -> io::Result<IoResult> + Send>);
+pub(crate) struct BlockingIo(Box<dyn FnOnce() -> Result<IoResult, Throwable> + Send>);
 
 impl std::fmt::Debug for BlockingIo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -202,11 +240,35 @@ impl BlockingIo {
         frame: &mut StackFrame,
         task: impl FnOnce() -> io::Result<IoResult> + Send + 'static,
     ) {
+        Self::schedule(frame, move || task().map_err(io_error));
+    }
+
+    pub(super) fn defer_socket(
+        frame: &mut StackFrame,
+        task: impl FnOnce() -> io::Result<IoResult> + Send + 'static,
+    ) {
+        Self::schedule(frame, move || {
+            task().map_err(|err| match err.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                    Exception::SocketTimeoutException(err.to_string()).into()
+                }
+                io::ErrorKind::ConnectionRefused => {
+                    Exception::ConnectException(err.to_string()).into()
+                }
+                _ => io_error(err),
+            })
+        });
+    }
+
+    fn schedule(
+        frame: &mut StackFrame,
+        task: impl FnOnce() -> Result<IoResult, Throwable> + Send + 'static,
+    ) {
         frame.pause = Some(super::native_thread::Pause::Io(Self(Box::new(task))));
     }
 
     pub(crate) fn run(self) -> Result<IoResult, Throwable> {
-        (self.0)().map_err(io_error)
+        (self.0)()
     }
 }
 
@@ -251,7 +313,7 @@ pub fn stream_op(
             let fd = descriptor(frame, heap, metaspace)?;
             heap.files.remove(&fd);
         }
-        "available" => {
+        "available" | "available0" => {
             let fd = descriptor(frame, heap, metaspace)?;
             if standard(fd, heap, metaspace) == Some("in") {
                 frame.op_stack.push(Int(0));
@@ -262,7 +324,7 @@ pub fn stream_op(
             let left = len.saturating_sub(file.stream_position().map_err(io_error)?);
             frame.op_stack.push(Int(left.min(i32::MAX as u64) as i32));
         }
-        "skip" => {
+        "skip" | "skip0" => {
             let offset = frame.popi64();
             let fd = descriptor(frame, heap, metaspace)?;
             opened(heap, fd)?
@@ -325,5 +387,139 @@ pub fn stream_op(
         }
         _ => unreachable!(),
     }
+    Ok(())
+}
+
+pub fn file_channel(
+    frame: &mut StackFrame,
+    heap: &mut Heap,
+    space: &Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    if op == "open0" {
+        let truncate = frame.popi64() != 0;
+        let exclusive = frame.popi64() != 0;
+        let create = frame.popi64() != 0;
+        let append = frame.popi64() != 0;
+        let write = frame.popi64() != 0;
+        let read = frame.popi64() != 0;
+        let name = path(pop_ref(frame)?, heap, space)?;
+        let fd = pop_ref(frame)?;
+        let opened = OpenOptions::new().read(read).write(write).append(append)
+            .create(create).create_new(exclusive).truncate(truncate).open(name);
+        let result = match opened {
+            Ok(file) => {
+                if file.metadata().map_err(io_error)?.is_dir() {
+                    return Err(io_error(io::Error::other("Is a directory")));
+                }
+                heap.files.insert(fd, file);
+                0
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 2,
+            Err(e) => return Err(io_error(e)),
+        };
+        frame.op_stack.push(Int(result));
+        return Ok(());
+    }
+    let offset = if matches!(op, "seek0" | "truncate0") { frame.popi64() as u64 } else { 0 };
+    let fd = descriptor(frame, heap, space)?;
+    let file = opened(heap, fd)?;
+    match op {
+        "position0" => frame.op_stack.push(Long(file.stream_position().map_err(io_error)? as i64)),
+        "size0" => frame.op_stack.push(Long(file.metadata().map_err(io_error)?.len() as i64)),
+        "seek0" => { file.seek(SeekFrom::Start(offset)).map_err(io_error)?; }
+        "truncate0" => file.set_len(offset).map_err(io_error)?,
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn millis(time: std::time::SystemTime) -> i64 {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i64,
+        Err(e) => -(e.duration().as_millis() as i64),
+    }
+}
+
+pub fn attributes(
+    frame: &mut StackFrame,
+    heap: &mut Heap,
+    space: &Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    if op == "setTimes0" {
+        let accessed = frame.popi64();
+        let modified = frame.popi64();
+        let name = path(pop_ref(frame)?, heap, space)?;
+        let time = |ms: i64| {
+            let delta = std::time::Duration::from_millis(ms.unsigned_abs());
+            let epoch = std::time::UNIX_EPOCH;
+            if ms < 0 { epoch.checked_sub(delta) } else { epoch.checked_add(delta) }
+                .ok_or_else(|| io_error(io::Error::other("Invalid file time")))
+        };
+        let mut times = fs::FileTimes::new();
+        if modified != i64::MIN { times = times.set_modified(time(modified)?); }
+        if accessed != i64::MIN { times = times.set_accessed(time(accessed)?); }
+        #[cfg(windows)]
+        let file = OpenOptions::new().write(true).open(name);
+        #[cfg(not(windows))]
+        let file = File::open(name);
+        return file.and_then(|f| f.set_times(times)).map_err(io_error);
+    }
+    let follow = frame.popi64() != 0;
+    let name = path(pop_ref(frame)?, heap, space)?;
+    let metadata = if follow { fs::metadata(name) } else { fs::symlink_metadata(name) };
+    let m = match metadata {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            frame.op_stack.push(crate::common::value::StackFrameValue::Null);
+            return Ok(());
+        }
+        Err(e) => return Err(io_error(e)),
+    };
+    let kind = if m.is_file() { 1 } else if m.is_dir() { 2 } else if m.is_symlink() { 3 } else { 0 };
+    let modified = millis(m.modified().map_err(io_error)?);
+    let values = [kind, m.len() as i64, modified, m.accessed().map(millis).unwrap_or(modified),
+                  m.created().map(millis).unwrap_or(modified)];
+    let id = heap.create_basic_array(11, values.len() as u32, 1)? as u32;
+    for (i, v) in values.into_iter().enumerate() {
+        heap.put_basic_array_element(id, i, v as u64);
+    }
+    frame.op_stack.push(Reference(id));
+    Ok(())
+}
+
+pub fn file_check(
+    frame: &mut StackFrame,
+    heap: &Heap,
+    space: &Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    let arg = path(pop_ref(frame)?, heap, space)?;
+    let name = path(pop_ref(frame)?, heap, space)?;
+    let ok = if op == "sameFile0" {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let a = fs::metadata(name).map_err(io_error)?;
+            let b = fs::metadata(arg).map_err(io_error)?;
+            a.dev() == b.dev() && a.ino() == b.ino()
+        }
+        #[cfg(not(unix))]
+        { fs::canonicalize(name).map_err(io_error)? == fs::canonicalize(arg).map_err(io_error)? }
+    } else {
+        match arg.as_str() {
+            "READ" => File::open(name).is_ok(),
+            "WRITE" => OpenOptions::new().write(true).open(name).is_ok(),
+            #[cfg(unix)]
+            "EXECUTE" => {
+                use std::os::unix::fs::PermissionsExt;
+                fs::metadata(name).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            }
+            _ => false,
+        }
+    };
+    frame.op_stack.push(Int(ok as i32));
     Ok(())
 }

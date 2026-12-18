@@ -126,6 +126,7 @@ public class Test {
         reportTest("FieldHiding", FieldHidingTest.test());
         reportTest("FieldDescriptor", new FieldDescriptorTest().test());
         reportTest("StaticFieldDescriptor", StaticFieldDescriptorTest.test());
+        reportTest("StaticFieldDescriptor", StaticFieldDescriptorTest.testInterface());
         // 先实现接口后继承
         report(32, new Test33().test(20240320, 5));
 
@@ -283,6 +284,9 @@ public class Test {
         reportTest("ExceptionFlow", ExceptionFlowTest.testNullThrow());
         reportTest("ExceptionFlow", ExceptionFlowTest.testSynchronizedExit());
         reportTest("ExceptionFlow", ExceptionFlowTest.testNullMonitor());
+        reportTest("ExceptionFlow", ExceptionFlowTest.testStackOverflowRecovery());
+        reportTest("ExceptionFlow", ExceptionFlowTest.testStackOverflowUnlock());
+        reportTest("ExceptionFlow", ExceptionFlowTest.testStackOverflowWorker());
         reportTest("NativeCall", NativeCallTest.testMissingStatic());
         reportTest("NativeCall", NativeCallTest.testMissingVirtual());
         reportTest("NativeCall", NativeCallTest.testReservedNames());
@@ -294,6 +298,7 @@ public class Test {
         // 在标准库大型缓存建立之前运行堆压力测试。
         reportTest("InvokeDynamic", InvokeDynamicTest.testGc());
         reportTest("FullGc", FullGcTest.test());
+        reportTest("FullGc", FullGcTest.testExplicit());
         reportTest("FullGcThread", FullGcThreadTest.test());
         reportTest("FullGcThread", FullGcThreadTest.testConcurrent());
         reportTest("FullGcRecovery", FullGcRecoveryTest.test());
@@ -341,6 +346,8 @@ public class Test {
 
         // Socket 生命周期，实际 TCP 收发由 LoopbackHttpTest 单独验证
         reportTest("Socket", SocketTest.test());
+        reportTest("Socket", SocketTest.testOptions());
+        reportTest("Socket", SocketTest.testClosed());
 
         // 反射查询和静态初始化边界
         reportTest("Reflect", ReflectTest.test());
@@ -348,6 +355,7 @@ public class Test {
         reportTest("ReflectInterfaces", ReflectInterfacesTest.test());
         reportTest("ReflectMethods", ReflectMethodsTest.test());
         reportTest("ReflectConstructor", ReflectConstructorTest.test());
+        reportTest("ReflectConstructor", ReflectConstructorTest.testParameters());
 
         // 日期和时间
         reportTest("Date", DateTest.test());
@@ -381,6 +389,7 @@ public class Test {
         reportTest("RegexBoundary", RegexBoundaryTest.test());
         reportTest("FloatingText", FloatingTextTest.test());
         reportTest("SystemProperties", SystemPropertiesTest.test());
+        reportTest("SystemProperties", SystemPropertiesTest.testRuntime());
         reportTest("Format", FormatTest.test());
         reportTest("Formatter", FormatterTest.test());
         reportTest("Locale", LocaleTest.test());
@@ -410,6 +419,7 @@ public class Test {
         reportTest("ClassInitialization", ClassInitializationTest.testRead());
         reportTest("ClassInitialization", ClassInitializationTest.testWrite());
         reportTest("ClassInitialization", ClassInitializationTest.testInvoke());
+        reportTest("ClassInitialization", ClassInitializationTest.testLoadClass());
         reportTest("ClassInitialization", ClassInitializationTest.testForName());
         reportTest("ClassInitialization", ClassInitializationTest.testOrder());
         reportTest("ClassInitialization", ClassInitializationTest.testFailure());

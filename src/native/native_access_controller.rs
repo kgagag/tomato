@@ -1,7 +1,7 @@
 use crate::{
     common::{
         error::{Exception, JvmError, Throwable},
-        stack_frame::{init_stack_frame, StackFrame},
+        stack_frame::{push_stack_frame, StackFrame},
         value::StackFrameValue,
     },
     runtime::{heap::Heap, metaspace::Metaspace},
@@ -35,8 +35,5 @@ pub fn do_privileged(
     if method.access_flag & 0x0100 != 0 {
         return super::native::run_native(&method.clone(), stack, heap, metaspace);
     }
-    let mut callee = init_stack_frame(frame, method, 1);
-    callee.local[0] = frame.op_stack.pop().unwrap();
-    stack.push(callee);
-    Ok(())
+    push_stack_frame(stack, method)
 }

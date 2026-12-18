@@ -33,7 +33,9 @@ fn class_name(error: &Throwable) -> String {
         )
         | Throwable::Error(JvmError::IOError { .. }) => "java/io",
         Throwable::Exception(Exception::ConcurrentModificationException(_)) => "java/util",
+        Throwable::Exception(Exception::SocketTimeoutException(_) | Exception::ConnectException(_)) => "java/net",
         Throwable::Exception(Exception::TimeoutException(_)) => "java/util/concurrent",
+        Throwable::Exception(Exception::DataFormatException(_)) => "java/util/zip",
         Throwable::Exception(Exception::ParseException { .. }) => "java/text",
         Throwable::Exception(Exception::SQLException { .. }) => "java/sql",
         _ => "java/lang",
@@ -92,7 +94,11 @@ fn materialize(
     let id = heap.create_object(class)? as u32;
     // An implicit exception has no Java constructor frame. Initialize Throwable's
     // message, cause sentinel and lazy stack trace just as its constructor would.
-    let message = java::create_string_object(error.message(), stack, heap, metaspace)?;
+    // 自动抛出的 StackOverflowError 和 OpenJDK 一样，getMessage() 返回 null。
+    let message = match error {
+        Throwable::Error(JvmError::StackOverflowError { .. }) => 0,
+        _ => java::create_string_object(error.message(), stack, heap, metaspace)?,
+    };
     let fields = &metaspace.classes[metaspace.class_map["java/lang/Throwable"]].field_info;
     heap.put_field_u32(id, fields["detailMessage"].offset, message);
     heap.put_field_u32(id, fields["cause"].offset, id);

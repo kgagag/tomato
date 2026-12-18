@@ -114,7 +114,47 @@ public class ExceptionFlowTest {
         }
     }
 
-    public static void main(String[] args) {
+    private static void recurse() {
+        recurse();
+    }
+
+    private static int sum(int n) {
+        return n == 0 ? 0 : n + sum(n - 1);
+    }
+
+    public static int testStackOverflowRecovery() {
+        try {
+            recurse();
+            return Result.FAILED;
+        } catch (StackOverflowError e) {
+            return e.getMessage() == null && sum(10) == 55 ? Result.SUCCESS : Result.FAILED;
+        }
+    }
+
+    private synchronized void recurseWithLock() {
+        recurseWithLock();
+    }
+
+    public static int testStackOverflowUnlock() {
+        ExceptionFlowTest lock = new ExceptionFlowTest();
+        try {
+            lock.recurseWithLock();
+            return Result.FAILED;
+        } catch (VirtualMachineError e) {
+            return e instanceof StackOverflowError && !Thread.holdsLock(lock)
+                    ? Result.SUCCESS : Result.FAILED;
+        }
+    }
+
+    public static int testStackOverflowWorker() throws InterruptedException {
+        int[] result = new int[1];
+        Thread worker = new Thread(() -> result[0] = testStackOverflowRecovery());
+        worker.start();
+        worker.join();
+        return result[0];
+    }
+
+    public static void main(String[] args) throws InterruptedException {
         Result.check("ExceptionFlowTest", testRethrow(), "testRethrow");
         Result.check("ExceptionFlowTest", testHandlerOrder(), "testHandlerOrder");
         Result.check("ExceptionFlowTest", testFinallyReturn(), "testFinallyReturn");
@@ -122,5 +162,8 @@ public class ExceptionFlowTest {
         Result.check("ExceptionFlowTest", testNullThrow(), "testNullThrow");
         Result.check("ExceptionFlowTest", testSynchronizedExit(), "testSynchronizedExit");
         Result.check("ExceptionFlowTest", testNullMonitor(), "testNullMonitor");
+        Result.check("ExceptionFlowTest", testStackOverflowRecovery(), "testStackOverflowRecovery");
+        Result.check("ExceptionFlowTest", testStackOverflowUnlock(), "testStackOverflowUnlock");
+        Result.check("ExceptionFlowTest", testStackOverflowWorker(), "testStackOverflowWorker");
     }
 }

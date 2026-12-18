@@ -64,18 +64,33 @@ pub(crate) fn run_native_body(
     );
 
     match key {
+        ("java/lang/System", "mapLibraryName", "(Ljava/lang/String;)Ljava/lang/String;")
+        | ("java/lang/ClassLoader", "findBuiltinLib", "(Ljava/lang/String;)Ljava/lang/String;")
+        | ("java/lang/ClassLoader$NativeLibrary", "load", "(Ljava/lang/String;Z)V") => {
+            native_system::library(vm_stack, heap, metaspace, key.1)
+        }
+        ("java/net/InetAddress" | "java/net/Inet4Address" | "java/net/Inet6Address", "init", "()V") => Ok(()),
+        ("java/net/InetAddressImplFactory", "lookup0", "(Ljava/lang/String;[B)I") => {
+            native_socket::lookup(vm_stack.last_mut().unwrap(), heap, metaspace)
+        }
         ("java/net/ServerSocket", "bind0", "(I)I")
         | ("java/net/ServerSocket", "accept0", "(Ljava/net/Socket;)I")
         | ("java/net/ServerSocket", "close0", "()V") => {
             native_socket::server(vm_stack.last_mut().unwrap(), heap, key.1)
         }
-        ("java/net/Socket", "connect0", "(Ljava/lang/String;I)I")
+        ("java/net/Socket", "connect0", "(Ljava/lang/String;II)I")
+        | ("java/net/Socket", "address0", "(Z)[B")
+        | ("java/net/Socket", "configure0", "(IZZZI)V")
+        | ("java/net/Socket", "shutdown0", "(Z)V")
         | ("java/net/Socket", "read0", "([BII)I")
         | ("java/net/Socket", "write0", "([BII)V")
         | ("java/net/Socket", "close0", "()V") => {
             native_socket::socket(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
         }
         ("java/io/FileInputStream" | "java/io/FileOutputStream", "initIDs", "()V") => Ok(()),
+        ("java/io/File", "canonicalize", "(Ljava/lang/String;)Ljava/lang/String;") => {
+            native_io::canonicalize(vm_stack, heap, metaspace)
+        }
         ("java/io/File", "createFileExclusively", "(Ljava/lang/String;)Z") => {
             native_io::create_file_exclusively(vm_stack.last_mut().unwrap(), heap, metaspace)
         }
@@ -83,6 +98,18 @@ pub(crate) fn run_native_body(
         | ("java/io/File", "getLength", "(Ljava/lang/String;)J")
         | ("java/io/File", "delete0" | "mkdir0", "(Ljava/lang/String;)Z") => {
             native_io::file_op(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
+        }
+        ("sun/nio/fs/TomatoAttributes", "stat", "(Ljava/lang/String;Z)[J")
+        | ("sun/nio/fs/TomatoAttributes", "setTimes0", "(Ljava/lang/String;JJ)V") => {
+            native_io::attributes(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
+        }
+        ("sun/nio/fs/DefaultFileSystemProvider", "sameFile0" | "access0", "(Ljava/lang/String;Ljava/lang/String;)Z") => {
+            native_io::file_check(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
+        }
+        ("sun/nio/ch/FileChannelImpl", "open0", "(Ljava/io/FileDescriptor;Ljava/lang/String;ZZZZZZ)I")
+        | ("sun/nio/ch/FileChannelImpl", "position0" | "size0", "()J")
+        | ("sun/nio/ch/FileChannelImpl", "seek0" | "truncate0", "(J)V") => {
+            native_io::file_channel(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
         }
         ("java/io/FileDescriptor", "valid" | "sync0", "()Z") => {
             native_io::descriptor_op(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
@@ -97,8 +124,8 @@ pub(crate) fn run_native_body(
             )
         }
         ("java/io/FileInputStream" | "java/io/FileOutputStream", "close0", "()V")
-        | ("java/io/FileInputStream", "available", "()I")
-        | ("java/io/FileInputStream", "skip", "(J)J")
+        | ("java/io/FileInputStream", "available" | "available0", "()I")
+        | ("java/io/FileInputStream", "skip" | "skip0", "(J)J")
         | ("java/io/FileInputStream", "read0", "()I")
         | ("java/io/FileInputStream", "readBytes", "([BII)I")
         | ("java/io/FileOutputStream", "write", "(IZ)V")
@@ -107,10 +134,56 @@ pub(crate) fn run_native_body(
         }
         // Tomato 的内建方法由此表静态注册，普通用户类的同名方法仍要走查找失败路径。
         (
-            "java/lang/Object" | "java/lang/Class" | "java/lang/Thread",
+            "java/lang/Object" | "java/lang/Class" | "java/lang/Thread"
+            | "java/lang/ClassLoader" | "sun/misc/Unsafe",
             "registerNatives",
             "()V",
         ) => Ok(()),
+        ("sun/misc/VM", "initialize", "()V") => {
+            let owner = "java/lang/TomatoProperties".to_owned();
+            crate::classloader::class_loader::init_class(&owner, vm_stack, heap, metaspace)?;
+            let saved = metaspace.get_field_value_from_root(&owner, &"saved".into())?;
+            metaspace.put_field_value_to_root(&"sun/misc/VM".into(), &"savedProps".into(), saved)
+        }
+        ("sun/misc/Launcher", "readResource", "(Ljava/lang/String;I)[B") => {
+            super::native_class::read_resource(vm_stack, heap, metaspace)
+        }
+        ("java/util/concurrent/atomic/AtomicLong", "VMSupportsCS8", "()Z") => {
+            // 比较和写入在同一次持有 VM 锁期间完成，支持 64 位 CAS。
+            vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Int(1));
+            Ok(())
+        }
+        ("sun/misc/Unsafe", "throwException", "(Ljava/lang/Throwable;)V") => {
+            let frame = vm_stack.last_mut().unwrap();
+            let cause = frame.op_stack.pop();
+            frame.op_stack.pop();
+            match cause {
+                Some(StackFrameValue::Reference(id)) => Err(Throwable::JavaObject(id)),
+                _ => Err(Exception::null_pointer("throwException").into()),
+            }
+        }
+        ("sun/misc/Unsafe", "allocateMemory", "(J)J")
+        | ("sun/misc/Unsafe", "freeMemory", "(J)V")
+        | ("sun/misc/Unsafe", "getByte", "(J)B")
+        | ("sun/misc/Unsafe", "putLong", "(JJ)V") => {
+            super::native_unsafe::memory(vm_stack.last_mut().unwrap(), heap, key.1)
+        }
+        ("sun/misc/Unsafe", "compareAndSwapInt", "(Ljava/lang/Object;JII)Z")
+        | ("sun/misc/Unsafe", "compareAndSwapLong", "(Ljava/lang/Object;JJJ)Z")
+        | ("sun/misc/Unsafe", "compareAndSwapObject", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z")
+        | ("sun/misc/Unsafe", "getInt" | "getIntVolatile", "(Ljava/lang/Object;J)I")
+        | ("sun/misc/Unsafe", "getLong" | "getLongVolatile", "(Ljava/lang/Object;J)J")
+        | ("sun/misc/Unsafe", "getObject" | "getObjectVolatile", "(Ljava/lang/Object;J)Ljava/lang/Object;")
+        | ("sun/misc/Unsafe", "putInt" | "putIntVolatile" | "putOrderedInt", "(Ljava/lang/Object;JI)V")
+        | ("sun/misc/Unsafe", "putLong" | "putLongVolatile" | "putOrderedLong", "(Ljava/lang/Object;JJ)V")
+        | ("sun/misc/Unsafe", "putObject" | "putObjectVolatile" | "putOrderedObject", "(Ljava/lang/Object;JLjava/lang/Object;)V") => {
+            super::native_unsafe::atomic(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
+        }
+        ("sun/misc/Unsafe", "arrayBaseOffset" | "arrayIndexScale", "(Ljava/lang/Class;)I")
+        | ("sun/misc/Unsafe", "addressSize", "()I")
+        | ("sun/misc/Unsafe", "objectFieldOffset", "(Ljava/lang/reflect/Field;)J") => {
+            super::native_unsafe::layout(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
+        }
         ("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;") => {
             let frame = vm_stack.last_mut().unwrap();
             // 启动阶段的 <clinit> 尚无入口帧，使用 Thread 自己创建的主线程对象。
@@ -134,8 +207,59 @@ pub(crate) fn run_native_body(
         ("java/lang/System", "registerNatives", "()V") => {
             native_system::init_properties(vm_stack, heap, metaspace)
         }
+        ("java/util/zip/ZipFile", "initIDs", "()V")
+        | ("java/util/zip/ZipFile", "open", "(Ljava/lang/String;IJZ)J")
+        | ("java/util/zip/ZipFile", "close", "(J)V")
+        | ("java/util/zip/ZipFile", "freeEntry", "(JJ)V")
+        | ("java/util/zip/ZipFile", "getTotal" | "getManifestNum" | "getEntryMethod" | "getEntryFlag", "(J)I")
+        | ("java/util/zip/ZipFile", "startsWithLOC", "(J)Z")
+        | ("java/util/zip/ZipFile", "getNextEntry", "(JI)J")
+        | ("java/util/zip/ZipFile", "getEntry", "(J[BZ)J" | "(J[B)J")
+        | ("java/util/zip/ZipFile", "getEntryTime" | "getEntryCrc" | "getEntryCSize" | "getEntrySize", "(J)J")
+        | ("java/util/zip/ZipFile", "getEntryBytes", "(JI)[B")
+        | ("java/util/zip/ZipFile", "getCommentBytes", "(J)[B")
+        | ("java/util/zip/ZipFile", "read", "(JJJ[BII)I")
+        | ("java/util/jar/JarFile", "getMetaInfEntryNames", "()[Ljava/lang/String;") => {
+            super::native_zipfile::run(vm_stack, heap, metaspace, key.1, key.2)
+        }
+        ("java/util/zip/Deflater" | "java/util/zip/Inflater", "initIDs", "()V") => Ok(()),
+        ("java/util/zip/Deflater", "init", "(IIZ)J")
+        | ("java/util/zip/Inflater", "init", "(Z)J")
+        | ("java/util/zip/Deflater" | "java/util/zip/Inflater", "reset" | "end", "(J)V")
+        | ("java/util/zip/Deflater", "deflateBytes", "(J[BIII)I")
+        | ("java/util/zip/Inflater", "inflateBytes", "(J[BII)I") => {
+            super::native_zip::run(vm_stack.last_mut().unwrap(), heap, metaspace, key.0, key.1)
+        }
+        ("java/util/zip/CRC32", "update", "(II)I")
+        | ("java/util/zip/CRC32", "updateBytes", "(I[BII)I") => {
+            native_io::crc32(vm_stack.last_mut().unwrap(), heap, key.1)
+        }
+        ("java/util/TimeZone", "getSystemTimeZoneID", "(Ljava/lang/String;)Ljava/lang/String;") => {
+            native_system::time_zone_id(vm_stack, heap, metaspace)
+        }
+        ("java/lang/ProcessEnvironment", "environ", "()[[B") => {
+            native_system::environ(vm_stack.last_mut().unwrap(), heap)
+        }
+        ("java/lang/ProcessEnvironment", "environmentBlock", "()Ljava/lang/String;") => {
+            native_system::environment_block(vm_stack, heap, metaspace)
+        }
         ("java/lang/TomatoProperties", "get", "(Ljava/lang/String;)Ljava/lang/String;") => {
             native_system::property(vm_stack, heap, metaspace)
+        }
+        ("java/lang/reflect/Proxy", "defineClass0", "(Ljava/lang/ClassLoader;Ljava/lang/String;[BII)Ljava/lang/Class;")
+        | ("java/lang/ClassLoader", "defineClass1", "(Ljava/lang/String;[BIILjava/security/ProtectionDomain;Ljava/lang/String;)Ljava/lang/Class;") => {
+            super::native_reflect::define_class(vm_stack, heap, metaspace, key.1)
+        }
+        ("sun/reflect/ConstantPool", "getUTF8At0", "(Ljava/lang/Object;I)Ljava/lang/String;")
+        | ("sun/reflect/ConstantPool", "getIntAt0", "(Ljava/lang/Object;I)I")
+        | ("sun/reflect/ConstantPool", "getLongAt0", "(Ljava/lang/Object;I)J")
+        | ("sun/reflect/ConstantPool", "getFloatAt0", "(Ljava/lang/Object;I)F")
+        | ("sun/reflect/ConstantPool", "getDoubleAt0", "(Ljava/lang/Object;I)D") => {
+            super::native_reflect::constant(vm_stack, heap, metaspace, key.1)
+        }
+        ("java/lang/Runtime", "gc", "()V") => {
+            vm_stack.last_mut().unwrap().op_stack.pop();
+            heap.collect()
         }
         ("java/lang/Runtime", method @ ("maxMemory" | "totalMemory" | "freeMemory"), "()J") => {
             let frame = vm_stack.last_mut().unwrap();
@@ -182,6 +306,9 @@ pub(crate) fn run_native_body(
         | ("sun/reflect/TomatoAccess", "callDouble", "(Ljava/lang/reflect/Executable;Ljava/lang/Object;[Ljava/lang/Object;)D") => {
             super::native_access::call(vm_stack, heap, metaspace)
         }
+        ("java/lang/reflect/Executable", "getParameters0", "()[Ljava/lang/reflect/Parameter;") => {
+            native_reflect::parameters(vm_stack, heap, metaspace)
+        }
         ("sun/reflect/Reflection", "getCallerClass", "()Ljava/lang/Class;") => {
             native_reflect::caller_class(vm_stack, heap, metaspace)
         }
@@ -191,8 +318,11 @@ pub(crate) fn run_native_body(
         }
         ("sun/reflect/Reflection", "getClassAccessFlags", "(Ljava/lang/Class;)I")
         | ("java/lang/Class", "getEnclosingMethod0", "()[Ljava/lang/Object;")
+        | ("java/lang/Class", "getProtectionDomain0", "()Ljava/security/ProtectionDomain;")
+        | ("java/lang/Class", "getDeclaredClasses0", "()[Ljava/lang/Class;")
         | ("java/lang/Class", "getDeclaringClass0", "()Ljava/lang/Class;")
         | ("java/lang/Class", "getGenericSignature0", "()Ljava/lang/String;")
+        | ("java/lang/Class", "getConstantPool", "()Lsun/reflect/ConstantPool;")
         | ("java/lang/Class", "getRawAnnotations", "()[B")
         | ("java/lang/Class", "getModifiers", "()I")
         | ("java/lang/Class", "isInterface", "()Z")
@@ -296,7 +426,7 @@ pub(crate) fn run_native_body(
         }
         ("java/lang/Thread", "start0", "(Z)V")
         | ("java/lang/Thread", "state0", "()I")
-        | ("java/lang/Thread", "yield" | "interrupt", "()V")
+        | ("java/lang/Thread", "yield" | "interrupt0", "()V")
         | ("java/lang/Thread", "interrupted0", "(Z)Z")
         | ("java/lang/Thread", "holdsLock", "(Ljava/lang/Object;)Z")
         | ("java/lang/Thread", "sleep", "(J)V")

@@ -1,4 +1,4 @@
-//! 只有分配器能发起 Full GC。回收期间 GC 线程独占堆，
+//! 分配空间不足或调用 System.gc() 时发起 Full GC。回收期间 GC 线程独占堆，
 //! 无需再申请分配线程已经持有的 Vm 锁。
 use std::{
     collections::{HashMap, HashSet, VecDeque},

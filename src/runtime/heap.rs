@@ -14,9 +14,9 @@ pub const DEFAULT_HEAP_SIZE: usize = 4 * 1024 * 1024;
 //对象头（2个字节，第1位 1）+ class_id（4个字节） = 6字节
 const OBJECT_HEADER_SIZE: u32 = 6;
 //数组对象头（2个字节，第1位 0,第 2 位 1）+ 数组长度(4字节） +维度(预留1个字节）+ data_type（1个字节) = 8字节
-const ARRAY_HEADER_SIZE_BASIC: u32 = 8;
+pub(crate) const ARRAY_HEADER_SIZE_BASIC: u32 = 8;
 //对象头（2个字节，第1位 0,第2位 1 如果atype != 12 第3位为0否则为1）  + 数组长度4个字节 +  维度 1个字节   + class_id 4个字节  = 11字节
-const ARRAY_HEADER_SIZE_REFERENCE: u32 = 11;
+pub(crate) const ARRAY_HEADER_SIZE_REFERENCE: u32 = 11;
 
 // 标记位定义
 const OBJECT_FLAG: u8 = 0b10000000;
@@ -42,7 +42,11 @@ pub struct Heap {
     pub(crate) unresolved_components: HashMap<u32, String>,
     // 按 FileDescriptor 对象 ID 共享文件位置。堆释放时一并关闭未显式关闭的文件。
     pub(crate) files: HashMap<u32, std::fs::File>,
+    pub(crate) archives: HashMap<u32, crate::native::native_zipfile::Archive>,
+    pub(crate) zip_streams: HashMap<u32, crate::native::native_zip::Stream>,
     pub(crate) listeners: HashMap<u32, std::net::TcpListener>,
+    // Unsafe 的堆外地址只在当前 VM 的缓冲区内有效，不能访问宿主指针。
+    pub(crate) buffers: std::collections::BTreeMap<u32, Vec<u8>>,
     pub(crate) sockets: HashMap<u32, std::net::TcpStream>,
 }
 
@@ -67,7 +71,10 @@ impl Heap {
             trace_gc: false,
             unresolved_components: HashMap::new(),
             files: HashMap::new(),
+            archives: HashMap::new(),
+            zip_streams: HashMap::new(),
             listeners: HashMap::new(),
+            buffers: Default::default(),
             sockets: HashMap::new(),
         }
     }
@@ -105,7 +112,7 @@ impl Heap {
         self.roots.fields.insert(class.id as u32, offsets);
     }
 
-    fn collect(&mut self) -> Result<(), Throwable> {
+    pub(crate) fn collect(&mut self) -> Result<(), Throwable> {
         // 移交 Vec 和表的所有权，既不复制整块堆，也不让 GC 线程再申请 Vm 锁。
         let collector = match self.collector.take() {
             Some(worker) => worker,
@@ -188,6 +195,8 @@ impl Heap {
         self.unresolved_components
             .retain(|&id, _| marked[id as usize]);
         self.files.retain(|&id, _| marked[id as usize]);
+        self.archives.retain(|&id, _| marked[id as usize]);
+        self.zip_streams.retain(|&id, _| marked[id as usize]);
         self.sockets.retain(|&id, _| marked[id as usize]);
         self.listeners.retain(|&id, _| marked[id as usize]);
     }

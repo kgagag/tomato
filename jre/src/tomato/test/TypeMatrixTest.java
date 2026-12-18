@@ -9,7 +9,8 @@ public class TypeMatrixTest {
     static class Child extends Base implements SubTag {}
     static class Other implements Tag {}
 
-    private static final Object[] INPUTS = {
+    // 只在本轮测试期间持有输入对象，跑完后允许小堆回收。
+    private final Object[] inputs = {
         null, new Object(), new Base(), new Child(), new Other(), "tomato",
         new int[0], new long[0], new Object[0], new Child[0], new Tag[0],
         new int[0][], new Child[0][], new String[0][]
@@ -56,8 +57,8 @@ public class TypeMatrixTest {
         }
     }
 
-    private static int check(int row, Class<?> target, int i, boolean expected, boolean trace) {
-        Object v = INPUTS[i];
+    private int check(int row, Class<?> target, int i, boolean expected, boolean trace) {
+        Object v = inputs[i];
         boolean canCast = expected || v == null;
         int bits = instance(v, row) ? 1 : 0;
         if (target.isInstance(v)) bits |= 2;
@@ -80,15 +81,15 @@ public class TypeMatrixTest {
         return Result.report("TypeMatrixTest", result);
     }
 
-    private static void row(boolean trace, int row, Class<?> target, int... accepted) {
-        boolean[] expected = new boolean[INPUTS.length];
+    private void row(boolean trace, int row, Class<?> target, int... accepted) {
+        boolean[] expected = new boolean[inputs.length];
         for (int i : accepted) expected[i] = true;
-        for (int i = 0; i < INPUTS.length; i++) {
+        for (int i = 0; i < inputs.length; i++) {
             if (check(row, target, i, expected[i], trace) != Result.SUCCESS) throw new AssertionError();
         }
     }
 
-    private static void run(boolean trace) {
+    private void run(boolean trace) {
         row(trace, 0, Object.class, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
         row(trace, 1, Tag.class, 3, 4);
         row(trace, 2, Base.class, 2, 3);
@@ -105,7 +106,7 @@ public class TypeMatrixTest {
         row(trace, 13, Cloneable[].class, 11, 12, 13);
     }
 
-    public static void test() { run(false); }
+    public static void test() { new TypeMatrixTest().run(false); }
 
-    public static void main(String[] args) { run(true); }
+    public static void main(String[] args) { new TypeMatrixTest().run(true); }
 }

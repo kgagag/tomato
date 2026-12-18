@@ -33,10 +33,29 @@ fn resolve_static_field(
     let (name, descriptor) = field_name_and_descriptor(class, *name_and_type)?;
     let (name, descriptor) = (name.clone(), descriptor.clone());
 
-    class_loader::find_class(&owner, vm_stack, heap, metaspace)?;
-    let (_, _, _, _, declaring_class) = metaspace.get_field_tupple(&owner, &name, &descriptor)?;
-    class_loader::init_class(&declaring_class, vm_stack, heap, metaspace)?;
-    Ok((declaring_class, name))
+    // JVMS 5.4.3.2 依次查当前类、直接父接口（递归）、父类。只初始化声明者。
+    let mut pending = vec![owner.clone()];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(candidate) = pending.pop() {
+        let class = class_loader::find_class(&candidate, vm_stack, heap, metaspace)?;
+        if class.field_info.get(&name).is_some_and(|f| f.descriptor == descriptor) {
+            class_loader::init_class(&candidate, vm_stack, heap, metaspace)?;
+            return Ok((candidate, name));
+        }
+        if !visited.insert(class.id) {
+            continue;
+        }
+        if !class.super_class_name.is_empty() && class.access_flags & 0x0200 == 0 {
+            pending.push(class.super_class_name.clone());
+        }
+        pending.extend(class.interface_names().into_iter().rev());
+    }
+    Err(JvmError::NoSuchFieldError {
+        class_name: owner,
+        field_name: name,
+        field_descriptor: Some(descriptor),
+        message: "NoSuchFieldError".into(),
+    }.into())
 }
 
 pub fn putstatic(

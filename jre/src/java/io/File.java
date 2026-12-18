@@ -20,6 +20,27 @@ public class File implements Comparable<File>, Serializable {
         path = name;
     }
 
+    public File(java.net.URI uri) {
+        this(java.nio.file.Paths.get(uri).toString());
+    }
+
+    public java.net.URI toURI() { return toPath().toUri(); }
+
+    private boolean accessible(java.nio.file.AccessMode mode) {
+        if (isInvalid()) return false;
+        try {
+            java.nio.file.Path p = toPath();
+            p.getFileSystem().provider().checkAccess(p, mode);
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    public boolean canRead() { return accessible(java.nio.file.AccessMode.READ); }
+    public boolean canWrite() { return accessible(java.nio.file.AccessMode.WRITE); }
+    public boolean canExecute() { return accessible(java.nio.file.AccessMode.EXECUTE); }
+
     public File(String parent, String child) {
         this(join(parent, child));
     }
@@ -43,6 +64,7 @@ public class File implements Comparable<File>, Serializable {
     }
 
     final boolean isInvalid() { return path.indexOf('\0') >= 0; }
+    public java.nio.file.Path toPath() { return java.nio.file.Paths.get(path); }
     public String getPath() { return path; }
     public String getName() { return path.substring(path.lastIndexOf(separatorChar) + 1); }
 
@@ -58,6 +80,12 @@ public class File implements Comparable<File>, Serializable {
     }
 
     public boolean isAbsolute() { return rootLength(path) != 0; }
+    private static native String canonicalize(String path) throws IOException;
+    public String getCanonicalPath() throws IOException {
+        if (isInvalid()) throw new IOException("Invalid file path");
+        return canonicalize(getAbsolutePath());
+    }
+    public File getCanonicalFile() throws IOException { return new File(getCanonicalPath()); }
     public String getAbsolutePath() { return getAbsoluteFile().getPath(); }
     public File getAbsoluteFile() {
         return isAbsolute() ? this : new File(System.getProperty("user.dir"), path);
@@ -80,6 +108,19 @@ public class File implements Comparable<File>, Serializable {
     public boolean isFile() { return (getBooleanAttributes(path) & 2) != 0; }
     public boolean isDirectory() { return (getBooleanAttributes(path) & 4) != 0; }
     public boolean isHidden() { return (getBooleanAttributes(path) & 8) != 0; }
+    public long lastModified() {
+        try { return java.nio.file.Files.getLastModifiedTime(toPath()).toMillis(); }
+        catch (IOException | java.nio.file.InvalidPathException e) { return 0; }
+    }
+    public boolean setLastModified(long time) {
+        if (time < 0) throw new IllegalArgumentException();
+        try {
+            java.nio.file.Files.setLastModifiedTime(toPath(), java.nio.file.attribute.FileTime.fromMillis(time));
+            return true;
+        } catch (IOException | java.nio.file.InvalidPathException e) {
+            return false;
+        }
+    }
     public long length() { return getLength(path); }
     public boolean delete() { return delete0(path); }
     public boolean mkdir() { return mkdir0(path); }

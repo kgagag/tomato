@@ -16,7 +16,14 @@ public class SystemPropertiesTest {
         }
     }
 
+    public static int testRuntime() {
+        return !System.getProperty("java.vm.name").isEmpty()
+                && !System.getProperty("java.specification.version").isEmpty()
+                && !System.getProperty("java.version").isEmpty() ? Result.SUCCESS : Result.FAILED;
+    }
+
     public static void main(String[] args) {
         Result.check("SystemPropertiesTest", test());
+        Result.check("SystemPropertiesTest", testRuntime(), "testRuntime");
     }
 }

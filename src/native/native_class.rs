@@ -103,3 +103,26 @@ pub fn test_type(
     frame.op_stack.push(StackFrameValue::Int(result as i32));
     Ok(())
 }
+
+pub fn read_resource(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let frame = stack.last_mut().unwrap();
+    let source = frame.popi64();
+    let arg = frame.op_stack.pop().unwrap();
+    let name = java::convert_to_rust_string(arg, stack, heap, space)?;
+    let result = match crate::classloader::class_loader::read_resource(&name, source) {
+        Some(bytes) => {
+            let array = heap.create_basic_array(8, bytes.len() as u32, 1)? as u32;
+            for (i, byte) in bytes.into_iter().enumerate() {
+                heap.put_array_element(array, i, byte.into());
+            }
+            StackFrameValue::Reference(array)
+        }
+        None => StackFrameValue::Null,
+    };
+    stack.last_mut().unwrap().op_stack.push(result);
+    Ok(())
+}

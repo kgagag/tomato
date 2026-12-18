@@ -10,6 +10,61 @@ use crate::{
     utils::java,
 };
 
+// ConstantPool.constantPoolOop 保存声明类的 Class 对象。索引来自注解属性。
+pub fn constant(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    use crate::common::value::StackFrameValue::{Double, Float, Long};
+    let frame = stack.last_mut().unwrap();
+    let index = frame.popi64() as usize;
+    let Some(Reference(owner)) = frame.op_stack.pop() else {
+        return Err(Exception::null_pointer("constantPoolOop").into());
+    };
+    frame.op_stack.pop();
+    let name = super::native_access::class_name(owner, heap, space)?;
+    let class = find_class(&name, stack, heap, space)?;
+    let entry = class.constant_pool.get(index).filter(|_| index != 0);
+    let value = match (op, entry) {
+        ("getUTF8At0", Some(ConstantPoolInfo::Utf8(s))) => {
+            let text = s.clone();
+            let id = java::create_string_object(text.clone(), stack, heap, space)?;
+            Reference(heap.intern_string(text.encode_utf16().collect(), id))
+        }
+        ("getIntAt0", Some(ConstantPoolInfo::Integer(i))) => Int(*i),
+        ("getLongAt0", Some(ConstantPoolInfo::Long(i))) => Long(*i),
+        ("getFloatAt0", Some(ConstantPoolInfo::Float(f))) => Float(*f),
+        ("getDoubleAt0", Some(ConstantPoolInfo::Double(f))) => Double(*f),
+        _ => return Err(Exception::IllegalArgumentException(format!("Invalid constant {name}#{index}")).into()),
+    };
+    stack.last_mut().unwrap().op_stack.push(value);
+    Ok(())
+}
+
+pub fn define_class(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    let frame = stack.last_mut().unwrap();
+    if op == "defineClass1" {
+        frame.op_stack.pop(); // source
+        frame.op_stack.pop(); // protectionDomain
+    }
+    let (id, range) = super::native_io::byte_range(frame, heap)?;
+    let bytes = range.map(|i| heap.get_basic_array_element(id, i).1.unwrap() as u8).collect();
+    let name = frame.op_stack.pop().unwrap();
+    frame.op_stack.pop(); // Tomato 共用一张类表。
+    let name = java::convert_to_rust_string(name, stack, heap, space)?.replace('.', "/");
+    crate::classloader::class_loader::define_class(&name, bytes, stack, heap, space)?;
+    let mirror = java::create_class_object(&name, stack, heap, space)?;
+    stack.last_mut().unwrap().op_stack.push(Reference(mirror));
+    Ok(())
+}
+
 pub fn caller_class(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -124,6 +179,8 @@ struct Member {
     exceptions: Vec<String>,
     signature: Option<String>,
     annotations: Option<Vec<u8>>,
+    parameter_annotations: Option<Vec<u8>>,
+    annotation_default: Option<Vec<u8>>,
 }
 
 fn members(class: &Class, kind: &str, public_only: bool) -> Result<Vec<Member>, Throwable> {
@@ -137,6 +194,8 @@ fn members(class: &Class, kind: &str, public_only: bool) -> Result<Vec<Member>, 
                     descriptor: f.descriptor.clone(),
                     flags: f.access_flag,
                     exceptions: Vec::new(),
+                    parameter_annotations: None,
+                    annotation_default: None,
                     signature: signature_text(class, &f.atrributes),
                     annotations: attribute(&f.atrributes, "RuntimeVisibleAnnotations")
                         .map(Vec::from),
@@ -178,6 +237,8 @@ fn members(class: &Class, kind: &str, public_only: bool) -> Result<Vec<Member>, 
             descriptor: utf8(m.descriptor_index)?,
             flags: m.access_flag,
             signature: signature_text(class, &m.attributes),
+            parameter_annotations: attribute(&m.attributes, "RuntimeVisibleParameterAnnotations").map(Vec::from),
+            annotation_default: attribute(&m.attributes, "AnnotationDefault").map(Vec::from),
             annotations: attribute(&m.attributes, "RuntimeVisibleAnnotations").map(Vec::from),
             exceptions,
         });
@@ -207,7 +268,7 @@ pub fn query(
     op: &str,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    let public_only = op.starts_with("getDeclared") && frame.popi64() != 0;
+    let public_only = matches!(op, "getDeclaredMethods0" | "getDeclaredFields0" | "getDeclaredConstructors0") && frame.popi64() != 0;
     let Some(Reference(owner)) = frame.op_stack.pop() else {
         return Err(Exception::null_pointer("Class").into());
     };
@@ -236,11 +297,34 @@ pub fn query(
             Some(text) => Reference(java::create_string_object(text, stack, heap, space)?),
             None => Null,
         },
+        // 当前类表没有独立的保护域，Class.getProtectionDomain 使用 JDK 的缺省域。
+        "getProtectionDomain0" => Null,
+        "getConstantPool" => {
+            let cp = init_class(&"sun/reflect/ConstantPool".into(), stack, heap, space)?;
+            let id = heap.create_object(cp)? as u32;
+            heap.put_field_reference(id, cp.field_info["constantPoolOop"].offset, owner);
+            Reference(id)
+        }
         "getRawAnnotations" => {
             match class.and_then(|c| attribute(&c.attribute_info, "RuntimeVisibleAnnotations")) {
                 Some(bytes) => Reference(annotation_bytes(bytes, heap)?),
                 None => Null,
             }
+        }
+        "getDeclaredClasses0" => {
+            let mut names = Vec::new();
+            if let Some(c) = class {
+                if let Some(data) = attribute(&c.attribute_info, "InnerClasses").and_then(|d| d.get(2..)) {
+                    for row in data.chunks_exact(8) {
+                        if u16_at(row, 2) == c.this_class {
+                            if let Some(name) = c.class_name_at(u16_at(row, 0)) {
+                                names.push(name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Reference(mirrors(&names, stack, heap, space)?)
         }
         "getDeclaringClass0" => match class.and_then(|c| c.class_name_at(inner(c)?.0)).cloned() {
             Some(name) => Reference(java::create_class_object(&name, stack, heap, space)?),
@@ -329,6 +413,12 @@ pub fn query(
                         refs.push(("declaredAnnotations", empty));
                     }
                 }
+                if let Some(bytes) = item.parameter_annotations {
+                    refs.push(("parameterAnnotations", annotation_bytes(&bytes, heap)?));
+                }
+                if let Some(bytes) = item.annotation_default {
+                    refs.push(("annotationDefault", annotation_bytes(&bytes, heap)?));
+                }
                 if kind != "Constructor" {
                     // Class.searchFields 和 searchMethods 按引用比较已驻留的成员名。
                     let text = java::create_string_object(item.name.clone(), stack, heap, space)?;
@@ -375,5 +465,58 @@ pub fn query(
         _ => unreachable!(),
     };
     stack.last_mut().unwrap().op_stack.push(value);
+    Ok(())
+}
+
+// 没有 -parameters 时返回 null，由 JDK 的 Executable 合成 arg0 等参数名。
+pub fn parameters(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let frame = stack.last_mut().unwrap();
+    let Some(Reference(executable)) = frame.op_stack.pop() else {
+        return Err(Exception::null_pointer("Executable").into());
+    };
+    let (owner, slot) = super::native_access::member(executable, heap, space)?;
+    let invalid = || Exception::IllegalArgumentException("Invalid MethodParameters".into());
+    let class = &space.classes[space.class_map[&owner]];
+    let method = class.method_info.get(slot).ok_or_else(invalid)?;
+    let Some(data) = attribute(&method.attributes, "MethodParameters") else {
+        frame.op_stack.push(Null);
+        return Ok(());
+    };
+    let (&count, rows) = data.split_first().ok_or_else(invalid)?;
+    if rows.len() != count as usize * 4 {
+        return Err(invalid().into());
+    }
+    let mut parameters = Vec::new();
+    for row in rows.chunks_exact(4) {
+        let name = match u16_at(row, 0) {
+            0 => None,
+            i => match class.constant_pool.get(i as usize) {
+                Some(ConstantPoolInfo::Utf8(s)) => Some(s.clone()),
+                _ => return Err(invalid().into()),
+            },
+        };
+        parameters.push((name, u16_at(row, 2)));
+    }
+    let ty = init_class(&"java/lang/reflect/Parameter".into(), stack, heap, space)?.id;
+    let array = heap.create_reference_array(ty as u32, count.into(), 1, 12)? as u32;
+    for (i, (name, modifiers)) in parameters.into_iter().enumerate() {
+        let name = match name {
+            Some(s) => java::create_string_object(s, stack, heap, space)?,
+            None => 0,
+        };
+        let class = &space.classes[ty];
+        let obj = heap.create_object(class)? as u32;
+        let fields = &class.field_info;
+        heap.put_field_u32(obj, fields["name"].offset, name);
+        heap.put_field_i32(obj, fields["modifiers"].offset, modifiers.into());
+        heap.put_field_reference(obj, fields["executable"].offset, executable);
+        heap.put_field_i32(obj, fields["index"].offset, i as i32);
+        heap.put_array_element(array, i, obj.into());
+    }
+    stack.last_mut().unwrap().op_stack.push(Reference(array));
     Ok(())
 }

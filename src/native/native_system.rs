@@ -2,7 +2,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     common::{
-        error::{Exception, Throwable},
+        error::{Exception, JvmError, Throwable},
         stack_frame::StackFrame,
         value::{as_i32, StackFrameValue},
     },
@@ -23,7 +23,63 @@ pub fn init_properties(
     let system = "java/lang/System".to_owned();
     metaspace.put_field_value_to_root(&system, &"props".into(), props)?;
     let line = java::create_string_object(NEWLINE.into(), stack, heap, metaspace)?;
-    metaspace.put_field_value_to_root(&system, &"lineSeparator".into(), StackFrameValue::Reference(line))
+    metaspace.put_field_value_to_root(&system, &"lineSeparator".into(), StackFrameValue::Reference(line))?;
+    // JDK 8 反射通过 SharedSecrets 访问声明类的常量池。
+    let setup = metaspace
+        .get_method_from_pool(&system, &"setJavaLangAccess".into(), &"()V".into())
+        .ok_or_else(|| JvmError::no_such_method(&system, "setJavaLangAccess", "Missing JDK 8 setup"))?;
+    crate::common::stack_frame::push_stack_frame(stack, setup)
+}
+
+// Unix 版 Java 8 按键、值交替读取 byte[][]。
+pub fn environ(frame: &mut StackFrame, heap: &mut Heap) -> Result<(), Throwable> {
+    let entries = std::env::vars_os().flat_map(|(key, value)| [key, value]).collect::<Vec<_>>();
+    let array = heap.create_reference_array(0, entries.len() as u32, 2, 8)? as u32;
+    for (i, entry) in entries.iter().enumerate() {
+        let bytes = entry.as_encoded_bytes();
+        let id = heap.create_basic_array(8, bytes.len() as u32, 1)? as u32;
+        for (index, &byte) in bytes.iter().enumerate() {
+            heap.put_basic_array_element(id, index, byte.into());
+        }
+        heap.put_array_element(array, i, id.into());
+    }
+    frame.op_stack.push(StackFrameValue::Reference(array));
+    Ok(())
+}
+
+// 随项目提供的 Windows 版 rt.jar 使用 NUL 分隔的环境块。
+pub fn environment_block(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let mut block = String::new();
+    for (key, value) in std::env::vars_os() {
+        block.push_str(&key.to_string_lossy());
+        block.push('=');
+        block.push_str(&value.to_string_lossy());
+        block.push('\0');
+    }
+    block.push('\0');
+    let id = java::create_string_object(block, stack, heap, space)?;
+    stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id));
+    Ok(())
+}
+
+// JDK 根据标识从 tzdb.dat 读取历史偏移和夏令时规则。
+pub fn time_zone_id(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    stack.last_mut().unwrap().op_stack.pop(); // java.home
+    let zone = std::env::var("TZ").ok().filter(|s| !s.is_empty()).or_else(|| {
+        let path = std::fs::read_link("/etc/localtime").ok()?;
+        Some(path.to_str()?.split_once("/zoneinfo/")?.1.to_owned())
+    }).unwrap_or_else(|| "UTC".into());
+    let id = java::create_string_object(zone, stack, heap, space)?;
+    stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id));
+    Ok(())
 }
 
 pub fn property(
@@ -38,6 +94,11 @@ pub fn property(
         "path.separator" => if cfg!(windows) { ";" } else { ":" }.to_owned(),
         "line.separator" => NEWLINE.to_owned(),
         "user.dir" => std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned(),
+        "java.home" => {
+            let dir = std::env::current_dir().map_err(super::native_io::io_error)?;
+            let path = crate::classloader::class_loader::runtime_jar(&dir, "rt.jar");
+            path.parent().unwrap_or(&dir).to_string_lossy().into_owned()
+        }
         "java.io.tmpdir" => std::env::temp_dir().to_string_lossy().into_owned(),
         _ => return Err(Exception::IllegalArgumentException(key).into()),
     };
@@ -113,4 +174,55 @@ pub fn nano_time(frame: &mut StackFrame) {
     static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let elapsed = ORIGIN.get_or_init(Instant::now).elapsed();
     frame.op_stack.push(StackFrameValue::Long(elapsed.as_nanos() as i64));
+}
+
+// 内建库只使用 Tomato 已注册的 native，不加载宿主机的 JNI 动态库。
+pub fn library(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    let frame = stack.last_mut().unwrap();
+    let builtin = op == "load" && frame.popi64() != 0;
+    let arg = frame.op_stack.pop().unwrap();
+    let name = java::convert_to_rust_string(arg, stack, heap, space)?;
+    let mapped = |s: &str| {
+        format!(
+            "{}{}{}",
+            std::env::consts::DLL_PREFIX,
+            s,
+            std::env::consts::DLL_SUFFIX
+        )
+    };
+    let result = match op {
+        "mapLibraryName" => mapped(&name),
+        "findBuiltinLib" if name == mapped("net") => "net".into(),
+        "findBuiltinLib" => {
+            stack
+                .last_mut()
+                .unwrap()
+                .op_stack
+                .push(StackFrameValue::Null);
+            return Ok(());
+        }
+        "load" => {
+            let id = super::native_io::pop_ref(stack.last_mut().unwrap())?;
+            let (_, offset, ..) = space.get_field_tupple(
+                &"java/lang/ClassLoader$NativeLibrary".into(),
+                &"loaded".into(),
+                "Z",
+            )?;
+            heap.put_field_i8(id, offset, (builtin && name == "net") as i8);
+            return Ok(());
+        }
+        _ => unreachable!(),
+    };
+    let id = java::create_string_object(result, stack, heap, space)?;
+    stack
+        .last_mut()
+        .unwrap()
+        .op_stack
+        .push(StackFrameValue::Reference(id));
+    Ok(())
 }

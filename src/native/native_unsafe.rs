@@ -17,6 +17,9 @@ use crate::{
     },
 };
 
+// 静态字段以声明类的 Class 为基址。高位区分静态字段表序号和 Class 自身的实例字段偏移。
+const STATIC: u32 = 1 << 31;
+
 fn invalid() -> Exception {
     Exception::IllegalArgumentException("Invalid Unsafe type or offset".into())
 }
@@ -36,15 +39,21 @@ pub(super) fn layout(
         return Err(Exception::null_pointer("Unsafe layout").into());
     };
     frame.pop_reference()?;
-    if op == "objectFieldOffset" {
+    if op == "objectFieldOffset" || op == "staticFieldOffset" {
+        let is_static = op == "staticFieldOffset";
         let (owner, slot) = member(arg, heap, space)?;
         let field = space.classes[space.class_map[&owner]]
             .field_info
             .values()
             .nth(slot)
-            .filter(|f| !FieldAccessFlag::Static.is_set(f.access_flag))
+            .filter(|f| FieldAccessFlag::Static.is_set(f.access_flag) == is_static)
             .ok_or_else(invalid)?;
-        frame.op_stack.push(Long(field.offset as i64));
+        let offset = if is_static {
+            STATIC | slot as u32
+        } else {
+            field.offset
+        };
+        frame.op_stack.push(Long(offset.into()));
         return Ok(());
     }
     let (base, scale) = match class_name(arg, heap, space)?.as_str() {
@@ -80,6 +89,26 @@ fn field_type(space: &Metaspace, class_id: usize, offset: u32) -> Result<&DataTy
             return Err(invalid().into());
         }
         class = &space.classes[class.super_class_id];
+    }
+}
+
+fn check_kind(ty: &DataType, op: &str) -> Result<(), Throwable> {
+    let kind = match ty {
+        DataType::Int => "Int",
+        DataType::Long => "Long",
+        DataType::Boolean => "Boolean",
+        DataType::Char => "Char",
+        DataType::Byte => "Byte",
+        DataType::Short => "Short",
+        DataType::Float => "Float",
+        DataType::Double => "Double",
+        DataType::Reference(_) | DataType::Array { .. } => "Object",
+        _ => return Err(invalid().into()),
+    };
+    if op.contains(kind) {
+        Ok(())
+    } else {
+        Err(invalid().into())
     }
 }
 
@@ -160,18 +189,26 @@ fn bytes<const N: usize>(heap: &Heap, id: u32, offset: u32) -> Result<[u8; N], T
 pub(super) fn atomic(
     frame: &mut StackFrame,
     heap: &mut Heap,
-    space: &Metaspace,
+    space: &mut Metaspace,
     op: &str,
 ) -> Result<(), Throwable> {
     let cas = op.starts_with("compareAndSwap");
     // bipush、sipush 等指令可能保留了窄整数类型，CAS 必须按 Java int 比较。
     let mut operand = || {
-        if op.contains("Int") {
-            frame.pop_int().map(Int)
+        if op.contains("Object") {
+            frame.pop_reference()
         } else if op.contains("Long") {
             frame.pop_long().map(Long)
+        } else if op.contains("Float") {
+            frame
+                .pop_float()
+                .map(crate::common::value::StackFrameValue::Float)
+        } else if op.contains("Double") {
+            frame
+                .pop_double()
+                .map(crate::common::value::StackFrameValue::Double)
         } else {
-            frame.pop_reference()
+            frame.pop_int().map(Int)
         }
     };
     let update = if cas || op.starts_with("put") {
@@ -187,11 +224,48 @@ pub(super) fn atomic(
     };
     frame.pop_reference()?;
 
+    if offset & STATIC != 0 {
+        if heap.is_array(id as usize)
+            || space.classes[heap.get_object_class_id(id as usize)? as usize].class_name
+                != "java/lang/Class"
+        {
+            return Err(invalid().into());
+        }
+        let name = class_name(id, heap, space)?;
+        let index = *space.class_map.get(&name).ok_or_else(invalid)?;
+        let field = space.classes[index]
+            .field_info
+            .iter_mut()
+            .nth((offset ^ STATIC) as usize)
+            .map(|(_, f)| f)
+            .filter(|f| FieldAccessFlag::Static.is_set(f.access_flag))
+            .ok_or_else(invalid)?;
+        check_kind(&field.data_type, op)?;
+        if let Some(value) = update {
+            if let Some(old) = expected {
+                frame.op_stack.push(Int((field.value == old) as i32));
+                if field.value != old {
+                    return Ok(());
+                }
+            }
+            field.value = value
+                .narrow_int(field.descriptor.as_bytes()[0])
+                .unwrap_or(value);
+        } else {
+            frame.op_stack.push(field.value);
+        }
+        return Ok(());
+    }
+
     let slot = if heap.is_array(id as usize) {
         if matches!(heap.get_array_info(id), (None, 8 | 5, 1)) {
             match (op, update) {
-                ("getInt", _) => frame.op_stack.push(Int(i32::from_ne_bytes(bytes(heap, id, offset)?))),
-                ("getLong", _) => frame.op_stack.push(Long(i64::from_ne_bytes(bytes(heap, id, offset)?))),
+                ("getInt", _) => frame
+                    .op_stack
+                    .push(Int(i32::from_ne_bytes(bytes(heap, id, offset)?))),
+                ("getLong", _) => frame
+                    .op_stack
+                    .push(Long(i64::from_ne_bytes(bytes(heap, id, offset)?))),
                 ("putInt", Some(Int(n))) => put_bytes(heap, id, offset, &n.to_ne_bytes())?,
                 ("putLong", Some(Long(n))) => put_bytes(heap, id, offset, &n.to_ne_bytes())?,
                 _ => return Err(invalid().into()),
@@ -205,12 +279,7 @@ pub(super) fn atomic(
             heap.get_object_class_id(id as usize)? as usize,
             offset,
         )?;
-        match ty {
-            DataType::Int if op.contains("Int") => (),
-            DataType::Long if op.contains("Long") => (),
-            DataType::Reference(_) | DataType::Array { .. } if op.contains("Object") => (),
-            _ => return Err(invalid().into()),
-        }
+        check_kind(ty, op)?;
         Slot::Field(ty)
     };
     let old = match slot {
@@ -316,6 +385,71 @@ pub(super) fn memory(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Resul
         }
     }
     Ok(())
+}
+
+// 所有堆外地址都指向 Tomato 分配的缓冲区，不能用作宿主机指针。
+pub(super) fn buffer(heap: &mut Heap, address: i64) -> Result<&mut [u8], Throwable> {
+    let addr = u32::try_from(address).map_err(|_| invalid())?;
+    let (&base, data) = heap
+        .buffers
+        .range_mut(..=addr)
+        .next_back()
+        .ok_or_else(invalid)?;
+    data.get_mut((addr - base) as usize..)
+        .ok_or_else(|| invalid().into())
+}
+
+pub(super) fn copy_memory(
+    frame: &mut StackFrame,
+    heap: &mut Heap,
+    op: &str,
+) -> Result<(), Throwable> {
+    let fill = if op != "copyMemory" {
+        Some(frame.pop_int()? as u8)
+    } else {
+        None
+    };
+    let len = if op == "putByte" {
+        1
+    } else {
+        usize::try_from(frame.pop_long()?).map_err(|_| invalid())?
+    };
+    let dst = frame.pop_long()?;
+    let dest = if op == "putByte" {
+        Null
+    } else {
+        frame.pop_reference()?
+    };
+    let data = if let Some(byte) = fill {
+        if len > heap.capacity() {
+            return Err(invalid().into());
+        }
+        vec![byte; len]
+    } else {
+        let src = frame.pop_long()?;
+        if let Reference(a) = frame.pop_reference()? {
+            let (start, width) =
+                byte_range(heap, a, u32::try_from(src).map_err(|_| invalid())?, len)?;
+            if width != 1 {
+                return Err(invalid().into());
+            }
+            (start..start + len)
+                .map(|i| heap.get_basic_array_element(a, i).1.unwrap() as u8)
+                .collect()
+        } else {
+            buffer(heap, src)?.get(..len).ok_or_else(invalid)?.to_vec()
+        }
+    };
+    frame.pop_reference()?;
+    if let Reference(a) = dest {
+        put_bytes(heap, a, u32::try_from(dst).map_err(|_| invalid())?, &data)
+    } else {
+        buffer(heap, dst)?
+            .get_mut(..len)
+            .ok_or_else(invalid)?
+            .copy_from_slice(&data);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use tomato::{
     classfile::class::MethodAccessFlag,
     classloader::class_loader,
     common::{
-        error::{Exception, JvmError, Throwable},
+        error::{JvmError, Throwable},
         stack_frame::create_stack_frame,
         value::StackFrameValue::Reference,
     },
@@ -45,25 +45,19 @@ fn main() {
 fn run(main_class_path: String, args: Vec<String>, limit: usize, trace_gc: bool) -> Result<(), Throwable> {
     let mut vm = Vm::with_limit(limit);
     vm.heap.trace_gc = trace_gc;
-    let mut bootstrap = Vec::new();
-    for name in ["java/lang/TomatoStreams", "java/lang/Thread"] {
-        class_loader::init_class(
-            &name.into(),
-            &mut bootstrap,
-            &mut vm.heap,
-            &mut vm.metaspace,
-        )?;
-    }
-    tomato::exception::reserve_oom(&mut vm.heap, &mut vm.metaspace)?;
-    let Reference(main_thread) = vm
-        .metaspace
-        .get_field_value_from_root(&"java/lang/Thread".into(), &"main".into())?
-    else {
-        return Err(Exception::IllegalStateException("Missing main thread".into()).into());
-    };
-    let threads = vm.metaspace.threads.clone();
-    threads.register_main(main_thread);
     let runtime = vm.into_shared();
+    let main_thread = {
+        let mut vm = runtime.lock().unwrap();
+        // 启动阶段还不能通过 Thread.dispatchUncaughtException 打印异常。
+        vm.bootstrap().inspect_err(|error| {
+            if let Throwable::JavaObject(id) = error {
+                let class = &vm.metaspace.classes[vm.heap.get_class(*id) as usize];
+                eprintln!("JVM startup failed: {}", class.class_name.replace('/', "."));
+            }
+        })?
+    };
+    let threads = runtime.lock().unwrap().metaspace.threads.clone();
+    let mut bootstrap = Vec::new();
     let entry = {
         let mut guard = runtime.lock().expect("runtime lock poisoned");
         let Vm { heap, metaspace } = &mut *guard;
@@ -98,33 +92,7 @@ fn run(main_class_path: String, args: Vec<String>, limit: usize, trace_gc: bool)
     }
     let mut thread = JavaThread::new(runtime, main_thread);
     let start = Instant::now();
-    let result = thread.run(entry);
-    if let Err(Throwable::JavaObject(id)) = &result {
-        // 先取出报告方法的栈帧，释放锁后再进入解释器。
-        let report = thread
-            .runtime
-            .lock()
-            .expect("runtime lock poisoned")
-            .metaspace
-            .get_method_from_pool(
-                &"java/lang/TomatoStreams".into(),
-                &"uncaught".into(),
-                &"(Ljava/lang/Throwable;)V".into(),
-            )
-            .and_then(create_stack_frame);
-        let printed = report.is_some_and(|mut frame| {
-            frame.local[0] = Reference(*id);
-            thread.run(frame).is_ok()
-        });
-        if !printed {
-            let vm = thread.runtime.lock().expect("runtime lock poisoned");
-            let class = &vm.metaspace.classes[vm.heap.get_class(*id) as usize];
-            eprintln!(
-                "Exception in thread \"main\" {}",
-                class.class_name.replace('/', ".")
-            );
-        }
-    }
+    let result = thread.run_entry(entry);
     threads.finish(main_thread);
     threads.await_non_daemons();
     result?;

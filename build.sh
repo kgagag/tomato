@@ -21,20 +21,20 @@ cargo build --locked --bin tomato --target-dir "$target_dir"
 tomato="$target_dir/debug/tomato"
 [[ -x "$tomato" ]] || fail "找不到可执行文件 ${tomato}。"
 
-echo '[2/3] 编译 Java 8 运行库和测试程序'
+echo '[2/3] 编译 Java 8 测试程序'
 mvn -f jre/pom.xml clean package
-[[ -s jre/target/rt-mod.jar ]] || fail 'Maven 未生成 jre/target/rt-mod.jar。'
+[[ -s jre/target/tomato-tests.jar ]] || fail 'Maven 未生成 jre/target/tomato-tests.jar。'
 
 echo '[3/3] 安装到 bin/'
 mkdir -p bin
 javac -encoding UTF-8 -d jre/target jre/tools/RuntimeData.java
 # 先完成所有复制，避免编译或复制失败时覆盖上次构建的文件。
 stage=$(mktemp -d "bin/.tomato-build.XXXXXXXX")
-trap 'rm -f "$stage/tomato" "$stage/rt.jar" "$stage/rt-mod.jar"; rmdir "$stage"' EXIT
+trap 'rm -f "$stage/tomato" "$stage/rt.jar" "$stage/tomato-tests.jar"; rmdir "$stage"' EXIT
 install -m 755 "$tomato" "$stage/tomato"
-install -m 644 jre/lib/rt.jar jre/target/rt-mod.jar "$stage/"
-java -cp jre/target RuntimeData bin/lib "$stage/rt-mod.jar"
-mv -f "$stage/rt.jar" "$stage/rt-mod.jar" "$stage/tomato" bin/
+install -m 644 jre/lib/rt.jar jre/target/tomato-tests.jar "$stage/"
+java -cp jre/target RuntimeData bin/lib "$stage/tomato-tests.jar"
+mv -f "$stage/rt.jar" "$stage/tomato-tests.jar" "$stage/tomato" bin/
 
 printf '构建完成，产物位于 %s/bin/\n' "$PWD"
 echo '在项目根目录运行 ./bin/tomato tomato/test/Test1 验证。'

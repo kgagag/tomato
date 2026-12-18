@@ -28,8 +28,11 @@ public class RuntimeData {
             Files.copy(lib.resolve("tzdb.dat"), dest.resolve("tzdb.dat"), StandardCopyOption.REPLACE_EXISTING);
             Files.write(dest.resolve("currency.data"), currencyData(currency));
         }
-        try (FileSystem jar = FileSystems.newFileSystem(Paths.get(args[1]), (ClassLoader) null)) {
-            xmlResources(jar);
+        // 完整 JDK 自带序列化资源，仅在仓库的精简运行环境中补齐。
+        if (!Files.isRegularFile(dest.resolve("resources.jar"))) {
+            try (FileSystem jar = FileSystems.newFileSystem(Paths.get(args[1]), (ClassLoader) null)) {
+                xmlResources(jar);
+            }
         }
     }
 

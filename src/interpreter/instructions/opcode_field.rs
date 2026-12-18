@@ -184,9 +184,14 @@ pub fn getfield(
     let receiver = field_receiver(vm_stack, heap, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
     let (id, field) = instance_field(frame, heap, metaspace, receiver, false)?;
-    frame
-        .op_stack
-        .push(read_value(heap, id, field.offset, &field.data_type));
+    // 等待和唤醒在 Vm 锁外发生，读取时以线程表中的实时状态为准。
+    let value = if field.field_name == "threadStatus" && field.class_name == "java/lang/Thread" {
+        let state = metaspace.threads.state(id);
+        StackFrameValue::Int(if state == 0 { heap.get_field_i32(id, field.offset) } else { state })
+    } else {
+        read_value(heap, id, field.offset, &field.data_type)
+    };
+    frame.op_stack.push(value);
     frame.pc += 3;
     Ok(())
 }

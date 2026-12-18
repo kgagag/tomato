@@ -10,6 +10,14 @@ public class JarProbe {
         static String name() { return Helper.class.getName(); }
     }
     public static void main(String[] args) throws Exception {
+        // 即使工作目录里有测试包，-jar 也只应该看到应用和标准库。
+        if (JarProbe.class.getClassLoader() == null || String.class.getClassLoader() != null)
+            throw new AssertionError("Wrong class loader");
+        try {
+            Class.forName("tomato.test.Test");
+            throw new AssertionError("Tests leaked into the application class path");
+        } catch (ClassNotFoundException expected) {
+        }
         try (JarFile file = new JarFile("app.jar")) {
             System.out.println("@@jar/manifest=" + file.getManifest().getMainAttributes().getValue("Main-Class"));
             System.out.println("@@jar/missing=" + (file.getEntry("absent") == null));

@@ -23,6 +23,18 @@ pub fn capture(
     space: &Metaspace,
     explicit: bool,
 ) -> Result<(), Throwable> {
+    // VM 直接创建的异常（包括反射包装异常）没有执行 Throwable 构造器。
+    if !explicit {
+        let fields = &space.classes[space.class_map["java/lang/Throwable"]].field_info;
+        for (field, sentinel) in [
+            ("stackTrace", "UNASSIGNED_STACK"),
+            ("suppressedExceptions", "SUPPRESSED_SENTINEL"),
+        ] {
+            if let Reference(value) = fields[sentinel].value {
+                heap.put_field_u32(id, fields[field].offset, value);
+            }
+        }
+    }
     let mut frames = stack.iter().rev().peekable();
     if explicit {
         frames.next(); // Throwable.fillInStackTrace()

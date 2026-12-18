@@ -29,11 +29,11 @@ fn code<'a>(frame: &StackFrame, metaspace: &'a Metaspace) -> Option<&'a CodeAttr
 pub fn class_name(error: &Throwable) -> String {
     let package = match error {
         Throwable::Exception(
-            Exception::IOException { .. } | Exception::FileNotFoundException { .. },
+            Exception::IOException { .. } | Exception::FileNotFoundException { .. } | Exception::SyncFailedException(_),
         )
         | Throwable::Error(JvmError::IOError { .. }) => "java/io",
         Throwable::Exception(Exception::ConcurrentModificationException(_)) => "java/util",
-        Throwable::Exception(Exception::SocketTimeoutException(_) | Exception::ConnectException(_)) => "java/net",
+        Throwable::Exception(Exception::SocketTimeoutException(_) | Exception::ConnectException(_) | Exception::UnknownHostException(_)) => "java/net",
         Throwable::Exception(Exception::TimeoutException(_)) => "java/util/concurrent",
         Throwable::Exception(Exception::DataFormatException(_)) => "java/util/zip",
         Throwable::Exception(Exception::ParseException { .. }) => "java/text",
@@ -104,14 +104,6 @@ fn materialize(
     let fields = &metaspace.classes[metaspace.class_map["java/lang/Throwable"]].field_info;
     heap.put_field_u32(id, fields["detailMessage"].offset, message);
     heap.put_field_u32(id, fields["cause"].offset, id);
-    for (field, sentinel) in [
-        ("stackTrace", "UNASSIGNED_STACK"),
-        ("suppressedExceptions", "SUPPRESSED_SENTINEL"),
-    ] {
-        if let StackFrameValue::Reference(value) = fields[sentinel].value {
-            heap.put_field_u32(id, fields[field].offset, value);
-        }
-    }
     crate::native::native_throwable::capture(id, stack, heap, metaspace, false)?;
     Ok(id)
 }
@@ -149,7 +141,7 @@ pub fn dispatch(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let id = match materialize(error, stack, heap, metaspace) {
+    let mut id = match materialize(error, stack, heap, metaspace) {
         Err(Throwable::Error(JvmError::OutOfMemoryError { .. }))
             if heap.roots.emergency.is_some() =>
         {
@@ -157,8 +149,12 @@ pub fn dispatch(
         }
         result => result?,
     };
-    let thrown = &metaspace.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
-    while let Some(frame) = stack.last_mut() {
+    while !stack.is_empty() {
+        if let Some(callback) = stack.last_mut().unwrap().callback.take() {
+            id = callback.wrap(id, stack, heap, metaspace)?;
+        }
+        let thrown = &metaspace.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
+        let frame = stack.last_mut().unwrap();
         if let Some(pc) = handler(frame, thrown, metaspace)? {
             frame.op_stack.clear();
             frame.op_stack.push(StackFrameValue::Reference(id));

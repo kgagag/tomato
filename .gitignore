@@ -20,3 +20,5 @@ jre/rt-mod.iml
 jre/target/classes/
 jre/target/classes/
 jre/target/maven-status/
+/bin/tomato-tests.jar
+/jre/target/tomato-tests.jar

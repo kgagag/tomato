@@ -100,7 +100,7 @@ fn type_name(descriptor: &str) -> Result<String, Throwable> {
     Ok(name.to_owned())
 }
 
-fn signature(descriptor: &str) -> Result<(Vec<String>, String), Throwable> {
+pub(super) fn signature(descriptor: &str) -> Result<(Vec<String>, String), Throwable> {
     let invalid = || JvmError::class_format(descriptor, "Invalid method descriptor", None);
     let mut rest = descriptor.strip_prefix('(').ok_or_else(invalid)?;
     let mut params = Vec::new();
@@ -353,6 +353,12 @@ pub fn query(
                 }
                 Reference(a)
             }
+        },
+        "isArray" => Int(array as i32),
+        "isPrimitive" => Int(primitive as i32),
+        "getComponentType" => match name.strip_prefix('[') {
+            Some(component) => Reference(java::create_class_object(&type_name(component)?, stack, heap, space)?),
+            None => Null,
         },
         "isInterface" => Int(interface as i32),
         "getSuperclass" => {

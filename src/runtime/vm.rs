@@ -1,7 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    common::{error::Throwable, stack_frame::StackFrame},
+    classloader::class_loader::init_class,
+    common::{
+        error::{JvmError, Throwable},
+        stack_frame::{create_stack_frame, StackFrame},
+        value::StackFrameValue::{self, Reference},
+    },
     interpreter::instructions::op_code::run_shared,
     runtime::{heap::Heap, metaspace::Metaspace},
 };
@@ -24,6 +29,70 @@ impl Vm {
         let mut metaspace = Metaspace::create();
         metaspace.threads = heap.roots.world.threads.clone();
         Self { heap, metaspace }
+    }
+
+    // Thread 构造器会查询当前线程。先注册主线程，再调用 JDK 的构造器。
+    pub fn bootstrap(&mut self) -> Result<u32, Throwable> {
+        let Self {
+            heap,
+            metaspace: space,
+        } = self;
+        let stack = &mut Vec::new();
+        let thread = init_class(&"java/lang/Thread".into(), stack, heap, space)?.id;
+        let main = heap.alloc(stack, space).object(thread)? as u32;
+        space.threads.register_main(main);
+        let base = heap.roots.enter();
+        let group = init_class(&"java/lang/ThreadGroup".into(), stack, heap, space)?.id;
+        let system = heap.alloc(stack, space).object(group)? as u32;
+        let group = heap.alloc(stack, space).object(group)? as u32;
+        let name = crate::utils::java::create_string_object("main".into(), stack, heap, space)?;
+        let fields = &space.classes[thread].field_info;
+        heap.put_field_i32(main, fields["priority"].offset, 5);
+        heap.put_field_i32(main, fields["threadStatus"].offset, 0x0005);
+
+        self.boot_call("java/lang/ThreadGroup", "<init>", "()V", &[system])?;
+        let ctor = "(Ljava/lang/ThreadGroup;Ljava/lang/String;)V";
+        self.boot_call(
+            "java/lang/ThreadGroup",
+            "<init>",
+            ctor,
+            &[group, system, name],
+        )?;
+        self.boot_call("java/lang/Thread", "<init>", ctor, &[main, group, name])?;
+        self.heap.roots.leave(base);
+        self.boot_call("java/lang/System", "initializeSystemClass", "()V", &[])?;
+        self.boot_call("java/lang/ClassLoader", "initSystemClassLoader", "()V", &[])?;
+        crate::exception::reserve_oom(&mut self.heap, &mut self.metaspace)?;
+        Ok(main)
+    }
+
+    fn boot_call(
+        &mut self,
+        owner: &str,
+        name: &str,
+        desc: &str,
+        args: &[u32],
+    ) -> Result<(), Throwable> {
+        init_class(
+            &owner.into(),
+            &mut vec![],
+            &mut self.heap,
+            &mut self.metaspace,
+        )?;
+        let mut entry = self
+            .metaspace
+            .get_method_from_pool(&owner.into(), &name.into(), &desc.into())
+            .and_then(create_stack_frame)
+            .ok_or_else(|| JvmError::no_such_method(owner, name, desc))?;
+        entry.thread_object = self.metaspace.threads.main_id();
+        for (slot, &id) in args.iter().enumerate() {
+            entry.store_local(slot, Reference(id))?;
+        }
+        crate::interpreter::instructions::op_code::do_nested(
+            &mut vec![entry],
+            &mut self.heap,
+            &mut self.metaspace,
+        )
     }
 
     pub fn into_shared(self) -> SharedRuntime {
@@ -50,6 +119,44 @@ impl JavaThread {
             stack: Vec::new(),
             object_id,
         }
+    }
+
+    fn thread_method(&mut self, name: &str, args: &[StackFrameValue]) -> Result<(), Throwable> {
+        let desc = if args.is_empty() {
+            "()V"
+        } else {
+            "(Ljava/lang/Throwable;)V"
+        };
+        let mut entry = self
+            .runtime
+            .lock()
+            .unwrap()
+            .metaspace
+            .get_method_from_pool(&"java/lang/Thread".into(), &name.into(), &desc.into())
+            .and_then(create_stack_frame)
+            .ok_or_else(|| JvmError::no_such_method("java/lang/Thread", name, desc))?;
+        entry.store_local(0, Reference(self.object_id))?;
+        for (index, &arg) in args.iter().enumerate() {
+            entry.store_local(index + 1, arg)?;
+        }
+        self.run(entry)
+    }
+
+    // 主线程与子线程都由 JDK 分派未捕获异常，退出时解除线程组、ThreadLocal 等引用。
+    pub fn run_entry(&mut self, entry: StackFrame) -> Result<(), Throwable> {
+        let result = self.run(entry);
+        if let Err(Throwable::JavaObject(id)) = &result {
+            if let Err(error) = self.thread_method("dispatchUncaughtException", &[Reference(*id)]) {
+                eprintln!("Uncaught exception handler failed: {error:?}");
+            }
+        }
+        let exit = self.thread_method("exit", &[]);
+        // 线程表移除记录后，Java 仍靠此字段区分 TERMINATED 和 NEW。
+        let mut vm = self.runtime.lock().unwrap();
+        let class = &vm.metaspace.classes[vm.metaspace.class_map["java/lang/Thread"]];
+        let offset = class.field_info["threadStatus"].offset;
+        vm.heap.put_field_i32(self.object_id, offset, 0x0002);
+        result.and(exit)
     }
 
     pub fn run(&mut self, mut entry: StackFrame) -> Result<(), Throwable> {

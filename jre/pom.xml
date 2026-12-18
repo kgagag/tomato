@@ -5,8 +5,8 @@
          http://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
-    <groupId>java.lang</groupId>
-    <artifactId>rt-mod</artifactId>
+    <groupId>tomato</groupId>
+    <artifactId>tomato-tests</artifactId>
     <version>1.0.0</version>
     <packaging>jar</packaging>
 
@@ -18,7 +18,7 @@
     </properties>
 
     <build>
-        <finalName>rt-mod</finalName>
+        <finalName>tomato-tests</finalName>
         <sourceDirectory>${basedir}/src/</sourceDirectory>
 
         <plugins>
@@ -31,7 +31,8 @@
                     <source>1.8</source>
                     <target>1.8</target>
                     <encoding>UTF-8</encoding>
-                    <!-- 使用仓库内的 Java 8 标准库编译 java.lang 覆盖类和测试程序。 -->
+                    <includes><include>tomato/**/*.java</include></includes>
+                    <!-- 使用仓库内的 Java 8 标准库编译测试程序。 -->
                     <compilerArgs>
                         <arg>-bootclasspath</arg>
                         <arg>${project.basedir}/lib/rt.jar</arg>
@@ -44,12 +45,7 @@
                 <artifactId>maven-jar-plugin</artifactId>
                 <version>3.5.0</version>
                 <configuration>
-                    <archive>
-                        <manifest>
-                            <!-- 如果这是可执行JAR，添加主类 -->
-                            <!-- <mainClass>your.main.Class</mainClass> -->
-                        </manifest>
-                    </archive>
+                    <includes><include>tomato/**</include></includes>
                 </configuration>
             </plugin>
         </plugins>

@@ -295,7 +295,7 @@ pub fn sastore(
     xastore(vm_stack, heap, metaspace, Element::Short)
 }
 
-fn checked_index(heap: &Heap, array: u32, index: i32) -> Result<usize, Throwable> {
+pub(crate) fn checked_index(heap: &Heap, array: u32, index: i32) -> Result<usize, Throwable> {
     // 先用 Java 的有符号下标检查边界，避免负数转成巨大的 usize。
     let length = heap.get_array_length(array) as i32;
     if index < 0 || index >= length {

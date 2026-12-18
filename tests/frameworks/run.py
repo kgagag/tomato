@@ -75,8 +75,8 @@ def compile_group(work, group, jars):
     subprocess.run(["javac", "-encoding", "UTF-8", "-proc:none", "--release", "8",
                     "-cp", os.pathsep.join(map(str, jars)), "-d", str(classes),
                     str(HERE / (group + "Checks.java"))], check=True)
-    runtime = work / "rt-mod.jar"
-    shutil.copyfile(ROOT / "bin/rt-mod.jar", runtime)
+    runtime = work / "tomato-tests.jar"
+    shutil.copyfile(ROOT / "bin/tomato-tests.jar", runtime)
     with ZipFile(runtime, "a") as out:
         for path in classes.rglob("*.class"):
             out.write(path, path.relative_to(classes).as_posix())
@@ -128,11 +128,11 @@ def loopback():
 
 def run(work, group, case, vm, binary, port, timeout):
     name = f"tomato.test.{group}Checks${case}"
-    command = (["java", "-Dfile.encoding=UTF-8", "-cp", "rt-mod.jar", name] if vm == "java"
+    command = (["java", "-Dfile.encoding=UTF-8", "-cp", "tomato-tests.jar", name] if vm == "java"
                else [binary, "-Xmx128m", name.replace(".", "/")])
     with tempfile.TemporaryDirectory(dir=work) as folder:
         cwd = Path(folder)
-        for jar in [work / "rt-mod.jar", work.parent / "rt.jar"]:
+        for jar in [work / "tomato-tests.jar", work.parent / "rt.jar"]:
             try:
                 os.link(jar, cwd / jar.name)
             except OSError:
@@ -162,7 +162,7 @@ def run(work, group, case, vm, binary, port, timeout):
             status = p.returncode
             if status == 0 and vm == "tomato" and group == "Excel" and case != "PoiAddress":
                 sheet = "sheet1" if case == "HutoolExcel" else "data"
-                verify = subprocess.run(["java", "-Dfile.encoding=UTF-8", "-cp", "rt-mod.jar",
+                verify = subprocess.run(["java", "-Dfile.encoding=UTF-8", "-cp", "tomato-tests.jar",
                                          "tomato.test.ExcelChecks$Verify", sheet],
                                         cwd=cwd, capture_output=True, timeout=timeout)
                 if verify.returncode or verify.stdout.splitlines() != p.stdout.splitlines():

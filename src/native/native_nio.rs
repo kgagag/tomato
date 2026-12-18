@@ -1,0 +1,355 @@
+// Java 8 Unix NIO。路径和缓冲区地址都在 Tomato 的虚拟地址空间内。
+use super::{
+    native_io::{can_access, io_error, pop_ref, set_fd, BlockingIo, IoResult},
+    native_unsafe::buffer,
+};
+use crate::{
+    classloader::class_loader::init_class,
+    common::{
+        error::{Exception, Throwable},
+        stack_frame::StackFrame,
+        value::StackFrameValue::{Int, Long, Reference},
+    },
+    runtime::{heap::Heap, metaspace::Metaspace},
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    time::{Duration, UNIX_EPOCH},
+};
+
+fn path(heap: &mut Heap, addr: i64) -> Result<String, Throwable> {
+    let bytes = buffer(heap, addr)?;
+    let len = bytes
+        .iter()
+        .position(|b| *b == 0)
+        .ok_or_else(|| io_error(io::Error::other("Unterminated path")))?;
+    String::from_utf8(bytes[..len].to_vec()).map_err(|_| io_error(io::Error::other("Invalid path")))
+}
+
+fn attributes(id: u32, m: fs::Metadata, heap: &mut Heap, space: &Metaspace) {
+    let fields = &space.classes[space.class_map["sun/nio/fs/UnixFileAttributes"]].field_info;
+    heap.put_field_i64(id, fields["st_size"].offset, m.len() as i64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for (name, val) in [
+            ("st_mode", m.mode()),
+            ("st_uid", m.uid()),
+            ("st_gid", m.gid()),
+            ("st_nlink", m.nlink() as u32),
+        ] {
+            heap.put_field_i32(id, fields[name].offset, val as i32);
+        }
+        for (name, val) in [
+            ("st_ino", m.ino() as i64),
+            ("st_dev", m.dev() as i64),
+            ("st_atime_sec", m.atime()),
+            ("st_atime_nsec", m.atime_nsec()),
+            ("st_mtime_sec", m.mtime()),
+            ("st_mtime_nsec", m.mtime_nsec()),
+            ("st_ctime_sec", m.ctime()),
+            ("st_ctime_nsec", m.ctime_nsec()),
+        ] {
+            heap.put_field_i64(id, fields[name].offset, val);
+        }
+    }
+}
+
+fn invalid() -> Throwable {
+    Exception::IllegalArgumentException("Invalid NIO argument".into()).into()
+}
+
+pub(super) fn unix(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    let frame = stack.last_mut().unwrap();
+    let result: io::Result<()> = match op {
+        "getcwd" | "strerror" => {
+            let bytes = if op == "getcwd" {
+                std::env::current_dir()
+                    .map_err(io_error)?
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .to_vec()
+            } else {
+                io::Error::from_raw_os_error(frame.pop_int()?)
+                    .to_string()
+                    .into_bytes()
+            };
+            let id = heap
+                .alloc(stack, space)
+                .basic_array(8, bytes.len() as u32, 1)? as u32;
+            for (i, b) in bytes.into_iter().enumerate() {
+                heap.put_array_element(id, i, b.into());
+            }
+            stack.last_mut().unwrap().op_stack.push(Reference(id));
+            Ok(())
+        }
+        "mkdir0" => {
+            let mode = frame.pop_int()?;
+            let mut dir = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                dir.mode(mode as u32);
+            }
+            dir.create(path(heap, frame.pop_long()?)?)
+        }
+        "unlink0" => fs::remove_file(path(heap, frame.pop_long()?)?),
+        "rmdir0" => fs::remove_dir(path(heap, frame.pop_long()?)?),
+        "access0" => {
+            let mode = frame.pop_int()?;
+            let name = path(heap, frame.pop_long()?)?;
+            if !std::path::Path::new(&name).exists() {
+                Err(io::ErrorKind::NotFound.into())
+            } else if [(1, "EXECUTE"), (2, "WRITE"), (4, "READ")]
+                .iter()
+                .all(|(n, m)| mode & n == 0 || can_access(&name, m))
+            {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        "stat0" | "lstat0" | "fstat" => {
+            let id = pop_ref(frame)?;
+            let meta = match op {
+                "fstat" => heap
+                    .nio_files
+                    .get(&frame.pop_int()?)
+                    .ok_or_else(invalid)?
+                    .metadata(),
+                "stat0" => fs::metadata(path(heap, frame.pop_long()?)?),
+                _ => fs::symlink_metadata(path(heap, frame.pop_long()?)?),
+            };
+            meta.map(|m| attributes(id, m, heap, space))
+        }
+        "open0" => {
+            let mode = frame.pop_int()?;
+            let flags = frame.pop_int()?;
+            let name = path(heap, frame.pop_long()?)?;
+            // 位值取自 Java 8 的 Linux UnixConstants，与运行 Rust 的系统无关。
+            let mut options = OpenOptions::new();
+            options
+                .read(flags & 3 != 1)
+                .write(flags & 3 != 0)
+                .append(flags & 1024 != 0)
+                .create(flags & 64 != 0)
+                .create_new(flags & 192 == 192)
+                .truncate(flags & 512 != 0);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(mode as u32);
+                if flags & 131072 != 0 {
+                    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+                }
+            }
+            #[cfg(not(unix))]
+            if flags & 131072 != 0 {
+                return Err(io_error(io::ErrorKind::Unsupported.into()));
+            }
+            options.open(name).map(|f| {
+                let mut fd = 3;
+                while heap.nio_files.contains_key(&fd) {
+                    fd += 1;
+                }
+                heap.nio_files.insert(fd, f);
+                frame.op_stack.push(Int(fd));
+            })
+        }
+        "close" => {
+            heap.nio_files.remove(&frame.pop_int()?);
+            Ok(())
+        }
+        "transfer" => {
+            frame.pop_long()?;
+            let src = frame.pop_int()?;
+            let dst = frame.pop_int()?;
+            let mut input = heap.nio_files.get(&src).ok_or_else(invalid)?;
+            let mut output = heap.nio_files.get(&dst).ok_or_else(invalid)?;
+            io::copy(&mut input, &mut output).map(|_| ())
+        }
+        "fchmod" => {
+            let mode = frame.pop_int()?;
+            let f = heap.nio_files.get(&frame.pop_int()?).ok_or_else(invalid)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(mode as u32 & 0o777))
+            }
+            #[cfg(not(unix))]
+            {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+        "fchown" => {
+            let gid = frame.pop_int()?;
+            let uid = frame.pop_int()?;
+            let f = heap.nio_files.get(&frame.pop_int()?).ok_or_else(invalid)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                f.metadata().and_then(|m| {
+                    if m.uid() == uid as u32 && m.gid() == gid as u32 {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    }
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+        "utimes0" => {
+            let time = |us: i64| {
+                let d = Duration::from_micros(us.unsigned_abs());
+                if us < 0 {
+                    UNIX_EPOCH.checked_sub(d)
+                } else {
+                    UNIX_EPOCH.checked_add(d)
+                }
+                .ok_or_else(invalid)
+            };
+            let modified = time(frame.pop_long()?)?;
+            let accessed = time(frame.pop_long()?)?;
+            let name = path(heap, frame.pop_long()?)?;
+            File::open(name).and_then(|f| {
+                f.set_times(
+                    fs::FileTimes::new()
+                        .set_modified(modified)
+                        .set_accessed(accessed),
+                )
+            })
+        }
+        _ => unreachable!(),
+    };
+    if let Err(e) = result {
+        // 让 UnixException.translateToIOException 生成具体的 Java 文件异常。
+        let errno = match e.kind() {
+            io::ErrorKind::NotFound => 2,
+            io::ErrorKind::AlreadyExists => 17,
+            io::ErrorKind::PermissionDenied => 13,
+            io::ErrorKind::DirectoryNotEmpty => 39,
+            io::ErrorKind::NotADirectory => 20,
+            #[cfg(unix)]
+            _ if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => 40,
+            _ => e.raw_os_error().unwrap_or(5),
+        };
+        let class = init_class(&"sun/nio/fs/UnixException".into(), stack, heap, space)?.id;
+        let id = heap.alloc(stack, space).object(class)? as u32;
+        heap.put_field_i32(id, space.classes[class].field_info["errno"].offset, errno);
+        return Err(Throwable::JavaObject(id));
+    }
+    Ok(())
+}
+
+pub(super) fn file(
+    frame: &mut StackFrame,
+    heap: &mut Heap,
+    space: &Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    let position = if matches!(op, "pread0" | "pwrite0") {
+        u64::try_from(frame.pop_long()?).map_err(|_| invalid())?
+    } else {
+        0
+    };
+    let len = if matches!(op, "read0" | "write0" | "pread0" | "pwrite0" | "force0") {
+        usize::try_from(frame.pop_int()?).map_err(|_| invalid())?
+    } else {
+        0
+    };
+    let offset = if matches!(
+        op,
+        "read0" | "write0" | "pread0" | "pwrite0" | "seek0" | "truncate0"
+    ) {
+        frame.pop_long()?
+    } else {
+        0
+    };
+    let id = pop_ref(frame)?;
+    let fd = heap.get_field_i32(
+        id,
+        space.classes[space.class_map["java/io/FileDescriptor"]].field_info["fd"].offset,
+    );
+    if op == "close0" {
+        if heap.files.remove(&id).is_none() {
+            heap.nio_files.remove(&fd);
+        }
+        set_fd(heap, space, id, false);
+        return Ok(());
+    }
+    let file = heap
+        .files
+        .get(&id)
+        .or_else(|| heap.nio_files.get(&fd))
+        .ok_or_else(invalid)?;
+    let value = match op {
+        "size0" => Long(file.metadata().map_err(io_error)?.len() as i64),
+        "seek0" => {
+            let mut f = file;
+            Long(
+                if offset < 0 {
+                    f.stream_position()
+                } else {
+                    f.seek(SeekFrom::Start(offset as u64))
+                }
+                .map_err(io_error)? as i64,
+            )
+        }
+        "truncate0" => {
+            file.set_len(u64::try_from(offset).map_err(|_| invalid())?)
+                .map_err(io_error)?;
+            Int(0)
+        }
+        "force0" => {
+            file.sync_all().map_err(io_error)?;
+            Int(0)
+        }
+        "read0" | "write0" | "pread0" | "pwrite0" => {
+            let mut f = file.try_clone().map_err(io_error)?;
+            let bytes = buffer(heap, offset)?.get(..len).ok_or_else(invalid)?;
+            let read = op.ends_with("read0");
+            let positioned = op.starts_with('p');
+            let mut bytes = if read { vec![0; len] } else { bytes.to_vec() };
+            // 宿主机读写可能阻塞。只带走文件句柄和缓冲区副本，释放 Vm 锁。
+            BlockingIo::defer(frame, move || {
+                #[cfg(unix)]
+                use std::os::unix::fs::FileExt;
+                #[cfg(windows)]
+                use std::os::windows::fs::FileExt;
+                let n = match (read, positioned) {
+                    #[cfg(unix)]
+                    (true, true) => f.read_at(&mut bytes, position),
+                    #[cfg(unix)]
+                    (false, true) => f.write_at(&bytes, position),
+                    #[cfg(windows)]
+                    (true, true) => f.seek_read(&mut bytes, position),
+                    #[cfg(windows)]
+                    (false, true) => f.seek_write(&bytes, position),
+                    (true, false) => f.read(&mut bytes),
+                    (false, false) => f.write(&bytes),
+                    #[cfg(not(any(unix, windows)))]
+                    (_, true) => Err(io::ErrorKind::Unsupported.into()),
+                }?;
+                if read && n > 0 {
+                    bytes.truncate(n);
+                    Ok(IoResult::DirectBuffer(offset, bytes))
+                } else {
+                    Ok(IoResult::Byte(if read && len != 0 { -1 } else { n as i32 }))
+                }
+            });
+            return Ok(());
+        }
+        _ => unreachable!(),
+    };
+    frame.op_stack.push(value);
+    Ok(())
+}

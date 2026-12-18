@@ -44,7 +44,7 @@ fn subtype(
     Ok(false)
 }
 
-fn primitive(name: &str) -> bool {
+pub(crate) fn primitive(name: &str) -> bool {
     matches!(
         name,
         "boolean" | "char" | "float" | "double" | "byte" | "short" | "int" | "long" | "void"
@@ -111,7 +111,7 @@ pub(crate) fn reference_name(id: u32, heap: &Heap, space: &Metaspace) -> Result<
 }
 
 // 常见的精确类型和父类匹配不需要构造数组描述符或遍历接口。
-pub(super) fn matches_reference(
+pub(crate) fn matches_reference(
     id: u32,
     target: &str,
     heap: &Heap,

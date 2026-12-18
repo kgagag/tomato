@@ -83,7 +83,10 @@ thread_local! {
     static ARCHIVE_CACHE: Mutex<HashMap<String, ZipArchive<BufReader<std::fs::File>>>> = Mutex::new(HashMap::new());
 }
 
-fn read_jar_entry(jar_path: &str, name: &str) -> Option<Vec<u8>> {
+fn with_archive<T>(
+    jar_path: &str,
+    read: impl FnOnce(&mut ZipArchive<BufReader<std::fs::File>>) -> Option<T>,
+) -> Option<T> {
     ARCHIVE_CACHE.with(|cache| {
         let mut cache_lock = cache.lock().unwrap();
 
@@ -98,6 +101,12 @@ fn read_jar_entry(jar_path: &str, name: &str) -> Option<Vec<u8>> {
             }
         };
 
+        read(archive)
+    })
+}
+
+fn read_jar_entry(jar_path: &str, name: &str) -> Option<Vec<u8>> {
+    with_archive(jar_path, |archive| {
         let mut entry = archive.by_name(name).ok()?;
         let mut buffer = Vec::new();
         entry.read_to_end(&mut buffer).ok()?;
@@ -133,47 +142,66 @@ pub fn open_application(path: String) -> Result<String, String> {
     Ok(main)
 }
 
-// 与 sun.misc.Launcher 的资源顺序一致，应用不能覆盖运行库的实现。
-pub(crate) fn read_resource(name: &str, source: i64) -> Option<Vec<u8>> {
-    match source {
-        0 | 1 => {
-            let jar = if source == 0 { "rt-mod.jar" } else { "rt.jar" };
-            let path = runtime_jar(&env::current_dir().ok()?, jar);
-            if source == 0 {
-                return read_jar_entry(&path.to_string_lossy(), name);
-            }
-
-            // 可选的 Java 8 运行库必须配套使用，不能把不同版本的 JSSE 和 rt.jar 混用。
-            let lib = path.parent()?.join("lib");
-            let installed = lib.join("rt.jar");
-            let full = installed.is_file();
-            let rt = if full { installed } else { path };
-            if let Some(data) = read_jar_entry(&rt.to_string_lossy(), name) {
-                return Some(data);
-            }
-            let jar = if name.starts_with("javax/crypto/") {
-                "jce.jar"
-            } else if name.starts_with("com/sun/crypto/") {
-                "ext/sunjce_provider.jar"
-            } else if full && !name.ends_with(".class") {
-                "resources.jar"
-            } else if full && (name.starts_with("sun/security/") || name.starts_with("com/sun/net/ssl/")) {
-                "jsse.jar"
-            } else {
-                return None;
-            };
-            read_jar_entry(&lib.join(jar).to_string_lossy(), name)
-        }
-        2 => read_jar_entry(APPLICATION.get()?, name),
-        _ => None,
+// -jar 模式只加载指定应用。直接指定类名时，默认用项目的测试包。
+pub(crate) fn application_path(dir: &std::path::Path) -> std::path::PathBuf {
+    match APPLICATION.get() {
+        Some(jar) => dir.join(jar),
+        None => runtime_jar(dir, "tomato-tests.jar"),
     }
 }
 
-fn get_class_from_disk(name: &str) -> Result<Vec<u8>, Throwable> {
+// VM 和 JDK 的 URLClassLoader 共用同一份启动类路径。不能混用两个版本的 rt.jar。
+pub(crate) fn boot_jars(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let rt = runtime_jar(dir, "rt.jar");
+    let lib = rt.parent().unwrap_or(dir).join("lib");
+    let installed = lib.join("rt.jar");
+    let mut jars = vec![if installed.is_file() { installed } else { rt }];
+    for name in ["jce.jar", "jsse.jar", "resources.jar", "ext/sunjce_provider.jar"] {
+        let jar = lib.join(name);
+        if jar.is_file() { jars.push(jar); }
+    }
+    jars
+}
+
+// 创建 Class 镜像只需知道定义加载器，不必再解压一次 class 文件。
+pub(crate) fn bootstrap_jar(name: &str) -> Option<std::path::PathBuf> {
+    let dir = env::current_dir().ok()?;
     let entry = format!("{name}.class");
-    (0..3).find_map(|source| read_resource(&entry, source)).ok_or_else(|| {
-        JvmError::no_class_def_found(name, format!("Class {name} not found"), None).into()
+    boot_jars(&dir).into_iter().find(|path| {
+        with_archive(&path.to_string_lossy(), |jar| jar.index_for_name(&entry)).is_some()
     })
+}
+
+pub(crate) fn package_source(package: &str) -> Option<String> {
+    let dir = env::current_dir().ok()?;
+    let mut paths = boot_jars(&dir);
+    paths.push(application_path(&dir));
+    for path in paths {
+        let name = path.to_string_lossy();
+        let found = with_archive(&name, |jar| {
+            jar.file_names().find(|entry| entry.strip_prefix(package)
+                .is_some_and(|class| class.ends_with(".class") && !class.contains('/')))
+                .map(|_| ())
+        });
+        if found.is_some() {
+            return Some(name.into_owned());
+        }
+    }
+    None
+}
+
+fn get_class_from_disk(name: &str) -> Result<Vec<u8>, Throwable> {
+    let source = bootstrap_jar(name).or_else(|| {
+        if name.starts_with("java/") {
+            return None;
+        }
+        Some(application_path(&env::current_dir().ok()?))
+    });
+    source
+        .and_then(|path| read_jar_entry(&path.to_string_lossy(), &format!("{name}.class")))
+        .ok_or_else(|| {
+            JvmError::no_class_def_found(name, format!("Class {name} not found"), None).into()
+        })
 }
 
 // 只读 class 文件，不注册类或执行静态初始化。

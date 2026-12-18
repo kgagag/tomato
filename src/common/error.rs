@@ -83,6 +83,8 @@ pub enum Exception {
     // 这些异常继承自 java.lang.Exception 但不是 RuntimeException
     
     CloneNotSupportedException(String),
+    SyncFailedException(String),
+    UnknownHostException(String),
 
     /// IO异常
     /// 发生某种 I/O 异常时抛出的信号
@@ -472,6 +474,8 @@ impl Exception {
             | Exception::UnsupportedOperationException(msg)
             | Exception::InterruptedException(msg)
             | Exception::SecurityException(msg)
+            | Exception::UnknownHostException(msg)
+            | Exception::SyncFailedException(msg)
             | Exception::SocketTimeoutException(msg)
             | Exception::ConnectException(msg)
             | Exception::TimeoutException(msg)
@@ -546,6 +550,8 @@ impl Exception {
             Exception::ConcurrentModificationException(_) => "ConcurrentModificationException",
             Exception::UnsupportedOperationException(_) => "UnsupportedOperationException",
             Exception::IOException { .. } => "IOException",
+            Exception::UnknownHostException(_) => "UnknownHostException",
+            Exception::SyncFailedException(_) => "SyncFailedException",
             Exception::ClassNotFoundException { .. } => "ClassNotFoundException",
             Exception::FileNotFoundException { .. } => "FileNotFoundException",
             Exception::InterruptedException(_) => "InterruptedException",

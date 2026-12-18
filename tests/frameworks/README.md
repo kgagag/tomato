@@ -1,10 +1,10 @@
 # 常用 Java 框架兼容性测试
 
-以 OpenJDK 17 为对照，编译目标为 Java 8。**仓库自带运行库通过 21/25，配齐 Corretto 8 运行库后通过 25/25。** 结果仅覆盖表中的操作。尚未安装可选类库时，JceAES、HutoolAES、ApacheHttp 和 OkHttp 四项会失败。
+以 OpenJDK 17 为对照，编译目标为 Java 8。**在 macOS 上使用 Linux 版 Corretto 8 类库，25 项全部通过。** 结果仅覆盖表中的操作。仓库自带的 Windows 版 `rt.jar` 缺少配套的加密和 TLS 类库，且 Windows NIO 无法处理 Unix 工作目录。
 
 ## 复现
 
-先在仓库根目录构建 Tomato，确保 `bin/` 中有 `tomato`、`rt.jar`、`rt-mod.jar`、`lib/tzdb.dat` 和 `lib/currency.data`。需要 Python 3、支持 `javac --release 8` 的 JDK 和 curl。
+先在仓库根目录构建 Tomato，确保 `bin/` 中有 `tomato`、`rt.jar`、`tomato-tests.jar`、`lib/tzdb.dat` 和 `lib/currency.data`。需要 Python 3、支持 `javac --release 8` 的 JDK 和 curl。
 
 ```sh
 # 要复现 25 项全部通过的结果，使用完整的 Java 8 类库和发布版解释器
@@ -21,7 +21,7 @@ python3 tests/frameworks/run.py --group Json File Crypto Excel
 python3 tests/frameworks/run.py --group Net
 ```
 
-[run.py](run.py) 先查找 `target/framework-jars/` 和 `~/.m2/repository/`。每组把测试类和依赖 JAR 中的基础版本类与资源合入临时的 `rt-mod.jar`，合并同名的 Java 服务声明。这个流程不验证多个 JAR 的类路径解析。每个用例分别启动 OpenJDK 和 Tomato，读取同一份临时 JAR 中的测试和依赖类，各用独立目录。Tomato 的堆上限设为 128 MiB。网络用例只访问脚本在 `127.0.0.1` 随机端口启动的 HTTP 服务。
+[run.py](run.py) 先查找 `target/framework-jars/` 和 `~/.m2/repository/`。每组把测试类和依赖 JAR 中的基础版本类与资源合入临时的 `tomato-tests.jar`，合并同名的 Java 服务声明。这个流程不验证多个 JAR 的类路径解析。每个用例分别启动 OpenJDK 和 Tomato，读取同一份临时 JAR 中的测试和依赖类，各用独立目录。Tomato 的堆上限设为 128 MiB。网络用例只访问脚本在 `127.0.0.1` 随机端口启动的 HTTP 服务。
 
 Excel 组默认每个进程限时 120 秒，其他组为 30 秒。可用 `--timeout 60` 为所有组指定时限。可以用 `--tomato target/release/tomato` 指定可执行文件。标准输出、错误堆栈和退出码保存在 `target/framework-results/<用例名>.{java,tomato}.log`。
 

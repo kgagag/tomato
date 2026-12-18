@@ -21,6 +21,8 @@ pub struct StackFrame {
     // Native 已弹出参数，阻塞期间仍可能需要这些对象。
     pub(crate) native_roots: Vec<u32>,
     pub(crate) pause: Option<Pause>,
+    // Native 回调 Java 后，返回值和异常要按原 Native 方法的约定交给调用者。
+    pub(crate) callback: Option<crate::native::native_access::Callback>,
 
     pub method_name: String,
     pub descriptor: String,
@@ -53,6 +55,7 @@ impl StackFrame {
             method_lock: MethodLock::None,
             native_roots: Vec::new(),
             pause: None,
+            callback: None,
             method_name,
             descriptor,
             class_name,

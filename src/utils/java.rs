@@ -31,6 +31,18 @@ pub fn create_class_object(class_name: &String,vm_stack:&mut Vec<StackFrame>,hea
         if let Some(field) = metaspace.classes[class_id].field_info.get("name") {
             heap.put_field_reference(obj_id, field.offset, id);
         }
+        // JDK 8 从 Class.classLoader 读取定义加载器。数组沿用最内层元素的加载器。
+        let element = class_name.trim_start_matches('[');
+        let element = element.strip_prefix('L').and_then(|s| s.strip_suffix(';')).unwrap_or(element);
+        let primitive = (class_name.starts_with('[') && element.len() == 1)
+            || crate::interpreter::instructions::opcode_instanceof::primitive(element);
+        if !primitive && class_loader::bootstrap_jar(element).is_none() {
+            if let Some(&loader) = metaspace.class_map.get("java/lang/ClassLoader") {
+                if let StackFrameValue::Reference(scl) = metaspace.classes[loader].field_info["scl"].value {
+                    heap.put_field_reference(obj_id, metaspace.classes[class_id].field_info["classLoader"].offset, scl);
+                }
+            }
+        }
         heap.put_into_class_constant_pool(class_name.clone(), obj_id);
         Ok(obj_id)
     })();

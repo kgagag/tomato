@@ -17,33 +17,123 @@ pub fn init_properties(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let owner = "java/lang/TomatoProperties".to_owned();
-    crate::classloader::class_loader::init_class(&owner, stack, heap, metaspace)?;
-    let props = metaspace.get_field_value_from_root(&owner, &"defaults".into())?;
-    let system = "java/lang/System".to_owned();
-    metaspace.put_field_value_to_root(&system, &"props".into(), props)?;
-    let line = java::create_string_object(NEWLINE.into(), stack, heap, metaspace)?;
-    metaspace.put_field_value_to_root(&system, &"lineSeparator".into(), StackFrameValue::Reference(line))?;
-    // JDK 8 反射通过 SharedSecrets 访问声明类的常量池。
-    let setup = metaspace
-        .get_method_from_pool(&system, &"setJavaLangAccess".into(), &"()V".into())
-        .ok_or_else(|| JvmError::no_such_method(&system, "setJavaLangAccess", "Missing JDK 8 setup"))?;
-    crate::common::stack_frame::push_stack_frame(stack, setup)
+    use crate::common::{stack_frame::push_stack_frame, value::StackFrameValue::Reference};
+    let dir = std::env::current_dir().map_err(super::native_io::io_error)?;
+    use crate::classloader::class_loader::{
+        application_path, boot_jars, bootstrap_jar, runtime_jar,
+    };
+    let rt = runtime_jar(&dir, "rt.jar");
+    let home = rt.parent().unwrap_or(&dir);
+    let jars = boot_jars(&dir);
+    let windows = bootstrap_jar("java/io/WinNTFileSystem").is_some();
+    let mac = bootstrap_jar("sun/nio/fs/MacOSXFileSystemProvider").is_some();
+    let os = if windows {
+        "Windows"
+    } else if mac {
+        "Mac OS X"
+    } else {
+        "Linux"
+    };
+    let mut tmp = std::env::temp_dir().to_string_lossy().into_owned();
+    // 仓库自带的 WinNTFileSystem 将单个 / 开头的路径视作相对路径。
+    if windows && cfg!(unix) && tmp.starts_with('/') {
+        tmp.insert(0, '/');
+    }
+    let boot_path = std::env::join_paths(jars)
+        .map_err(|e| Exception::IllegalArgumentException(e.to_string()))?;
+    let app = application_path(&dir);
+    // 让 JDK 自己填充传入的 Properties。使用 Reader 保留路径中的非 ASCII 字符。
+    let mut text = String::new();
+    for (key, value) in [
+        ("file.separator", std::path::MAIN_SEPARATOR_STR),
+        ("path.separator", if cfg!(windows) { ";" } else { ":" }),
+        ("line.separator", NEWLINE),
+        ("user.dir", &dir.to_string_lossy()),
+        ("java.home", &home.to_string_lossy()),
+        ("java.class.path", &app.to_string_lossy()),
+        ("sun.boot.class.path", &boot_path.to_string_lossy()),
+        // 保持 JDK 的 Native 反射路径，Tomato 不支持 HotSpot 特权访问器字节码。
+        ("sun.reflect.inflationThreshold", "2147483647"),
+        ("java.io.tmpdir", &tmp),
+        ("java.vm.name", "Tomato"),
+        ("java.specification.version", "1.8"),
+        ("java.version", "1.8.0"),
+        ("file.encoding", "UTF-8"),
+        ("sun.jnu.encoding", "UTF-8"),
+        ("user.language", "en"),
+        ("user.country", "US"),
+        ("java.awt.headless", "true"),
+        ("os.name", os),
+        ("os.version", if windows { "5.1" } else { "0" }),
+        ("os.arch", std::env::consts::ARCH),
+        ("sun.io.allowCriticalErrorMessageBox", "true"),
+    ] {
+        text.push_str(key);
+        text.push('=');
+        text.push_str(
+            &value
+                .replace('\\', "\\\\")
+                .replace('\r', "\\r")
+                .replace('\n', "\\n"),
+        );
+        text.push('\n');
+    }
+    let data = java::create_string_object(text, stack, heap, metaspace)?;
+    let owner = "java/io/StringReader".to_owned();
+    let class = crate::classloader::class_loader::init_class(&owner, stack, heap, metaspace)?.id;
+    let reader = heap.alloc(stack, metaspace).object(class)? as u32;
+    let load = metaspace
+        .get_method_from_pool(
+            &"java/util/Properties".into(),
+            &"load".into(),
+            &"(Ljava/io/Reader;)V".into(),
+        )
+        .ok_or_else(|| {
+            JvmError::no_such_method("java/util/Properties", "load", "Missing JDK 8 method")
+        })?;
+    let ctor = metaspace
+        .get_method_from_pool(&owner, &"<init>".into(), &"(Ljava/lang/String;)V".into())
+        .ok_or_else(|| JvmError::no_such_method(&owner, "<init>", "Missing JDK 8 method"))?;
+    // 栈顶先构造 StringReader，再执行 load。原参数留在调用者栈上作返回值。
+    let frame = stack.last_mut().unwrap();
+    let props = frame.pop_reference()?;
+    frame.op_stack.extend([props, props, Reference(reader)]);
+    push_stack_frame(stack, load)?;
+    stack
+        .last_mut()
+        .unwrap()
+        .op_stack
+        .extend([Reference(reader), Reference(data)]);
+    push_stack_frame(stack, ctor)
 }
 
 // Unix 版 Java 8 按键、值交替读取 byte[][]。
-pub fn environ(stack: &mut [StackFrame], heap: &mut Heap, space: &Metaspace) -> Result<(), Throwable> {
-    let entries = std::env::vars_os().flat_map(|(key, value)| [key, value]).collect::<Vec<_>>();
-    let array = heap.alloc(stack, space).reference_array(0, entries.len() as u32, 2, 8)? as u32;
+pub fn environ(
+    stack: &mut [StackFrame],
+    heap: &mut Heap,
+    space: &Metaspace,
+) -> Result<(), Throwable> {
+    let entries = std::env::vars_os()
+        .flat_map(|(key, value)| [key, value])
+        .collect::<Vec<_>>();
+    let array = heap
+        .alloc(stack, space)
+        .reference_array(0, entries.len() as u32, 2, 8)? as u32;
     for (i, entry) in entries.iter().enumerate() {
         let bytes = entry.as_encoded_bytes();
-        let id = heap.alloc(stack, space).basic_array(8, bytes.len() as u32, 1)? as u32;
+        let id = heap
+            .alloc(stack, space)
+            .basic_array(8, bytes.len() as u32, 1)? as u32;
         for (index, &byte) in bytes.iter().enumerate() {
             heap.put_basic_array_element(id, index, byte.into());
         }
         heap.put_array_element(array, i, id.into());
     }
-    stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(array));
+    stack
+        .last_mut()
+        .unwrap()
+        .op_stack
+        .push(StackFrameValue::Reference(array));
     Ok(())
 }
 
@@ -62,7 +152,11 @@ pub fn environment_block(
     }
     block.push('\0');
     let id = java::create_string_object(block, stack, heap, space)?;
-    stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id));
+    stack
+        .last_mut()
+        .unwrap()
+        .op_stack
+        .push(StackFrameValue::Reference(id));
     Ok(())
 }
 
@@ -73,41 +167,28 @@ pub fn time_zone_id(
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
     stack.last_mut().unwrap().pop_reference()?; // java.home
-    let zone = std::env::var("TZ").ok().filter(|s| !s.is_empty()).or_else(|| {
-        let path = std::fs::read_link("/etc/localtime").ok()?;
-        Some(path.to_str()?.split_once("/zoneinfo/")?.1.to_owned())
-    }).unwrap_or_else(|| "UTC".into());
+    let zone = std::env::var("TZ")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let path = std::fs::read_link("/etc/localtime").ok()?;
+            Some(path.to_str()?.split_once("/zoneinfo/")?.1.to_owned())
+        })
+        .unwrap_or_else(|| "UTC".into());
     let id = java::create_string_object(zone, stack, heap, space)?;
-    stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id));
+    stack
+        .last_mut()
+        .unwrap()
+        .op_stack
+        .push(StackFrameValue::Reference(id));
     Ok(())
 }
 
-pub fn property(
-    stack: &mut Vec<StackFrame>,
+pub fn array_copy(
+    frame: &mut StackFrame,
     heap: &mut Heap,
-    metaspace: &mut Metaspace,
+    space: &Metaspace,
 ) -> Result<(), Throwable> {
-    let arg = stack.last_mut().unwrap().pop_reference()?;
-    let key = java::convert_to_rust_string(arg, stack, heap, metaspace)?;
-    let value = match key.as_str() {
-        "file.separator" => std::path::MAIN_SEPARATOR.to_string(),
-        "path.separator" => if cfg!(windows) { ";" } else { ":" }.to_owned(),
-        "line.separator" => NEWLINE.to_owned(),
-        "user.dir" => std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned(),
-        "java.home" => {
-            let dir = std::env::current_dir().map_err(super::native_io::io_error)?;
-            let path = crate::classloader::class_loader::runtime_jar(&dir, "rt.jar");
-            path.parent().unwrap_or(&dir).to_string_lossy().into_owned()
-        }
-        "java.io.tmpdir" => std::env::temp_dir().to_string_lossy().into_owned(),
-        _ => return Err(Exception::IllegalArgumentException(key).into()),
-    };
-    let id = java::create_string_object(value, stack, heap, metaspace)?;
-    stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id));
-    Ok(())
-}
-
-pub fn array_copy(frame: &mut StackFrame, heap: &mut Heap, space: &Metaspace) -> Result<(), Throwable> {
     let len = frame.pop_int()?;
     let dst_pos = frame.pop_int()?;
     let dst = frame.pop_reference()?;
@@ -135,8 +216,11 @@ pub fn array_copy(frame: &mut StackFrame, heap: &mut Heap, space: &Metaspace) ->
         let capacity = heap.get_array_length(id) as i32;
         if len < 0 || start < 0 || start > capacity - len {
             return Err(Exception::array_index_out_of_bounds(
-                start, capacity, "Invalid arraycopy range",
-            ).into());
+                start,
+                capacity,
+                "Invalid arraycopy range",
+            )
+            .into());
         }
     }
 
@@ -148,7 +232,9 @@ pub fn array_copy(frame: &mut StackFrame, heap: &mut Heap, space: &Metaspace) ->
         // 按顺序逐个检查。失败时，之前已经写入的前缀必须保留。
         if check {
             if let Some(id) = value.filter(|&v| v != 0) {
-                crate::interpreter::instructions::opcode_instanceof::check_store(dst, id as u32, heap, space)?;
+                crate::interpreter::instructions::opcode_instanceof::check_store(
+                    dst, id as u32, heap, space,
+                )?;
             }
         }
         heap.put_array_element(dst, (dst_pos + offset) as usize, value.unwrap_or(0));
@@ -156,7 +242,11 @@ pub fn array_copy(frame: &mut StackFrame, heap: &mut Heap, space: &Metaspace) ->
     Ok(())
 }
 
-pub fn current_time_millis(vm_stack: &mut Vec<StackFrame>, _heap: &mut Heap, _metaspace: &mut Metaspace) {
+pub fn current_time_millis(
+    vm_stack: &mut Vec<StackFrame>,
+    _heap: &mut Heap,
+    _metaspace: &mut Metaspace,
+) {
     let frame_index = vm_stack.len() - 1;
     let frame = &mut vm_stack[frame_index];
     let millis = match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -170,7 +260,9 @@ pub fn current_time_millis(vm_stack: &mut Vec<StackFrame>, _heap: &mut Heap, _me
 pub fn nano_time(frame: &mut StackFrame) {
     static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let elapsed = ORIGIN.get_or_init(Instant::now).elapsed();
-    frame.op_stack.push(StackFrameValue::Long(elapsed.as_nanos() as i64));
+    frame
+        .op_stack
+        .push(StackFrameValue::Long(elapsed.as_nanos() as i64));
 }
 
 // 内建库只使用 Tomato 已注册的 native，不加载宿主机的 JNI 动态库。
@@ -195,6 +287,9 @@ pub fn library(
     let result = match op {
         "mapLibraryName" => mapped(&name),
         "findBuiltinLib" if name == mapped("net") => "net".into(),
+        "findBuiltinLib" if name == mapped("zip") => "zip".into(),
+        "findBuiltinLib" if name == mapped("nio") => "nio".into(),
+        "findBuiltinLib" if name == mapped("awt") => "awt".into(),
         "findBuiltinLib" => {
             stack
                 .last_mut()
@@ -205,12 +300,13 @@ pub fn library(
         }
         "load" => {
             let id = super::native_io::pop_ref(stack.last_mut().unwrap())?;
-            let (_, offset, ..) = space.get_field_tuple(
-                "java/lang/ClassLoader$NativeLibrary",
-                "loaded",
-                "Z",
-            )?;
-            heap.put_field_i8(id, offset, (builtin && name == "net") as i8);
+            let (_, offset, ..) =
+                space.get_field_tuple("java/lang/ClassLoader$NativeLibrary", "loaded", "Z")?;
+            heap.put_field_i8(
+                id,
+                offset,
+                (builtin && matches!(name.as_str(), "net" | "zip" | "awt" | "nio")) as i8,
+            );
             return Ok(());
         }
         _ => unreachable!(),
@@ -222,4 +318,33 @@ pub fn library(
         .op_stack
         .push(StackFrameValue::Reference(id));
     Ok(())
+}
+
+// JDK 的 PerfCounter 通过 LongBuffer 读写计数，使用 VM 内的字节数组作为存储。
+pub fn perf_counter(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let frame = stack.last_mut().unwrap();
+    let value = frame.pop_long()?;
+    frame.pop_int()?;
+    frame.pop_int()?;
+    frame.pop_reference()?;
+    frame.pop_reference()?;
+    let bytes = heap.alloc(stack, space).basic_array(8, 8, 1)? as u32;
+    for (i, byte) in value.to_ne_bytes().into_iter().enumerate() {
+        heap.put_basic_array_element(bytes, i, byte.into());
+    }
+    let owner = "java/nio/ByteBuffer".to_owned();
+    crate::classloader::class_loader::init_class(&owner, stack, heap, space)?;
+    let wrap = space
+        .get_method_from_pool(&owner, &"wrap".into(), &"([B)Ljava/nio/ByteBuffer;".into())
+        .ok_or_else(|| JvmError::no_such_method(&owner, "wrap", "Missing ByteBuffer.wrap"))?;
+    stack
+        .last_mut()
+        .unwrap()
+        .op_stack
+        .push(StackFrameValue::Reference(bytes));
+    crate::common::stack_frame::push_stack_frame(stack, wrap)
 }

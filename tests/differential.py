@@ -105,11 +105,15 @@ def compile_tests(work, gson, spring=None):
         subprocess.run(["javac", "-encoding", "UTF-8", "-source", "8", "-target", "8",
                         "-bootclasspath", "rt.jar", "-parameters", "-d", "classes", *classpath,
                         str(ROOT / "tests/spring/SpringProbe.java")], cwd=work, check=True)
-    subprocess.run(["jar", "cf", "rt-mod.jar", "-C", "classes", "."], cwd=work, check=True)
-    subprocess.run(["java", "-cp", work, "RuntimeData", work / "lib", work / "rt-mod.jar"], check=True)
+    subprocess.run(["jar", "cf", "tomato-tests.jar", "-C", "classes", "."], cwd=work, check=True)
+    env = os.environ.copy()
+    if (ROOT / "bin/lib/rt.jar").is_file():
+        env.setdefault("TOMATO_JAVA8_HOME", str(ROOT / "bin"))
+    subprocess.run(["java", "-cp", work, "RuntimeData", work / "lib", work / "tomato-tests.jar"],
+                   check=True, env=env)
     # Both VMs use the same Java 8 classes and Spring factory declarations.
     for path in libraries:
-        with ZipFile(path) as library, ZipFile(work / "rt-mod.jar", "a") as runtime:
+        with ZipFile(path) as library, ZipFile(work / "tomato-tests.jar", "a") as runtime:
             for entry in library.infolist():
                 name = entry.filename
                 if name == "META-INF/spring.factories" or (
@@ -144,7 +148,7 @@ def observe(work, command, timeout):
 
 def compare(work, binary, suite, count, timeout):
     name = "tomato.test." + suite
-    expected = observe(work, ["java", "-cp", "rt-mod.jar", name], timeout)
+    expected = observe(work, ["java", "-cp", "tomato-tests.jar", name], timeout)
     if not expected or len(expected) != count:
         raise RuntimeError(f"{suite}: expected {count} OpenJDK observations, got {len(expected)}")
     actual = observe(work, [binary, name.replace(".", "/")], timeout)
@@ -358,7 +362,7 @@ def compare_streams(work, binary, timeout):
         # No launcher banners or implicit test reports may leak into Java output.
         return result.stdout.splitlines(), result.stderr.splitlines()
 
-    expected = read(["java", "-Dfile.encoding=UTF-8", "-cp", "rt-mod.jar",
+    expected = read(["java", "-Dfile.encoding=UTF-8", "-cp", "tomato-tests.jar",
                      "tomato.test.StandardStreamsProbe"])
     actual = read([binary, "tomato/test/StandardStreamsProbe"])
     if list(map(len, expected)) != [3, 1] or actual != expected:
@@ -374,7 +378,7 @@ def compare_uncaught(work, binary, timeout):
             raise RuntimeError(f"Expected uncaught exception, got {result.stderr[-1000:]!r}")
         return result.stderr.splitlines()
 
-    expected = trace(["java", "-cp", "rt-mod.jar", "tomato.test.UncaughtProbe"])
+    expected = trace(["java", "-cp", "tomato-tests.jar", "tomato.test.UncaughtProbe"])
     actual = trace([binary, "tomato/test/UncaughtProbe"])
     if expected != actual:
         raise RuntimeError(f"UncaughtProbe: OpenJDK={expected!r}, Tomato={actual!r}")

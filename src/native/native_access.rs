@@ -1,16 +1,12 @@
 use crate::{
-    classfile::class::{FieldAccessFlag, MethodAccessFlag},
+    classfile::class::MethodAccessFlag,
     classloader::class_loader::{find_class, init_class},
     common::{
         error::{Exception, JvmError, Throwable},
-        param::DataType,
         stack_frame::{push_stack_frame, StackFrame},
         value::StackFrameValue::{self, Null, Reference},
     },
-    interpreter::instructions::{
-        opcode_field::{read_value, write_value},
-        opcode_invoke::select_override,
-    },
+    interpreter::instructions::{opcode_field::read_value, opcode_invoke::select_override},
     runtime::{heap::Heap, metaspace::Metaspace},
     utils::java,
 };
@@ -35,7 +31,11 @@ pub(super) fn class_name(mirror: u32, heap: &Heap, space: &Metaspace) -> Result<
 }
 
 // slot 是声明类中原始字段表或方法表的序号，不能按接收者的同名字段查找。
-pub(super) fn member(id: u32, heap: &Heap, space: &Metaspace) -> Result<(String, usize), Throwable> {
+pub(super) fn member(
+    id: u32,
+    heap: &Heap,
+    space: &Metaspace,
+) -> Result<(String, usize), Throwable> {
     let fields = &space.classes[heap.get_object_class_id(id as usize)? as usize].field_info;
     let owner = heap
         .get_field_ptr(id, fields["clazz"].offset)
@@ -44,121 +44,153 @@ pub(super) fn member(id: u32, heap: &Heap, space: &Metaspace) -> Result<(String,
     Ok((class_name(owner, heap, space)?, slot as usize))
 }
 
-fn wrapper(ty: &DataType) -> Option<&'static str> {
-    Some(match ty {
-        DataType::Int => "java/lang/Integer",
-        DataType::Long => "java/lang/Long",
-        DataType::Float => "java/lang/Float",
-        DataType::Double => "java/lang/Double",
-        DataType::Byte => "java/lang/Byte",
-        DataType::Char => "java/lang/Character",
-        DataType::Short => "java/lang/Short",
-        DataType::Boolean => "java/lang/Boolean",
-        _ => return None,
-    })
+// 反射和 AccessController 都在原 Java 栈上调用目标，允许回调正常阻塞、抛异常。
+#[derive(Debug)]
+pub(crate) enum Callback {
+    Reflect(u8),
+    Privileged,
 }
 
-fn unbox_value(
+impl Callback {
+    pub(crate) fn wrap(
+        self,
+        cause: u32,
+        stack: &mut Vec<StackFrame>,
+        heap: &mut Heap,
+        space: &mut Metaspace,
+    ) -> Result<u32, Throwable> {
+        let (owner, field) = match self {
+            Self::Reflect(_) => ("java/lang/reflect/InvocationTargetException", "target"),
+            Self::Privileged => {
+                let name =
+                    &space.classes[heap.get_object_class_id(cause as usize)? as usize].class_name;
+                if name == "java/lang/RuntimeException"
+                    || space.is_subclass(name, "java/lang/RuntimeException")
+                    || (name != "java/lang/Exception"
+                        && !space.is_subclass(name, "java/lang/Exception"))
+                {
+                    return Ok(cause);
+                }
+                ("java/security/PrivilegedActionException", "exception")
+            }
+        };
+        heap.roots.temporary.push(cause);
+        let class = init_class(&owner.into(), stack, heap, space)?.id;
+        let id = heap.alloc(stack, space).object(class)? as u32;
+        heap.put_field_reference(id, space.classes[class].field_info[field].offset, cause);
+        super::native_throwable::capture(id, stack, heap, space, false)?;
+        Ok(id)
+    }
+}
+
+const WRAPPERS: [(u8, &str); 8] = [
+    (b'Z', "java/lang/Boolean"),
+    (b'B', "java/lang/Byte"),
+    (b'C', "java/lang/Character"),
+    (b'S', "java/lang/Short"),
+    (b'I', "java/lang/Integer"),
+    (b'J', "java/lang/Long"),
+    (b'F', "java/lang/Float"),
+    (b'D', "java/lang/Double"),
+];
+
+pub(crate) fn box_result(
+    ty: u8,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let Some(&(_, wrapper)) = WRAPPERS.iter().find(|&&(code, _)| code == ty) else {
+        return Ok(());
+    };
+    let wrapper = wrapper.to_owned();
+    init_class(&wrapper, stack, heap, space)?;
+    let desc = format!("({})L{wrapper};", ty as char);
+    let method = space
+        .get_method_from_pool(&wrapper, &"valueOf".into(), &desc)
+        .ok_or_else(invalid)?;
+    push_stack_frame(stack, method)
+}
+
+pub(super) fn unbox(
     value: StackFrameValue,
-    ty: &DataType,
+    target: u8,
     heap: &Heap,
     space: &Metaspace,
 ) -> Result<StackFrameValue, Throwable> {
-    let Some(name) = wrapper(ty) else {
-        return Ok(value);
-    };
     let id = reference(value)?;
-    let class = &space.classes[heap.get_object_class_id(id as usize)? as usize];
-    if class.class_name != name {
+    if heap.is_array(id as usize) {
         return Err(invalid().into());
     }
-    Ok(read_value(heap, id, class.field_info["value"].offset, ty))
+    let class = &space.classes[heap.get_object_class_id(id as usize)? as usize];
+    let &(source, _) = WRAPPERS
+        .iter()
+        .find(|&&(_, name)| name == class.class_name)
+        .ok_or_else(invalid)?;
+    let field = &class.field_info["value"];
+    let value = read_value(heap, id, field.offset, &field.data_type);
+    widen(value, source, target)
 }
 
-pub fn field(
-    stack: &mut Vec<StackFrame>,
-    heap: &mut Heap,
-    space: &mut Metaspace,
-    write: bool,
-) -> Result<(), Throwable> {
-    let frame = stack.last_mut().unwrap();
-    let value = if write { Some(frame.pop_reference()?) } else { None };
-    let receiver = frame.pop_reference()?;
-    let (name, slot) = member(reference(frame.pop_reference()?)?, heap, space)?;
-    let class = find_class(&name, stack, heap, space)?;
-    let f = class
-        .field_info
-        .values()
-        .nth(slot)
-        .ok_or_else(invalid)?
-        .clone();
-    let is_static = FieldAccessFlag::Static.is_set(f.access_flag);
-    if is_static {
-        init_class(&name, stack, heap, space)?;
+// Java 允许从 byte 到 short，但 char 只能拓宽到 int 及更宽的数值类型。
+pub(super) fn widen(
+    value: StackFrameValue,
+    source: u8,
+    target: u8,
+) -> Result<StackFrameValue, Throwable> {
+    use StackFrameValue::*;
+    if source == target {
+        return Ok(value);
     }
-    if let Some(value) = value {
-        let value = unbox_value(value, &f.data_type, heap, space)?;
-        if is_static {
-            return space.put_field_value_to_root(&name, &f.field_name, value);
+    match (source, target, value) {
+        (b'B', b'S', v) => Ok(Short(v.int_value().ok_or_else(invalid)? as i16)),
+        (b'B' | b'C' | b'S' | b'I', _, v) => {
+            let n = v.int_value().ok_or_else(invalid)?;
+            match target {
+                b'I' => Ok(Int(n)),
+                b'J' => Ok(Long(n.into())),
+                b'F' => Ok(Float(n as f32)),
+                b'D' => Ok(Double(n.into())),
+                _ => Err(invalid().into()),
+            }
         }
-        return write_value(heap, reference(receiver)?, f.offset, &f.data_type, value);
+        (b'J', b'F', Long(n)) => Ok(Float(n as f32)),
+        (b'J', b'D', Long(n)) => Ok(Double(n as f64)),
+        (b'F', b'D', Float(n)) => Ok(Double(n.into())),
+        _ => Err(invalid().into()),
     }
-    let result = if is_static {
-        space.get_field_value_from_root(&name, &f.field_name)?
-    } else {
-        read_value(heap, reference(receiver)?, f.offset, &f.data_type)
-    };
-    if let Some(wrapper) = wrapper(&f.data_type) {
-        let wrapper = wrapper.to_owned();
-        init_class(&wrapper, stack, heap, space)?;
-        // 使用 JDK 的 valueOf，保留 Integer 和 Boolean 等包装类缓存。
-        let descriptor = format!("({})L{};", f.descriptor, wrapper);
-        let method = space
-            .get_method_from_pool(&wrapper, &"valueOf".into(), &descriptor)
-            .ok_or_else(invalid)?;
-        let frame = stack.last_mut().unwrap();
-        frame.op_stack.push(result);
-        push_stack_frame(stack, method)?;
-    } else {
-        stack.last_mut().unwrap().op_stack.push(result);
-    }
-    Ok(())
-}
-
-pub fn allocate(
-    stack: &mut Vec<StackFrame>,
-    heap: &mut Heap,
-    space: &mut Metaspace,
-) -> Result<(), Throwable> {
-    let mirror = reference(stack.last_mut().unwrap().pop_reference()?)?;
-    let name = class_name(mirror, heap, space)?;
-    let class = init_class(&name, stack, heap, space)?.id;
-    let id = heap.alloc(stack, space).object(class)?;
-    stack
-        .last_mut()
-        .unwrap()
-        .op_stack
-        .push(Reference(id as u32));
-    Ok(())
 }
 
 pub fn call(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     space: &mut Metaspace,
+    constructor: bool,
 ) -> Result<(), Throwable> {
+    use crate::interpreter::instructions::opcode_instanceof::matches_reference;
     let frame = stack.last_mut().unwrap();
-    let args = reference(frame.pop_reference()?)?;
-    let receiver = frame.pop_reference()?;
+    let args = frame.pop_reference()?;
+    let mut receiver = if constructor {
+        Null
+    } else {
+        frame.pop_reference()?
+    };
     let (name, slot) = member(reference(frame.pop_reference()?)?, heap, space)?;
     let class = find_class(&name, stack, heap, space)?;
     let mut method = class.method_info.get(slot).ok_or_else(invalid)?.clone();
     let is_static = MethodAccessFlag::Static.is_set(method.access_flag);
-    if is_static {
-        init_class(&name, stack, heap, space)?;
-    }
-    if !is_static && !MethodAccessFlag::Private.is_set(method.access_flag) && method.method_name != "<init>" {
-        let id = reference(receiver)?;
+    if constructor || is_static {
+        let class = init_class(&name, stack, heap, space)?.id;
+        if constructor {
+            receiver = Reference(heap.alloc(stack, space).object(class)? as u32);
+        }
+    } else {
+        let Reference(id) = receiver else {
+            return Err(Exception::null_pointer("Null receiver").into());
+        };
+        if !matches_reference(id, &name, heap, space)? {
+            return Err(invalid().into());
+        }
         if !heap.is_array(id as usize) {
             let actual = &space.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
             method = select_override(space, actual, &method).clone();
@@ -172,21 +204,58 @@ pub fn call(
         }
         .into());
     }
-    if method.param.len() != heap.get_array_length(args) as usize {
+    let (params, result) = super::native_reflect::signature(&method.descriptor)?;
+    let count = match args {
+        Reference(a) => heap.get_array_length(a) as usize,
+        _ => 0,
+    };
+    if params.len() != count {
         return Err(invalid().into());
     }
     let frame = stack.last_mut().unwrap();
+    // 构造器和 void 方法不会压入返回值，预先放好 Java 调用者要取的对象。
+    if result == "void" {
+        frame
+            .op_stack
+            .push(if constructor { receiver } else { Null });
+    }
     if !is_static {
         frame.op_stack.push(receiver);
     }
-    for (i, ty) in method.param.iter().enumerate() {
+    for (i, ty) in params.iter().enumerate() {
         let arg = heap
-            .get_reference_array_element(args, i)
+            .get_reference_array_element(reference(args)?, i)
             .map_or(Null, |id| Reference(id as u32));
-        frame.op_stack.push(unbox_value(arg, ty, heap, space)?);
+        let value = if let Some(code) = primitive_code(ty) {
+            unbox(arg, code, heap, space)?
+        } else {
+            if let Reference(id) = arg {
+                if !matches_reference(id, ty, heap, space)? {
+                    return Err(invalid().into());
+                }
+            }
+            arg
+        };
+        frame.op_stack.push(value);
     }
+    frame.callback = Some(Callback::Reflect(primitive_code(&result).unwrap_or(b'L')));
     if MethodAccessFlag::Native.is_set(method.access_flag) {
-        return super::native::run_native(&method, stack, heap, space);
+        super::native::run_native(&method, stack, heap, space)
+    } else {
+        push_stack_frame(stack, &method)
     }
-    push_stack_frame(stack, &method)
+}
+
+fn primitive_code(name: &str) -> Option<u8> {
+    Some(match name {
+        "boolean" => b'Z',
+        "byte" => b'B',
+        "char" => b'C',
+        "short" => b'S',
+        "int" => b'I',
+        "long" => b'J',
+        "float" => b'F',
+        "double" => b'D',
+        _ => return None,
+    })
 }

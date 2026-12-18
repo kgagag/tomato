@@ -147,7 +147,7 @@ impl Threads {
                 // 即使解释器异常退出也要唤醒 join 调用者。
                 let _exit = OnExit(threads, id);
                 let mut worker = JavaThread::new(runtime, id);
-                if let Err(error) = worker.run(entry) {
+                if let Err(error @ (Throwable::Exception(_) | Throwable::Error(_))) = worker.run_entry(entry) {
                     eprintln!("Java thread {id}: {error:?}");
                 }
             });
@@ -180,13 +180,14 @@ impl Threads {
         }
     }
 
+    // JDK 8 sun.misc.VM.toThreadState 使用 JVMTI 状态位。
     pub(crate) fn state(&self, id: u32) -> i32 {
         match self.table.lock().unwrap().live.get(&id).map(|t| t.state) {
             None => 0,
-            Some(State::Runnable) => 1,
-            Some(State::Blocked) => 2,
-            Some(State::Waiting { timed: false, .. }) => 3,
-            Some(State::Waiting { timed: true, .. } | State::Sleeping) => 4,
+            Some(State::Runnable) => 0x0005,
+            Some(State::Blocked) => 0x0401,
+            Some(State::Waiting { timed: false, .. }) => 0x0011,
+            Some(State::Waiting { timed: true, .. } | State::Sleeping) => 0x0021,
         }
     }
 

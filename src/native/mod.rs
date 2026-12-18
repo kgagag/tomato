@@ -1,15 +1,15 @@
-mod native_access;
+pub(crate) mod native_access;
 pub mod native_access_controller;
 pub mod native_array;
 pub mod native;
 pub mod native_class;
 pub mod native_io;
+mod native_nio;
 pub mod native_math;
 pub mod native_object;
 mod native_reflect;
 mod native_socket;
 pub mod native_system;
-pub mod native_stringcoding;
 pub mod native_throwable;
 pub(crate) mod native_thread;
 mod native_unsafe;

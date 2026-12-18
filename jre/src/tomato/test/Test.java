@@ -429,6 +429,12 @@ public class Test {
         reportTest("Long", LongTest.test());
         reportTest("Boolean", BooleanTest.test());
         reportTest("Character", CharacterTest.test());
+        reportTest("JdkRuntime", JdkRuntimeTest.testThread());
+        reportTest("JdkRuntime", JdkRuntimeTest.testMap());
+        reportTest("JdkRuntime", JdkRuntimeTest.testRandom());
+        reportTest("JdkRuntime", JdkRuntimeTest.testEncoding());
+        reportTest("JdkRuntime", JdkRuntimeTest.testArray());
+        reportTest("JdkRuntime", JdkRuntimeTest.testConstructor());
         reportTest("MainThread", MainThreadTest.test());
         reportTest("NestedInitialization", NestedInitializationTest.test());
         reportTest("ClassInitialization", ClassInitializationTest.testRead());

@@ -43,13 +43,14 @@ pub struct Heap {
     // 仅记录分配数组时尚无 class ID 的引用类型，避免丢失数组元素类型。
     pub(crate) unresolved_components: HashMap<u32, String>,
     // 按 FileDescriptor 对象 ID 共享文件位置。堆释放时一并关闭未显式关闭的文件。
+    // UnixNativeDispatcher.open 返回整数，构造 FileDescriptor 之前即可使用。
+    pub(crate) nio_files: HashMap<i32, std::fs::File>,
     pub(crate) files: HashMap<u32, std::fs::File>,
     pub(crate) archives: HashMap<u32, crate::native::native_zipfile::Archive>,
     pub(crate) zip_streams: HashMap<u32, crate::native::native_zip::Stream>,
-    pub(crate) listeners: HashMap<u32, std::net::TcpListener>,
     // Unsafe 的堆外地址只在当前 VM 的缓冲区内有效，不能访问宿主指针。
     pub(crate) buffers: std::collections::BTreeMap<u32, Vec<u8>>,
-    pub(crate) sockets: HashMap<u32, std::net::TcpStream>,
+    pub(crate) sockets: HashMap<u32, socket2::Socket>,
 }
 
 // 这里只借用栈和类表。分配快路径不遍历它们。
@@ -89,9 +90,9 @@ impl Heap {
             trace_gc: false,
             unresolved_components: HashMap::new(),
             files: HashMap::new(),
+            nio_files: HashMap::new(),
             archives: HashMap::new(),
             zip_streams: HashMap::new(),
-            listeners: HashMap::new(),
             buffers: Default::default(),
             sockets: HashMap::new(),
         }
@@ -164,7 +165,6 @@ impl Heap {
         self.archives.retain(|&id, _| marked[id as usize]);
         self.zip_streams.retain(|&id, _| marked[id as usize]);
         self.sockets.retain(|&id, _| marked[id as usize]);
-        self.listeners.retain(|&id, _| marked[id as usize]);
     }
 
     pub fn create_object(&mut self, class: &Class) -> Result<usize, Throwable> {

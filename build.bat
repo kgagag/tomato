@@ -21,32 +21,22 @@ if exist "target\debug\tomato.exe" (
     echo Warning: tomato.exe not found in target\debug
 )
 
-:: Build JRE and copy related jar files if build.bat exists
-if exist "jre\build.bat" (
-    echo Building JRE environment...
-    pushd jre
-    call build.bat
-    :: Copy jar files only if JRE build succeeds
-    if %errorlevel% equ 0 (
-        if exist "target\rt-mod.jar" (
-            echo Copying rt-mod.jar to bin directory...
-            copy /Y "target\rt-mod.jar" "..\bin\"
-        )
-        if exist "lib\rt.jar" (
-            echo Copying rt.jar to bin directory...
-            copy /Y "lib\rt.jar" "..\bin\"
-        )
-    ) else (
-        echo Warning: JRE build failed - build.bat execution error
-    )
+:: Package the Java tests separately from the original Java 8 runtime.
+pushd jre
+call build.bat
+if errorlevel 1 (
     popd
-) else (
-    echo Warning: jre\build.bat not found in root directory
+    goto :error
 )
+popd
+copy /Y "jre\target\tomato-tests.jar" "bin\"
+if errorlevel 1 goto :error
+copy /Y "jre\lib\rt.jar" "bin\"
+if errorlevel 1 goto :error
 
 javac -encoding UTF-8 -d target jre\tools\RuntimeData.java
 if errorlevel 1 goto :error
-java -cp target RuntimeData bin\lib bin\rt-mod.jar
+java -cp target RuntimeData bin\lib bin\tomato-tests.jar
 if errorlevel 1 goto :error
 
 echo.

@@ -42,10 +42,14 @@ pub fn for_name(
     if let Some(target) = target {
         let target = target.to_owned();
         match find_class(&target, vm_stack, heap, metaspace) {
-            Err(Throwable::Error(JvmError::NoClassDefFoundError { class_name, .. })) if class_name == target => {
+            Err(Throwable::Error(JvmError::NoClassDefFoundError { class_name, .. }))
+                if class_name == target =>
+            {
                 return Err(not_found().into());
             }
-            result => { result?; }
+            result => {
+                result?;
+            }
         }
         if initialize && !name.starts_with('[') {
             init_class(&target, vm_stack, heap, metaspace)?;
@@ -70,7 +74,11 @@ pub fn get_primitive_class(
         _ => return Err(Exception::IllegalArgumentException(name).into()),
     }
     let id = java::create_class_object(&name, vm_stack, heap, metaspace)?;
-    vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id));
+    vm_stack
+        .last_mut()
+        .unwrap()
+        .op_stack
+        .push(StackFrameValue::Reference(id));
     Ok(())
 }
 
@@ -83,7 +91,8 @@ pub fn test_type(
     use crate::interpreter::instructions::opcode_instanceof::{assignable, reference_name};
     let mirror = |id| -> Result<String, Throwable> {
         let fields = &space.classes[space.class_map["java/lang/Class"]].field_info;
-        let name = heap.get_field_ptr(id, fields["name"].offset)
+        let name = heap
+            .get_field_ptr(id, fields["name"].offset)
             .ok_or_else(|| Exception::null_pointer("Class.name"))?;
         Ok(String::from_utf16_lossy(&java::string_units(name, heap, space)?).replace('.', "/"))
     };
@@ -94,7 +103,11 @@ pub fn test_type(
     let target = mirror(owner)?;
     let result = match arg {
         StackFrameValue::Reference(id) => {
-            let actual = if op == "isInstance" { reference_name(id, heap, space)? } else { mirror(id)? };
+            let actual = if op == "isInstance" {
+                reference_name(id, heap, space)?
+            } else {
+                mirror(id)?
+            };
             assignable(&actual, &target, space)?
         }
         StackFrameValue::Null if op == "isInstance" => false,
@@ -104,25 +117,46 @@ pub fn test_type(
     Ok(())
 }
 
-pub fn read_resource(
+pub fn lookup(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+    loaded: bool,
+) -> Result<(), Throwable> {
+    let frame = stack.last_mut().unwrap();
+    let arg = frame.pop_reference()?;
+    frame.pop_reference()?;
+    let name = java::convert_to_rust_string(arg, stack, heap, space)?.replace('.', "/");
+    let found = if loaded {
+        space.class_map.contains_key(&name) || heap.get_constant_pool_class(&name).is_some()
+    } else {
+        crate::classloader::class_loader::bootstrap_jar(&name).is_some()
+    };
+    let result = if found {
+        find_class(&name, stack, heap, space)?;
+        StackFrameValue::Reference(java::create_class_object(&name, stack, heap, space)?)
+    } else {
+        StackFrameValue::Null
+    };
+    stack.last_mut().unwrap().op_stack.push(result);
+    Ok(())
+}
+
+// Package.getSystemPackage0 接受以 / 结尾的包路径。由 JDK 读取所在 JAR 的清单。
+pub fn package_source(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let frame = stack.last_mut().unwrap();
-    let source = frame.pop_int()?;
-    let arg = frame.pop_reference()?;
-    let name = java::convert_to_rust_string(arg, stack, heap, space)?;
-    let result = match crate::classloader::class_loader::read_resource(&name, source.into()) {
-        Some(bytes) => {
-            let array = heap.alloc(stack, space).basic_array(8, bytes.len() as u32, 1)? as u32;
-            for (i, byte) in bytes.into_iter().enumerate() {
-                heap.put_array_element(array, i, byte.into());
-            }
-            StackFrameValue::Reference(array)
+    let arg = stack.last_mut().unwrap().pop_reference()?;
+    let package = java::convert_to_rust_string(arg, stack, heap, space)?;
+    let source = crate::classloader::class_loader::package_source(&package);
+    let value = match source {
+        Some(path) => {
+            StackFrameValue::Reference(java::create_string_object(path, stack, heap, space)?)
         }
         None => StackFrameValue::Null,
     };
-    stack.last_mut().unwrap().op_stack.push(result);
+    stack.last_mut().unwrap().op_stack.push(value);
     Ok(())
 }

@@ -402,6 +402,11 @@ impl<'a> RuntimeAccess<'a> {
             return Ok(());
         };
         let Some(pause) = frame.pause.take() else {
+            if let Some(crate::native::native_access::Callback::Reflect(ty)) = frame.callback.take() {
+                return self.execute(stack, |stack, heap, space| {
+                    crate::native::native_access::box_result(ty, stack, heap, space)
+                });
+            }
             return Ok(());
         };
         let index = stack.len() - 1;
@@ -409,7 +414,11 @@ impl<'a> RuntimeAccess<'a> {
         if let Some(frame) = stack.get_mut(index) {
             frame.native_roots.clear();
         }
-        result
+        result?;
+        if stack.len() == index + 1 && stack[index].callback.is_some() {
+            self.resume(stack)?;
+        }
+        Ok(())
     }
 
     fn resume_pause(&mut self, stack: &mut Vec<StackFrame>, pause: Pause) -> Result<(), Throwable> {
@@ -425,10 +434,7 @@ impl<'a> RuntimeAccess<'a> {
             Pause::Yield => std::thread::yield_now(),
             Pause::Io(task) => {
                 let completed = self.pause(stack, || task.run())?;
-                self.execute(stack, |stack, heap, _| {
-                    completed.apply(stack.last_mut().unwrap(), heap);
-                    Ok(())
-                })?;
+                self.execute(stack, |stack, heap, space| completed.apply(stack, heap, space))?;
             }
             Pause::Park { object, millis } => {
                 if matches!(self, Self::Borrowed(..)) && object.is_some() {

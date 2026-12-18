@@ -5,16 +5,22 @@ use crate::{
         stack_frame::{create_stack_frame, StackFrame},
         value::StackFrameValue::{Int, Reference},
     },
-    runtime::metaspace::Metaspace,
+    runtime::{heap::Heap, metaspace::Metaspace},
 };
 
 // 先在运行时锁内取出参数，再由解释器在锁外等待。
 #[derive(Debug)]
 pub(crate) enum Pause {
-    SynchronizedNative { method: Box<MethodInfo>, object: u32 },
+    SynchronizedNative {
+        method: Box<MethodInfo>,
+        object: u32,
+    },
     Yield,
     Io(super::native_io::BlockingIo),
-    Park { object: Option<u32>, millis: i64 },
+    Park {
+        object: Option<u32>,
+        millis: i64,
+    },
 }
 
 fn receiver(frame: &mut StackFrame) -> Result<u32, Throwable> {
@@ -27,23 +33,40 @@ fn receiver(frame: &mut StackFrame) -> Result<u32, Throwable> {
 pub(super) fn invoke(
     op: &str,
     frame: &mut StackFrame,
+    heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let id = frame.thread_object;
     match op {
         "start0" => {
-            let daemon = frame.pop_int()? != 0;
             let child = receiver(frame)?;
+            let fields = &space.classes[space.class_map["java/lang/Thread"]].field_info;
+            let daemon = heap.get_field_i8(child, fields["daemon"].offset) != 0;
+            let owner =
+                &space.classes[heap.get_object_class_id(child as usize)? as usize].class_name;
             let mut entry = space
-                .get_method_from_pool(&"java/lang/Thread".into(), &"execute".into(), &"()V".into())
+                .get_method_from_root(owner, &"run".into(), &"()V".into())
+                .0
                 .and_then(create_stack_frame)
-                .ok_or_else(|| Exception::IllegalStateException("Missing Thread.execute".into()))?;
-            entry.local[0] = Reference(child);
+                .ok_or_else(|| Exception::IllegalStateException("Missing Thread.run".into()))?;
+            entry.store_local(0, Reference(child))?;
             space.threads.start(child, daemon, entry)?;
+            heap.put_field_i32(child, fields["threadStatus"].offset, 0x0005);
         }
-        "state0" => {
+        "isAlive" => {
             let target = receiver(frame)?;
-            frame.op_stack.push(Int(space.threads.state(target)));
+            frame
+                .op_stack
+                .push(Int((space.threads.state(target) != 0) as i32));
+        }
+        // Java 层已经保存优先级和名称，不修改宿主机线程调度。
+        "setPriority0" => {
+            frame.pop_int()?;
+            receiver(frame)?;
+        }
+        "setNativeName" => {
+            frame.pop_reference()?;
+            receiver(frame)?;
         }
         "yield" => frame.pause = Some(Pause::Yield),
         "sleep" | "wait" => {
@@ -56,7 +79,7 @@ pub(super) fn invoke(
             frame.pause = Some(Pause::Park { object, millis });
         }
         "interrupt0" => space.threads.interrupt(receiver(frame)?),
-        "interrupted0" => {
+        "isInterrupted" => {
             let clear = frame.pop_int()? != 0;
             let target = receiver(frame)?;
             frame

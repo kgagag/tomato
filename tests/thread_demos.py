@@ -41,7 +41,7 @@ def main():
         compile_tests(work, None)
         for source in demos:
             name = "tomato/test/" + source.stem
-            expected, java_error = run(["java", "-cp", "rt-mod.jar", name.replace("/", ".")],
+            expected, java_error = run(["java", "-cp", "tomato-tests.jar", name.replace("/", ".")],
                                        work, args.timeout)
             actual, vm_error = run([binary, name], work, args.timeout)
             passed = bool(expected) and not java_error and not vm_error and expected == actual

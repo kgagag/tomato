@@ -13,7 +13,7 @@ pub fn _return(stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
     if !frame.descriptor.ends_with(")V") {
         return Err(frame.verify_error("Expected a return value"));
     }
-    stack.pop();
+    stack.pop().unwrap().recycle();
     Ok(())
 }
 
@@ -61,6 +61,6 @@ pub fn return_value(stack: &mut Vec<StackFrame>, opcode: u8) -> Result<(), Throw
         _ => return Err(invalid()),
     };
     caller.op_stack.push(value);
-    stack.pop();
+    stack.pop().unwrap().recycle();
     Ok(())
 }

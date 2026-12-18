@@ -218,6 +218,28 @@ JavaThread A                  JavaThread B
 | 实例字段和静态字段如何读写 | [opcode_field.rs](src/interpreter/instructions/opcode_field.rs) · [opcode_static.rs](src/interpreter/instructions/opcode_static.rs) |
 | Native 方法怎样映射到 Rust 函数 | [native.rs](src/native/native.rs) 按类名、方法名和方法描述符分发 |
 
+### 每次调用方法都要用方法名查表吗？
+
+以 `invokestatic #7` 为例，`#7` 指向调用方的常量池。首次解析普通方法引用时，[解释器](src/interpreter/instructions/opcode_invoke.rs) 用类名、方法名和描述符查找声明方法，把类下标和方法下标存入调用方的 `resolved_methods[7]`。下次可以直接读取 `classes[class_id].method_info[method_id]`。[缓存测试](tests/method_cache.rs) 在第一次调用后清空字符串查找表，验证第二次调用仍能找到方法。
+
+`invokevirtual` 和 `invokeinterface` 还要根据实际对象选择实现。例如同一行 `list.add(x)` 先后传入两个 `ArrayList`，第二次可直接复用第一次选中的方法。换成 `LinkedList` 就要重新查找。每个调用类的每个方法引用最多缓存一种接收者类型，缓存中只存下标，不持有 Java 对象。参数检查照常执行，`null`、数组和 `super` 调用不走这个缓存。
+
+同一个方法递归调用 100 次会创建 100 个[栈帧](src/common/stack_frame.rs)。每个栈帧都有自己的 `pc`、局部变量和操作数栈。它们用 `Arc<MethodBody>` 共享字节码、类名、方法名和描述符，入栈时只复制引用。
+
+方法正常返回后，线程可以留下清空的局部变量表和操作数栈供下次调用使用。每个线程最多保留 32 组，两块数组的容量合计超过 256 个槽就直接释放。下次调用会把局部变量重新标记为未初始化。
+
+循环反复执行同一条 [`ldc`](src/interpreter/instructions/opcode_ldc.rs) 时，当前栈帧记住最近一次加载数字常量的指令位置和数值。再次命中这个位置可以直接压栈，省去获取运行时锁的开销。字符串和类对象仍通过运行时读取。
+
+### 重复执行 new 和字段指令会缓存什么？
+
+以 `new User()` 为例，[new 指令](src/interpreter/instructions/opcode_new.rs) 第一次执行时解析类并检查访问权限，把类下标记在调用类的常量池下标对应的位置。后续每次仍会检查初始化状态、分配独立的对象。
+
+对 `a.age` 和 `b.age`，如果两条指令引用同一个常量池项，[实例字段指令](src/interpreter/instructions/opcode_field.rs) 只需查一次字段偏移量。每次读写仍然使用各自的对象 ID，检查接收者类型、访问权限和 `final` 写入限制。
+
+假如 `Child.count` 继承自 `Parent`，[静态字段指令](src/interpreter/instructions/opcode_static.rs) 会缓存 `Parent` 的类下标和字段名。`getstatic` 每次都读取当前值，`putstatic` 每次都检查 `final` 写入权限。类初始化失败后，再次命中缓存也会抛出 `NoClassDefFoundError`。
+
+[类型检查](src/interpreter/instructions/opcode_instanceof.rs) 直接读取已有类名或数组头里的维数和元素类型。例如 `int[][]` 的每个元素都是 `int[]` 对象，所以可以转成 `Object[]`，但不能转成 `Object[][]`。
+
 ### 加载一个类时会执行静态代码吗？
 
 [类加载器](src/classloader/class_loader.rs) 的 `find_class` 只加载并缓存类信息。`init_class` 在首次主动使用时执行 `<clinit>`。例如 `Child.value` 继承自 `Parent`，读取它只初始化 `Parent`。之后执行 `new Child()` 才初始化 `Child`。
@@ -245,7 +267,7 @@ cargo run --locked -- -Xmx256k -verbose:gc tomato/test/InvokeDynamicTest
 ```
 
 1. 在 `javap` 输出中找到 `adder`。指令 `invokedynamic` 的描述符是 `(I)Ljava/util/function/IntUnaryOperator;`。这里传入的是 `n`，返回的是一个接口实例。参数 `x` 要等调用 `applyAsInt` 时才传入。
-2. 第一次执行时，[解释器](src/interpreter/instructions/opcode_invokedynamic.rs) 根据常量池和 `BootstrapMethods` 找到引导方法。[Lambda 链接代码](src/classloader/lambda.rs) 生成一个实现 `IntUnaryOperator` 的类，调用点缓存这个类。再次执行同一条指令会复用链接结果。
+2. 第一次执行时，[解释器](src/interpreter/instructions/opcode_invokedynamic.rs) 根据常量池和 `BootstrapMethods` 找到引导方法。[Lambda 链接代码](src/classloader/lambda.rs) 生成一个实现 `IntUnaryOperator` 的类，解释器用类下标、方法下标和指令位置 `pc` 标识调用点。再次执行同一条指令会复用链接结果，两个重载方法即使在相同的 `pc` 创建 Lambda，也各自链接。
 3. 每次执行 `adder` 都把当前的 `n` 写入新对象的 `arg$0` 字段。调用 `applyAsInt` 时，生成的转发方法读出 `arg$0`，再把它和 `x` 一起传给 `javac` 生成的 `lambda$...` 方法。捕获对象引用时，GC 像扫描普通实例字段一样追踪它们。
 
 目前支持 Java 8 `LambdaMetafactory.metafactory` 和 `altMetafactory`，覆盖方法引用、装箱拆箱、基本类型拓宽、标记接口和桥接方法。暂不支持任意自定义引导方法、可变调用点和 Lambda 序列化。遇到不支持的引导方法会抛出 `BootstrapMethodError`。
@@ -355,7 +377,7 @@ LC_ALL=C awk '
 ' target/java-tests.log
 ```
 
-当前实测 **1533 条结果，1533 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。[ReflectArrayMatrixTest](jre/src/tomato/test/ReflectArrayMatrixTest.java) 用 16 种元素类型和 25 组维度检查反射创建的数组，包括零长度、负长度和元素本身为数组的情况。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
+当前实测 **1548 条结果，1548 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。[ReflectArrayMatrixTest](jre/src/tomato/test/ReflectArrayMatrixTest.java) 用 16 种元素类型和 25 组维度检查反射创建的数组，包括零长度、负长度和元素本身为数组的情况。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
 
 [JdkRuntimeTest](jre/src/tomato/test/JdkRuntimeTest.java) 检查子线程继承变量、两个线程同时调用 `ConcurrentHashMap.merge`、`Random.ints`、UTF-16BE 编码、反射数组类型拓宽和构造器异常包装。
 
@@ -386,7 +408,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-Rust 测试共 **57 条，全部通过**。[指令边界测试](tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查持锁期间纯栈指令仍能执行。[动态调用测试](tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)、[操作数栈的槽位宽度](tests/operand_stack.rs)和[宽指令及长跳转](tests/wide.rs)。
+Rust 测试共 **64 条，全部通过**。[指令边界测试](tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查持锁期间纯栈指令仍能执行。[动态调用测试](tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)、[操作数栈的槽位宽度](tests/operand_stack.rs)和[宽指令及长跳转](tests/wide.rs)。
 
 ## 与 OpenJDK 做差分测试
 
@@ -414,14 +436,14 @@ python3 tests/differential.py
 | InvalidBytecode | 构造损坏的类文件、截断指令、错误的局部变量和 Native 调用，比较两边的 `ClassFormatError` 或 `VerifyError` 及退出码 | 30 |
 | [AccessProbe](tests/launcher/access/AccessProbe.java) | 用旧版库编译调用方，再替换为收紧权限的新版库，核对字段、方法、反射分派、异常和类初始化 | 22 |
 | [OperandProbe](tests/launcher/OperandProbe.java) | 对照窄整数截断、字段和方法返回类型、接口参数槽数、接口声明和实现缺失时的错误 | 17 |
-| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 260 |
+| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 275 |
 | WideProbe | 临时生成超过 255 个局部变量和超过 32 KiB 跳转距离的方法，检查返回值 | 3 |
 | [StandardStreamsProbe](tests/java/StandardStreamsProbe.java) | UTF-8 输入、对象输出、错误流和格式化，检查是否存在多余输出 | 4 |
 | [UncaughtProbe](tests/java/UncaughtProbe.java) | 对比未捕获异常的整段堆栈，包含原因链和 suppressed 异常 | 1 |
 
-这 **2180 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
+这 **2195 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
 
-如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **2185 项**。
+如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **2200 项**。
 
 ```sh
 python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
@@ -454,7 +476,7 @@ done
 python3 tests/differential.py --spring target/spring-5.3.39
 ```
 
-脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `tomato-tests.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2193 项**，同时传入 `--gson` 时共 **2198 项**。
+脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `tomato-tests.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2208 项**，同时传入 `--gson` 时共 **2213 项**。
 
 JDK 的系统类加载器 和运行时生成的代理类共用现有类表。测试使用默认的 `@Configuration`，由 Spring 通过 CGLIB 增强配置类。直接调用配置对象的 `@Bean` 方法也会返回容器里的单例。当前示例未验证组件扫描、通用 AOP 或 Spring Boot。
 
@@ -467,6 +489,21 @@ python3 tests/benchmark/run.py
 ```
 
 [基准脚本](tests/benchmark/run.py) 默认构建 release 版本。可用 `--tomato bin/tomato` 指定已有程序。[Java 程序](tests/benchmark/Benchmark.java) 用 `System.nanoTime()` 分别测量整数运算、静态方法调用、对象分配和字段读取，计时范围只包含循环。后两组也会执行第一组的运算。脚本校验每轮结果，排除一次预热后，报告 5 次测量的中位数，单位为纳秒每次迭代。每次默认循环 20000 次，可用 `--rounds 100000 --samples 7` 增加采样量。比较两个版本时请使用相同的运行库、机器和参数。
+
+### 比较 Tomato 和 OpenJDK
+
+[对照脚本](tests/benchmark/compare.py) 用 `javac --release 8` 编译一次，让 Tomato release、OpenJDK 纯解释模式（`-Xint`）和 OpenJDK 默认模式运行同一个 JAR。三者都设置 `-Xmx64m`。Tomato 使用安装在 `bin/` 下的 Java 8 类库，OpenJDK 使用自身的类库。
+
+```sh
+python3 tests/benchmark/compare.py
+
+# 加测每次解析 20 个 JSON 对象的耗时
+python3 tests/benchmark/compare.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
+```
+
+[测试任务](tests/benchmark/Compare.java) 包括整数运算、静态调用、递归、数组求和、分块复制、排序、对象创建与读取、HashMap 查找和字符串拼接。每项先预热至少 350 毫秒，再采 7 轮。每轮重复完整任务至少 20 毫秒，用总时间除以完成次数。每种模式启动 3 个进程，先取各进程的中位数，再取三个中位数的中位数。脚本校验各模式的计算结果，将原始数据写入 `target/benchmark.csv`。
+
+表格单位是每个完整任务的毫秒数。末两列分别是 Tomato 耗时除以 OpenJDK 纯解释模式和默认模式的耗时。`startup` 单独统计从创建进程到空主程序退出的时间，预跑一次后取 9 次中位数。默认模式可以内联方法或消除部分计算，测试结果只代表这些具体任务。
 
 ## 当前边界
 
@@ -499,7 +536,9 @@ Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 J
 
 Full GC 只回收 Java 堆，不卸载类。栈扫描按槽位中的引用判断存活，局部变量即使已不再使用，只要槽位尚未覆盖，对象仍可能保留到方法返回。暂未实现 Java 弱引用处理和终结器。
 
-`instanceof`、`checkcast`、反射类型检查和引用数组赋值共用[类型兼容性判断](src/interpreter/instructions/opcode_instanceof.rs)。查询尚未加载的接口时只读取类文件。创建引用数组不会初始化元素类。`Array.newInstance` 支持指定多维长度，已有的元素数组维度也计入 255 维上限。[ArrayDescriptorTest](jre/src/tomato/test/ArrayDescriptorTest.java) 检查维度边界和 `Class.forName` 对非法数组描述符抛出的 `ClassNotFoundException`。`System.arraycopy` 遇到不兼容的元素时保留已复制的前缀。
+`instanceof`、`checkcast`、反射类型检查和引用数组赋值共用[类型兼容性判断](src/interpreter/instructions/opcode_instanceof.rs)。查询尚未加载的接口时只读取类文件。创建引用数组不会初始化元素类。`Array.newInstance` 支持指定多维长度，已有的元素数组维度也计入 255 维上限。[ArrayDescriptorTest](jre/src/tomato/test/ArrayDescriptorTest.java) 检查维度边界和 `Class.forName` 对非法数组描述符抛出的 `ClassNotFoundException`。
+
+[`System.arraycopy`](src/native/native_system.rs) 先检查类型和范围，再整段复制同类型的一维基本类型数组，也支持同一数组内的重叠复制。跨数组复制引用时逐个检查，遇到不兼容的元素会保留已复制的前缀。
 
 ## 许可与联系
 

@@ -1,9 +1,17 @@
 use crate::{interpreter::instructions::opcode_thread::MethodLock, native::native_thread::Pause};
 
-use crate::classfile::class::{AttributeInfo, MethodAccessFlag, MethodInfo};
+use crate::classfile::class::{AttributeInfo, MethodAccessFlag, MethodBody, MethodInfo};
 use crate::common::error::{JvmError, Throwable};
+use std::{cell::RefCell, sync::Arc};
 
 use super::{param::DataType, value::StackFrameValue as Value};
+
+// 每个线程只保留少量清空后的数组，不复用栈帧本身或其中的 Java 引用。
+type FrameBuffers = (Vec<Value>, Vec<Value>);
+
+thread_local! {
+    static FRAME_BUFFERS: RefCell<Vec<FrameBuffers>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Debug)]
 pub struct StackFrame {
@@ -11,9 +19,11 @@ pub struct StackFrame {
     pub local: Vec<Value>,
     pub op_stack: Vec<Value>,
     pub class: usize,
+    pub method_id: u16,
     pub max_stack: u16,
     pub max_locals: u16,
-    pub code: Vec<u8>,
+    pub body: Arc<MethodBody>,
+    pub(crate) last_numeric_ldc: Option<(usize, Value)>,
 
     // 所属 java.lang.Thread 的对象 ID。启动阶段未绑定时为 0。
     pub thread_object: u32,
@@ -24,13 +34,18 @@ pub struct StackFrame {
     // Native 回调 Java 后，返回值和异常要按原 Native 方法的约定交给调用者。
     pub(crate) callback: Option<crate::native::native_access::Callback>,
 
-    pub method_name: String,
-    pub descriptor: String,
-    pub class_name: String,
-
     // 调用指令已推进 pc，异常表匹配仍要用调用指令的起始位置。
     pub instruction_pc: usize,
     pub throwable_id: u32,
+}
+
+// 保留指令里的 frame.code 和 frame.class_name 等只读访问。
+impl std::ops::Deref for StackFrame {
+    type Target = MethodBody;
+
+    fn deref(&self) -> &MethodBody {
+        &self.body
+    }
 }
 
 impl StackFrame {
@@ -43,25 +58,51 @@ impl StackFrame {
         descriptor: String,
         class_name: String,
     ) -> StackFrame {
+        let body = Arc::new(MethodBody {
+            code,
+            method_name,
+            descriptor,
+            class_name,
+        });
+        Self::from_body(class, max_stack, max_locals, body)
+    }
+
+    fn from_body(class: usize, max_stack: u16, max_locals: u16, body: Arc<MethodBody>) -> Self {
+        let (mut local, op_stack) = FRAME_BUFFERS.with_borrow_mut(Vec::pop).unwrap_or_default();
+        local.resize(max_locals as usize, Value::Uninitialized);
         StackFrame {
             pc: 0,
+            method_id: 0,
             class,
-            local: vec![Value::Uninitialized; max_locals as usize],
-            op_stack: Vec::new(),
+            local,
+            op_stack,
             max_stack,
             max_locals,
-            code,
+            body,
+            last_numeric_ldc: None,
             thread_object: 0,
             method_lock: MethodLock::None,
             native_roots: Vec::new(),
             pause: None,
             callback: None,
-            method_name,
-            descriptor,
-            class_name,
             instruction_pc: 0,
             throwable_id: 0,
         }
+    }
+
+    pub(crate) fn recycle(mut self) {
+        const MAX_SLOTS: usize = 256;
+        const MAX_BUFFERS: usize = 32;
+        if self.local.capacity() + self.op_stack.capacity() > MAX_SLOTS {
+            return;
+        }
+        self.local.clear();
+        self.op_stack.clear();
+        FRAME_BUFFERS.with_borrow_mut(|buffers| {
+            if buffers.len() < MAX_BUFFERS {
+                buffers.push((self.local, self.op_stack));
+            }
+        });
     }
 
     #[cold]
@@ -208,15 +249,13 @@ pub fn create_stack_frame(method_info: &MethodInfo) -> Option<StackFrame> {
     for attr in &method_info.attributes {
         match attr {
             AttributeInfo::Code(code_attr) => {
-                let mut frame = StackFrame::new(
+                let mut frame = StackFrame::from_body(
                     method_info.class_id as usize,
                     code_attr.max_stack,
                     code_attr.max_locals,
-                    code_attr.code.clone(),
-                    method_info.method_name.clone(),
-                    method_info.descriptor.clone(),
-                    method_info.class_name.clone(),
+                    Arc::clone(&code_attr.body),
                 );
+                frame.method_id = method_info.method_id;
                 if MethodAccessFlag::Synchronized.is_set(method_info.access_flag) {
                     frame.method_lock = if !MethodAccessFlag::Static.is_set(method_info.access_flag)
                     {

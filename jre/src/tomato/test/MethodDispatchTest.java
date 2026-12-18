@@ -38,6 +38,74 @@ public class MethodDispatchTest {
                 ? Result.SUCCESS : Result.FAILED;
     }
 
+    // 同一条 invokevirtual 先遇到子类，随后换成父类和 null。
+    private static int callPick(Parent receiver) {
+        return receiver.pick(1);
+    }
+
+    public static int testCachedOverride() {
+        if (callPick(new Child()) != 21 || callPick(new Parent()) != 20) return Result.FAILED;
+        try {
+            callPick(null);
+            return Result.FAILED;
+        } catch (NullPointerException expected) {
+            return callPick(new Child()) == 21 ? Result.SUCCESS : Result.FAILED;
+        }
+    }
+
+    static class OtherChild extends Parent implements Derived {
+        public int pick(int n) { return 30 + n; }
+    }
+
+    private static int interfacePick(Base receiver, int n) {
+        return receiver.pick(n);
+    }
+
+    public static int testInterfaceCache() {
+        Base first = new Child();
+        Base second = new OtherChild();
+        if (interfacePick(first, 1) != 21 || interfacePick(first, 2) != 21
+                || interfacePick(second, 3) != 33 || interfacePick(second, 4) != 34) {
+            return Result.FAILED;
+        }
+        try {
+            interfacePick(null, 1);
+            return Result.FAILED;
+        } catch (NullPointerException expected) {
+            return interfacePick(first, 5) == 21 ? Result.SUCCESS : Result.FAILED;
+        }
+    }
+
+    public static int testVirtualCache() {
+        Parent[] receivers = {new Child(), new OtherChild(), new Parent()};
+        int[] expected = {21, 31, 20};
+        for (int i = 0; i < 12; i++) {
+            int index = (i / 2) % 3;
+            if (callPick(receivers[index]) != expected[index]) return Result.FAILED;
+        }
+        return Result.SUCCESS;
+    }
+
+    static class StaticParent {
+        static int add(int n) { return n + 1; }
+        static int add(long n) { return (int) n + 10; }
+    }
+
+    static class StaticChild extends StaticParent {
+        static { childInitialized = true; }
+    }
+
+    private static boolean childInitialized;
+
+    public static int testCachedInheritedStatic() {
+        for (int i = 0; i < 4; i++) {
+            if (StaticChild.add(i) != i + 1 || StaticChild.add((long) i) != i + 10) {
+                return Result.FAILED;
+            }
+        }
+        return childInitialized ? Result.FAILED : Result.SUCCESS;
+    }
+
     public static int testNullReceivers() {
         Derived receiver = null;
         MethodDispatchTest obj = null;
@@ -133,6 +201,10 @@ public class MethodDispatchTest {
     public static void main(String[] args) {
         Result.check("MethodDispatchTest", testInterfaceSlots(), "testInterfaceSlots");
         Result.check("MethodDispatchTest", testOverloadAndOverride(), "testOverloadAndOverride");
+        Result.check("MethodDispatchTest", testCachedOverride(), "testCachedOverride");
+        Result.check("MethodDispatchTest", testInterfaceCache(), "testInterfaceCache");
+        Result.check("MethodDispatchTest", testVirtualCache(), "testVirtualCache");
+        Result.check("MethodDispatchTest", testCachedInheritedStatic(), "testCachedInheritedStatic");
         Result.check("MethodDispatchTest", testNullReceivers(), "testNullReceivers");
         Result.check("MethodDispatchTest", testInterfaceThrow(), "testInterfaceThrow");
         Result.check("MethodDispatchTest", testArrayObjectMethod(), "testArrayObjectMethod");

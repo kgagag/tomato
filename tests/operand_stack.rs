@@ -13,6 +13,24 @@ fn frame(values: &[StackFrameValue]) -> StackFrame {
 }
 
 #[test]
+fn reused_buffers_start_with_empty_operands_and_uninitialized_locals() {
+    use tomato::interpreter::instructions::opcode_return::_return;
+    use StackFrameValue::{Reference, Uninitialized, WideTail};
+
+    let mut old = frame(&[Reference(42)]);
+    old.local = vec![Long(1), WideTail, Reference(7)];
+    let locals = old.local.as_ptr();
+    let operands = old.op_stack.as_ptr();
+    _return(&mut vec![old]).unwrap();
+
+    let new = StackFrame::new(0, 1, 2, vec![], "next".into(), "()V".into(), "Test".into());
+    assert_eq!(new.local.as_ptr(), locals);
+    assert_eq!(new.op_stack.as_ptr(), operands);
+    assert_eq!(new.local, [Uninitialized, Uninitialized]);
+    assert!(new.op_stack.is_empty());
+}
+
+#[test]
 fn dup2_x2_keeps_all_four_legal_stack_shapes() {
     for below in [vec![Long(1)], vec![Int(1), Int(2)]] {
         for top in [vec![Double(3.5)], vec![Int(3), Int(4)]] {

@@ -16,6 +16,19 @@ public class InvokeDynamicTest {
         return subtract.applyAsInt(42, 2) == 40 ? Result.SUCCESS : Result.FAILED;
     }
 
+    // 两个重载方法的 invokedynamic 都在 pc = 0，各自链接到不同的实现。
+    static IntUnaryOperator operation(int ignored) { return x -> x + 1; }
+    static IntUnaryOperator operation(long ignored) { return x -> x - 1; }
+
+    public static int testOverloadedSites() {
+        for (int n = 0; n < 4; n++) {
+            if (operation(n).applyAsInt(n) != n + 1 || operation((long) n).applyAsInt(n) != n - 1) {
+                return Result.FAILED;
+            }
+        }
+        return Result.SUCCESS;
+    }
+
     static IntUnaryOperator adder(int n) {
         return x -> x + n;
     }
@@ -173,6 +186,7 @@ public class InvokeDynamicTest {
 
     public static void main(String[] args) throws InterruptedException {
         check("testLambda", testLambda());
+        check("testOverloadedSites", testOverloadedSites());
         check("testCapture", testCapture());
         check("testWide", testWide());
         check("testBound", testBound());

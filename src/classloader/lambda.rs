@@ -409,6 +409,7 @@ impl Builder {
             attributes: vec![AttributeInfo::Code(attr)],
             param: vec![],
             class_name: String::new(),
+            method_id: 0,
             class_id: 0,
             method_name: String::new(),
             descriptor: String::new(),

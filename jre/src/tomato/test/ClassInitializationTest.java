@@ -125,6 +125,53 @@ public class ClassInitializationTest {
         }
     }
 
+    static class Counter { static int value; }
+    static class Alias extends Counter {
+        static { aliasInitialized = true; }
+    }
+    private static boolean aliasInitialized;
+
+    public static int testCachedStatic() {
+        Counter.value = 1;
+        for (int i = 0; i < 4; i++) {
+            Alias.value++;
+            if (Counter.value != 2 * i + 2 || aliasInitialized) return Result.FAILED;
+            Counter.value++;
+        }
+        return Alias.value == 9 ? Result.SUCCESS : Result.FAILED;
+    }
+
+    static class Failing {
+        static int value = initialize();
+        static int initialize() {
+            // 递归访问正在初始化的类，预先命中 new 和 getstatic 的缓存。
+            if (makeFailing() != null && readFailing() == 0) throw new IllegalStateException();
+            return 1;
+        }
+    }
+
+    private static Failing makeFailing() { return new Failing(); }
+    private static int readFailing() { return Failing.value; }
+
+    public static int testCachedFailure() {
+        try {
+            makeFailing();
+            return Result.FAILED;
+        } catch (ExceptionInInitializerError first) {
+            if (!(first.getCause() instanceof IllegalStateException)) return Result.FAILED;
+        }
+        try {
+            makeFailing();
+            return Result.FAILED;
+        } catch (NoClassDefFoundError expected) {
+            try {
+                return readFailing();
+            } catch (NoClassDefFoundError again) {
+                return Result.SUCCESS;
+            }
+        }
+    }
+
     public static void main(String[] args) {
         if (Result.report("ClassInitializationTest", testRead()) != Result.SUCCESS)
             throw new AssertionError("testRead");
@@ -139,5 +186,7 @@ public class ClassInitializationTest {
             throw new AssertionError("testOrder");
         if (Result.report("ClassInitializationTest", testFailure()) != Result.SUCCESS)
             throw new AssertionError("testFailure");
+        Result.check("ClassInitializationTest", testCachedStatic(), "testCachedStatic");
+        Result.check("ClassInitializationTest", testCachedFailure(), "testCachedFailure");
     }
 }

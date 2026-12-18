@@ -1,4 +1,4 @@
-use super::opcode_instanceof::{assignable, reference_name, target_name};
+use super::opcode_instanceof::{matches_reference, reference_name, target_name};
 use crate::{
     common::{
         error::{Exception, JvmError, Throwable},
@@ -14,8 +14,8 @@ pub fn checkcast(frame: &mut StackFrame, heap: &Heap, space: &Metaspace) -> Resu
     match frame.op_stack.last() {
         Some(StackFrameValue::Null) => {}
         Some(StackFrameValue::Reference(id)) => {
-            let actual = reference_name(*id, heap, space)?;
-            if !assignable(&actual, target, space)? {
+            if !matches_reference(*id, target, heap, space)? {
+                let actual = reference_name(*id, heap, space)?;
                 return Err(Exception::class_cast(actual, target, "Incompatible cast").into());
             }
         }

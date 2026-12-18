@@ -1,0 +1,140 @@
+use std::sync::Arc;
+use tomato::{
+    classfile::class::{
+        AttributeInfo, Class, CodeAttribute, ConstantPoolInfo as Cp, InitState, MethodAccessFlag,
+        MethodInfo,
+    },
+    classloader::class_loader::parse_method_field,
+    common::{
+        error::{JvmError, Throwable},
+        stack_frame::StackFrame,
+        value::StackFrameValue::{Int, Long, Reference},
+    },
+    interpreter::instructions::opcode_invoke::{invokestatic, invokevirtual},
+    runtime::vm::Vm,
+};
+
+#[test]
+fn repeated_call_uses_cached_location_but_still_checks_initialization() {
+    let mut vm = Vm::create();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    let mut class = Class::new();
+    class.class_name = "java/lang/System".into();
+    class.init_state = InitState::Initialized;
+    class.constant_pool = vec![
+        Cp::Integer(0),
+        Cp::Methodref(2, 4),
+        Cp::Class(3),
+        Cp::Utf8(class.class_name.clone()),
+        Cp::NameAndType(5, 6),
+        Cp::Utf8("nanoTime".into()),
+        Cp::Utf8("()J".into()),
+    ];
+    class.method_info.push(MethodInfo {
+        access_flag: MethodAccessFlag::Native as u16 | MethodAccessFlag::Static as u16,
+        name_index: 5,
+        descriptor_index: 6,
+        attributes_count: 0,
+        attributes: vec![],
+        param: vec![],
+        method_id: 0,
+        class_id: 0,
+        class_name: String::new(),
+        method_name: String::new(),
+        descriptor: String::new(),
+    });
+    parse_method_field(&mut class, &mut space.method_area).unwrap();
+    space.class_map.insert(class.class_name.clone(), 0);
+    let mut stack = vec![StackFrame::new(
+        0,
+        4,
+        0,
+        vec![0xb8, 0, 1, 0xb8, 0, 1, 0xb8, 0, 1],
+        "test".into(),
+        "()V".into(),
+        class.class_name.clone(),
+    )];
+    space.classes.push(class);
+
+    invokestatic(&mut stack, heap, space).unwrap();
+    // 移除字符串索引后，另一条引用同一常量池项的指令仍能找到这个方法。
+    space.method_area.clear();
+    invokestatic(&mut stack, heap, space).unwrap();
+    assert!(matches!(stack[0].op_stack.as_slice(), [Long(_), Long(_)]));
+
+    space.classes[0].init_state = InitState::Failed;
+    assert!(matches!(
+        invokestatic(&mut stack, heap, space),
+        Err(Throwable::Error(JvmError::NoClassDefFoundError { .. }))
+    ));
+    assert_eq!(stack[0].pc, 6);
+}
+
+#[test]
+fn cached_override_shares_code_but_keeps_each_frames_state() {
+    let mut vm = Vm::create();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    for name in ["Parent", "Child"] {
+        let mut class = Class::new();
+        class.id = space.classes.len();
+        class.class_name = name.into();
+        if name == "Child" {
+            class.super_class_name = "Parent".into();
+            class.super_class_id = 0;
+        }
+        class.constant_pool = vec![
+            Cp::Integer(0),
+            Cp::Methodref(2, 4),
+            Cp::Class(3),
+            Cp::Utf8("Parent".into()),
+            Cp::NameAndType(5, 6),
+            Cp::Utf8("run".into()),
+            Cp::Utf8("()V".into()),
+        ];
+        let code = CodeAttribute::new(1, 1, 1, vec![0xb1], 0, vec![]);
+        class.method_info.push(MethodInfo {
+            access_flag: MethodAccessFlag::Public as u16,
+            name_index: 5,
+            descriptor_index: 6,
+            attributes_count: 1,
+            attributes: vec![AttributeInfo::Code(code)],
+            param: vec![],
+            method_id: 0,
+            class_id: 0,
+            class_name: String::new(),
+            method_name: String::new(),
+            descriptor: String::new(),
+        });
+        parse_method_field(&mut class, &mut space.method_area).unwrap();
+        space.class_map.insert(name.into(), class.id);
+        space.classes.push(class);
+    }
+    let mut stack = vec![StackFrame::new(
+        0,
+        1,
+        0,
+        vec![0xb6, 0, 1, 0xb6, 0, 1],
+        "test".into(),
+        "()V".into(),
+        "Parent".into(),
+    )];
+    let first = Reference(heap.create_object(&space.classes[1]).unwrap() as u32);
+    let second = Reference(heap.create_object(&space.classes[1]).unwrap() as u32);
+    stack[0].op_stack.push(first);
+    invokevirtual(&mut stack, heap, space).unwrap();
+    let mut previous = stack.pop().unwrap();
+    previous.op_stack.push(Int(42));
+    previous.pc = 1;
+
+    // 如果只缓存 Parent.run 的声明，这次会找不到 Child.run 的实现。
+    space.method_area.clear();
+    stack[0].op_stack.push(second);
+    invokevirtual(&mut stack, heap, space).unwrap();
+    let current = &stack[1];
+    assert!(Arc::ptr_eq(&previous.body, &current.body));
+    assert_eq!(current.class_name, "Child");
+    assert_eq!(previous.local[0], first);
+    assert_eq!(current.local[0], second);
+    assert_eq!(current.pc, 0);
+    assert!(current.op_stack.is_empty());
+}

@@ -20,7 +20,38 @@ public class ArrayCovarianceTest {
         }
     }
 
+    public static int testArrayRanks() {
+        Object matrix = new int[1][2];
+        if (!(matrix instanceof Object[]) || !(matrix instanceof Cloneable[])
+                || !(matrix instanceof java.io.Serializable[]) || matrix instanceof Object[][]
+                || matrix instanceof long[][] || !int[][].class.isInstance(matrix)) return Result.FAILED;
+        Object[] rows = (Object[]) matrix;
+        rows[0] = new int[]{42};
+        try {
+            rows[0] = new int[1][1];
+            return Result.FAILED;
+        } catch (ArrayStoreException expected) {
+            return ((int[][]) matrix)[0][0] == 42 ? Result.SUCCESS : Result.FAILED;
+        }
+    }
+
+    public static int testArrayCasts() {
+        Object matrix = new String[1][1];
+        CharSequence[][] text = (CharSequence[][]) matrix;
+        text[0][0] = "ok";
+        if (!(matrix instanceof Object[][]) || matrix instanceof String[][][]
+                || !CharSequence[][].class.isInstance(matrix)) return Result.FAILED;
+        try {
+            Integer[][] invalid = (Integer[][]) matrix;
+            return Result.FAILED;
+        } catch (ClassCastException expected) {
+            return "ok".equals(((String[][]) matrix)[0][0]) ? Result.SUCCESS : Result.FAILED;
+        }
+    }
+
     public static void main(String[] args) {
         Result.check("ArrayCovarianceTest", test());
+        Result.check("ArrayCovarianceTest", testArrayRanks(), "testArrayRanks");
+        Result.check("ArrayCovarianceTest", testArrayCasts(), "testArrayCasts");
     }
 }

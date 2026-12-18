@@ -88,7 +88,7 @@ pub fn test_type(
     space: &Metaspace,
     op: &str,
 ) -> Result<(), Throwable> {
-    use crate::interpreter::instructions::opcode_instanceof::{assignable, reference_name};
+    use crate::interpreter::instructions::opcode_instanceof::{assignable, matches_reference};
     let mirror = |id| -> Result<String, Throwable> {
         let fields = &space.classes[space.class_map["java/lang/Class"]].field_info;
         let name = heap
@@ -102,14 +102,10 @@ pub fn test_type(
     };
     let target = mirror(owner)?;
     let result = match arg {
-        StackFrameValue::Reference(id) => {
-            let actual = if op == "isInstance" {
-                reference_name(id, heap, space)?
-            } else {
-                mirror(id)?
-            };
-            assignable(&actual, &target, space)?
+        StackFrameValue::Reference(id) if op == "isInstance" => {
+            matches_reference(id, &target, heap, space)?
         }
+        StackFrameValue::Reference(id) => assignable(&mirror(id)?, &target, space)?,
         StackFrameValue::Null if op == "isInstance" => false,
         _ => return Err(Exception::null_pointer("Class.isAssignableFrom").into()),
     };

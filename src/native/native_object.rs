@@ -20,19 +20,21 @@ pub fn clone_object(
     let copy = if heap.is_array(id as usize) {
         let (component, atype, rank) = heap.get_array_info(id);
         let len = heap.get_array_length(id);
-        let copy = if rank == 1 && atype != 12 {
-            heap.alloc(stack, metaspace).basic_array(atype, len, rank)?
+        if rank == 1 && atype != 12 {
+            let copy = heap.alloc(stack, metaspace).basic_array(atype, len, rank)?;
+            heap.copy_primitive_array(id, 0, copy as u32, 0, len as usize);
+            copy
         } else {
-            heap.alloc(stack, metaspace).reference_array(component.unwrap_or(0), len, rank, atype)?
-        };
-        if let Some(name) = heap.unresolved_components.get(&id).cloned() {
-            heap.unresolved_components.insert(copy as u32, name);
+            let copy = heap.alloc(stack, metaspace).reference_array(component.unwrap_or(0), len, rank, atype)?;
+            if let Some(name) = heap.unresolved_components.get(&id).cloned() {
+                heap.unresolved_components.insert(copy as u32, name);
+            }
+            for i in 0..len as usize {
+                let (_, value) = heap.get_array_element(id, i);
+                heap.put_array_element(copy as u32, i, value.unwrap_or(0));
+            }
+            copy
         }
-        for i in 0..len as usize {
-            let (_, value) = heap.get_array_element(id, i);
-            heap.put_array_element(copy as u32, i, value.unwrap_or(0));
-        }
-        copy
     } else {
         let class_id = heap.get_object_class_id(id as usize)? as usize;
         let class = &metaspace.classes[class_id];

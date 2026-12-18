@@ -1,6 +1,6 @@
 use std::io::Cursor;
 use tomato::{
-    classfile::class::{Class, ConstantPoolInfo as Cp, FieldAccessFlag},
+    classfile::class::{Class, ConstantPoolInfo as Cp, FieldAccessFlag, InitState},
     classloader::class_loader::{get_field, parse_method_field},
     common::{
         error::{JvmError, Throwable},
@@ -9,6 +9,7 @@ use tomato::{
     },
     interpreter::instructions::{
         opcode_field::{getfield, putfield},
+        opcode_new::_new,
         opcode_static::{getstatic, putstatic},
     },
     runtime::vm::Vm,
@@ -190,4 +191,99 @@ fn final_field_checks_the_declaring_class_and_class_file_version() {
         }
         assert_eq!(heap.get_field_i32(id, offset), before + i32::from(allowed));
     }
+}
+
+#[test]
+fn cached_instance_field_still_checks_receiver_and_final_write() {
+    let (mut vm, id) = classes();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    let field = space.classes[0].field_info.get_mut("value").unwrap();
+    field.access_flag = FieldAccessFlag::Final as u16;
+    let offset = field.offset;
+    heap.put_field_i32(id, offset, 7);
+    let mut frames = vec![StackFrame::new(
+        1,
+        2,
+        0,
+        vec![0xb4, 0, 1, 0xb4, 0, 1, 0xb5, 0, 1],
+        "test".into(),
+        "()V".into(),
+        "Child".into(),
+    )];
+    frames[0].op_stack.push(Reference(id));
+    getfield(&mut frames, heap, space).unwrap();
+    assert_eq!(frames[0].op_stack.pop(), Some(Int(7)));
+
+    // 再查类名会失败。缓存命中仍然要读当前值、检查 null 和 final。
+    space.class_map.clear();
+    heap.put_field_i32(id, offset, 8);
+    frames[0].op_stack.push(Reference(id));
+    getfield(&mut frames, heap, space).unwrap();
+    assert_eq!(frames[0].op_stack.pop(), Some(Int(8)));
+    frames[0].op_stack.extend([Reference(id), Int(42)]);
+    let error = putfield(&mut frames, heap, space).unwrap_err();
+    assert_eq!(error.type_name(), "IllegalAccessError");
+    assert_eq!(heap.get_field_i32(id, offset), 8);
+
+    frames[0].pc = 0;
+    frames[0].op_stack.push(tomato::common::value::StackFrameValue::Null);
+    let error = getfield(&mut frames, heap, space).unwrap_err();
+    assert_eq!(error.type_name(), "NullPointerException");
+}
+
+#[test]
+fn cached_static_read_does_not_authorize_a_final_write() {
+    let (mut vm, _) = classes();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    let parent = &mut space.classes[0];
+    parent.init_state = InitState::Initialized;
+    let field = parent.field_info.get_mut("value").unwrap();
+    field.access_flag = FieldAccessFlag::Static as u16 | FieldAccessFlag::Final as u16;
+    field.value = Int(7);
+
+    // 两条指令共用 Child.value:I，实际字段在 Parent 中。
+    let mut frames = vec![StackFrame::new(
+        1,
+        2,
+        0,
+        vec![0xb2, 0, 1, 0xb3, 0, 1],
+        "test".into(),
+        "()V".into(),
+        "Child".into(),
+    )];
+    getstatic(&mut frames, heap, space).unwrap();
+    assert_eq!(frames[0].op_stack.pop(), Some(Int(7)));
+    space.class_map.clear();
+    frames[0].op_stack.push(Int(42));
+    assert!(matches!(
+        putstatic(&mut frames, heap, space),
+        Err(Throwable::Error(JvmError::IllegalAccessError { .. }))
+    ));
+    assert_eq!(space.classes[0].field_info["value"].value, Int(7));
+    assert_eq!(space.classes[1].init_state, InitState::Loaded);
+}
+
+#[test]
+fn cached_new_reuses_the_class_but_allocates_a_fresh_object() {
+    let (mut vm, _) = classes();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    space.classes[1].init_state = InitState::Initialized;
+    let mut frames = vec![StackFrame::new(
+        1,
+        2,
+        0,
+        vec![0xbb, 0, 2, 0xbb, 0, 2],
+        "test".into(),
+        "()V".into(),
+        "Child".into(),
+    )];
+    _new(&mut frames, heap, space).unwrap();
+    space.class_map.clear();
+    _new(&mut frames, heap, space).unwrap();
+    let [Reference(first), Reference(second)] = frames[0].op_stack[..] else {
+        panic!("expected two objects");
+    };
+    assert_ne!(first, second);
+    assert_eq!(heap.get_object_class_id(first as usize).unwrap(), 1);
+    assert_eq!(heap.get_object_class_id(second as usize).unwrap(), 1);
 }

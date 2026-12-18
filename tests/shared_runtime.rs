@@ -41,15 +41,36 @@ fn two_stacks_store_their_own_locals_into_one_java_array() {
 
 #[test]
 fn stack_only_bytecode_can_finish_while_another_thread_holds_the_runtime() {
-    let runtime = Vm::create().into_shared();
+    // iconst_1, iconst_2, iadd, istore_0, return
+    run_while_locked(Vm::create(), entry(vec![0x04, 0x05, 0x60, 0x3b, 0xb1]));
+}
+
+#[test]
+fn repeated_numeric_ldc_w_can_finish_while_another_thread_holds_the_runtime() {
+    use tomato::classfile::class::{Class, ConstantPoolInfo};
+    use tomato::interpreter::instructions::opcode_ldc::ldc;
+
+    let mut vm = Vm::create();
+    let mut class = Class::new();
+    class.constant_pool = vec![ConstantPoolInfo::Integer(0); 258];
+    class.constant_pool[257] = ConstantPoolInfo::Integer(100000);
+    vm.metaspace.classes.push(class);
+    // 首次 ldc_w #257 正常解析，再回到同一条指令，随后 istore_0, return。
+    let mut stack = vec![entry(vec![0x13, 1, 1, 0x3b, 0xb1])];
+    ldc(&mut stack, &mut vm.heap, &mut vm.metaspace).unwrap();
+    let mut frame = stack.pop().unwrap();
+    assert_eq!(frame.op_stack.pop(), Some(Int(100000)));
+    frame.pc = 0;
+    run_while_locked(vm, frame);
+}
+
+fn run_while_locked(vm: Vm, frame: StackFrame) {
+    let runtime = vm.into_shared();
     let mut worker = JavaThread::new(Arc::clone(&runtime), 1);
     let (done, result) = mpsc::channel();
     let guard = runtime.lock().unwrap();
     let handle = thread::spawn(move || {
-        // iconst_1, iconst_2, iadd, istore_0, return
-        worker
-            .run(entry(vec![0x04, 0x05, 0x60, 0x3b, 0xb1]))
-            .unwrap();
+        worker.run(frame).unwrap();
         done.send(()).unwrap();
     });
     let finished = result.recv_timeout(Duration::from_secs(3));

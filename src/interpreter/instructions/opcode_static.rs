@@ -1,6 +1,7 @@
 use super::access;
 use super::opcode_field::{check_field_kind, check_write, field_ref, field_value};
 use crate::{
+    classfile::class::InitState,
     classloader::class_loader,
     common::{
         error::{JvmError, Throwable},
@@ -8,6 +9,7 @@ use crate::{
     },
     runtime::{heap::Heap, metaspace::Metaspace},
 };
+use std::sync::Arc;
 
 // Fieldref 可以指向子类，静态值必须从实际声明该字段的类读取或写入。
 fn resolve_static_field(
@@ -15,11 +17,52 @@ fn resolve_static_field(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
     write: bool,
-) -> Result<(String, String, String), Throwable> {
+) -> Result<(usize, Arc<str>), Throwable> {
+    let frame = vm_stack.last().unwrap();
+    let caller = frame.class;
+    let Some(&[_, hi, lo, ..]) = frame.code.get(frame.pc..) else {
+        return Err(frame.verify_error("Truncated field instruction"));
+    };
+    let index = u16::from_be_bytes([hi, lo]);
+    let (id, name) = match metaspace.classes[caller].static_fields.get(&index) {
+        Some((id, name)) => (*id, Arc::clone(name)),
+        None => {
+            let (id, name) = lookup_static_field(vm_stack, heap, metaspace)?;
+            metaspace.classes[caller]
+                .static_fields
+                .insert(index, (id, Arc::clone(&name)));
+            (id, name)
+        }
+    };
     let frame = vm_stack.last_mut().unwrap();
+    frame.pc += 3;
+    let class = &metaspace.classes[id];
+    // 同一个 Fieldref 可被读写指令共用，final 字段每次写入都要检查当前方法。
+    if write {
+        let field = &class.field_info[name.as_ref()];
+        check_write(
+            frame,
+            metaspace,
+            &class.class_name,
+            &name,
+            field.access_flag,
+        )?;
+    }
+    if class.init_state != InitState::Initialized {
+        let declaring = class.class_name.clone();
+        class_loader::init_class(&declaring, vm_stack, heap, metaspace)?;
+    }
+    Ok((id, name))
+}
+
+fn lookup_static_field(
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(usize, Arc<str>), Throwable> {
+    let frame = vm_stack.last().unwrap();
     let (owner, name, descriptor) = field_ref(frame, &metaspace.classes[frame.class])?;
     let (owner, name, descriptor) = (owner.clone(), name.clone(), descriptor.clone());
-    frame.pc += 3;
 
     // JVMS 5.4.3.2 依次查当前类、直接父接口（递归）、父类。只初始化声明者。
     let mut pending = vec![owner.clone()];
@@ -35,14 +78,11 @@ fn resolve_static_field(
             .get(&name)
             .filter(|f| f.descriptor == descriptor)
         {
+            let id = class.id;
             let flags = field.access_flag;
             access::check_member(frame, metaspace, &candidate, &name, flags, "field", None)?;
             check_field_kind(&candidate, &name, flags, true)?;
-            if write {
-                check_write(frame, metaspace, &candidate, &name, flags)?;
-            }
-            class_loader::init_class(&candidate, vm_stack, heap, metaspace)?;
-            return Ok((candidate, name, descriptor));
+            return Ok((id, name.into()));
         }
         if !visited.insert(class.id) {
             continue;
@@ -66,12 +106,19 @@ pub fn putstatic(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let (class_name, field_name, descriptor) =
-        resolve_static_field(vm_stack, heap, metaspace, true)?;
+    let (id, name) = resolve_static_field(vm_stack, heap, metaspace, true)?;
     let frame = vm_stack.last_mut().unwrap();
     let value = frame.pop_operand()?;
-    let value = field_value(frame, &descriptor, value, heap, metaspace)?;
-    metaspace.put_field_value_to_root(&class_name, &field_name, value)
+    let class = &metaspace.classes[id];
+    let value = field_value(
+        frame,
+        &class.field_info[name.as_ref()].descriptor,
+        value,
+        heap,
+        metaspace,
+    )?;
+    metaspace.classes[id].field_info[name.as_ref()].value = value;
+    Ok(())
 }
 
 pub fn getstatic(
@@ -79,11 +126,10 @@ pub fn getstatic(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let (class_name, field_name, descriptor) =
-        resolve_static_field(vm_stack, heap, metaspace, false)?;
-    let value = metaspace.get_field_value_from_root(&class_name, &field_name)?;
+    let (id, name) = resolve_static_field(vm_stack, heap, metaspace, false)?;
+    let field = &metaspace.classes[id].field_info[name.as_ref()];
     let frame = vm_stack.last_mut().unwrap();
-    let value = field_value(frame, &descriptor, value, heap, metaspace)?;
+    let value = field_value(frame, &field.descriptor, field.value, heap, metaspace)?;
     frame.op_stack.push(value);
     Ok(())
 }

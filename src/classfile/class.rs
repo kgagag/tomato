@@ -1,4 +1,5 @@
 use linked_hash_map::LinkedHashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::common::{param::DataType, value::StackFrameValue};
 
@@ -10,6 +11,13 @@ pub enum InitState {
     Failed,
 }
 
+// 类和方法注册后不再移动下标，Vec 扩容也不会使这两个下标失效。
+#[derive(Debug, Clone, Copy)]
+pub struct MethodIndex {
+    pub class_id: u32,
+    pub method_id: u16,
+}
+
 #[derive(Debug, Clone)]
 pub struct Class {
     pub init_state: InitState,
@@ -19,6 +27,15 @@ pub struct Class {
     pub major_version: u16,
     pub constant_pool_count: u16,
     pub constant_pool: Vec<ConstantPoolInfo>,
+    // 按调用方的常量池下标，缓存声明方法的位置。
+    pub(crate) resolved_methods: Vec<Option<MethodIndex>>,
+    // 每个方法引用只记住上一次的接收者类型和实际调用的方法。
+    pub(crate) dispatch_cache: HashMap<usize, (u32, MethodIndex)>,
+    // 按调用类的常量池下标缓存 new 的目标类，以及静态字段的声明类和字段名。
+    pub(crate) new_classes: HashMap<u16, usize>,
+    pub(crate) static_fields: HashMap<u16, (usize, Arc<str>)>,
+    // Fieldref 下标 -> 引用的类和解析到的实例字段（可能声明在父类）。
+    pub(crate) instance_fields: Vec<Option<Box<InstanceField>>>,
     pub access_flags: u16,
     pub this_class: u16,
     pub super_class: u16,
@@ -67,6 +84,11 @@ impl Class {
             major_version: 0,
             constant_pool_count: 0,
             constant_pool: Vec::new(),
+            resolved_methods: Vec::new(),
+            dispatch_cache: HashMap::new(),
+            new_classes: HashMap::new(),
+            static_fields: HashMap::new(),
+            instance_fields: Vec::new(),
             access_flags: 0,
             this_class: 0,
             super_class: 0,
@@ -140,9 +162,22 @@ pub struct MethodInfo {
     pub param: Vec<DataType>,
     pub attributes: Vec<AttributeInfo>,
     pub class_name: String,
-    pub class_id:u32,
+    pub class_id: u32,
+    pub method_id: u16,
     pub method_name: String,
     pub descriptor: String,
+}
+
+// 实例字段只缓存定位和访问检查需要的信息。字段值始终从当前对象读取。
+#[derive(Debug, Clone)]
+pub(crate) struct InstanceField {
+    pub owner_id: usize,
+    pub declaring: String,
+    pub field_name: String,
+    pub descriptor: String,
+    pub access_flag: u16,
+    pub data_type: DataType,
+    pub offset: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -176,12 +211,21 @@ pub enum AttributeInfo {
     Reflection(String, Vec<u8>),
 }
 
+// 每个 Java 方法只保存一份字节码，所有执行这个方法的栈帧共享它。
+#[derive(Debug, Clone, Default)]
+pub struct MethodBody {
+    pub class_name: String,
+    pub method_name: String,
+    pub descriptor: String,
+    pub code: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CodeAttribute {
     pub max_stack: u16,
     pub max_locals: u16,
     pub code_length: u32,
-    pub code: Vec<u8>,
+    pub body: Arc<MethodBody>,
     pub exception_table_length: u16,
     pub exception_table: Vec<ExceptionTable>,
     pub line_numbers: Vec<(u16, u16)>,
@@ -200,7 +244,7 @@ impl CodeAttribute {
             max_stack,
             max_locals,
             code_length,
-            code,
+            body: Arc::new(MethodBody { code, ..Default::default() }),
             exception_table_length,
             exception_table,
             line_numbers: Vec::new(),

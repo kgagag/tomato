@@ -62,7 +62,23 @@ public class OperandStackTest {
         }
     }
 
+    private static long addLarge(int n) {
+        long sum = 0;
+        for (int i = 0; i < n; i++) sum += 0x100000001L;
+        return sum;
+    }
+
+    public static int testRepeatedConstants() {
+        long sum = 0;
+        for (int i = 0; i < 4; i++) {
+            sum += 100000;
+            sum += addLarge(i);
+        }
+        return sum == 400000L + 6L * 0x100000001L ? Result.SUCCESS : Result.FAILED;
+    }
+
     public static void main(String[] args) {
+        Result.check("OperandStackTest", testRepeatedConstants(), "testRepeatedConstants");
         Result.check("OperandStackTest", testLongAssignment(), "testLongAssignment");
         Result.check("OperandStackTest", testFieldIncrement(), "testFieldIncrement");
         Result.check("OperandStackTest", testArrayIncrement(), "testArrayIncrement");

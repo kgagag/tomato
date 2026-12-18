@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use crate::{
-    classfile::class::{Class, FieldInfo, MethodInfo},
+    classfile::class::{Class, FieldInfo, MethodIndex, MethodInfo},
     common::{
         error::Throwable,
         param::DataType,
@@ -15,8 +15,9 @@ pub struct Metaspace {
     pub classes: Vec<Class>,
     pub class_map: HashMap<String, usize>,
     // 每条 invokedynamic 指令首次链接后，缓存目标类或链接错误。
-    pub(crate) dynamic_sites: HashMap<String, Result<usize, Throwable>>,
-    pub method_area: HashMap<String, MethodInfo>,
+    pub(crate) dynamic_sites: HashMap<(usize, u16, usize), Result<usize, Throwable>>,
+    // MethodInfo 只存放在声明类的 method_info 中。
+    pub method_area: HashMap<String, MethodIndex>,
 }
 
 impl Metaspace {
@@ -82,53 +83,62 @@ impl Metaspace {
         ))
     }
 
+    pub(crate) fn method_at(&self, index: MethodIndex) -> &MethodInfo {
+        &self.classes[index.class_id as usize].method_info[index.method_id as usize]
+    }
+
+    pub(crate) fn declared_method(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Option<MethodIndex> {
+        let key = format!("{class_name}.{method_name}.{descriptor}");
+        self.method_area.get(&key).copied()
+    }
+
+    pub(crate) fn lookup_method(
+        &self,
+        mut class_id: usize,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Option<MethodIndex> {
+        loop {
+            let class = &self.classes[class_id];
+            if let Some(index) = self.declared_method(&class.class_name, method_name, descriptor) {
+                return Some(index);
+            }
+            if class.super_class_name.is_empty() {
+                return None;
+            }
+            class_id = class.super_class_id;
+        }
+    }
+
     pub fn get_method_from_pool(
         &self,
         class_name: &String,
         method_name: &String,
         descriptor: &String,
     ) -> Option<&MethodInfo> {
-        let key = format!("{}{}{}{}{}", class_name, ".", method_name, ".", descriptor);
-        return self.method_area.get(&key);
+        self.declared_method(class_name, method_name, descriptor)
+            .map(|index| self.method_at(index))
     }
 
-    /*
-     * 获取方法
-     */
     pub fn get_method_from_root(
         &self,
         class_name: &String,
         method_name: &String,
         descriptor: &String,
     ) -> (Option<&MethodInfo>, &Class) {
-        let key = format!("{}{}{}{}{}", class_name, ".", method_name, ".", descriptor);
-        let mut m: Option<&MethodInfo> = self.method_area.get(&key);
-        if m.is_some() {
-            return (m, &self.classes[*self.class_map.get(class_name).unwrap()]);
+        let id = self.class_map[class_name];
+        match self.lookup_method(id, method_name, descriptor) {
+            Some(index) => (
+                Some(self.method_at(index)),
+                &self.classes[index.class_id as usize],
+            ),
+            None => (None, &self.classes[id]),
         }
-        let mut curr_class_name = class_name.clone();
-        while m.is_none() {
-            let class_id = self.class_map.get(&curr_class_name).unwrap();
-            let class = &self.classes[*class_id];
-            if class.super_class_name.is_empty() {
-                break;
-            }
-            let sub_key = format!(
-                "{}{}{}{}{}",
-                class.super_class_name, ".", method_name, ".", descriptor
-            );
-            m = self.method_area.get(&sub_key);
-            if m.is_some() {
-                let supper_class =
-                    &self.classes[*self.class_map.get(&class.super_class_name).unwrap()];
-                return (m, supper_class);
-            }
-            if class.super_class_name.is_empty() {
-                break;
-            }
-            curr_class_name = class.super_class_name.clone();
-        }
-        (None, &self.classes[self.class_map[class_name]])
     }
 
     /**

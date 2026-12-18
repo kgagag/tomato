@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 use crate::{
     classloader::class_loader::read_class_file,
@@ -11,23 +11,27 @@ use crate::{
 };
 
 // 对尚未加载的父接口只读取 class 文件，不能因为类型检查执行 <clinit>。
-fn subtype(
+fn subtype<'a>(
     actual: &str,
     target: &str,
-    space: &Metaspace,
-    seen: &mut HashSet<String>,
+    space: &'a Metaspace,
+    seen: &mut HashSet<Cow<'a, str>>,
 ) -> Result<bool, Throwable> {
     if actual == target || target == "java/lang/Object" {
         return Ok(true);
     }
-    if actual == "java/lang/Object" || !seen.insert(actual.to_owned()) {
+    if actual == "java/lang/Object" || seen.contains(actual) {
         return Ok(false);
     }
     let parsed;
     let class = if let Some(&id) = space.class_map.get(actual) {
-        &space.classes[id]
+        let class = &space.classes[id];
+        seen.insert(Cow::Borrowed(&class.class_name));
+        class
     } else {
-        parsed = read_class_file(&actual.to_owned())?;
+        let name = actual.to_owned();
+        parsed = read_class_file(&name)?;
+        seen.insert(Cow::Owned(name));
         &parsed
     };
     for &index in class
@@ -75,10 +79,7 @@ pub(crate) fn assignable(actual: &str, target: &str, space: &Metaspace) -> Resul
         };
     }
     if actual.starts_with('[') {
-        return Ok(matches!(
-            target,
-            "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
-        ));
+        return Ok(array_supertype(target));
     }
     subtype(actual, target, space, &mut HashSet::new())
 }
@@ -94,10 +95,7 @@ pub(crate) fn reference_name(id: u32, heap: &Heap, space: &Metaspace) -> Result<
     let (cid, atype, rank) = heap.get_array_info(id);
     let mut name = "[".repeat(rank as usize);
     if let Some(cid) = cid {
-        let base = heap
-            .unresolved_components
-            .get(&id)
-            .unwrap_or_else(|| &space.classes[cid as usize].class_name);
+        let base = array_base(id, cid, heap, space);
         name.push('L');
         name.push_str(base);
         name.push(';');
@@ -108,6 +106,39 @@ pub(crate) fn reference_name(id: u32, heap: &Heap, space: &Metaspace) -> Result<
         name.push(*letter as char);
     }
     Ok(name)
+}
+
+fn array_supertype(name: &str) -> bool {
+    matches!(
+        name,
+        "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+    )
+}
+
+// 数组可能比元素类先创建，这时数组头里的类 ID 只是占位符。
+fn array_base<'a>(id: u32, cid: u32, heap: &'a Heap, space: &'a Metaspace) -> &'a str {
+    heap.unresolved_components
+        .get(&id)
+        .unwrap_or_else(|| &space.classes[cid as usize].class_name)
+}
+
+// 直接比较数组头中的维数和元素类型，不为每次类型检查拼接数组描述符。
+fn matches_array(
+    id: u32,
+    (rank, atype, base): (u8, u8, Option<&str>),
+    heap: &Heap,
+    space: &Metaspace,
+) -> Result<bool, Throwable> {
+    let (cid, actual_type, actual_rank) = heap.get_array_info(id);
+    if actual_rank != rank {
+        // int[][] 可以赋给 Object[]，因为它的每个元素都是 int[]。
+        return Ok(actual_rank > rank && base.is_some_and(array_supertype));
+    }
+    match (cid, base) {
+        (Some(cid), Some(name)) => assignable(array_base(id, cid, heap, space), name, space),
+        (None, None) => Ok(actual_type == atype),
+        _ => Ok(false),
+    }
 }
 
 // 常见的精确类型和父类匹配不需要构造数组描述符或遍历接口。
@@ -121,7 +152,10 @@ pub(crate) fn matches_reference(
         return Ok(true);
     }
     if heap.is_array(id as usize) {
-        return assignable(&reference_name(id, heap, space)?, target, space);
+        return match super::opcode_array::array_type(target) {
+            Some(array) => matches_array(id, array, heap, space),
+            None => Ok(array_supertype(target)),
+        };
     }
     let actual = &space.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
     if actual == target || space.is_subclass(actual, target) {
@@ -153,13 +187,19 @@ pub(crate) fn check_store(
     heap: &Heap,
     space: &Metaspace,
 ) -> Result<(), Throwable> {
-    let array_name = reference_name(array, heap, space)?;
-    let actual = reference_name(value, heap, space)?;
-    if let Some(target) = component(&array_name) {
-        if assignable(&actual, target, space)? {
-            return Ok(());
+    let (cid, atype, rank) = heap.get_array_info(array);
+    let base = cid.map(|cid| array_base(array, cid, heap, space));
+    let valid = match (rank, base) {
+        (1, Some(name)) => matches_reference(value, name, heap, space)?,
+        (2.., _) if heap.is_array(value as usize) => {
+            matches_array(value, (rank - 1, atype, base), heap, space)?
         }
+        _ => false,
+    };
+    if valid {
+        return Ok(());
     }
+    let actual = reference_name(value, heap, space)?;
     Err(Exception::ArrayStoreException(actual.replace('/', ".")).into())
 }
 
@@ -185,9 +225,7 @@ pub fn instanceof(
     let target = target_name(frame, metaspace)?;
     let result = match frame.op_stack.pop() {
         Some(StackFrameValue::Null) => false,
-        Some(StackFrameValue::Reference(id)) => {
-            assignable(&reference_name(id, heap, metaspace)?, target, metaspace)?
-        }
+        Some(StackFrameValue::Reference(id)) => matches_reference(id, target, heap, metaspace)?,
         _ => {
             return Err(JvmError::class_format(
                 &frame.class_name,

@@ -272,7 +272,7 @@ mod tests {
         let mut vm = runtime.lock().unwrap();
         let join = thread::spawn(move || {
             let mut entry = frame();
-            entry.code = vec![0xbe, 0x57, 0xb1]; // arraylength, pop, return
+            std::sync::Arc::make_mut(&mut entry.body).code = vec![0xbe, 0x57, 0xb1]; // arraylength, pop, return
             entry.op_stack.push(Reference(id));
             worker.run(entry).unwrap();
         });
@@ -306,6 +306,7 @@ mod tests {
             method_name: "clone".into(),
             descriptor: "()Ljava/lang/Object;".into(),
             access_flag: MethodAccessFlag::Native as u16,
+            method_id: 0,
             class_id: 0,
             name_index: 0,
             descriptor_index: 0,

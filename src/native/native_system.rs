@@ -207,7 +207,8 @@ pub fn array_copy(
         let (_, atype, depth) = heap.get_array_info(id);
         (depth == 1 && atype != 12).then_some(atype)
     };
-    if primitive(src) != primitive(dst) {
+    let src_type = primitive(src);
+    if src_type != primitive(dst) {
         return Err(Exception::ArrayStoreException("Incompatible array types".into()).into());
     }
 
@@ -224,13 +225,17 @@ pub fn array_copy(
         }
     }
 
-    let check = src != dst && primitive(dst).is_none();
+    if src_type.is_some() {
+        heap.copy_primitive_array(src, src_pos as usize, dst, dst_pos as usize, len as usize);
+        return Ok(());
+    }
+
     let backwards = src == dst && src_pos < dst_pos && dst_pos - src_pos < len;
     for i in 0..len {
         let offset = if backwards { len - 1 - i } else { i };
         let (_, value) = heap.get_array_element(src, (src_pos + offset) as usize);
         // 按顺序逐个检查。失败时，之前已经写入的前缀必须保留。
-        if check {
+        if src != dst {
             if let Some(id) = value.filter(|&v| v != 0) {
                 crate::interpreter::instructions::opcode_instanceof::check_store(
                     dst, id as u32, heap, space,

@@ -35,6 +35,7 @@ public class Test {
         reportTest("OperandStack", OperandStackTest.testArrayOfArrays());
         reportTest("OperandStack", OperandStackTest.testNarrowArrayElements());
         reportTest("OperandStack", OperandStackTest.testInterfaceSlots());
+        reportTest("OperandStack", OperandStackTest.testRepeatedConstants());
 
         // for 循环执行 100次 invokeVirtual
         report(8, new Test8().test());
@@ -62,6 +63,9 @@ public class Test {
         reportTest("ArrayBounds", ArrayBoundsTest.test());
         reportTest("NegativeArraySize", NegativeArraySizeTest.test());
         reportTest("ArrayCopy", ArrayCopyTest.testOverlap());
+        reportTest("ArrayCopy", ArrayCopyTest.testNarrowPrimitives());
+        reportTest("ArrayCopy", ArrayCopyTest.testWidePrimitives());
+        reportTest("ArrayCopy", ArrayCopyTest.testCopyRows());
         reportTest("ArrayCopy", ArrayCopyTest.testNullElements());
         reportTest("ArrayCopy", ArrayCopyTest.testBounds());
         reportTest("ArrayCopy", ArrayCopyTest.testInvalidArrays());
@@ -100,6 +104,10 @@ public class Test {
         report(23, new Test23().test());
         reportTest("MethodDispatch", MethodDispatchTest.testInterfaceSlots());
         reportTest("MethodDispatch", MethodDispatchTest.testOverloadAndOverride());
+        reportTest("MethodDispatch", MethodDispatchTest.testCachedOverride());
+        reportTest("MethodDispatch", MethodDispatchTest.testInterfaceCache());
+        reportTest("MethodDispatch", MethodDispatchTest.testVirtualCache());
+        reportTest("MethodDispatch", MethodDispatchTest.testCachedInheritedStatic());
         reportTest("MethodDispatch", MethodDispatchTest.testNullReceivers());
         reportTest("MethodDispatch", MethodDispatchTest.testInterfaceThrow());
         reportTest("MethodDispatch", MethodDispatchTest.testArrayObjectMethod());
@@ -134,6 +142,7 @@ public class Test {
         //普通继承
         report(30, new Test31().test());
         reportTest("FieldHiding", FieldHidingTest.test());
+        reportTest("FieldHiding", FieldHidingTest.testDifferentReceivers());
         reportTest("FieldDescriptor", new FieldDescriptorTest().test());
         reportTest("StaticFieldDescriptor", StaticFieldDescriptorTest.test());
         reportTest("StaticFieldDescriptor", StaticFieldDescriptorTest.testInterface());
@@ -348,8 +357,11 @@ public class Test {
         ReflectArrayMatrixTest.test();
         TypeMatrixTest.test();
         reportTest("ArrayStore", ArrayStoreTest.test());
+        reportTest("ArrayStore", ArrayStoreTest.testComponentType());
         reportTest("ArrayCopyPrefix", ArrayCopyPrefixTest.test());
         reportTest("ArrayCovariance", ArrayCovarianceTest.test());
+        reportTest("ArrayCovariance", ArrayCovarianceTest.testArrayRanks());
+        reportTest("ArrayCovariance", ArrayCovarianceTest.testArrayCasts());
         reportTest("ArrayInitialization", ArrayInitializationTest.test());
         reportTest("PrimitiveClass", PrimitiveClassTest.test());
 
@@ -444,7 +456,10 @@ public class Test {
         reportTest("ClassInitialization", ClassInitializationTest.testForName());
         reportTest("ClassInitialization", ClassInitializationTest.testOrder());
         reportTest("ClassInitialization", ClassInitializationTest.testFailure());
+        reportTest("ClassInitialization", ClassInitializationTest.testCachedStatic());
+        reportTest("ClassInitialization", ClassInitializationTest.testCachedFailure());
         reportTest("InvokeDynamic", InvokeDynamicTest.testLambda());
+        reportTest("InvokeDynamic", InvokeDynamicTest.testOverloadedSites());
         reportTest("InvokeDynamic", InvokeDynamicTest.testCapture());
         reportTest("InvokeDynamic", InvokeDynamicTest.testWide());
         reportTest("InvokeDynamic", InvokeDynamicTest.testBound());

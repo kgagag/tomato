@@ -27,6 +27,16 @@ const REFERENCE_ARRAY_FLAG: u8 = 0b01100000;
 //基本类型多维数组
 const REFERENCE_ARRAY_MULTI_FLAG: u8 = 0b01000000;
 
+fn primitive_width(atype: u8) -> u32 {
+    match atype {
+        4 | 8 => 1,  // boolean, byte
+        5 | 9 => 2,  // char, short
+        6 | 10 => 4, // float, int
+        7 | 11 => 8, // double, long
+        _ => unreachable!("Invalid primitive array type"),
+    }
+}
+
 pub struct Heap {
     memory: Vec<u8>,
     // ID 0 始终表示 null。order 按物理地址递增，ID 本身可以复用。
@@ -295,36 +305,7 @@ impl Allocator<'_> {
      * 对象头（2个字节，第1位 0,第 2 位 0）+ 数组长度 4 +维度 1个字 + data_type 1个字节 + 数组数据 + 对齐
      */
     pub(crate) fn basic_array(&mut self, atype: u8, len: u32, dimension: u8) -> Result<usize,Throwable> {
-        //let start_size = ARRAY_HEADER_SIZE_BASIC;
-        let size = {
-            if atype == 4 {
-                // array_type = DataType::Boolean;
-                1
-            } else if atype == 5 {
-                // array_type = DataType::Char;
-                2
-            } else if atype == 6 {
-                // array_type = DataType::Float;
-                4
-            } else if atype == 7 {
-                //  array_type = DataType::Double;
-                8
-            } else if atype == 8 {
-                //  array_type = DataType::Byte;
-                1
-            } else if atype == 9 {
-                // array_type = DataType::Short;
-                2
-            } else if atype == 10 {
-                // array_type = DataType::Int;
-                4
-            } else if atype == 11 {
-                // array_type = DataType::Long;
-                8
-            } else {
-                panic!("wrong atype");
-            }
-        };
+        let size = primitive_width(atype);
         let object_id = self.allocate_array(ARRAY_HEADER_SIZE_BASIC, len, size)?;
         let start = self.heap.address_map[object_id] as usize;
 
@@ -507,6 +488,18 @@ impl Heap {
         self.memory[start_index + offset + index + 1] = array[1];
         self.memory[start_index + offset + index + 2] = array[2];
         self.memory[start_index + offset + index + 3] = array[3];
+    }
+
+    // arraycopy 已检查类型和下标。copy_within 也能处理同一数组内的重叠区间。
+    pub(crate) fn copy_primitive_array(
+        &mut self, src: u32, src_pos: usize, dst: u32, dst_pos: usize, len: usize,
+    ) {
+        let src = self.address_map[src as usize] as usize;
+        let dst = self.address_map[dst as usize] as usize;
+        let width = primitive_width(self.memory[src + 7]) as usize;
+        let from = src + ARRAY_HEADER_SIZE_BASIC as usize + src_pos * width;
+        let to = dst + ARRAY_HEADER_SIZE_BASIC as usize + dst_pos * width;
+        self.memory.copy_within(from..from + len * width, to);
     }
 
     /**

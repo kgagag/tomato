@@ -27,7 +27,19 @@ public class FieldHidingTest {
                 ? Result.SUCCESS : Result.FAILED;
     }
 
+    public static int testDifferentReceivers() {
+        Parent a = new Parent();
+        Child b = new Child();
+        a.setParentValue(10);
+        b.setParentValue(20);
+        b.setChildValue(30);
+        a.setParentValue(40);
+        return a.parentValue() == 40 && b.parentValue() == 20 && b.childValue() == 30
+                ? Result.SUCCESS : Result.FAILED;
+    }
+
     public static void main(String[] args) {
         Result.check("FieldHidingTest", test());
+        Result.check("FieldHidingTest", testDifferentReceivers(), "testDifferentReceivers");
     }
 }

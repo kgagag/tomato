@@ -18,7 +18,30 @@ public class ArrayStoreTest {
         }
     }
 
+    static class Item {}
+    static class SpecialItem extends Item {}
+
+    public static int testComponentType() {
+        Object[] early = new Item[1];
+        Item item = new Item();
+        Object[] late = new Item[1];
+        for (Object[] array : new Object[][]{early, late}) {
+            array[0] = item;
+            if (array[0] != item) return Result.FAILED;
+            SpecialItem child = new SpecialItem();
+            array[0] = child;
+            try {
+                array[0] = new Object();
+                return Result.FAILED;
+            } catch (ArrayStoreException expected) {
+                if (array[0] != child) return Result.FAILED;
+            }
+        }
+        return Result.SUCCESS;
+    }
+
     public static void main(String[] args) {
         Result.check("ArrayStoreTest", test());
+        Result.check("ArrayStoreTest", testComponentType(), "testComponentType");
     }
 }

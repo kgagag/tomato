@@ -39,15 +39,16 @@ fn invalid_wide_operands_do_not_advance_pc() {
 
 #[test]
 fn goto_w_uses_the_opcode_address_in_both_directions() {
-    let mut f = frame(vec![0; 40005]);
-    f.code[0] = 0xc8;
-    f.code[1..5].copy_from_slice(&40000_i32.to_be_bytes());
-    f.code[40000] = 0xc8;
-    f.code[40001..].copy_from_slice(&(-40000_i32).to_be_bytes());
+    let mut code = vec![0; 40005];
+    code[0] = 0xc8;
+    code[1..5].copy_from_slice(&40000_i32.to_be_bytes());
+    code[40000] = 0xc8;
+    code[40001..].copy_from_slice(&(-40000_i32).to_be_bytes());
+    let mut f = frame(code);
     goto_w(&mut f).unwrap();
     assert_eq!(f.pc, 40000);
     goto_w(&mut f).unwrap();
     assert_eq!(f.pc, 0);
-    f.code[1..5].copy_from_slice(&(-1_i32).to_be_bytes());
+    let mut f = frame(vec![0xc8, 0xff, 0xff, 0xff, 0xff]);
     assert!(goto_w(&mut f).is_err());
 }

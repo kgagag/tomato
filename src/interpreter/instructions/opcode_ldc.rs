@@ -5,6 +5,19 @@ use crate::{
     utils::java,
 };
 
+// 循环回到同一条 ldc 时，数字常量可从当前栈帧直接压栈。对象仍走 VM。
+pub(super) fn cached_ldc(frame: &mut StackFrame) -> bool {
+    let Some((pc, value)) = frame.last_numeric_ldc else {
+        return false;
+    };
+    if frame.pc != pc {
+        return false;
+    }
+    frame.op_stack.push(value);
+    frame.pc += if frame.code[pc] == 0x12 { 2 } else { 3 };
+    true
+}
+
 pub fn ldc(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -56,7 +69,11 @@ pub fn ldc(
         }
         _ => return Err(invalid()),
     };
-    stack[frame_index].op_stack.push(value);
-    stack[frame_index].pc += width;
+    let frame = &mut stack[frame_index];
+    if matches!(value, Value::Int(_) | Value::Float(_) | Value::Long(_) | Value::Double(_)) {
+        frame.last_numeric_ldc = Some((frame.pc, value));
+    }
+    frame.op_stack.push(value);
+    frame.pc += width;
     Ok(())
 }

@@ -4,7 +4,7 @@ use crate::classfile::class::CodeAttribute;
 use crate::classfile::class::ConstantPoolInfo;
 use crate::classfile::class::ExceptionTable;
 use crate::classfile::class::FieldInfo;
-use crate::classfile::class::{FieldAccessFlag, MethodAccessFlag, MethodInfo};
+use crate::classfile::class::{FieldAccessFlag, MethodAccessFlag, MethodIndex, MethodInfo};
 use crate::common::error::JvmError;
 use crate::common::error::Throwable;
 use crate::common::param::DataType;
@@ -321,10 +321,10 @@ fn link_parent(
 
 pub fn parse_method_field(
     class: &mut Class,
-    method_info_map: &mut HashMap<String, MethodInfo>,
+    method_info_map: &mut HashMap<String, MethodIndex>,
 ) -> Result<(), Throwable> {
     // 验证完全部方法再写入方法表，避免类解析失败后留下部分方法。
-    for method in &mut class.method_info {
+    for (slot, method) in class.method_info.iter_mut().enumerate() {
         let name = utf8(&class.constant_pool, method.name_index, &class.class_name)?;
         let descriptor = utf8(
             &class.constant_pool,
@@ -359,6 +359,15 @@ pub fn parse_method_field(
         method.descriptor = descriptor.to_owned();
         method.class_name = class.class_name.clone();
         method.class_id = class.id as u32;
+        method.method_id = slot as u16;
+        for attr in &mut method.attributes {
+            if let AttributeInfo::Code(code) = attr {
+                let body = std::sync::Arc::make_mut(&mut code.body);
+                body.class_name = class.class_name.clone();
+                body.method_name = name.to_owned();
+                body.descriptor = descriptor.to_owned();
+            }
+        }
     }
 
     let mut field_offset = class.instance_size;
@@ -392,7 +401,11 @@ pub fn parse_method_field(
             "{}.{}.{}",
             class.class_name, method.method_name, method.descriptor
         );
-        method_info_map.insert(key, method.clone());
+        let index = MethodIndex {
+            class_id: method.class_id,
+            method_id: method.method_id,
+        };
+        method_info_map.insert(key, index);
     }
     Ok(())
 }
@@ -484,6 +497,7 @@ fn get_method(
             class_name: String::new(),
             method_name: String::new(),
             descriptor: String::new(),
+            method_id: 0,
             class_id: 0,
         });
     }

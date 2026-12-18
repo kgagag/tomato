@@ -29,10 +29,7 @@ pub fn invokedynamic(
     };
     let index = u16::from_be_bytes([*hi, *lo]);
     // 同一个常量池项可以被多个不同的调用点引用。
-    let site = format!(
-        "{}.{}{}@{}",
-        frame.class, frame.method_name, frame.descriptor, frame.pc
-    );
+    let site = (frame.class, frame.method_id, frame.pc);
     let id = if let Some(result) = space.dynamic_sites.get(&site) {
         result.clone()?
     } else {

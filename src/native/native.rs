@@ -96,7 +96,7 @@ pub(crate) fn run_native_body(
         }
         ("java/io/File", "getBooleanAttributes", "(Ljava/lang/String;)I")
         | ("java/io/File", "getLength", "(Ljava/lang/String;)J")
-        | ("java/io/File", "delete0" | "mkdir0", "(Ljava/lang/String;)Z") => {
+        | ("java/io/File", "delete0" | "mkdir0" | "canRead0" | "canWrite0" | "canExecute0", "(Ljava/lang/String;)Z") => {
             native_io::file_op(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
         }
         ("sun/nio/fs/TomatoAttributes", "stat", "(Ljava/lang/String;Z)[J")
@@ -405,24 +405,16 @@ pub(crate) fn run_native_body(
             native_math::binary(vm_stack.last_mut().unwrap(), native_math::ieee_remainder)
         }
         ("java/lang/Float", "floatToRawIntBits", "(F)I") => {
-            let frame_index = vm_stack.len() - 1;
-            float_to_raw_int_bits(&mut vm_stack[frame_index]);
-            Ok(())
+            float_to_raw_int_bits(vm_stack.last_mut().unwrap())
         }
         ("java/lang/Double", "doubleToRawLongBits", "(D)J") => {
-            let frame_index = vm_stack.len() - 1;
-            double_to_raw_long_bits(&mut vm_stack[frame_index]);
-            Ok(())
+            double_to_raw_long_bits(vm_stack.last_mut().unwrap())
         }
         ("java/lang/Double", "longBitsToDouble", "(J)D") => {
-            let frame_index = vm_stack.len() - 1;
-            long_bits_to_double(&mut vm_stack[frame_index]);
-            Ok(())
+            long_bits_to_double(vm_stack.last_mut().unwrap())
         }
         ("java/lang/Float", "intBitsToFloat", "(I)F") => {
-            let frame_index = vm_stack.len() - 1;
-            int_bits_to_float(&mut vm_stack[frame_index]);
-            Ok(())
+            int_bits_to_float(vm_stack.last_mut().unwrap())
         }
         ("java/lang/Thread", "start0", "(Z)V")
         | ("java/lang/Thread", "state0", "()I")

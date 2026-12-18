@@ -1,63 +1,31 @@
-
 use crate::common::{
-    error::Throwable,
+    error::{JvmError, Throwable},
     stack_frame::StackFrame,
-    value::StackFrameValue,
+    value::StackFrameValue as Value,
 };
 
-pub fn _return(vm_stack:&mut Vec<StackFrame>) ->Result<(),Throwable>{
-    //let frame_index = vm_stack.len() - 1;
-    //vm_stack[frame_index].pc += 1;
-    vm_stack.pop();
+pub fn _return(stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
+    stack.pop();
     Ok(())
 }
 
-pub fn ireturn(vm_stack:&mut Vec<StackFrame>) ->Result<(),Throwable>{
-    let frame_index = vm_stack.len() - 1;
-    vm_stack[frame_index].pc += 1;
-    let v: StackFrameValue = vm_stack[frame_index].op_stack.pop().unwrap();
-    vm_stack.pop();
-    let frame_index: usize = vm_stack.len() - 1;
-    vm_stack[frame_index].op_stack.push(v);
+pub fn return_value(stack: &mut Vec<StackFrame>, opcode: u8) -> Result<(), Throwable> {
+    let Some((callee, callers)) = stack.split_last_mut() else {
+        return Err(JvmError::class_format("", "Missing return frame", None).into());
+    };
+    let caller = callers
+        .last_mut()
+        .ok_or_else(|| callee.verify_error("Missing caller"))?;
+    let value = callee.pop_operand()?;
+    match (opcode, value) {
+        (0xac, v) if v.int_value().is_some() => {} // ireturn
+        (0xad, Value::Long(_))
+        | (0xae, Value::Float(_))
+        | (0xaf, Value::Double(_))
+        | (0xb0, Value::Reference(_) | Value::Null) => {}
+        _ => return Err(callee.verify_error("Invalid return value")),
+    }
+    caller.op_stack.push(value);
+    stack.pop();
     Ok(())
-}
-
-pub fn lreturn(vm_stack:&mut Vec<StackFrame>) ->Result<(),Throwable>{
-    let frame_index = vm_stack.len() - 1;
-    vm_stack[frame_index].pc += 1;
-    let v: StackFrameValue = vm_stack[frame_index].op_stack.pop().unwrap();
-    vm_stack.pop();
-    let frame_index: usize = vm_stack.len() - 1;
-    vm_stack[frame_index].op_stack.push(v);
-    Ok(())
-}
-
-pub fn freturn(vm_stack:&mut Vec<StackFrame>) ->Result<(),Throwable>{
-    let frame_index = vm_stack.len() - 1;
-    vm_stack[frame_index].pc += 1;
-    let v: StackFrameValue = vm_stack[frame_index].op_stack.pop().unwrap();
-    vm_stack.pop();
-    let frame_index: usize = vm_stack.len() - 1;
-    vm_stack[frame_index].op_stack.push(v);
-    Ok(())
-}
-
-pub fn dreturn(vm_stack:&mut Vec<StackFrame>) ->Result<(),Throwable>{
-    let frame_index = vm_stack.len() - 1;
-    vm_stack[frame_index].pc += 1;
-    let v: StackFrameValue = vm_stack[frame_index].op_stack.pop().unwrap();
-    vm_stack.pop();
-    let frame_index: usize = vm_stack.len() - 1;
-    vm_stack[frame_index].op_stack.push(v);
-    Ok(())
-}
-
-pub fn areturn(vm_stack:&mut Vec<StackFrame>) ->Result<(),Throwable>{
-    let frame_index = vm_stack.len() - 1;
-    vm_stack[frame_index].pc += 1;
-    let v: StackFrameValue = vm_stack[frame_index].op_stack.pop().unwrap();
-    vm_stack.pop();
-    let frame_index: usize = vm_stack.len() - 1;
-    vm_stack[frame_index].op_stack.push(v);
-   Ok(())
 }

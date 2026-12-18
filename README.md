@@ -350,7 +350,7 @@ LC_ALL=C awk '
 ' target/java-tests.log
 ```
 
-当前实测 **1512 条结果，1512 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。[ReflectArrayMatrixTest](jre/src/tomato/test/ReflectArrayMatrixTest.java) 用 16 种元素类型和 25 组维度检查反射创建的数组，包括零长度、负长度和元素本身为数组的情况。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
+当前实测 **1514 条结果，1514 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。[ReflectArrayMatrixTest](jre/src/tomato/test/ReflectArrayMatrixTest.java) 用 16 种元素类型和 25 组维度检查反射创建的数组，包括零长度、负长度和元素本身为数组的情况。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
 
 用 [test_reports.py](tests/test_reports.py) 可以检查控制台输出。脚本使用构建好的 `bin/tomato` 和 `bin/rt-mod.jar`，先运行 `Test` 和旧入口 `Test0`，再逐个启动带有结果检查的独立测试，核对类名和状态行数。两个总入口出现额外的标准输出时，脚本也会报错。默认检查 204 个独立入口，增加 `--loopback` 后还会检查三个需要本机端口的测试。
 
@@ -377,7 +377,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-Rust 测试共 **34 条，全部通过**。[数组指令测试](tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引和操作数不足。[共享运行时测试](tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查持锁期间纯栈指令仍能执行。[动态调用测试](tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)、[操作数栈的槽位宽度](tests/operand_stack.rs)和[宽指令及长跳转](tests/wide.rs)。
+Rust 测试共 **45 条，全部通过**。[指令边界测试](tests/invalid_bytecode.rs) 检查空栈、类型不匹配、局部变量越界和不完整的跳转表。[数组指令测试](tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引和操作数不足。[共享运行时测试](tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查持锁期间纯栈指令仍能执行。[动态调用测试](tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)、[操作数栈的槽位宽度](tests/operand_stack.rs)和[宽指令及长跳转](tests/wide.rs)。
 
 ## 与 OpenJDK 做差分测试
 
@@ -399,17 +399,18 @@ python3 tests/differential.py
 | [RuntimeApiProbe](tests/java/RuntimeApiProbe.java) | 原子整数、引用和数组、锁重入、字符编码、字节序、CRC32、时区和货币、类加载器、资源读取、构造器、文件路径和受检异常 | 22 |
 | [NetworkProbe](tests/java/NetworkProbe.java) | IPv4、IPv6、localhost、未解析的地址、库命名、线程组、Socket 选项和非法状态 | 14 |
 | [AnnotationProbe](tests/java/AnnotationProbe.java) | 类、方法和参数注解，默认值、代理、内部类与包对象 | 8 |
-| [NioProbe](tests/java/NioProbe.java) | 400 组路径组合，以及文件复制、通道读写、定位和截断等操作 | 412 |
+| [NioProbe](tests/java/NioProbe.java) | 400 组路径组合，以及目录权限、文件复制、通道读写、定位和截断等操作 | 414 |
 | [ZipProbe](tests/java/ZipProbe.java) | 分块压缩与解压，覆盖空输入、压缩级别、原始 DEFLATE 流及异常 | 31 |
 | [JarProbe](tests/launcher/JarProbe.java) | 从单独的应用 JAR 启动，检查清单、参数、资源、内部类和 JarFile 读取 | 14 |
-| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 239 |
+| InvalidBytecode | 修改空 main 方法的单条指令，核对两边都报告 VerifyError 并以 1 退出 | 7 |
+| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 241 |
 | WideProbe | 临时生成超过 255 个局部变量和超过 32 KiB 跳转距离的方法，检查返回值 | 3 |
 | [StandardStreamsProbe](tests/java/StandardStreamsProbe.java) | UTF-8 输入、对象输出、错误流和格式化，检查是否存在多余输出 | 4 |
 | [UncaughtProbe](tests/java/UncaughtProbe.java) | 对比未捕获异常的整段堆栈，包含原因链和 suppressed 异常 | 1 |
 
-这 **2088 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
+这 **2099 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
 
-如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **2093 项**。
+如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **2104 项**。
 
 ```sh
 python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
@@ -442,15 +443,25 @@ done
 python3 tests/differential.py --spring target/spring-5.3.39
 ```
 
-脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `rt-mod.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2101 项**，同时传入 `--gson` 时共 **2106 项**。
+脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `rt-mod.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2112 项**，同时传入 `--gson` 时共 **2117 项**。
 
 [系统类加载器](jre/src/sun/misc/Launcher.java) 和运行时生成的代理类共用现有类表。测试使用默认的 `@Configuration`，由 Spring 通过 CGLIB 增强配置类。直接调用配置对象的 `@Bean` 方法也会返回容器里的单例。当前示例未验证组件扫描、通用 AOP 或 Spring Boot。
+
+## 运行性能基准
+
+在项目根目录完成一次构建，确保 `bin/` 中有配套的运行库。然后运行下面的命令。
+
+```sh
+python3 tests/benchmark/run.py
+```
+
+[基准脚本](tests/benchmark/run.py) 默认构建 release 版本。可用 `--tomato bin/tomato` 指定已有程序。[Java 程序](tests/benchmark/Benchmark.java) 用 `System.nanoTime()` 分别测量整数运算、静态方法调用、对象分配和字段读取，计时范围只包含循环。后两组也会执行第一组的运算。脚本校验每轮结果，排除一次预热后，报告 5 次测量的中位数，单位为纳秒每次迭代。每次默认循环 20000 次，可用 `--rounds 100000 --samples 7` 增加采样量。比较两个版本时请使用相同的运行库、机器和参数。
 
 ## 当前边界
 
 [Unsafe](src/native/native_unsafe.rs) 支持查询布局，以及对 int、long 和引用类型的实例字段和数组元素做读写与 CAS。原子性由现有的运行时锁保证。`java.nio.Bits` 可通过 `allocateMemory`、`putLong`、`getByte` 和 `freeMemory` 判断字节序。堆外缓冲区使用虚拟地址，单独设有与 `-Xmx` 等大的总容量限制，不暴露宿主机指针。
 
-Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 JAR 启动。未绑定的 Native 方法会抛出 `UnsatisfiedLinkError`。暂未实现旧式 `jsr` / `ret` 子例程。未支持的指令仍可能触发 Rust `panic`，请用小型、可信的程序进行实验。
+Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 JAR 启动。未绑定的 Native 方法会抛出 `UnsatisfiedLinkError`。暂未实现旧式 `jsr` / `ret` 子例程。遇到未知操作码、算术指令空栈或局部变量越界时，解释器会报告 `VerifyError`，附带方法名和字节码偏移。当前只在执行时检查部分指令，尚无完整的字节码验证器。损坏的类文件仍可能触发 Rust `panic`，请用小型、可信的程序进行实验。
 
 [异常堆栈](src/native/native_throwable.rs) 支持获取 Java 调用帧、源码文件和行号，未捕获异常输出到标准错误。Native 调用没有独立 Java 栈帧。
 
@@ -466,7 +477,7 @@ Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 J
 
 常用类的支持范围如下。
 
-- [文件 IO](src/native/native_io.rs) 支持普通文件、目录、共享描述符、读写与追加。[StreamDecoder](jre/src/sun/nio/cs/StreamDecoder.java) 和 [StreamEncoder](jre/src/sun/nio/cs/StreamEncoder.java) 支持默认 UTF-8 和通过名称或 `Charset` 指定的 UTF-8。字符串用其他编码时由 JDK 的 `Charset` 处理。文件操作使用宿主机权限。[标准流](jre/src/java/lang/TomatoStreams.java) 支持 UTF-8 输入输出和错误输出。
+- [文件 IO](src/native/native_io.rs) 支持普通文件、目录、共享描述符、读写与追加。[StreamDecoder](jre/src/sun/nio/cs/StreamDecoder.java) 和 [StreamEncoder](jre/src/sun/nio/cs/StreamEncoder.java) 支持默认 UTF-8 和通过名称或 `Charset` 指定的 UTF-8。字符串用其他编码时由 JDK 的 `Charset` 处理。在 Unix 上，`File` 和 NIO 共用系统的 `access` 权限检查。其他平台的权限判断仍为近似实现。[标准流](jre/src/java/lang/TomatoStreams.java) 支持 UTF-8 输入输出和错误输出。
 - [NIO 文件系统](jre/src/sun/nio/fs) 支持本地路径、普通文件复制和时间属性。[FileChannel](jre/src/sun/nio/ch/FileChannelImpl.java) 与文件流共享描述符，支持读写、定位、追加和截断。暂不支持文件锁、内存映射、目录监听和批量缓冲区读写。
 - [ZIP 压缩与解压](src/native/native_zip.rs) 支持常用的 DEFLATE 流。[ZipFile](src/native/native_zipfile.rs) 用于只读访问，测试覆盖 UTF-8 文件名及存储和压缩两种条目。Excel 示例用到的 [Color](jre/src/java/awt/Color.java) 只覆盖常用颜色操作，未实现图形界面。
 - [网络](src/native/native_socket.rs) 支持主机名解析、TCP 连接和读超时、常用套接字选项、端点查询与半关闭。普通 Java 方法中的解析、连接、接收和读写在释放运行时锁后执行。`ServerSocket(int)` 仍只监听 `127.0.0.1`。暂不支持反向 DNS。HTTPS 已验证本机的成功与拒绝路径，未覆盖所有证书类型、协议和密码套件。

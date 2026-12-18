@@ -19,7 +19,7 @@ pub fn constant(
 ) -> Result<(), Throwable> {
     use crate::common::value::StackFrameValue::{Double, Float, Long};
     let frame = stack.last_mut().unwrap();
-    let index = frame.popi64() as usize;
+    let index = frame.pop_int()? as usize;
     let Some(Reference(owner)) = frame.op_stack.pop() else {
         return Err(Exception::null_pointer("constantPoolOop").into());
     };
@@ -268,7 +268,7 @@ pub fn query(
     op: &str,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    let public_only = matches!(op, "getDeclaredMethods0" | "getDeclaredFields0" | "getDeclaredConstructors0") && frame.popi64() != 0;
+    let public_only = matches!(op, "getDeclaredMethods0" | "getDeclaredFields0" | "getDeclaredConstructors0") && frame.pop_int()? != 0;
     let Some(Reference(owner)) = frame.op_stack.pop() else {
         return Err(Exception::null_pointer("Class").into());
     };

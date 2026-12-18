@@ -1,12 +1,14 @@
 package java.util.concurrent;
 
 import java.util.AbstractMap;
+import java.util.AbstractSet;
+import java.util.Iterator;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
-// 单线程 Tomato 中供 JDK 和 Gson 的缓存使用。不提供多线程同步或并行遍历。
+// 供单线程缓存使用，暂不提供并发保证。
 public class ConcurrentHashMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V> {
     private final HashMap<K, V> entries;
 
@@ -31,7 +33,33 @@ public class ConcurrentHashMap<K, V> extends AbstractMap<K, V> implements Concur
     public V remove(Object key) { return entries.remove(Objects.requireNonNull(key)); }
     public void clear() { entries.clear(); }
     public int size() { return entries.size(); }
-    public Set<Map.Entry<K, V>> entrySet() { return entries.entrySet(); }
+    // 不能直接暴露 HashMap.Entry，否则 setValue(null) 会绕过 put 的非空检查。
+    public Set<Map.Entry<K, V>> entrySet() {
+        return new AbstractSet<Map.Entry<K, V>>() {
+            public int size() { return entries.size(); }
+            public void clear() { entries.clear(); }
+
+            public Iterator<Map.Entry<K, V>> iterator() {
+                Iterator<Map.Entry<K, V>> it = entries.entrySet().iterator();
+                return new Iterator<Map.Entry<K, V>>() {
+                    public boolean hasNext() { return it.hasNext(); }
+                    public void remove() { it.remove(); }
+                    public Map.Entry<K, V> next() { return new CheckedEntry<>(it.next()); }
+                };
+            }
+        };
+    }
+
+    private static final class CheckedEntry<K, V> implements Map.Entry<K, V> {
+        private final Map.Entry<K, V> entry;
+        CheckedEntry(Map.Entry<K, V> entry) { this.entry = entry; }
+        public K getKey() { return entry.getKey(); }
+        public V getValue() { return entry.getValue(); }
+        public V setValue(V value) { return entry.setValue(Objects.requireNonNull(value)); }
+        public boolean equals(Object other) { return entry.equals(other); }
+        public int hashCode() { return entry.hashCode(); }
+        public String toString() { return entry.toString(); }
+    }
 
     public V putIfAbsent(K key, V value) {
         return entries.putIfAbsent(Objects.requireNonNull(key), Objects.requireNonNull(value));

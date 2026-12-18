@@ -110,10 +110,10 @@ pub fn read_resource(
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    let source = frame.popi64();
+    let source = frame.pop_int()?;
     let arg = frame.op_stack.pop().unwrap();
     let name = java::convert_to_rust_string(arg, stack, heap, space)?;
-    let result = match crate::classloader::class_loader::read_resource(&name, source) {
+    let result = match crate::classloader::class_loader::read_resource(&name, source.into()) {
         Some(bytes) => {
             let array = heap.create_basic_array(8, bytes.len() as u32, 1)? as u32;
             for (i, byte) in bytes.into_iter().enumerate() {

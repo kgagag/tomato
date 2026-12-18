@@ -1,291 +1,48 @@
-use crate::{common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue}, utils::u8c::{u32_tuple_to_f64, u32_tuple_to_i64}};
-pub fn aload_1(frame: &mut StackFrame) ->Result<(),Throwable>{
-    frame.op_stack.push(frame.local[1]);
-    frame.pc += 1;
+use crate::{
+    common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue as Value},
+    utils::u8c::{u32_tuple_to_f64, u32_tuple_to_i64},
+};
+
+// iload 到 aload 带一个索引字节。其后的短指令每种类型占四个连续操作码。
+#[inline]
+pub fn load(frame: &mut StackFrame, opcode: u8) -> Result<(), Throwable> {
+    if (0x15..=0x19).contains(&opcode) {
+        let index = *frame
+            .code
+            .get(frame.pc + 1)
+            .ok_or_else(|| frame.verify_error("Truncated load"))?;
+        load_at(frame, opcode, index as usize)?;
+        frame.pc += 2;
+    } else {
+        let short = opcode
+            .checked_sub(0x1a)
+            .ok_or_else(|| frame.verify_error("Invalid load"))?;
+        load_at(frame, 0x15 + short / 4, (short % 4) as usize)?;
+        frame.pc += 1;
+    }
     Ok(())
 }
 
-pub fn aload_2(frame: &mut StackFrame) ->Result<(),Throwable>{
-    frame.op_stack.push(frame.local[2]);
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn aload_3(frame: &mut StackFrame) ->Result<(),Throwable>{
-    frame.op_stack.push(frame.local[3]);
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn aload_0(frame: &mut StackFrame) ->Result<(),Throwable>{
-    frame.op_stack.push(frame.local[0]);
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn iload(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let index = frame.code[frame.pc + 1] as usize;
-    frame.op_stack.push(frame.local[index]);
-    frame.pc += 2;
-    Ok(())
-}
-
-pub fn fload(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let index = frame.code[frame.pc + 1] as usize;
-    frame.op_stack.push(frame.local[index]);
-    frame.pc += 2;
-    Ok(())
-}
-
-pub fn aload(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let index = frame.code[frame.pc + 1] as usize;
-    frame.op_stack.push(frame.local[index]);
-    frame.pc += 2;
-    Ok(())
-}
-
-pub fn dload(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let index = frame.code[frame.pc + 1] as usize;
-    let v1 = frame.local[index];
-    let v2: StackFrameValue = frame.local[index + 1];
-
-    let u1 = match v1 {
-        StackFrameValue::Byte(l) => l as u32,
-        StackFrameValue::Char(l) => l as u32,
-        StackFrameValue::Int(l) => l as u32,
-        StackFrameValue::Short(l) => l as u32,
-        StackFrameValue::U32(l) => l,
-        _ => panic!(),
+#[inline]
+pub(super) fn load_at(frame: &mut StackFrame, opcode: u8, index: usize) -> Result<(), Throwable> {
+    let invalid = || frame.verify_error("Invalid local variable for load");
+    let value = *frame.local.get(index).ok_or_else(invalid)?;
+    let result = match (opcode, value) {
+        (0x15, v) if v.int_value().is_some() => v, // iload
+        (0x17, Value::Float(_)) => value,
+        (0x19, Value::Reference(_) | Value::Null) => value,
+        (0x16 | 0x18, Value::U32(low)) => {
+            let Some(&Value::U32(high)) = frame.local.get(index + 1) else {
+                return Err(invalid());
+            };
+            if opcode == 0x16 {
+                Value::Long(u32_tuple_to_i64((low, high)))
+            } else {
+                Value::Double(u32_tuple_to_f64((low, high)))
+            }
+        }
+        _ => return Err(invalid()),
     };
-    let u2 = match v2 {
-        StackFrameValue::Byte(l) => l as u32,
-        StackFrameValue::Char(l) => l as u32,
-        StackFrameValue::Int(l) => l as u32,
-        StackFrameValue::Short(l) => l as u32,
-        StackFrameValue::U32(l) => l,
-        _ => panic!(),
-    };
-
-    let d = StackFrameValue::Double(u32_tuple_to_f64((u1, u2)));
-    frame.op_stack.push(d);
-    frame.pc += 2;
-    Ok(())
-}
-
-pub fn lload(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let index = frame.code[frame.pc + 1] as usize;
-    let v1 = frame.local[index];
-    let v2: StackFrameValue = frame.local[index + 1];
-    let u1 = match v1 {
-        StackFrameValue::Byte(l) => l as u32,
-        StackFrameValue::Char(l) => l as u32,
-        StackFrameValue::Int(l) => l as u32,
-        StackFrameValue::Short(l) => l as u32,
-        StackFrameValue::U32(l) => l as u32,
-        _ => panic!(),
-    };
-    let u2 = match v2 {
-        StackFrameValue::Byte(l) => l as u32,
-        StackFrameValue::Char(l) => l as u32,
-        StackFrameValue::Int(l) => l as u32,
-        StackFrameValue::Short(l) => l as u32,
-        StackFrameValue::U32(l) => l as u32,
-        _ => panic!(),
-    };
-    let d = StackFrameValue::Long(u32_tuple_to_i64((u1, u2)));
-    frame.op_stack.push(d);
-    frame.pc += 2;
-    Ok(())
-}
-pub fn iload_0(frame: &mut StackFrame) ->Result<(),Throwable>{
-    frame.op_stack.push(frame.local[0]);
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn iload_1(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v = frame.local[1];
-    frame.op_stack.push(v);
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn iload_2(frame: &mut StackFrame) ->Result<(),Throwable>{
-    frame.op_stack.push(frame.local[2]);
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn iload_3(frame: &mut StackFrame) ->Result<(),Throwable>{
-    frame.op_stack.push(frame.local[3]);
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn fload_0(frame: &mut StackFrame) ->Result<(),Throwable>{
-    frame.op_stack.push(frame.local[0]);
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn fload_1(frame: &mut StackFrame) ->Result<(),Throwable>{
-    frame.op_stack.push(frame.local[1]);
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn fload_2(frame: &mut StackFrame) ->Result<(),Throwable>{
-    frame.op_stack.push(frame.local[2]);
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn fload_3(frame: &mut StackFrame) ->Result<(),Throwable>{
-    frame.op_stack.push(frame.local[3]);
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn lload_0(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v1 = frame.local[0];
-    let v2 = frame.local[1];
-    match v1 {
-        StackFrameValue::U32(u1) => match v2 {
-            StackFrameValue::U32(u2) => {
-                frame
-                    .op_stack
-                    .push(StackFrameValue::Long(u32_tuple_to_i64((u1, u2))));
-            }
-            _ => panic!(),
-        },
-        _ => panic!(),
-    }
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn lload_1(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v1 = frame.local[1];
-    let v2 = frame.local[2];
-    match v1 {
-        StackFrameValue::U32(u1) => match v2 {
-            StackFrameValue::U32(u2) => {
-                frame
-                    .op_stack
-                    .push(StackFrameValue::Long(u32_tuple_to_i64((u1, u2))));
-            }
-            _ => panic!(),
-        },
-        _ => panic!(),
-    }
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn lload_2(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v1 = frame.local[2];
-    let v2 = frame.local[3];
-    match v1 {
-        StackFrameValue::U32(u1) => match v2 {
-            StackFrameValue::U32(u2) => {
-                frame
-                    .op_stack
-                    .push(StackFrameValue::Long(u32_tuple_to_i64((u1, u2))));
-            }
-            _ => panic!(),
-        },
-        _ => panic!(),
-    }
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn lload_3(frame: &mut StackFrame) ->Result<(),Throwable>{
-   let v1 = frame.local[3];
-    let v2 = frame.local[4];
-    match v1 {
-        StackFrameValue::U32(u1) => match v2 {
-            StackFrameValue::U32(u2) => {
-                frame
-                    .op_stack
-                    .push(StackFrameValue::Long(u32_tuple_to_i64((u1, u2))));
-            }
-            _ => panic!(),
-        },
-        _ => panic!(),
-    }
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn dload_0(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v1 = frame.local[0];
-    let v2 = frame.local[1];
-    match v1 {
-        StackFrameValue::U32(u1) => match v2 {
-            StackFrameValue::U32(u2) => {
-                frame
-                    .op_stack
-                    .push(StackFrameValue::Double(u32_tuple_to_f64((u1, u2))));
-            }
-            _ => panic!(),
-        },
-        _ => panic!(),
-    }
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn dload_1(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v1 = frame.local[1];
-    let v2 = frame.local[2];
-    match v1 {
-        StackFrameValue::U32(u1) => match v2 {
-            StackFrameValue::U32(u2) => {
-                frame
-                    .op_stack
-                    .push(StackFrameValue::Double(u32_tuple_to_f64((u1, u2))));
-            }
-            _ => panic!(),
-        },
-        _ => panic!(),
-    }
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn dload_2(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v1 = frame.local[2];
-    let v2 = frame.local[3];
-    match v1 {
-        StackFrameValue::U32(u1) => match v2 {
-            StackFrameValue::U32(u2) => {
-                frame
-                    .op_stack
-                    .push(StackFrameValue::Double(u32_tuple_to_f64((u1, u2))));
-            }
-            _ => panic!(),
-        },
-        _ => panic!(),
-    }
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn dload_3(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let v1 = frame.local[3];
-    let v2 = frame.local[4];
-    match v1 {
-        StackFrameValue::U32(u1) => match v2 {
-            StackFrameValue::U32(u2) => {
-                frame
-                    .op_stack
-                    .push(StackFrameValue::Double(u32_tuple_to_f64((u1, u2)) as f64));
-            }
-            _ => panic!(),
-        },
-        _ => panic!(),
-    }
-    frame.pc += 1;
+    frame.op_stack.push(result);
     Ok(())
 }

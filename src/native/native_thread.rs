@@ -32,7 +32,7 @@ pub(super) fn invoke(
     let id = frame.thread_object;
     match op {
         "start0" => {
-            let daemon = frame.popi64() != 0;
+            let daemon = frame.pop_int()? != 0;
             let child = receiver(frame)?;
             let mut entry = space
                 .get_method_from_pool(&"java/lang/Thread".into(), &"execute".into(), &"()V".into())
@@ -47,7 +47,7 @@ pub(super) fn invoke(
         }
         "yield" => frame.pause = Some(Pause::Yield),
         "sleep" | "wait" => {
-            let millis = frame.popi64();
+            let millis = frame.pop_long()?;
             let object = if op == "wait" {
                 Some(receiver(frame)?)
             } else {
@@ -57,7 +57,7 @@ pub(super) fn invoke(
         }
         "interrupt0" => space.threads.interrupt(receiver(frame)?),
         "interrupted0" => {
-            let clear = frame.popi64() != 0;
+            let clear = frame.pop_int()? != 0;
             let target = receiver(frame)?;
             frame
                 .op_stack

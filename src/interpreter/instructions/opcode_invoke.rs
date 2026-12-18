@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    classfile::class::{ConstantPoolInfo as Cp, InitState},
+    classfile::class::{ConstantPoolInfo as Cp, InitState, MethodAccessFlag},
     classloader::class_loader,
     common::{
         error::{ClassChangeType, Exception, JvmError, Throwable},
@@ -10,7 +10,6 @@ use crate::{
     },
     native::native::run_native,
     runtime::{heap::Heap, metaspace::Metaspace},
-    utils::u8c::u8s_to_u16,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -35,7 +34,13 @@ fn method_ref(
         )
     };
     let pool = &class.constant_pool;
-    let index = u8s_to_u16(&frame.code[frame.pc + 1..frame.pc + 3]) as usize;
+    let Some(&[_, hi, lo, ref tail @ ..]) = frame.code.get(frame.pc..) else {
+        return Err(frame.verify_error("Truncated invocation"));
+    };
+    if kind == Kind::Interface && !matches!(tail, [1..=255, 0, ..]) {
+        return Err(frame.verify_error("Invalid invokeinterface operands"));
+    }
+    let index = u16::from_be_bytes([hi, lo]) as usize;
     let (owner, signature) = match pool.get(index) {
         Some(Cp::Methodref(owner, signature)) if kind != Kind::Interface => (owner, signature),
         // Java 8 的静态接口方法和 Interface.super.method() 也使用 InterfaceMethodref。
@@ -86,12 +91,13 @@ fn default_owner(
         let supers = interface.interface_names();
         let pool = &interface.constant_pool;
         if let Some(method) = interface.method_info.iter().find(|m| {
-            m.access_flag & (0x0002 | 0x0008) == 0
+            !MethodAccessFlag::Private.is_set(m.access_flag)
+                && !MethodAccessFlag::Static.is_set(m.access_flag)
                 && matches!(&pool[m.name_index as usize], Cp::Utf8(n) if n == name)
                 && matches!(&pool[m.descriptor_index as usize], Cp::Utf8(d) if d == descriptor)
         }) {
             shadowed.extend(supers.iter().cloned());
-            if method.access_flag & 0x0400 == 0 {
+            if !MethodAccessFlag::Abstract.is_set(method.access_flag) {
                 defaults.push(owner.clone());
             }
         }
@@ -170,7 +176,8 @@ fn invoke(
         metaspace.get_method_from_root(&lookup, &name, &descriptor)
     {
         // Child.read() 可能继承自 Parent，只初始化声明 read 的类。
-        if is_static && method.access_flag & 8 != 0
+        if is_static
+            && MethodAccessFlag::Static.is_set(method.access_flag)
             && declaring.init_state != InitState::Initialized
         {
             let owner = declaring.class_name.clone();
@@ -194,7 +201,7 @@ fn invoke(
         method_descriptor: Some(descriptor.clone()),
         message: "Method not found".into(),
     })?;
-    if (method.access_flag & 0x0008 != 0) != is_static {
+    if MethodAccessFlag::Static.is_set(method.access_flag) != is_static {
         return Err(JvmError::IncompatibleClassChangeError {
             class_name: lookup,
             change_type: ClassChangeType::StaticNonStaticChanged,
@@ -202,7 +209,7 @@ fn invoke(
         }
         .into());
     }
-    if method.access_flag & 0x0400 != 0 {
+    if MethodAccessFlag::Abstract.is_set(method.access_flag) {
         return Err(JvmError::AbstractMethodError {
             class_name: lookup,
             method_name: name,
@@ -213,7 +220,7 @@ fn invoke(
 
     let frame = stack.last_mut().unwrap();
     frame.pc += if kind == Kind::Interface { 5 } else { 3 };
-    if method.access_flag & 0x0100 != 0 {
+    if MethodAccessFlag::Native.is_set(method.access_flag) {
         return run_native(&method.clone(), stack, heap, metaspace);
     }
     push_stack_frame(stack, method)

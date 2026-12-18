@@ -411,7 +411,7 @@ pub fn arraylength(vm_stack: &mut Vec<StackFrame>, heap: &mut Heap) -> Result<()
     let array = pop_array(frame, heap)?;
     frame
         .op_stack
-        .push(StackFrameValue::U32(heap.get_array_length(array)));
+        .push(StackFrameValue::Int(heap.get_array_length(array) as i32));
     frame.pc += 1;
     Ok(())
 }

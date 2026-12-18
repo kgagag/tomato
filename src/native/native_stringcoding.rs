@@ -16,8 +16,8 @@ fn input(
     heap: &Heap,
     expected: u8,
 ) -> Result<(u32, Range<usize>), Throwable> {
-    let len = frame.popi64() as i32;
-    let off = frame.popi64() as i32;
+    let len = frame.pop_int()?;
+    let off = frame.pop_int()?;
     let Some(StackFrameValue::Reference(id)) = frame.op_stack.pop() else {
         return Err(Exception::null_pointer("StringCoding input").into());
     };

@@ -1,6 +1,5 @@
-use super::opcode_field::field_name_and_descriptor;
+use super::opcode_field::{check_field_kind, field_ref};
 use crate::{
-    classfile::class::ConstantPoolInfo,
     classloader::class_loader,
     common::{
         error::{JvmError, Throwable},
@@ -16,29 +15,21 @@ fn resolve_static_field(
     metaspace: &mut Metaspace,
 ) -> Result<(String, String), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
-    let index = u16::from_be_bytes([frame.code[frame.pc + 1], frame.code[frame.pc + 2]]);
+    let (owner, name, descriptor) = field_ref(frame, &metaspace.classes[frame.class])?;
+    let (owner, name, descriptor) = (owner.clone(), name.clone(), descriptor.clone());
     frame.pc += 3;
-    let class = &metaspace.classes[frame.class];
-    let Some(ConstantPoolInfo::Fieldref(class_index, name_and_type)) =
-        class.constant_pool.get(index as usize)
-    else {
-        return Err(
-            JvmError::class_format(&frame.class_name, "Invalid field reference", None).into(),
-        );
-    };
-    let owner = class
-        .class_name_at(*class_index)
-        .ok_or_else(|| JvmError::class_format(&frame.class_name, "Invalid field owner", None))?
-        .clone();
-    let (name, descriptor) = field_name_and_descriptor(class, *name_and_type)?;
-    let (name, descriptor) = (name.clone(), descriptor.clone());
 
     // JVMS 5.4.3.2 依次查当前类、直接父接口（递归）、父类。只初始化声明者。
     let mut pending = vec![owner.clone()];
     let mut visited = std::collections::HashSet::new();
     while let Some(candidate) = pending.pop() {
         let class = class_loader::find_class(&candidate, vm_stack, heap, metaspace)?;
-        if class.field_info.get(&name).is_some_and(|f| f.descriptor == descriptor) {
+        if let Some(field) = class
+            .field_info
+            .get(&name)
+            .filter(|f| f.descriptor == descriptor)
+        {
+            check_field_kind(&candidate, &name, field.access_flag, true)?;
             class_loader::init_class(&candidate, vm_stack, heap, metaspace)?;
             return Ok((candidate, name));
         }
@@ -55,7 +46,8 @@ fn resolve_static_field(
         field_name: name,
         field_descriptor: Some(descriptor),
         message: "NoSuchFieldError".into(),
-    }.into())
+    }
+    .into())
 }
 
 pub fn putstatic(
@@ -64,7 +56,7 @@ pub fn putstatic(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let (class_name, field_name) = resolve_static_field(vm_stack, heap, metaspace)?;
-    let value = vm_stack.last_mut().unwrap().op_stack.pop().unwrap();
+    let value = vm_stack.last_mut().unwrap().pop_operand()?;
     metaspace.put_field_value_to_root(&class_name, &field_name, value)
 }
 

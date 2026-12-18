@@ -18,7 +18,7 @@ fn invalid() -> Exception {
     Exception::IllegalArgumentException("Invalid ZIP stream".into())
 }
 
-fn level(n: i64) -> Result<Compression, Throwable> {
+fn level(n: i32) -> Result<Compression, Throwable> {
     match n {
         -1 => Ok(Compression::default()),
         0..=9 => Ok(Compression::new(n as u32)),
@@ -38,12 +38,12 @@ pub fn run(
         let Some(&Reference(id)) = frame.local.first() else {
             return Err(invalid().into());
         };
-        let header = frame.popi64() == 0;
+        let header = frame.pop_int()? == 0;
         let stream = if class == "java/util/zip/Deflater" {
-            if frame.popi64() != 0 {
+            if frame.pop_int()? != 0 {
                 return Err(invalid().into());
             }
-            Stream::Deflate(Compress::new(level(frame.popi64())?, header))
+            Stream::Deflate(Compress::new(level(frame.pop_int()?)?, header))
         } else {
             Stream::Inflate(Decompress::new(header), header)
         };
@@ -53,7 +53,7 @@ pub fn run(
     }
 
     if op == "reset" || op == "end" {
-        let id = frame.popi64() as u32;
+        let id = frame.pop_long()? as u32;
         if op == "end" {
             heap.zip_streams.remove(&id);
         } else {
@@ -66,12 +66,12 @@ pub fn run(
     }
 
     let flush = if op == "deflateBytes" {
-        frame.popi64()
+        frame.pop_int()?
     } else {
         0
     };
     let (dst, range) = byte_range(frame, heap)?;
-    let handle = frame.popi64();
+    let handle = frame.pop_long()?;
     let id = pop_ref(frame)?;
     if handle != i64::from(id) {
         return Err(invalid().into());
@@ -125,7 +125,7 @@ fn process(
     offset: impl Fn(&str) -> u32,
     input: &[u8],
     output: &mut [u8],
-    flush: i64,
+    flush: i32,
 ) -> Result<(Status, usize, usize), Throwable> {
     match stream {
         Stream::Deflate(s) => {

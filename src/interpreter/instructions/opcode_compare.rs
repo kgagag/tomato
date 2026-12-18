@@ -1,11 +1,12 @@
-use crate::{common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue}, utils::u8c::u8s_to_i16};
+use super::opcode_goto::jump;
+use crate::common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue};
 
 pub fn fcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let f2 = frame.popf64();
-    let f1 = frame.popf64();
-    
+    let f2 = frame.pop_float()?;
+    let f1 = frame.pop_float()?;
+
     let result = if f1.is_nan() || f2.is_nan() {
-        1  // fcmpg 遇到 NaN 返回 1
+        1 // fcmpg 遇到 NaN 返回 1
     } else if f1 > f2 {
         1
     } else if f1 < f2 {
@@ -13,33 +14,33 @@ pub fn fcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
     } else {
         0
     };
-    
+
     frame.op_stack.push(StackFrameValue::Int(result));
     frame.pc += 1;
     Ok(())
 }
 
-pub fn lcmp(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let l2 = frame.popi64();
-    let l1 = frame.popi64();
-    
+pub fn lcmp(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let l2 = frame.pop_long()?;
+    let l1 = frame.pop_long()?;
+
     let result = match l1.cmp(&l2) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
     };
-    
+
     frame.op_stack.push(StackFrameValue::Int(result));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn fcmpl(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let f2 = frame.popf64();
-    let f1 = frame.popf64();
-    
+    let f2 = frame.pop_float()?;
+    let f1 = frame.pop_float()?;
+
     let result = if f1.is_nan() || f2.is_nan() {
-        -1  // fcmpl 规则
+        -1 // fcmpl 规则
     } else if f1 > f2 {
         1
     } else if f1 < f2 {
@@ -47,18 +48,18 @@ pub fn fcmpl(frame: &mut StackFrame) -> Result<(), Throwable> {
     } else {
         0
     };
-    
+
     frame.op_stack.push(StackFrameValue::Int(result));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn dcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let d2 = frame.popf64();
-    let d1 = frame.popf64();
+    let d2 = frame.pop_double()?;
+    let d1 = frame.pop_double()?;
 
     let result = if d1.is_nan() || d2.is_nan() {
-        1  // dcmpg 规则：NaN 时返回 1
+        1 // dcmpg 规则：NaN 时返回 1
     } else if d1 > d2 {
         1
     } else if d1 < d2 {
@@ -73,11 +74,11 @@ pub fn dcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
 }
 
 pub fn dcmpl(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let d2 = frame.popf64();
-    let d1 = frame.popf64();
+    let d2 = frame.pop_double()?;
+    let d1 = frame.pop_double()?;
 
     let result = if d1.is_nan() || d2.is_nan() {
-        -1  // dcmpl 规则：NaN 时返回 -1
+        -1 // dcmpl 规则：NaN 时返回 -1
     } else if d1 > d2 {
         1
     } else if d1 < d2 {
@@ -91,273 +92,154 @@ pub fn dcmpl(frame: &mut StackFrame) -> Result<(), Throwable> {
     Ok(())
 }
 
-pub fn ifeq(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value = frame.popi64();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]) as i32;
-    if value == 0 {
-        frame.pc = (frame.pc as i32 + branch_offset ) as usize;
+fn branch(frame: &mut StackFrame, taken: bool) -> Result<(), Throwable> {
+    let Some(&[_, hi, lo, ..]) = frame.code.get(frame.pc..) else {
+        return Err(frame.verify_error("Truncated branch"));
+    };
+    if taken {
+        jump(frame, i32::from(i16::from_be_bytes([hi, lo])))
     } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
+        frame.pc += 3;
+        Ok(())
     }
-    Ok(())
 }
 
-pub fn ifne(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value = frame.popi64();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]) as i16;
-    if value != 0 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn ifeq(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let value = frame.pop_int()?;
+    branch(frame, value == 0)
 }
 
-pub fn iflt(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value = frame.popi64();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-    if value < 0 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn ifne(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let value = frame.pop_int()?;
+    branch(frame, value != 0)
 }
 
-pub fn ifge(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value = frame.popi64();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-    if value >= 0 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn iflt(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let value = frame.pop_int()?;
+    branch(frame, value < 0)
 }
 
-pub fn ifgt(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value = frame.popi64();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-    if value > 0 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn ifge(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let value = frame.pop_int()?;
+    branch(frame, value >= 0)
 }
 
-pub fn ifle(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value = frame.popi64();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-    if value <= 0 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn ifgt(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let value = frame.pop_int()?;
+    branch(frame, value > 0)
 }
 
-pub fn if_icmpeq(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value2 = frame.popi64();
-    let value1 = frame.popi64();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-    if value1 == value2 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn ifle(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let value = frame.pop_int()?;
+    branch(frame, value <= 0)
 }
 
-pub fn if_icmpne(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value2 = frame.popi64();
-    let value1 = frame.popi64();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-    if value1 != value2 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn if_icmpeq(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let right = frame.pop_int()?;
+    let left = frame.pop_int()?;
+    branch(frame, left == right)
 }
 
-pub fn if_icmplt(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value2 = frame.popi64();
-    let value1 = frame.popi64();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-
-    if value1 < value2 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn if_icmpne(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let right = frame.pop_int()?;
+    let left = frame.pop_int()?;
+    branch(frame, left != right)
 }
 
-pub fn if_icmpge(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value2 = frame.popi64();
-    let value1 = frame.popi64();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-
-    if value1 >= value2 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn if_icmplt(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let right = frame.pop_int()?;
+    let left = frame.pop_int()?;
+    branch(frame, left < right)
 }
 
-pub fn if_icmpgt(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value2 = frame.popi64();
-    let value1 = frame.popi64();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-
-    if value1 > value2 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn if_icmpge(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let right = frame.pop_int()?;
+    let left = frame.pop_int()?;
+    branch(frame, left >= right)
 }
 
-pub fn if_icmple(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value2 = frame.popi64();
-    let value1 = frame.popi64();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-    if value1 <= value2 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn if_icmpgt(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let right = frame.pop_int()?;
+    let left = frame.pop_int()?;
+    branch(frame, left > right)
 }
 
-pub fn if_acmpeq(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value2 = frame.op_stack.pop().unwrap();
-    let value1 = frame.op_stack.pop().unwrap();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-    if value1 == value2 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn if_icmple(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let right = frame.pop_int()?;
+    let left = frame.pop_int()?;
+    branch(frame, left <= right)
 }
 
-pub fn if_acmpne(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value2 = frame.op_stack.pop().unwrap();
-    let value1 = frame.op_stack.pop().unwrap();
-    let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-
-    if value1 != value2 {
-        frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-    } else {
-        frame.pc += 3; // 跳转失败，继续执行下一条指令
-    }
-    Ok(())
+pub fn if_acmpeq(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let right = frame.pop_reference()?;
+    let left = frame.pop_reference()?;
+    branch(frame, left == right)
 }
 
-pub fn ifnonnull(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value = frame.op_stack.pop().unwrap();
-    match value {
-        StackFrameValue::Null =>{
-            frame.pc += 3; // 跳转失败，继续执行下一条指令
+pub fn if_acmpne(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let right = frame.pop_reference()?;
+    let left = frame.pop_reference()?;
+    branch(frame, left != right)
+}
+
+pub fn ifnonnull(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let value = frame.pop_reference()?;
+    branch(frame, value != StackFrameValue::Null)
+}
+
+pub fn ifnull(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let value = frame.pop_reference()?;
+    branch(frame, value == StackFrameValue::Null)
+}
+
+// 跳过操作码和填充字节。每个表项是相对于方法起点四字节对齐的大端整数。
+fn switch_words(frame: &StackFrame) -> Result<&[[u8; 4]], Throwable> {
+    let start = (frame.pc + 4) & !3;
+    let bytes = frame
+        .code
+        .get(start..)
+        .ok_or_else(|| frame.verify_error("Truncated switch"))?;
+    Ok(bytes.as_chunks::<4>().0)
+}
+
+pub fn lookupswitch(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let key = frame.pop_int()?;
+    let [default, count, words @ ..] = switch_words(frame)? else {
+        return Err(frame.verify_error("Truncated lookupswitch"));
+    };
+    let count = i32::from_be_bytes(*count);
+    if count < 0 || count as usize > words.len() / 2 {
+        return Err(frame.verify_error("Invalid lookupswitch size"));
+    }
+    let mut offset = *default;
+    let mut previous = None;
+    for pair in words[..count as usize * 2].chunks_exact(2) {
+        let candidate = i32::from_be_bytes(pair[0]);
+        if previous.is_some_and(|k| k >= candidate) {
+            return Err(frame.verify_error("Unsorted lookupswitch keys"));
         }
-        _=>{
-            let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-            frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
+        previous = Some(candidate);
+        if key == candidate {
+            offset = pair[1];
         }
     }
-    Ok(())
+    jump(frame, i32::from_be_bytes(offset))
 }
 
-pub fn ifnull(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let value = frame.op_stack.pop().unwrap();
-    match value {
-        StackFrameValue::Null =>{
-            let branch_offset = u8s_to_i16(&frame.code[frame.pc + 1.. frame.pc + 3]);
-            frame.pc = (frame.pc as i32 + branch_offset as i32) as usize;
-        }
-        _=>{
-            frame.pc += 3; // 跳转失败，继续执行下一条指令
-        }
+pub fn tableswitch(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let key = frame.pop_int()?;
+    let [default, low, high, words @ ..] = switch_words(frame)? else {
+        return Err(frame.verify_error("Truncated tableswitch"));
+    };
+    let low = i32::from_be_bytes(*low);
+    let high = i32::from_be_bytes(*high);
+    if low > high || i64::from(high) - i64::from(low) >= words.len() as i64 {
+        return Err(frame.verify_error("Invalid tableswitch range"));
     }
-    Ok(())
-}
-
-
-// 跳过操作码，再对齐到方法字节码中的下一个四字节边界。
-fn switch_start(pc: usize) -> usize {
-    (pc + 4) & !3
-}
-
-pub fn lookupswitch(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let mut pc0 = switch_start(frame.pc);
-
-    // 获取默认跳转地址
-    let default_offset = u8s_to_i32(&frame.code[pc0..pc0 + 4]);
-    pc0 += 4;
-
-    // 获取匹配的键值对数量
-    let npairs = u8s_to_i32(&frame.code[pc0..pc0 + 4]);
-    pc0 += 4;
-
-    // 弹出栈顶的key
-    let key = frame.popi64() as i32;
-
-    for _ in 0..npairs {
-        let match_key = u8s_to_i32(&frame.code[pc0..pc0 + 4]);
-        let match_offset = u8s_to_i32(&frame.code[pc0 + 4..pc0 + 8]);
-        pc0 += 8;
-        if key == match_key {
-            frame.pc = (frame.pc as i32 + match_offset) as usize;
-            //return;
-            return Ok(());
-        }
-    }
-    // 没有匹配，跳转到默认地址
-    frame.pc = (frame.pc as i32 + default_offset) as usize;
-    Ok(())
-}
-
-pub fn tableswitch(frame: &mut StackFrame) ->Result<(),Throwable>{
-    let mut pc0 = switch_start(frame.pc);
-
-    // 获取默认跳转地址
-    let default_offset = u8s_to_i32(&frame.code[pc0..pc0 + 4]);
-    pc0 += 4;
-
-    // 获取最低值和最高值
-    let low = u8s_to_i32(&frame.code[pc0..pc0 + 4]);
-    pc0 += 4;
-    let high = u8s_to_i32(&frame.code[pc0..pc0 + 4]);
-    pc0 += 4;
-
-    // 计算跳转表的长度
-    let _jump_table_length = (high - low + 1) as usize;
-
-    // 弹出栈顶的key
-    let key = frame.popi64() as i32;
-
-    if key < low || key > high {
-        // 如果key不在范围内，跳转到默认地址
-        frame.pc = (frame.pc as i32 + default_offset) as usize;
+    let offset = if (low..=high).contains(&key) {
+        words[(i64::from(key) - i64::from(low)) as usize]
     } else {
-        // 在跳转表中查找跳转偏移量
-        let index = (key - low) as usize;
-        let offset = u8s_to_i32(&frame.code[pc0 + index * 4..pc0 + (index + 1) * 4]);
-        frame.pc = (frame.pc as i32 + offset) as usize;
-    }
-    Ok(())
+        *default
+    };
+    jump(frame, i32::from_be_bytes(offset))
 }
-
-
-// 辅助函数：将四个 u8 转换为 i32
-fn u8s_to_i32(bytes: &[u8]) -> i32 {
-    ((bytes[0] as i32) << 24)
-        | ((bytes[1] as i32) << 16)
-        | ((bytes[2] as i32) << 8)
-        | (bytes[3] as i32)
-}
-
-

@@ -1,28 +1,72 @@
 use crate::{
-    classfile::class::{Class, ConstantPoolInfo},
+    classfile::class::{Class, ConstantPoolInfo, FieldAccessFlag},
     common::{
-        error::{Exception, JvmError, Throwable},
+        error::{ClassChangeType, Exception, JvmError, Throwable},
         param::DataType,
         stack_frame::StackFrame,
         value::{self, StackFrameValue},
     },
-    runtime::{
-        heap::Heap,
-        metaspace::Metaspace,
-    },
+    runtime::{heap::Heap, metaspace::Metaspace},
 };
 
-// 实例字段和静态字段都必须使用 NameAndType 中的完整字段描述符。
-pub(super) fn field_name_and_descriptor(class: &Class, index: u16) -> Result<(&String, &String), Throwable> {
+// 四条字段指令都按 Fieldref 里的类名、字段名和描述符解析。
+pub(super) fn field_ref<'a>(
+    frame: &StackFrame,
+    class: &'a Class,
+) -> Result<(&'a String, &'a String, &'a String), Throwable> {
+    let Some(&[_, hi, lo, ..]) = frame.code.get(frame.pc..) else {
+        return Err(frame.verify_error("Truncated field instruction"));
+    };
+    let index = u16::from_be_bytes([hi, lo]);
     let pool = &class.constant_pool;
-    if let Some(ConstantPoolInfo::NameAndType(name, descriptor)) = pool.get(index as usize) {
-        if let (Some(ConstantPoolInfo::Utf8(name)), Some(ConstantPoolInfo::Utf8(descriptor))) =
-            (pool.get(*name as usize), pool.get(*descriptor as usize))
-        {
-            return Ok((name, descriptor));
+    let Some(ConstantPoolInfo::Fieldref(owner, signature)) = pool.get(index as usize) else {
+        return Err(frame.verify_error("Invalid field reference"));
+    };
+    let owner = class
+        .class_name_at(*owner)
+        .ok_or_else(|| frame.verify_error("Invalid field owner"))?;
+    let Some(ConstantPoolInfo::NameAndType(name, descriptor)) = pool.get(*signature as usize)
+    else {
+        return Err(frame.verify_error("Invalid field NameAndType"));
+    };
+    let (Some(ConstantPoolInfo::Utf8(name)), Some(ConstantPoolInfo::Utf8(descriptor))) =
+        (pool.get(*name as usize), pool.get(*descriptor as usize))
+    else {
+        return Err(frame.verify_error("Invalid field signature"));
+    };
+    Ok((owner, name, descriptor))
+}
+
+pub(super) fn check_field_kind(
+    owner: &str,
+    name: &str,
+    flags: u16,
+    is_static: bool,
+) -> Result<(), Throwable> {
+    if FieldAccessFlag::Static.is_set(flags) != is_static {
+        return Err(JvmError::IncompatibleClassChangeError {
+            class_name: owner.to_owned(),
+            change_type: ClassChangeType::StaticNonStaticChanged,
+            message: name.to_owned(),
         }
+        .into());
     }
-    Err(JvmError::class_format(&class.class_name, "Invalid field NameAndType", None).into())
+    Ok(())
+}
+
+fn instance_field(
+    frame: &mut StackFrame,
+    metaspace: &Metaspace,
+) -> Result<(u32, u32, DataType), Throwable> {
+    let (owner, name, descriptor) = field_ref(frame, &metaspace.classes[frame.class])?;
+    let id = match frame.pop_operand()? {
+        StackFrameValue::Reference(id) => id,
+        StackFrameValue::Null => return Err(Exception::null_pointer("Null field receiver").into()),
+        _ => return Err(frame.verify_error("Expected field receiver")),
+    };
+    let (_, offset, ty, flags, _) = metaspace.get_field_tuple(owner, name, descriptor)?;
+    check_field_kind(owner, name, flags, false)?;
+    Ok((id, offset, ty))
 }
 
 pub fn putfield(
@@ -30,38 +74,10 @@ pub fn putfield(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let frame_index = vm_stack.len() - 1;
-    let frame = &mut vm_stack[frame_index];
-    let index: u16 = u16::from_be_bytes([frame.code[frame.pc + 1], frame.code[frame.pc + 2]]);
-    let this_class = &metaspace.classes[frame.class];
-    let field_ref: &ConstantPoolInfo = &this_class.constant_pool[index as usize];
-    let value: StackFrameValue = frame.op_stack.pop().unwrap();
-    let stack_frame_value: StackFrameValue = frame.op_stack.pop().unwrap();
-    let object_id = {
-        match stack_frame_value {
-            StackFrameValue::Reference(id) => id,
-            StackFrameValue::Null => return Err(Exception::null_pointer("Null pointer exception").into()),
-            _ => panic!(),
-        }
-    };
-    match field_ref {
-        ConstantPoolInfo::Fieldref(class_index, name_and_type_index) => {
-            // 字段解析从 Fieldref 指定的类开始，同名字段不按对象的运行时类型分派。
-            let owner = this_class
-                .class_name_at(*class_index)
-                .ok_or_else(|| JvmError::class_format(&frame.class_name, "Invalid field owner", None))?;
-            let (field_name, descriptor) =
-                field_name_and_descriptor(this_class, *name_and_type_index)?;
-            let (_field_index, offset, data_type, access_flag, class_name) =
-                metaspace.get_field_tupple(owner, field_name, descriptor)?;
-            if access_flag & 0x0008 == 0 {
-                write_value(heap, object_id, offset, &data_type, value)?;
-            } else {
-                metaspace.put_field_value_to_root(&class_name, &field_name.clone(), value)?;
-            }
-        }
-        _ => panic!(),
-    }
+    let frame = vm_stack.last_mut().unwrap();
+    let value = frame.pop_operand()?;
+    let (id, offset, ty) = instance_field(frame, metaspace)?;
+    write_value(heap, id, offset, &ty, value)?;
     frame.pc += 3;
     Ok(())
 }
@@ -71,49 +87,9 @@ pub fn getfield(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let frame_index = vm_stack.len() - 1;
-    let frame = &mut vm_stack[frame_index];
-    let index: u16 = u16::from_be_bytes([frame.code[frame.pc + 1], frame.code[frame.pc + 2]]);
-    let this_class = &metaspace.classes[frame.class];
-    let field_ref: &ConstantPoolInfo = &this_class.constant_pool[index as usize];
-    let stack_frame_value: StackFrameValue = frame.op_stack.pop().unwrap();
-    let object_id = match stack_frame_value {
-        StackFrameValue::Reference(id) => id,
-        StackFrameValue::Null => {
-            return Err(Throwable::Exception(
-                crate::common::error::Exception::NullPointerException("Null pointer exception".to_string()),
-            ));
-        }
-        _ => {
-            return Err(Throwable::Error(
-                crate::common::error::JvmError::InternalError{message:"Internal error".to_string(),
-                    line_number: line!(),
-                    file_name: file!().to_string(),
-            },
-            ));
-        }
-    };
-    let (owner, field_name, descriptor) = match field_ref {
-        ConstantPoolInfo::Fieldref(class_index, name_and_type_index) => {
-            let owner = this_class
-                .class_name_at(*class_index)
-                .ok_or_else(|| JvmError::class_format(&frame.class_name, "Invalid field owner", None))?;
-            let (field_name, descriptor) =
-                field_name_and_descriptor(this_class, *name_and_type_index)?;
-            (owner, field_name, descriptor)
-        }
-        _ => panic!(),
-    };
-
-    let (_field_index, offset, data_type, access_flag, class_name) =
-        metaspace.get_field_tupple(owner, field_name, descriptor)?;
-    if access_flag & 0x0008 == 0 {
-        frame.op_stack.push(read_value(heap, object_id, offset, &data_type));
-    } else {
-        frame
-            .op_stack
-            .push(metaspace.get_field_value_from_root(&class_name, &field_name.clone())?);
-    }
+    let frame = vm_stack.last_mut().unwrap();
+    let (id, offset, ty) = instance_field(frame, metaspace)?;
+    frame.op_stack.push(read_value(heap, id, offset, &ty));
     frame.pc += 3;
     Ok(())
 }
@@ -129,14 +105,19 @@ pub(crate) fn read_value(heap: &Heap, id: u32, offset: u32, ty: &DataType) -> St
         DataType::Byte => StackFrameValue::Byte(heap.get_field_i8(id, offset)),
         DataType::Boolean => StackFrameValue::Boolean(heap.get_field_i8(id, offset) == 1),
         DataType::Char => StackFrameValue::Int(heap.get_field_i16(id, offset) as u16 as i32),
-        DataType::Reference(_) | DataType::Array { .. } => heap.get_field_ptr(id, offset)
+        DataType::Reference(_) | DataType::Array { .. } => heap
+            .get_field_ptr(id, offset)
             .map_or(StackFrameValue::Null, StackFrameValue::Reference),
         DataType::Unknown => unreachable!(),
     }
 }
 
 pub(crate) fn write_value(
-    heap: &mut Heap, id: u32, offset: u32, ty: &DataType, value: StackFrameValue,
+    heap: &mut Heap,
+    id: u32,
+    offset: u32,
+    ty: &DataType,
+    value: StackFrameValue,
 ) -> Result<(), Throwable> {
     match ty {
         DataType::Int => heap.put_field_i32(id, offset, value::as_i32(&value)?),
@@ -146,7 +127,9 @@ pub(crate) fn write_value(
         DataType::Byte | DataType::Boolean => heap.put_field_i8(id, offset, value::as_i8(&value)?),
         DataType::Char => heap.put_field_i16(id, offset, value::as_i32(&value)? as i16),
         DataType::Short => heap.put_field_i16(id, offset, value::as_i16(&value)?),
-        DataType::Reference(_) | DataType::Array { .. } => heap.put_field_u32(id, offset, value::as_u32(&value)?),
+        DataType::Reference(_) | DataType::Array { .. } => {
+            heap.put_field_u32(id, offset, value::as_u32(&value)?)
+        }
         DataType::Unknown => unreachable!(),
     }
     Ok(())

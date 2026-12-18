@@ -179,7 +179,11 @@ pub mod op_code {
             }
             let frame_index = vm_stack.len() - 1;
             vm_stack[frame_index].instruction_pc = vm_stack[frame_index].pc;
-            let code = vm_stack[frame_index].code[vm_stack[frame_index].pc];
+            let frame = &vm_stack[frame_index];
+            let Some(&code) = frame.code.get(frame.pc) else {
+                runtime.dispatch(frame.verify_error("Missing opcode"), vm_stack)?;
+                continue;
+            };
             log::trace!("{:x} {}.{}{} pc={}", code, vm_stack[frame_index].class_name,
                 vm_stack[frame_index].method_name, vm_stack[frame_index].descriptor,
                 vm_stack[frame_index].pc);
@@ -202,33 +206,8 @@ pub mod op_code {
                 0x0f => dconst_1(&mut vm_stack[frame_index]),
                 0x10 => bipush(&mut vm_stack[frame_index]),
                 0x11 => sipush(&mut vm_stack[frame_index]),
-                0x12 | 0x13 => runtime.execute(vm_stack, ldc),
-                0x14 => runtime.execute(vm_stack, ldc2_w),
-                0x15 => iload(&mut vm_stack[frame_index]),
-                0x16 => lload(&mut vm_stack[frame_index]),
-                0x17 => fload(&mut vm_stack[frame_index]),
-                0x18 => dload(&mut vm_stack[frame_index]),
-                0x19 => aload(&mut vm_stack[frame_index]),
-                0x1a => iload_0(&mut vm_stack[frame_index]),
-                0x1b => iload_1(&mut vm_stack[frame_index]),
-                0x1c => iload_2(&mut vm_stack[frame_index]),
-                0x1d => iload_3(&mut vm_stack[frame_index]),
-                0x1e => lload_0(&mut vm_stack[frame_index]),
-                0x1f => lload_1(&mut vm_stack[frame_index]),
-                0x20 => lload_2(&mut vm_stack[frame_index]),
-                0x21 => lload_3(&mut vm_stack[frame_index]),
-                0x22 => fload_0(&mut vm_stack[frame_index]),
-                0x23 => fload_1(&mut vm_stack[frame_index]),
-                0x24 => fload_2(&mut vm_stack[frame_index]),
-                0x25 => fload_3(&mut vm_stack[frame_index]),
-                0x26 => dload_0(&mut vm_stack[frame_index]),
-                0x27 => dload_1(&mut vm_stack[frame_index]),
-                0x28 => dload_2(&mut vm_stack[frame_index]),
-                0x29 => dload_3(&mut vm_stack[frame_index]),
-                0x2a => aload_0(&mut vm_stack[frame_index]),
-                0x2b => aload_1(&mut vm_stack[frame_index]),
-                0x2c => aload_2(&mut vm_stack[frame_index]),
-                0x2d => aload_3(&mut vm_stack[frame_index]),
+                0x12..=0x14 => runtime.execute(vm_stack, ldc),
+                0x15..=0x2d => load(&mut vm_stack[frame_index], code),
                 0x2e => runtime.execute(vm_stack, iaload),
                 0x2f => runtime.execute(vm_stack, laload),
                 0x30 => runtime.execute(vm_stack, faload),
@@ -237,31 +216,7 @@ pub mod op_code {
                 0x33 => runtime.execute(vm_stack, baload),
                 0x34 => runtime.execute(vm_stack, caload),
                 0x35 => runtime.execute(vm_stack, saload),
-                0x36 => istore(&mut vm_stack[frame_index]),
-                0x37 => lstore(&mut vm_stack[frame_index]),
-                0x38 => fstore(&mut vm_stack[frame_index]),
-                0x39 => dstore(&mut vm_stack[frame_index]),
-                0x3a => astore(&mut vm_stack[frame_index]),
-                0x3b => istore_0(&mut vm_stack[frame_index]),
-                0x3c => istore_1(&mut vm_stack[frame_index]),
-                0x3d => istore_2(&mut vm_stack[frame_index]),
-                0x3e => istore_3(&mut vm_stack[frame_index]),
-                0x3f => lstore_0(&mut vm_stack[frame_index]),
-                0x40 => lstore_1(&mut vm_stack[frame_index]),
-                0x41 => lstore_2(&mut vm_stack[frame_index]),
-                0x42 => lstore_3(&mut vm_stack[frame_index]),
-                0x43 => fstore_0(&mut vm_stack[frame_index]),
-                0x44 => fstore_1(&mut vm_stack[frame_index]),
-                0x45 => fstore_2(&mut vm_stack[frame_index]),
-                0x46 => fstore_3(&mut vm_stack[frame_index]),
-                0x47 => dstore_0(&mut vm_stack[frame_index]),
-                0x48 => dstore_1(&mut vm_stack[frame_index]),
-                0x49 => dstore_2(&mut vm_stack[frame_index]),
-                0x4a => dstore_3(&mut vm_stack[frame_index]),
-                0x4b => astore_0(&mut vm_stack[frame_index]),
-                0x4c => astore_1(&mut vm_stack[frame_index]),
-                0x4d => astore_2(&mut vm_stack[frame_index]),
-                0x4e => astore_3(&mut vm_stack[frame_index]),
+                0x36..=0x4e => store(&mut vm_stack[frame_index], code),
                 0x4f => runtime.execute(vm_stack, iastore),
                 0x50 => runtime.execute(vm_stack, lastore),
                 0x51 => runtime.execute(vm_stack, fastore),
@@ -351,15 +306,9 @@ pub mod op_code {
                 0xa5 => if_acmpeq(&mut vm_stack[frame_index]),
                 0xa6 => if_acmpne(&mut vm_stack[frame_index]),
                 0xa7 => goto(&mut vm_stack[frame_index]),
-                // 0xa8 => jsr(&mut vm_stack[frame_index]),
-                // 0xa9 => ret(&mut vm_stack[frame_index]),
                 0xaa => tableswitch(&mut vm_stack[frame_index]),
                 0xab => lookupswitch(&mut vm_stack[frame_index]),
-                0xac => ireturn(vm_stack),
-                0xad => lreturn(vm_stack),
-                0xae => freturn(vm_stack),
-                0xaf => dreturn(vm_stack),
-                0xb0 => areturn(vm_stack),
+                0xac..=0xb0 => return_value(vm_stack, code),
                 0xb1 => _return(vm_stack),
                 0xb2 => runtime.execute(vm_stack, getstatic),
                 0xb3 => runtime.execute(vm_stack, putstatic),
@@ -387,11 +336,7 @@ pub mod op_code {
                 0xc6 => ifnull(&mut vm_stack[frame_index]),
                 0xc7 => ifnonnull(&mut vm_stack[frame_index]),
                 0xc8 => goto_w(&mut vm_stack[frame_index]),
-                // 0xc9 => jsr_w(&mut vm_stack[frame_index]),
-                _ => {
-                    // 处理未知指令的情况，可以抛出错误或执行默认操作
-                    panic!("Unknown instruction code: 0x{:02X}", code);
-                }
+                _ => Err(vm_stack[frame_index].verify_error(&format!("Unsupported opcode 0x{code:02x}"))),
             };
             let result = result.and_then(|_| runtime.resume(vm_stack));
             if let Err(error) = result {

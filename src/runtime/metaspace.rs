@@ -39,13 +39,16 @@ impl Metaspace {
     }
 
     /// 从 Fieldref 指定的类向上查找，字段名和描述符必须同时匹配。
-    pub fn get_field_tupple(
+    pub fn get_field_tuple(
         &self,
-        class_name: &String,
-        field_name: &String,
+        class_name: &str,
+        field_name: &str,
         descriptor: &str,
     ) -> Result<(u16, u32, DataType, u16, String), Throwable> {
-        let mut class = &self.classes[self.class_map[class_name]];
+        let id = self.class_map.get(class_name).ok_or_else(|| {
+            crate::common::error::JvmError::no_class_def_found(class_name, "Field owner not loaded", None)
+        })?;
+        let mut class = &self.classes[*id];
         loop {
             if let Some(field) = class
                 .field_info
@@ -67,8 +70,8 @@ impl Metaspace {
         }
         Err(Throwable::Error(
             crate::common::error::JvmError::NoSuchFieldError {
-                class_name: class_name.clone(),
-                field_name: field_name.clone(),
+                class_name: class_name.to_owned(),
+                field_name: field_name.to_owned(),
                 field_descriptor: Some(descriptor.to_owned()),
                 message: "NoSuchFieldError".to_string(),
             },

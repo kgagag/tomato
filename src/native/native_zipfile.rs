@@ -47,9 +47,9 @@ pub(super) fn run(
     let result = match op {
         "initIDs" => return Ok(()),
         "open" => {
-            frame.popi64(); // usemmap
-            frame.popi64(); // lastModified
-            if frame.popi64() != 1 {
+            frame.pop_int()?; // usemmap
+            frame.pop_long()?; // lastModified
+            if frame.pop_int()? != 1 {
                 return Err(
                     Exception::UnsupportedOperationException("ZIP open mode".into()).into(),
                 );
@@ -65,17 +65,17 @@ pub(super) fn run(
             Long(id.into())
         }
         "close" => {
-            heap.archives.remove(&(frame.popi64() as u32));
+            heap.archives.remove(&(frame.pop_long()? as u32));
             return Ok(());
         }
         "freeEntry" => {
             // 索引不单独分配内存，生命周期随 ZipFile。
-            frame.popi64();
-            frame.popi64();
+            frame.pop_long()?;
+            frame.pop_long()?;
             return Ok(());
         }
         "getTotal" | "getManifestNum" | "startsWithLOC" | "getCommentBytes" => {
-            let id = frame.popi64() as u32;
+            let id = frame.pop_long()? as u32;
             let zip = &heap.archives.get(&id).ok_or_else(invalid)?.zip;
             match op {
                 "getTotal" => Int(zip.len() as i32),
@@ -110,8 +110,8 @@ pub(super) fn run(
             Reference(dest)
         }
         "getNextEntry" => {
-            let index = frame.popi64() as usize;
-            let id = frame.popi64() as u32;
+            let index = frame.pop_int()? as usize;
+            let id = frame.pop_long()? as u32;
             let zip = &heap.archives.get(&id).ok_or_else(invalid)?.zip;
             Long(if index < zip.len() {
                 (id as i64) << 32 | index as i64
@@ -120,9 +120,9 @@ pub(super) fn run(
             })
         }
         "getEntry" => {
-            let slash = desc == "(J[BZ)J" && frame.popi64() != 0;
+            let slash = desc == "(J[BZ)J" && frame.pop_int()? != 0;
             let bytes = pop_ref(frame)?;
-            let id = frame.popi64() as u32;
+            let id = frame.pop_long()? as u32;
             let name = (0..heap.get_array_length(bytes) as usize)
                 .map(|i| heap.get_basic_array_element(bytes, i).1.unwrap() as u8)
                 .collect();
@@ -136,9 +136,9 @@ pub(super) fn run(
         }
         "read" => {
             let (dest, range) = byte_range(frame, heap)?;
-            let pos = frame.popi64() as u64;
-            let handle = frame.popi64();
-            let id = frame.popi64() as u32;
+            let pos = frame.pop_long()? as u64;
+            let handle = frame.pop_long()?;
+            let id = frame.pop_long()? as u32;
             if (handle >> 32) as u32 != id {
                 return Err(invalid());
             }
@@ -165,11 +165,11 @@ pub(super) fn run(
         }
         _ => {
             let which = if op == "getEntryBytes" {
-                frame.popi64()
+                frame.pop_int()?
             } else {
                 0
             };
-            let handle = frame.popi64();
+            let handle = frame.pop_long()?;
             let id = (handle >> 32) as u32;
             let Archive { zip, raw } = heap.archives.get_mut(&id).ok_or_else(invalid)?;
             let entry = zip

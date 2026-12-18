@@ -71,7 +71,7 @@ pub fn trace(
     op: &str,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    let index = (op == "getStackTraceElement").then(|| frame.popi64() as usize);
+    let index = if op == "getStackTraceElement" { Some(frame.pop_int()? as usize) } else { None };
     let Some(Reference(id)) = frame.op_stack.pop() else {
         return Err(Exception::null_pointer("Throwable").into());
     };

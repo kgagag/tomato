@@ -17,6 +17,22 @@ pub enum StackFrameValue {
     Null
 }
 
+impl StackFrameValue {
+    // JVM 的窄整数在操作数栈中按 int 计算，U32 仅用于局部变量表中的宽类型槽。
+    #[inline]
+    pub fn int_value(self) -> Option<i32> {
+        match self {
+            Self::Int(n) => Some(n),
+            Self::Byte(n) => Some(i32::from(n)),
+            Self::Short(n) => Some(i32::from(n)),
+            Self::Char(n) => Some(i32::from(n as u16)),
+            Self::CHARACTER(n) => Some(n as i32),
+            Self::Boolean(n) => Some(i32::from(n)),
+            _ => None,
+        }
+    }
+}
+
 pub fn number_to_u32tuple(v: &StackFrameValue) -> (u32, u32) {
     let fv = match v {
         StackFrameValue::Int(data) => *data as u64,

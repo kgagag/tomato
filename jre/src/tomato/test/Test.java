@@ -305,6 +305,7 @@ public class Test {
 
         // 单线程缓存、配置文件和固定种子随机序列
         reportTest("ConcurrentMap", ConcurrentMapTest.test());
+        reportTest("ConcurrentMap", ConcurrentMapTest.testEntry());
         reportTest("Properties", PropertiesTest.test());
         reportTest("Random", RandomTest.test());
         reportTest("RandomGaussian", RandomGaussianTest.test());
@@ -370,6 +371,7 @@ public class Test {
 
         // 文件、共享描述符和缓冲流
         reportTest("File", FileTest.test());
+        reportTest("File", FileTest.testDirectoryAccess());
         reportTest("FileInput", FileInputTest.test());
         reportTest("FileOutput", FileOutputTest.test());
         reportTest("FileDescriptor", FileDescriptorTest.test());

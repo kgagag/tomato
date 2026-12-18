@@ -76,7 +76,7 @@ public class WideProbe {
 def compile_tests(work, gson, spring=None):
     suites = {"ComparisonMatrixTest": 328, "RegexMatrixTest": 196,
               "TypeMatrixTest": 196, "ReflectArrayMatrixTest": 400,
-              "NetworkProbe": 14, "AnnotationProbe": 8, "NioProbe": 412, "ZipProbe": 31,
+              "NetworkProbe": 14, "AnnotationProbe": 8, "NioProbe": 414, "ZipProbe": 31,
               "ArithmeticProbe": 220, "RuntimeApiProbe": 22,
               "RegressionProbe": regression_probe(work), "WideProbe": wide_probe(work)}
     classes = work / "classes"
@@ -186,6 +186,32 @@ def compare_jar(work, binary, timeout):
     return 14
 
 
+def compare_invalid_bytecode(work, binary, timeout):
+    # With -g:none, empty main has one instruction and no nested Code attributes.
+    source = work / "Broken.java"
+    source.write_text("public class Broken { public static void main(String[] args) {} }")
+    subprocess.run(["javac", "--release", "8", "-g:none", source], check=True)
+    data = source.with_suffix(".class").read_bytes()
+    empty_main = bytes.fromhex("0000 0001 00000001 b1 0000 0000")
+    if data.count(empty_main) != 1:
+        raise RuntimeError("Cannot locate empty main method")
+    # iadd, unknown instruction, truncated ldc2_w/invocations, ireturn, fall-through
+    opcodes = [0x60, 0xff, 0x14, 0xb8, 0xb9, 0xac, 0x00]
+    for op in opcodes:
+        code = empty_main[:8] + bytes([op]) + empty_main[9:]
+        with ZipFile(work / "broken.jar", "w") as jar:
+            jar.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nMain-Class: Broken\n\n")
+            jar.writestr("Broken.class", data.replace(empty_main, code))
+        for exe in ("java", binary):
+            result = subprocess.run([exe, "-jar", "broken.jar"], cwd=work,
+                                    capture_output=True, timeout=timeout)
+            if (result.returncode != 1 or result.stdout or b"java.lang.VerifyError" not in result.stderr
+                    or b"panicked" in result.stderr):
+                raise RuntimeError(f"Invalid opcode test {op:#x}: {result!r}")
+    print(f"InvalidBytecode: {len(opcodes)} matched")
+    return len(opcodes)
+
+
 def compare_streams(work, binary, timeout):
     def read(command):
         result = subprocess.run(command, cwd=work, input="你好🍅\n".encode(),
@@ -236,9 +262,10 @@ def main():
         for suite, count in suites.items():
             compare(work, binary, suite, count, args.timeout)
         jar = compare_jar(work, binary, args.timeout)
+        invalid = compare_invalid_bytecode(work, binary, args.timeout)
         streams = compare_streams(work, binary, args.timeout)
         uncaught = compare_uncaught(work, binary, args.timeout)
-        print(f"Total: {sum(suites.values()) + streams + uncaught + jar} matched")
+        print(f"Total: {sum(suites.values()) + streams + uncaught + jar + invalid} matched")
 
 
 if __name__ == "__main__":

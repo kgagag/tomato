@@ -184,7 +184,7 @@ pub fn library(
     op: &str,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    let builtin = op == "load" && frame.popi64() != 0;
+    let builtin = op == "load" && frame.pop_int()? != 0;
     let arg = frame.op_stack.pop().unwrap();
     let name = java::convert_to_rust_string(arg, stack, heap, space)?;
     let mapped = |s: &str| {
@@ -208,9 +208,9 @@ pub fn library(
         }
         "load" => {
             let id = super::native_io::pop_ref(stack.last_mut().unwrap())?;
-            let (_, offset, ..) = space.get_field_tupple(
-                &"java/lang/ClassLoader$NativeLibrary".into(),
-                &"loaded".into(),
+            let (_, offset, ..) = space.get_field_tuple(
+                "java/lang/ClassLoader$NativeLibrary",
+                "loaded",
                 "Z",
             )?;
             heap.put_field_i8(id, offset, (builtin && name == "net") as i8);

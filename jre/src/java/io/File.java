@@ -26,20 +26,13 @@ public class File implements Comparable<File>, Serializable {
 
     public java.net.URI toURI() { return toPath().toUri(); }
 
-    private boolean accessible(java.nio.file.AccessMode mode) {
-        if (isInvalid()) return false;
-        try {
-            java.nio.file.Path p = toPath();
-            p.getFileSystem().provider().checkAccess(p, mode);
-            return true;
-        } catch (IOException e) {
-            return false;
-        }
-    }
+    private static native boolean canRead0(String path);
+    private static native boolean canWrite0(String path);
+    private static native boolean canExecute0(String path);
 
-    public boolean canRead() { return accessible(java.nio.file.AccessMode.READ); }
-    public boolean canWrite() { return accessible(java.nio.file.AccessMode.WRITE); }
-    public boolean canExecute() { return accessible(java.nio.file.AccessMode.EXECUTE); }
+    public boolean canRead() { return !isInvalid() && canRead0(path); }
+    public boolean canWrite() { return !isInvalid() && canWrite0(path); }
+    public boolean canExecute() { return !isInvalid() && canExecute0(path); }
 
     public File(String parent, String child) {
         this(join(parent, child));

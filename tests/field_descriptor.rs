@@ -1,18 +1,20 @@
 use std::io::Cursor;
 use tomato::{
-    classfile::class::{Class, ConstantPoolInfo as Cp},
+    classfile::class::{Class, ConstantPoolInfo as Cp, FieldAccessFlag},
     classloader::class_loader::{get_field, parse_method_field},
     common::{
         error::{JvmError, Throwable},
         stack_frame::StackFrame,
         value::StackFrameValue::{Int, Reference},
     },
-    interpreter::instructions::opcode_field::{getfield, putfield},
+    interpreter::instructions::{
+        opcode_field::{getfield, putfield},
+        opcode_static::{getstatic, putstatic},
+    },
     runtime::vm::Vm,
 };
 
-#[test]
-fn fieldref_skips_a_same_named_field_with_the_wrong_descriptor() {
+fn classes() -> (Vm, u32) {
     let mut vm = Vm::create();
     let (heap, metaspace) = (&mut vm.heap, &mut vm.metaspace);
     // Parent.value:I，Child.value:J。旧调用方仍引用 Child.value:I。
@@ -52,6 +54,13 @@ fn fieldref_skips_a_same_named_field_with_the_wrong_descriptor() {
         Cp::Utf8("F".into()),
     ];
     let id = heap.create_object(child).unwrap() as u32;
+    (vm, id)
+}
+
+#[test]
+fn fieldref_skips_a_same_named_field_with_the_wrong_descriptor() {
+    let (mut vm, id) = classes();
+    let (heap, metaspace) = (&mut vm.heap, &mut vm.metaspace);
     let parent_offset = metaspace.classes[0].field_info["value"].offset;
     let child_offset = metaspace.classes[1].field_info["value"].offset;
     heap.put_field_i32(id, parent_offset, 11);
@@ -81,4 +90,60 @@ fn fieldref_skips_a_same_named_field_with_the_wrong_descriptor() {
         getfield(&mut frames, heap, metaspace),
         Err(Throwable::Error(JvmError::NoSuchFieldError { field_descriptor: Some(d), .. })) if d == "F"
     ));
+}
+
+#[test]
+fn field_opcodes_require_the_matching_static_flag() {
+    let (mut vm, id) = classes();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    let mut frames = vec![StackFrame::new(
+        1,
+        2,
+        0,
+        vec![0xb2, 0, 1, 0xb3, 0, 1, 0xb4, 0, 1, 0xb5, 0, 1],
+        "test".into(),
+        "()V".into(),
+        "Child".into(),
+    )];
+    let mismatch = |result| {
+        assert!(matches!(
+            result,
+            Err(Throwable::Error(
+                JvmError::IncompatibleClassChangeError { .. }
+            ))
+        ))
+    };
+    mismatch(getstatic(&mut frames, heap, space));
+    frames[0].pc = 3;
+    frames[0].op_stack.push(Int(42));
+    mismatch(putstatic(&mut frames, heap, space));
+
+    let field = space.classes[0].field_info.get_mut("value").unwrap();
+    field.access_flag |= FieldAccessFlag::Static as u16;
+    field.value = Int(7);
+    frames[0].pc = 6;
+    frames[0].op_stack = vec![Reference(id)];
+    mismatch(getfield(&mut frames, heap, space));
+    frames[0].pc = 9;
+    frames[0].op_stack = vec![Reference(id), Int(42)];
+    mismatch(putfield(&mut frames, heap, space));
+    assert_eq!(space.classes[0].field_info["value"].value, Int(7));
+}
+
+#[test]
+fn invalid_field_reference_and_missing_receiver_do_not_panic() {
+    let (mut vm, id) = classes();
+    for code in [
+        vec![0xb4, 0],
+        vec![0xb4, 0, 255],
+        vec![0xb4, 0, 2],
+        vec![0xb4, 0, 1],
+    ] {
+        let mut frame = StackFrame::new(1, 2, 0, code, "test".into(), "()V".into(), "Child".into());
+        if frame.code != [0xb4, 0, 1] {
+            frame.op_stack.push(Reference(id));
+        }
+        let err = getfield(&mut vec![frame], &mut vm.heap, &mut vm.metaspace).unwrap_err();
+        assert_eq!(err.type_name(), "VerifyError");
+    }
 }

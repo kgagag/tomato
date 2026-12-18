@@ -1,17 +1,21 @@
-use crate::{common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue}, utils::u8c::u8s_to_u16};
+use crate::common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue};
 
-pub fn bipush(frame: &mut StackFrame) ->Result<(),Throwable> {
-    let u: u8 = frame.code[frame.pc + 1];
-    frame.op_stack.push(StackFrameValue::Byte(u as i8));
+pub fn bipush(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let Some(&[_, value, ..]) = frame.code.get(frame.pc..) else {
+        return Err(frame.verify_error("Truncated bipush"));
+    };
+    frame.op_stack.push(StackFrameValue::Byte(value as i8));
     frame.pc += 2;
     Ok(())
 }
 
-pub fn sipush(frame: &mut StackFrame) ->Result<(),Throwable> {
-    let v = u8s_to_u16(&frame.code[frame.pc + 1..frame.pc + 3]) as i16;
+pub fn sipush(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let Some(&[_, hi, lo, ..]) = frame.code.get(frame.pc..) else {
+        return Err(frame.verify_error("Truncated sipush"));
+    };
     frame
         .op_stack
-        .push(StackFrameValue::Short(v));
+        .push(StackFrameValue::Short(i16::from_be_bytes([hi, lo])));
     frame.pc += 3;
     Ok(())
 }

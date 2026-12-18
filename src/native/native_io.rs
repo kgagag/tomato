@@ -91,6 +91,9 @@ pub fn file_op(
         })),
         "getLength" => Long(path.metadata().map_or(0, |m| m.len() as i64)),
         "mkdir0" => Int(fs::create_dir(path).is_ok() as i32),
+        "canRead0" => Int(can_access(&name, "READ") as i32),
+        "canWrite0" => Int(can_access(&name, "WRITE") as i32),
+        "canExecute0" => Int(can_access(&name, "EXECUTE") as i32),
         "delete0" => {
             let result = if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                 fs::remove_dir(path)
@@ -141,7 +144,7 @@ fn descriptor(
     let stream = pop_ref(frame)?;
     let class = &metaspace.classes[heap.get_object_class_id(stream as usize)? as usize];
     let (_, offset, ..) =
-        metaspace.get_field_tupple(&class.class_name, &"fd".into(), "Ljava/io/FileDescriptor;")?;
+        metaspace.get_field_tuple(&class.class_name, "fd", "Ljava/io/FileDescriptor;")?;
     heap.get_field_ptr(stream, offset)
         .ok_or_else(|| Exception::null_pointer("FileDescriptor").into())
 }
@@ -152,7 +155,7 @@ pub fn open(
     metaspace: &Metaspace,
     output: bool,
 ) -> Result<(), Throwable> {
-    let append = output && frame.popi64() != 0;
+    let append = output && frame.pop_int()? != 0;
     let name = path(pop_ref(frame)?, heap, metaspace)?;
     let fd = descriptor(frame, heap, metaspace)?;
     let mut options = OpenOptions::new();
@@ -188,8 +191,8 @@ pub(super) fn byte_range(
     frame: &mut StackFrame,
     heap: &Heap,
 ) -> Result<(u32, Range<usize>), Throwable> {
-    let len = frame.popi64() as i32;
-    let off = frame.popi64() as i32;
+    let len = frame.pop_int()?;
+    let off = frame.pop_int()?;
     let id = pop_ref(frame)?;
     if !heap.is_array(id as usize) || heap.get_array_info(id) != (None, 8, 1) {
         return Err(Exception::IllegalArgumentException("Expected byte[]".into()).into());
@@ -202,12 +205,12 @@ pub(super) fn byte_range(
 
 pub fn crc32(frame: &mut StackFrame, heap: &Heap, op: &str) -> Result<(), Throwable> {
     let bytes = if op == "update" {
-        vec![frame.popi64() as u8]
+        vec![frame.pop_int()? as u8]
     } else {
         let (id, range) = byte_range(frame, heap)?;
         range.map(|i| heap.get_basic_array_element(id, i).1.unwrap() as u8).collect()
     };
-    let mut crc = crc32fast::Hasher::new_with_initial(frame.popi64() as u32);
+    let mut crc = crc32fast::Hasher::new_with_initial(frame.pop_int()? as u32);
     crc.update(&bytes);
     frame.op_stack.push(Int(crc.finalize() as i32));
     Ok(())
@@ -325,7 +328,7 @@ pub fn stream_op(
             frame.op_stack.push(Int(left.min(i32::MAX as u64) as i32));
         }
         "skip" | "skip0" => {
-            let offset = frame.popi64();
+            let offset = frame.pop_long()?;
             let fd = descriptor(frame, heap, metaspace)?;
             opened(heap, fd)?
                 .seek(SeekFrom::Current(offset))
@@ -364,7 +367,7 @@ pub fn stream_op(
         "write" | "writeBytes" => {
             frame.op_stack.pop(); // append 已在打开文件时设置。
             let buf = if op == "write" {
-                vec![frame.popi64() as u8]
+                vec![frame.pop_int()? as u8]
             } else {
                 let (id, range) = byte_range(frame, heap)?;
                 range
@@ -397,12 +400,12 @@ pub fn file_channel(
     op: &str,
 ) -> Result<(), Throwable> {
     if op == "open0" {
-        let truncate = frame.popi64() != 0;
-        let exclusive = frame.popi64() != 0;
-        let create = frame.popi64() != 0;
-        let append = frame.popi64() != 0;
-        let write = frame.popi64() != 0;
-        let read = frame.popi64() != 0;
+        let truncate = frame.pop_int()? != 0;
+        let exclusive = frame.pop_int()? != 0;
+        let create = frame.pop_int()? != 0;
+        let append = frame.pop_int()? != 0;
+        let write = frame.pop_int()? != 0;
+        let read = frame.pop_int()? != 0;
         let name = path(pop_ref(frame)?, heap, space)?;
         let fd = pop_ref(frame)?;
         let opened = OpenOptions::new().read(read).write(write).append(append)
@@ -422,7 +425,7 @@ pub fn file_channel(
         frame.op_stack.push(Int(result));
         return Ok(());
     }
-    let offset = if matches!(op, "seek0" | "truncate0") { frame.popi64() as u64 } else { 0 };
+    let offset = if matches!(op, "seek0" | "truncate0") { frame.pop_long()? as u64 } else { 0 };
     let fd = descriptor(frame, heap, space)?;
     let file = opened(heap, fd)?;
     match op {
@@ -449,8 +452,8 @@ pub fn attributes(
     op: &str,
 ) -> Result<(), Throwable> {
     if op == "setTimes0" {
-        let accessed = frame.popi64();
-        let modified = frame.popi64();
+        let accessed = frame.pop_long()?;
+        let modified = frame.pop_long()?;
         let name = path(pop_ref(frame)?, heap, space)?;
         let time = |ms: i64| {
             let delta = std::time::Duration::from_millis(ms.unsigned_abs());
@@ -467,7 +470,7 @@ pub fn attributes(
         let file = File::open(name);
         return file.and_then(|f| f.set_times(times)).map_err(io_error);
     }
-    let follow = frame.popi64() != 0;
+    let follow = frame.pop_int()? != 0;
     let name = path(pop_ref(frame)?, heap, space)?;
     let metadata = if follow { fs::metadata(name) } else { fs::symlink_metadata(name) };
     let m = match metadata {
@@ -509,17 +512,31 @@ pub fn file_check(
         #[cfg(not(unix))]
         { fs::canonicalize(name).map_err(io_error)? == fs::canonicalize(arg).map_err(io_error)? }
     } else {
-        match arg.as_str() {
-            "READ" => File::open(name).is_ok(),
-            "WRITE" => OpenOptions::new().write(true).open(name).is_ok(),
-            #[cfg(unix)]
-            "EXECUTE" => {
-                use std::os::unix::fs::PermissionsExt;
-                fs::metadata(name).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-            }
-            _ => false,
-        }
+        can_access(&name, &arg)
     };
     frame.op_stack.push(Int(ok as i32));
     Ok(())
+}
+
+// 检查权限不打开目标，目录的写权限与能否作为文件打开是两回事。
+#[cfg(unix)]
+fn can_access(path: &str, mode: &str) -> bool {
+    use rustix::fs::{access, Access};
+    let permission = match mode {
+        "READ" => Access::READ_OK,
+        "WRITE" => Access::WRITE_OK,
+        "EXECUTE" => Access::EXEC_OK,
+        _ => return false,
+    };
+    access(path, permission).is_ok()
+}
+
+#[cfg(not(unix))]
+fn can_access(path: &str, mode: &str) -> bool {
+    let Ok(metadata) = fs::metadata(path) else { return false };
+    match mode {
+        "READ" => metadata.is_dir() || File::open(path).is_ok(),
+        "WRITE" => metadata.is_dir() || OpenOptions::new().write(true).open(path).is_ok(),
+        _ => false,
+    }
 }

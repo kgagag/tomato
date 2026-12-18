@@ -20,7 +20,7 @@ fn closed() -> Exception {
 }
 
 fn port(frame: &mut StackFrame) -> Result<u16, Throwable> {
-    u16::try_from(frame.popi64())
+    u16::try_from(frame.pop_int()?)
         .map_err(|_| Exception::IllegalArgumentException("Invalid port".into()).into())
 }
 
@@ -89,7 +89,7 @@ pub fn socket(
     match op {
         "shutdown0" => {
             use std::net::Shutdown;
-            let how = if frame.popi64() != 0 {
+            let how = if frame.pop_int()? != 0 {
                 Shutdown::Write
             } else {
                 Shutdown::Read
@@ -98,11 +98,11 @@ pub fn socket(
             stream.shutdown(how).map_err(io_error)?;
         }
         "configure0" => {
-            let linger = frame.popi64();
-            let reuse = frame.popi64() != 0;
-            let keep_alive = frame.popi64() != 0;
-            let no_delay = frame.popi64() != 0;
-            let timeout = frame.popi64();
+            let linger = frame.pop_int()?;
+            let reuse = frame.pop_int()? != 0;
+            let keep_alive = frame.pop_int()? != 0;
+            let no_delay = frame.pop_int()? != 0;
+            let timeout = frame.pop_int()?;
             let stream = heap.sockets.get(&pop_ref(frame)?).ok_or_else(closed)?;
             let socket = socket2::SockRef::from(stream);
             let duration = (timeout > 0).then(|| Duration::from_millis(timeout as u64));
@@ -114,7 +114,7 @@ pub fn socket(
             socket.set_linger(linger).map_err(io_error)?;
         }
         "address0" => {
-            let local = frame.popi64() != 0;
+            let local = frame.pop_int()? != 0;
             let stream = heap.sockets.get(&pop_ref(frame)?).ok_or_else(closed)?;
             let addr = if local {
                 stream.local_addr()
@@ -135,7 +135,7 @@ pub fn socket(
                 .push(crate::common::value::StackFrameValue::Reference(id));
         }
         "connect0" => {
-            let timeout = frame.popi64();
+            let timeout = frame.pop_int()?;
             let port = port(frame)?;
             let host = java::string_units(pop_ref(frame)?, heap, space)?;
             let host = String::from_utf16(&host)

@@ -37,6 +37,8 @@ public class NioProbe {
         Path src = dir.resolve("番茄.txt"), dst = dir.resolve("copy.txt");
         Files.createDirectory(dir);
         try {
+            check("directory-access", dir.toFile().canWrite() && Files.isWritable(dir));
+            check("absent-access", !Files.isReadable(src) && !Files.isWritable(src));
             check("relativize", dir.relativize(src).equals(src.getFileName()));
             check("subpath", src.subpath(0, 1).equals(dir));
             check("file", src.toFile().toPath().equals(src));

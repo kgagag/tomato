@@ -3,45 +3,33 @@ use crate::{interpreter::instructions::opcode_thread::MethodLock, native::native
 use crate::classfile::class::{AttributeInfo, MethodAccessFlag, MethodInfo};
 use crate::common::error::{JvmError, Throwable};
 
-use super::{param::DataType, value::{number_to_u32tuple, StackFrameValue}};
-/**
- * 栈桢
- */
+use super::{
+    param::DataType,
+    value::{number_to_u32tuple, StackFrameValue as Value},
+};
+
 #[derive(Debug)]
 pub struct StackFrame {
-    // //指令
-    // pub code: Vec<u8>,
-    //程序计数器
     pub pc: usize,
-    // //局部变量表
-    pub local: Vec<StackFrameValue>,
-    // //操作数栈
-    pub op_stack : Vec<StackFrameValue>,
-    // //类
+    pub local: Vec<Value>,
+    pub op_stack: Vec<Value>,
     pub class: usize,
-
     pub max_stack: u16,
-
     pub max_locals: u16,
-
     pub code: Vec<u8>,
-
-    //pub code_attr: CodeAttribute,
 
     // 所属 java.lang.Thread 的对象 ID。启动阶段未绑定时为 0。
     pub thread_object: u32,
     pub(crate) method_lock: MethodLock,
     pub(crate) pause: Option<Pause>,
 
-    pub method_name:String,
-
-    pub descriptor:String,
-
-    pub class_name:String,
+    pub method_name: String,
+    pub descriptor: String,
+    pub class_name: String,
 
     // 调用指令已推进 pc，异常表匹配仍要用调用指令的起始位置。
     pub instruction_pc: usize,
-    pub throwable_id: u32
+    pub throwable_id: u32,
 }
 
 impl StackFrame {
@@ -50,20 +38,18 @@ impl StackFrame {
         max_stack: u16,
         max_locals: u16,
         code: Vec<u8>,
-        //code_attr: CodeAttribute,
-        method_name:String,
-        descriptor:String,
-        class_name:String
+        method_name: String,
+        descriptor: String,
+        class_name: String,
     ) -> StackFrame {
-        let mut stake_frame = StackFrame {
+        StackFrame {
             pc: 0,
             class,
-            local: Vec::new(),
+            local: vec![Value::Byte(0); max_locals as usize],
             op_stack: Vec::new(),
             max_stack,
             max_locals,
             code,
-            //code_attr,
             thread_object: 0,
             method_lock: MethodLock::None,
             pause: None,
@@ -71,44 +57,67 @@ impl StackFrame {
             descriptor,
             class_name,
             instruction_pc: 0,
-            throwable_id: 0
-        };
-        for _i in 0..stake_frame.max_locals as usize {
-            stake_frame.local.push(StackFrameValue::Byte(0));
+            throwable_id: 0,
         }
-        stake_frame
     }
 
-    pub fn popi64(&mut self) -> i64 {
-        let value = self.op_stack.pop();
-        if value.is_none() {
-            return 0;
+    #[cold]
+    pub fn verify_error(&self, reason: &str) -> Throwable {
+        JvmError::VerifyError {
+            class_name: self.class_name.clone(),
+            bytecode_offset: self.instruction_pc as u32,
+            verification_error: reason.into(),
+            message: format!(
+                "Invalid bytecode in {}{}",
+                self.method_name, self.descriptor
+            ),
         }
-        match value.unwrap() {
-            StackFrameValue::Int(data) => data as i64,
-            StackFrameValue::Byte(data) => data as i64,
-            StackFrameValue::Char(data) => data as i64,
-            StackFrameValue::Long(data) => data ,
-            StackFrameValue::Short(data) => data as i64,
-            StackFrameValue::U32(data) => data as i64,
-            StackFrameValue::CHARACTER(data) => data as i64,
-            StackFrameValue::Boolean(data) => data as i64,
-            StackFrameValue::Double(data) => data as i64,
-            StackFrameValue::Float(data) => data as i64,
-            StackFrameValue::Reference(data) => data as i64,
-            StackFrameValue::U64(data) => data as i64,
-            StackFrameValue::Null => 0,
-         }
+        .into()
     }
 
-    pub fn popf64(&mut self) -> f64 {
-        let value = self.op_stack.pop().unwrap();
-        match value {
-            StackFrameValue::Double(data) => data ,
-            StackFrameValue::Float(data) => data as f64,
-            _ => {
-                panic!("wrong value type:{:?}",value);
-            }
+    #[inline]
+    pub fn pop_operand(&mut self) -> Result<Value, Throwable> {
+        self.op_stack
+            .pop()
+            .ok_or_else(|| self.verify_error("Operand stack underflow"))
+    }
+
+    #[inline]
+    pub fn pop_int(&mut self) -> Result<i32, Throwable> {
+        self.pop_operand()?
+            .int_value()
+            .ok_or_else(|| self.verify_error("Expected int"))
+    }
+
+    #[inline]
+    pub fn pop_long(&mut self) -> Result<i64, Throwable> {
+        match self.pop_operand()? {
+            Value::Long(n) => Ok(n),
+            _ => Err(self.verify_error("Expected long")),
+        }
+    }
+
+    #[inline]
+    pub fn pop_float(&mut self) -> Result<f32, Throwable> {
+        match self.pop_operand()? {
+            Value::Float(n) => Ok(n),
+            _ => Err(self.verify_error("Expected float")),
+        }
+    }
+
+    #[inline]
+    pub fn pop_double(&mut self) -> Result<f64, Throwable> {
+        match self.pop_operand()? {
+            Value::Double(n) => Ok(n),
+            _ => Err(self.verify_error("Expected double")),
+        }
+    }
+
+    #[inline]
+    pub fn pop_reference(&mut self) -> Result<Value, Throwable> {
+        match self.pop_operand()? {
+            v @ (Value::Reference(_) | Value::Null) => Ok(v),
+            _ => Err(self.verify_error("Expected reference")),
         }
     }
 }
@@ -130,88 +139,58 @@ pub(crate) fn push_stack_frame(
         .into());
     }
 
-    let caller = stack.last_mut().unwrap();
-    let is_static = MethodAccessFlag::Static.is_set(method.access_flag);
-    let mut callee = init_stack_frame(caller, method, usize::from(!is_static));
-    if !is_static {
-        callee.local[0] = caller.op_stack.pop().unwrap();
-    }
-    stack.push(callee);
-    Ok(())
-}
+    let caller = stack
+        .last_mut()
+        .ok_or_else(|| JvmError::class_format(&method.class_name, "Missing caller", None))?;
+    let mut callee =
+        create_stack_frame(method).ok_or_else(|| caller.verify_error("Missing method code"))?;
+    callee.thread_object = caller.thread_object;
 
-pub fn init_stack_frame(
-    frame: &mut StackFrame,
-    method_info: &MethodInfo,
-    start: usize,
-) -> StackFrame {
-    let mut new_stack_frame: StackFrame = create_stack_frame(method_info).unwrap();
-    new_stack_frame.thread_object = frame.thread_object;
-    let mut i: usize = start;
-    let op_stack_len = frame.op_stack.len();
-    let param_len =  method_info.param.len();
-    if !method_info.param.is_empty()  {
-        for j in 0..method_info.param.len() {
-            let v = frame.op_stack[op_stack_len - param_len + j];
-            let param: &DataType = method_info.param.get(j).unwrap();
-            match param {
-                DataType::Byte => {
-                    new_stack_frame.local[i] = v;
-                    i += 1;
+    // 操作数栈里的 long/double 各占一个值，进入局部变量表后各占两个槽。
+    let receiver = usize::from(!MethodAccessFlag::Static.is_set(method.access_flag));
+    let start = caller
+        .op_stack
+        .len()
+        .checked_sub(method.param.len() + receiver)
+        .ok_or_else(|| caller.verify_error("Missing invocation arguments"))?;
+    let args = &caller.op_stack[start..];
+    let mut slot = 0;
+    if receiver != 0 {
+        let dest = callee
+            .local
+            .first_mut()
+            .ok_or_else(|| caller.verify_error("Missing receiver slot"))?;
+        *dest = args[0];
+        slot += 1;
+    }
+    for (param, &value) in method.param.iter().zip(&args[receiver..]) {
+        let invalid = || caller.verify_error("Invalid method argument or local slot");
+        match param {
+            DataType::Long | DataType::Double => {
+                if !matches!(
+                    (param, value),
+                    (DataType::Long, Value::Long(_)) | (DataType::Double, Value::Double(_))
+                ) {
+                    return Err(invalid());
                 }
-                DataType::Char => {
-                    new_stack_frame.local[i] = v;
-                    i += 1;
-                }
-                DataType::Array {
-                    element_type: _,
-                    depth: _,
-                } => {
-                    new_stack_frame.local[i] = v;
-                    i += 1;
-                }
-                DataType::Boolean => {
-                    new_stack_frame.local[i] = v;
-                    i += 1;
-                }
-                DataType::Double => {
-                    let u32tuple: (u32, u32) = number_to_u32tuple(&v);
-                    new_stack_frame.local[i] = StackFrameValue::U32(u32tuple.0);
-                    new_stack_frame.local[i + 1] = StackFrameValue::U32(u32tuple.1);
-                    i += 2;
-                }
-                DataType::Float => {
-                    new_stack_frame.local[i] = v;
-                    i += 1;
-                }
-                DataType::Int => {
-                    new_stack_frame.local[i] = v;
-                    i += 1;
-                }
-                DataType::Long => {
-                    let u32tuple = number_to_u32tuple(&v);
-                    new_stack_frame.local[i] = StackFrameValue::U32(u32tuple.0);
-                    new_stack_frame.local[i + 1] = StackFrameValue::U32(u32tuple.1);
-                    i += 2;
-                }
-                DataType::Reference(_string) => {
-                    new_stack_frame.local[i] = v;
-                    i += 1;
-                }
-                DataType::Short => {
-                    new_stack_frame.local[i] = v;
-                    i += 1;
-                }
-                _ => panic!(),
+                let (low, high) = number_to_u32tuple(&value);
+                callee
+                    .local
+                    .get_mut(slot..slot + 2)
+                    .ok_or_else(invalid)?
+                    .copy_from_slice(&[Value::U32(low), Value::U32(high)]);
+                slot += 2;
+            }
+            DataType::Unknown => return Err(invalid()),
+            _ => {
+                *callee.local.get_mut(slot).ok_or_else(invalid)? = value;
+                slot += 1;
             }
         }
     }
-
-    for _j in 0..method_info.param.len() {
-        _=  frame.op_stack.pop()
-    }
-
-    new_stack_frame
+    caller.op_stack.truncate(start);
+    stack.push(callee);
+    Ok(())
 }
 
 pub fn create_stack_frame(method_info: &MethodInfo) -> Option<StackFrame> {
@@ -225,10 +204,11 @@ pub fn create_stack_frame(method_info: &MethodInfo) -> Option<StackFrame> {
                     code_attr.code.clone(),
                     method_info.method_name.clone(),
                     method_info.descriptor.clone(),
-                    method_info.class_name.clone()
+                    method_info.class_name.clone(),
                 );
-                if method_info.access_flag & 0x0020 != 0 {
-                    frame.method_lock = if method_info.access_flag & 8 == 0 {
+                if MethodAccessFlag::Synchronized.is_set(method_info.access_flag) {
+                    frame.method_lock = if !MethodAccessFlag::Static.is_set(method_info.access_flag)
+                    {
                         MethodLock::Instance
                     } else {
                         MethodLock::Static
@@ -236,7 +216,7 @@ pub fn create_stack_frame(method_info: &MethodInfo) -> Option<StackFrame> {
                 }
                 return Some(frame);
             }
-            _ => continue, // Explicitly handle other variants
+            _ => continue,
         }
     }
     None

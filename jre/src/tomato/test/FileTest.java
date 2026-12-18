@@ -25,7 +25,19 @@ public class FileTest {
         }
     }
 
+    public static int testDirectoryAccess() throws IOException {
+        File file = create();
+        try {
+            File dir = file.getParentFile();
+            return dir.canWrite() && file.canRead() && file.canWrite()
+                    ? Result.SUCCESS : Result.FAILED;
+        } finally {
+            remove(file);
+        }
+    }
+
     public static void main(String[] args) throws IOException {
+        Result.check("FileTest", testDirectoryAccess(), "testDirectoryAccess");
         Result.check("FileTest", test());
     }
 }

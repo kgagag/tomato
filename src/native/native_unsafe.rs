@@ -259,11 +259,11 @@ pub(super) fn atomic(
 // 地址是 32 位的虚拟偏移，0 表示空指针，堆外缓冲区总量单独限制为 Xmx。
 pub(super) fn memory(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Result<(), Throwable> {
     let value = if op == "putLong" {
-        Some(frame.popi64().to_ne_bytes())
+        Some(frame.pop_long()?.to_ne_bytes())
     } else {
         None
     };
-    let arg = u32::try_from(frame.popi64()).map_err(|_| invalid())?;
+    let arg = u32::try_from(frame.pop_long()?).map_err(|_| invalid())?;
     frame.op_stack.pop();
     match op {
         "allocateMemory" if arg == 0 => frame.op_stack.push(Long(0)),

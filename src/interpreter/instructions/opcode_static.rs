@@ -1,4 +1,4 @@
-use super::opcode_field::{check_field_kind, field_ref};
+use super::opcode_field::{check_field_kind, field_ref, field_value};
 use crate::{
     classloader::class_loader,
     common::{
@@ -13,7 +13,7 @@ fn resolve_static_field(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
-) -> Result<(String, String), Throwable> {
+) -> Result<(String, String, String), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
     let (owner, name, descriptor) = field_ref(frame, &metaspace.classes[frame.class])?;
     let (owner, name, descriptor) = (owner.clone(), name.clone(), descriptor.clone());
@@ -31,12 +31,12 @@ fn resolve_static_field(
         {
             check_field_kind(&candidate, &name, field.access_flag, true)?;
             class_loader::init_class(&candidate, vm_stack, heap, metaspace)?;
-            return Ok((candidate, name));
+            return Ok((candidate, name, descriptor));
         }
         if !visited.insert(class.id) {
             continue;
         }
-        if !class.super_class_name.is_empty() && class.access_flags & 0x0200 == 0 {
+        if !class.super_class_name.is_empty() && !class.is_interface() {
             pending.push(class.super_class_name.clone());
         }
         pending.extend(class.interface_names().into_iter().rev());
@@ -55,8 +55,10 @@ pub fn putstatic(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let (class_name, field_name) = resolve_static_field(vm_stack, heap, metaspace)?;
-    let value = vm_stack.last_mut().unwrap().pop_operand()?;
+    let (class_name, field_name, descriptor) = resolve_static_field(vm_stack, heap, metaspace)?;
+    let frame = vm_stack.last_mut().unwrap();
+    let value = frame.pop_operand()?;
+    let value = field_value(frame, &descriptor, value, heap, metaspace)?;
     metaspace.put_field_value_to_root(&class_name, &field_name, value)
 }
 
@@ -65,8 +67,10 @@ pub fn getstatic(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let (class_name, field_name) = resolve_static_field(vm_stack, heap, metaspace)?;
+    let (class_name, field_name, descriptor) = resolve_static_field(vm_stack, heap, metaspace)?;
     let value = metaspace.get_field_value_from_root(&class_name, &field_name)?;
-    vm_stack.last_mut().unwrap().op_stack.push(value);
+    let frame = vm_stack.last_mut().unwrap();
+    let value = field_value(frame, &descriptor, value, heap, metaspace)?;
+    frame.op_stack.push(value);
     Ok(())
 }

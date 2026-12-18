@@ -35,7 +35,9 @@ pub fn wide(frame: &mut StackFrame) -> Result<(), Throwable> {
                 return Err(invalid().into());
             };
             let delta = i32::from(i16::from_be_bytes([hi, lo]));
-            let n = frame.local[index].int_value().ok_or_else(invalid)?;
+            let n = frame.local[index]
+                .int_value()
+                .ok_or_else(|| frame.verify_error("Invalid wide iinc local"))?;
             frame.local[index] = Value::Int(n.wrapping_add(delta));
         }
         _ => unreachable!(),

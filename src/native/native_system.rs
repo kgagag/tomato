@@ -4,7 +4,7 @@ use crate::{
     common::{
         error::{Exception, JvmError, Throwable},
         stack_frame::StackFrame,
-        value::{as_i32, StackFrameValue},
+        value::StackFrameValue,
     },
     runtime::{heap::Heap, metaspace::Metaspace},
     utils::java,
@@ -72,7 +72,7 @@ pub fn time_zone_id(
     heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    stack.last_mut().unwrap().op_stack.pop(); // java.home
+    stack.last_mut().unwrap().pop_reference()?; // java.home
     let zone = std::env::var("TZ").ok().filter(|s| !s.is_empty()).or_else(|| {
         let path = std::fs::read_link("/etc/localtime").ok()?;
         Some(path.to_str()?.split_once("/zoneinfo/")?.1.to_owned())
@@ -87,7 +87,7 @@ pub fn property(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let arg = stack.last_mut().unwrap().op_stack.pop().unwrap();
+    let arg = stack.last_mut().unwrap().pop_reference()?;
     let key = java::convert_to_rust_string(arg, stack, heap, metaspace)?;
     let value = match key.as_str() {
         "file.separator" => std::path::MAIN_SEPARATOR.to_string(),
@@ -108,11 +108,11 @@ pub fn property(
 }
 
 pub fn array_copy(frame: &mut StackFrame, heap: &mut Heap, space: &Metaspace) -> Result<(), Throwable> {
-    let len = as_i32(&frame.op_stack.pop().unwrap())?;
-    let dst_pos = as_i32(&frame.op_stack.pop().unwrap())?;
-    let dst = frame.op_stack.pop().unwrap();
-    let src_pos = as_i32(&frame.op_stack.pop().unwrap())?;
-    let src = frame.op_stack.pop().unwrap();
+    let len = frame.pop_int()?;
+    let dst_pos = frame.pop_int()?;
+    let dst = frame.pop_reference()?;
+    let src_pos = frame.pop_int()?;
+    let src = frame.pop_reference()?;
 
     let (StackFrameValue::Reference(src), StackFrameValue::Reference(dst)) = (src, dst) else {
         return Err(Exception::null_pointer("arraycopy on null").into());
@@ -159,14 +159,11 @@ pub fn array_copy(frame: &mut StackFrame, heap: &mut Heap, space: &Metaspace) ->
 pub fn current_time_millis(vm_stack: &mut Vec<StackFrame>, _heap: &mut Heap, _metaspace: &mut Metaspace) {
     let frame_index = vm_stack.len() - 1;
     let frame = &mut vm_stack[frame_index];
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(n) => {
-            frame
-                .op_stack
-                .push(StackFrameValue::Long(n.as_millis() as i64));
-        }
-        Err(_) => panic!("系统时间设置在了UNIX纪元之前！"),
-    }
+    let millis = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_millis() as i64,
+        Err(error) => -(error.duration().as_millis() as i64),
+    };
+    frame.op_stack.push(StackFrameValue::Long(millis));
 }
 
 // join(timeout) 按已经过去的时间重新计算超时，不能受系统时钟校正影响。
@@ -185,7 +182,7 @@ pub fn library(
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
     let builtin = op == "load" && frame.pop_int()? != 0;
-    let arg = frame.op_stack.pop().unwrap();
+    let arg = frame.pop_reference()?;
     let name = java::convert_to_rust_string(arg, stack, heap, space)?;
     let mapped = |s: &str| {
         format!(

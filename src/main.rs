@@ -35,7 +35,8 @@ fn main() {
     };
     if let Err(error) = run(class, cmd.app_args, limit, trace_gc) {
         if !matches!(error, Throwable::JavaObject(_)) {
-            eprintln!("{}: {}", error.type_name(), error.message());
+            let name = tomato::exception::class_name(&error).replace('/', ".");
+            eprintln!("{name}: {}", error.message());
         }
         std::process::exit(1);
     }

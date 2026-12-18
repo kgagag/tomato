@@ -38,6 +38,11 @@ pub struct Class {
 }
 
 impl Class {
+    pub fn is_interface(&self) -> bool {
+        const ACC_INTERFACE: u16 = 0x0200;
+        self.access_flags & ACC_INTERFACE != 0
+    }
+
     pub fn interface_names(&self) -> Vec<String> {
         self.interfaces.iter()
             .filter_map(|&index| self.class_name_at(index).cloned())
@@ -144,7 +149,7 @@ pub struct FieldInfo {
     pub name_index: u16,
     pub descriptor_index: u16,
     pub attribute_count: u16,
-    pub atrributes: Vec<AttributeInfo>,
+    pub attributes: Vec<AttributeInfo>,
     pub field_name: String,
     pub value: StackFrameValue,
     pub data_type: DataType,
@@ -225,6 +230,7 @@ pub struct Exception {}
 
 #[derive(Debug, Clone)]
 pub enum ConstantPoolInfo {
+    Unusable,
     Utf8(String),
     Integer(i32),
     Float(f32),
@@ -241,9 +247,4 @@ pub enum ConstantPoolInfo {
     InvokeDynamic(u16, u16),
     Module(u16),
     Package(u16),
-    MethodPointer(u8, u16),
-    InvokeStaticDynamic(u16, u16),
-    BootstrapMethod(u16, u16),
-    MethodTypeReference(u16),
-    // 添加更多可能的常量类型
 }

@@ -4,13 +4,12 @@ use crate::{
     common::{
         error::{Exception, JvmError, Throwable},
         stack_frame::StackFrame,
-        value::{as_i32, StackFrameValue},
+        value::StackFrameValue,
     },
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 
-pub(crate) fn checked_length(value: StackFrameValue) -> Result<u32, Throwable> {
-    let length = as_i32(&value)?;
+pub(crate) fn checked_length(length: i32) -> Result<u32, Throwable> {
     if length < 0 {
         return Err(Exception::NegativeArraySizeException(length.to_string()).into());
     }
@@ -42,7 +41,7 @@ pub fn newarray(
     let Some(atype @ 4..=11) = frame.code.get(frame.pc + 1).copied() else {
         return Err(invalid(frame, "Invalid newarray type").into());
     };
-    let len = checked_length(pop_operand(frame)?)?;
+    let len = checked_length(frame.pop_int()?)?;
     let reference = heap.create_basic_array(atype, len, 1)?;
     frame
         .op_stack
@@ -85,7 +84,7 @@ pub fn anewarray(
 ) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
     let name = array_class(frame, metaspace)?;
-    let len = checked_length(pop_operand(frame)?)?;
+    let len = checked_length(frame.pop_int()?)?;
     let reference = new_reference_array(name, &[len], heap, metaspace)?;
     frame
         .op_stack
@@ -148,11 +147,14 @@ pub fn multianewarray(
         return Err(invalid(frame, "Invalid multianewarray dimensions").into());
     }
     let first = frame.op_stack.len() - dimensions as usize;
-    let lengths = frame
-        .op_stack
-        .drain(first..)
-        .map(checked_length)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut lengths = Vec::with_capacity(dimensions as usize);
+    for value in &frame.op_stack[first..] {
+        let n = value
+            .int_value()
+            .ok_or_else(|| frame.verify_error("Expected int array length"))?;
+        lengths.push(checked_length(n)?);
+    }
+    frame.op_stack.truncate(first);
     let root = allocate_dimensions(heap, metaspace, name, rank, atype, &lengths)?;
     frame.op_stack.push(StackFrameValue::Reference(root as u32));
     frame.pc += 4;
@@ -195,13 +197,41 @@ pub(crate) fn allocate_dimensions(
     Ok(root)
 }
 
+// 指令决定访问的元素类型。多维数组的直接元素始终是引用。
+#[derive(Clone, Copy)]
+enum Element {
+    Int,
+    Long,
+    Float,
+    Double,
+    Reference,
+    ByteOrBoolean,
+    Char,
+    Short,
+}
+
+impl Element {
+    fn accepts(self, atype: u8) -> bool {
+        matches!(
+            (self, atype),
+            (Self::Int, 10)
+                | (Self::Long, 11)
+                | (Self::Float, 6)
+                | (Self::Double, 7)
+                | (Self::Reference, 12)
+                | (Self::ByteOrBoolean, 4 | 8)
+                | (Self::Char, 5)
+                | (Self::Short, 9)
+        )
+    }
+}
+
 pub fn iastore(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xastore(vm_stack, heap, metaspace)?;
-    Ok(())
+    xastore(vm_stack, heap, metaspace, Element::Int)
 }
 
 pub fn lastore(
@@ -209,16 +239,14 @@ pub fn lastore(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xastore(vm_stack, heap, metaspace)?;
-    Ok(())
+    xastore(vm_stack, heap, metaspace, Element::Long)
 }
 pub fn fastore(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xastore(vm_stack, heap, metaspace)?;
-    Ok(())
+    xastore(vm_stack, heap, metaspace, Element::Float)
 }
 
 pub fn dastore(
@@ -226,8 +254,7 @@ pub fn dastore(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xastore(vm_stack, heap, metaspace)?;
-    Ok(())
+    xastore(vm_stack, heap, metaspace, Element::Double)
 }
 
 pub fn aastore(
@@ -235,8 +262,7 @@ pub fn aastore(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xastore(vm_stack, heap, metaspace)?;
-    Ok(())
+    xastore(vm_stack, heap, metaspace, Element::Reference)
 }
 
 pub fn bastore(
@@ -244,8 +270,7 @@ pub fn bastore(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xastore(vm_stack, heap, metaspace)?;
-    Ok(())
+    xastore(vm_stack, heap, metaspace, Element::ByteOrBoolean)
 }
 
 pub fn castore(
@@ -253,8 +278,7 @@ pub fn castore(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xastore(vm_stack, heap, metaspace)?;
-    Ok(())
+    xastore(vm_stack, heap, metaspace, Element::Char)
 }
 
 pub fn sastore(
@@ -262,13 +286,11 @@ pub fn sastore(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xastore(vm_stack, heap, metaspace)?;
-    Ok(())
+    xastore(vm_stack, heap, metaspace, Element::Short)
 }
 
-fn checked_index(heap: &Heap, array: u32, index: StackFrameValue) -> Result<usize, Throwable> {
+fn checked_index(heap: &Heap, array: u32, index: i32) -> Result<usize, Throwable> {
     // 先用 Java 的有符号下标检查边界，避免负数转成巨大的 usize。
-    let index = as_i32(&index)?;
     let length = heap.get_array_length(array) as i32;
     if index < 0 || index >= length {
         return Err(Exception::array_index_out_of_bounds(
@@ -281,18 +303,11 @@ fn checked_index(heap: &Heap, array: u32, index: StackFrameValue) -> Result<usiz
     Ok(index as usize)
 }
 
-fn pop_operand(frame: &mut StackFrame) -> Result<StackFrameValue, Throwable> {
-    frame
-        .op_stack
-        .pop()
-        .ok_or_else(|| invalid(frame, "Missing array operand").into())
-}
-
 fn pop_array(frame: &mut StackFrame, heap: &Heap) -> Result<u32, Throwable> {
-    match pop_operand(frame)? {
+    match frame.pop_operand()? {
         StackFrameValue::Reference(id) if heap.is_array(id as usize) => Ok(id),
         StackFrameValue::Null => Err(Exception::null_pointer("Null array").into()),
-        _ => Err(invalid(frame, "Expected array reference").into()),
+        _ => Err(frame.verify_error("Expected array reference")),
     }
 }
 
@@ -300,34 +315,32 @@ fn xastore(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
+    element: Element,
 ) -> Result<(), Throwable> {
     use StackFrameValue::*;
     let frame = vm_stack.last_mut().unwrap();
-    let value = pop_operand(frame)?;
-    let index = pop_operand(frame)?;
+    let value = frame.pop_operand()?;
+    let index = frame.pop_int()?;
     let array = pop_array(frame, heap)?;
     let index = checked_index(heap, array, index)?;
     let (_, atype, rank) = heap.get_array_info(array);
-    if (rank > 1 || atype == 12) != matches!(value, Reference(_) | Null) {
-        return Err(invalid(frame, "Invalid array store operand").into());
+    let atype = if rank > 1 { 12 } else { atype };
+    if !element.accepts(atype) {
+        return Err(frame.verify_error("Store instruction does not match array type"));
     }
-    let bits = match value {
-        Byte(v) => v as u64,
-        Char(v) => v as u64,
-        Double(v) => v.to_bits(),
-        Float(v) => v.to_bits() as u64,
-        Int(v) => v as u64,
-        Long(v) => v as u64,
-        Short(v) => v as u64,
-        Boolean(v) => v as u64,
-        U32(v) => v as u64,
-        U64(v) => v,
-        CHARACTER(v) => v as u64,
-        Reference(id) => {
+    let invalid = || frame.verify_error("Invalid array store operand");
+    let bits = match (atype, value) {
+        (4, v) => (v.int_value().ok_or_else(invalid)? & 1) as u64,
+        (5 | 8 | 9 | 10, v) => v.int_value().ok_or_else(invalid)? as u64,
+        (6, Float(v)) => v.to_bits() as u64,
+        (7, Double(v)) => v.to_bits(),
+        (11, Long(v)) => v as u64,
+        (12, Reference(id)) => {
             super::opcode_instanceof::check_store(array, id, heap, metaspace)?;
             id as u64
         }
-        Null => 0,
+        (12, Null) => 0,
+        _ => return Err(invalid()),
     };
     heap.put_array_element(array, index, bits);
     frame.pc += 1;
@@ -339,8 +352,7 @@ pub fn iaload(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xaload(vm_stack, heap, metaspace)?;
-    Ok(())
+    xaload(vm_stack, heap, metaspace, Element::Int)
 }
 
 pub fn laload(
@@ -348,8 +360,7 @@ pub fn laload(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xaload(vm_stack, heap, metaspace)?;
-    Ok(())
+    xaload(vm_stack, heap, metaspace, Element::Long)
 }
 
 pub fn faload(
@@ -357,8 +368,7 @@ pub fn faload(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xaload(vm_stack, heap, metaspace)?;
-    Ok(())
+    xaload(vm_stack, heap, metaspace, Element::Float)
 }
 
 pub fn daload(
@@ -366,8 +376,7 @@ pub fn daload(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xaload(vm_stack, heap, metaspace)?;
-    Ok(())
+    xaload(vm_stack, heap, metaspace, Element::Double)
 }
 
 pub fn aaload(
@@ -375,8 +384,7 @@ pub fn aaload(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xaload(vm_stack, heap, metaspace)?;
-    Ok(())
+    xaload(vm_stack, heap, metaspace, Element::Reference)
 }
 
 pub fn baload(
@@ -384,8 +392,7 @@ pub fn baload(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xaload(vm_stack, heap, metaspace)?;
-    Ok(())
+    xaload(vm_stack, heap, metaspace, Element::ByteOrBoolean)
 }
 
 pub fn caload(
@@ -393,8 +400,7 @@ pub fn caload(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xaload(vm_stack, heap, metaspace)?;
-    Ok(())
+    xaload(vm_stack, heap, metaspace, Element::Char)
 }
 
 pub fn saload(
@@ -402,8 +408,7 @@ pub fn saload(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    xaload(vm_stack, heap, metaspace)?;
-    Ok(())
+    xaload(vm_stack, heap, metaspace, Element::Short)
 }
 
 pub fn arraylength(vm_stack: &mut Vec<StackFrame>, heap: &mut Heap) -> Result<(), Throwable> {
@@ -420,13 +425,18 @@ fn xaload(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     _metaspace: &mut Metaspace,
+    element: Element,
 ) -> Result<(), Throwable> {
     use StackFrameValue::*;
     let frame = vm_stack.last_mut().unwrap();
-    let index = pop_operand(frame)?;
+    let index = frame.pop_int()?;
     let array = pop_array(frame, heap)?;
     let index = checked_index(heap, array, index)?;
-    let value = match heap.get_array_element(array, index) {
+    let (atype, bits) = heap.get_array_element(array, index);
+    if !element.accepts(atype) {
+        return Err(frame.verify_error("Load instruction does not match array type"));
+    }
+    let value = match (atype, bits) {
         (4, Some(v)) => Boolean(v != 0),
         // caload 零扩展 UTF-16 码元，保留未配对的代理项。
         (5, Some(v)) => Int(v as u16 as i32),

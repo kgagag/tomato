@@ -4,7 +4,7 @@ use crate::classfile::class::CodeAttribute;
 use crate::classfile::class::ConstantPoolInfo;
 use crate::classfile::class::ExceptionTable;
 use crate::classfile::class::FieldInfo;
-use crate::classfile::class::{MethodAccessFlag, MethodInfo};
+use crate::classfile::class::{FieldAccessFlag, MethodAccessFlag, MethodInfo};
 use crate::common::error::JvmError;
 use crate::common::error::Throwable;
 use crate::common::param::DataType;
@@ -15,12 +15,10 @@ use crate::runtime::metaspace::Metaspace;
 use crate::utils::invoke;
 use crate::utils::u8c;
 use crate::utils::u8c::u8s_to_u16;
-use crate::utils::u8c::u8s_to_u32;
 use byteorder::{BigEndian, ReadBytesExt};
 use linked_hash_map::LinkedHashMap;
 use std::collections::HashMap;
 use std::env;
-use std::fs::File;
 use std::io;
 use std::io::BufReader;
 use std::io::Cursor;
@@ -184,28 +182,67 @@ pub(crate) fn read_class_file(name: &String) -> Result<Class, Throwable> {
 }
 
 fn parse_class(name: &String, buffer: Vec<u8>) -> Result<Class, Throwable> {
-    if buffer.len() < 24 || !buffer.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
-        return Err(JvmError::class_format(name, "Invalid class file header", None).into());
+    let mut cursor = Cursor::new(buffer);
+    read_class(name, &mut cursor).map_err(|mut error| {
+        if let Throwable::Error(JvmError::ClassFormatError {
+            class_name, offset, ..
+        }) = &mut error
+        {
+            class_name.clone_from(name);
+            offset.get_or_insert(cursor.position() as u32);
+        }
+        error
+    })
+}
+
+fn read_class(name: &String, cursor: &mut Cursor<Vec<u8>>) -> Result<Class, Throwable> {
+    let mut class = Class::new();
+    class.magic = cursor
+        .read_u32::<BigEndian>()
+        .map_err(|_| JvmError::class_format(name, "Missing class file header", Some(0)))?;
+    if class.magic != 0xcafebabe {
+        return Err(JvmError::class_format(name, "Invalid class file header", Some(0)).into());
     }
-    let mut cursor = io::Cursor::new(buffer);
-    let mut class: Class = Class::new();
-    class.magic = get_magic(&mut cursor);
-    class.minor_version = get_minor_version(&mut cursor);
-    class.major_version = get_major_version(&mut cursor);
-    class.constant_pool_count = get_constant_pool_count(&mut cursor);
-    class.constant_pool = read_constant_pool_info(class.constant_pool_count, &mut cursor, name)?;
-    class.access_flags = get_access_flag(&mut cursor);
-    class.this_class = get_this_class(&mut cursor);
-    class.super_class = get_super_class(&mut cursor);
-    class.interface_count = get_interface_count(&mut cursor);
-    class.interfaces = get_interface(class.interface_count, &mut cursor);
-    class.fields_count = get_field_count(&mut cursor);
-    class.field_info = get_field(&class.constant_pool, class.fields_count, &mut cursor, name)?;
-    class.methods_count = get_method_count(&mut cursor);
-    class.method_info = get_method(&class.constant_pool, class.methods_count, &mut cursor)?;
-    class.attributes_count = get_attribute_count(&mut cursor);
-    class.attribute_info =
-        get_attribute(&class.constant_pool, class.attributes_count, &mut cursor)?;
+    class.minor_version = read_u16(cursor, name)?;
+    class.major_version = read_u16(cursor, name)?;
+    class.constant_pool_count = read_u16(cursor, name)?;
+    class.constant_pool = read_constant_pool_info(class.constant_pool_count, cursor, name)?;
+    class.access_flags = read_u16(cursor, name)?;
+    class.this_class = read_u16(cursor, name)?;
+    class.super_class = read_u16(cursor, name)?;
+    let owner = class
+        .class_name_at(class.this_class)
+        .ok_or_else(|| JvmError::class_format(name, "Invalid this_class", None))?;
+    if class.super_class != 0 {
+        let parent = class
+            .class_name_at(class.super_class)
+            .ok_or_else(|| JvmError::class_format(name, "Invalid superclass", None))?;
+        if parent == owner || parent == name {
+            return Err(JvmError::class_format(name, "Class extends itself", None).into());
+        }
+    }
+    class.interface_count = read_u16(cursor, name)?;
+    for _ in 0..class.interface_count {
+        let index = read_u16(cursor, name)?;
+        if class.class_name_at(index).is_none() {
+            return Err(JvmError::class_format(name, "Invalid interface", None).into());
+        }
+        class.interfaces.push(index);
+    }
+    class.fields_count = read_u16(cursor, name)?;
+    class.field_info = get_field(&class.constant_pool, class.fields_count, cursor, name)?;
+    class.methods_count = read_u16(cursor, name)?;
+    class.method_info = get_method(&class.constant_pool, class.methods_count, cursor, name)?;
+    class.attributes_count = read_u16(cursor, name)?;
+    class.attribute_info = get_attribute(&class.constant_pool, class.attributes_count, cursor)?;
+    if cursor.position() != cursor.get_ref().len() as u64 {
+        return Err(JvmError::class_format(
+            name,
+            "Extra bytes after class",
+            Some(cursor.position() as u32),
+        )
+        .into());
+    }
     class.class_name = name.clone();
     Ok(class)
 }
@@ -258,412 +295,212 @@ pub fn parse_method_field(
     class: &mut Class,
     method_info_map: &mut HashMap<String, MethodInfo>,
 ) -> Result<(), Throwable> {
-    //补充方法方法参数解析后信息
-    for i in 0..class.methods_count {
-        let method_info = &mut class.method_info[i as usize];
-        method_info.class_name = (class.class_name).clone();
-        let descriptor = &class.constant_pool[method_info.descriptor_index as usize];
-        match descriptor {
-            ConstantPoolInfo::Utf8(str) => {
-                let method_name = &class.constant_pool[method_info.name_index as usize];
-                match method_name {
-                    ConstantPoolInfo::Utf8(name) => {
-                        method_info.method_name = name.clone();
-                    }
-                    _ => {
-                        return Err(Throwable::Error(
-                            crate::common::error::JvmError::class_format(class.class_name.clone(), "class format error", None),
-                        ))
-                    }
-                }
-                method_info.descriptor = str.clone();
-                method_info.param = parse_descriptor(str).ok_or_else(|| {
-                    JvmError::class_format(&class.class_name, "Invalid method descriptor", None)
-                })?;
-                let key = format!(
-                    "{}{}{}{}{}",
-                    method_info.class_name,
-                    ".",
-                    method_info.method_name,
-                    ".",
-                    method_info.descriptor
-                );
-                method_info.class_id = class.id as u32;
-                method_info_map.insert(key, method_info.clone());
-            }
-            _ => {
-                 return Err(Throwable::Error(
-                            crate::common::error::JvmError::class_format(class.class_name.clone(), "class format error", None),
-                        ))
-            }
+    // 验证完全部方法再写入方法表，避免类解析失败后留下部分方法。
+    for method in &mut class.method_info {
+        let name = utf8(&class.constant_pool, method.name_index, &class.class_name)?;
+        let descriptor = utf8(
+            &class.constant_pool,
+            method.descriptor_index,
+            &class.class_name,
+        )?;
+        method.param = parse_descriptor(descriptor).ok_or_else(|| {
+            JvmError::class_format(&class.class_name, "Invalid method descriptor", None)
+        })?;
+        // 实例方法的 this 占一槽，long 和 double 各占两槽。
+        let mut slots = usize::from(!MethodAccessFlag::Static.is_set(method.access_flag));
+        for param in &method.param {
+            slots += if matches!(param, DataType::Long | DataType::Double) {
+                2
+            } else {
+                1
+            };
         }
+        if method
+            .attributes
+            .iter()
+            .any(|a| matches!(a, AttributeInfo::Code(c) if usize::from(c.max_locals) < slots))
+        {
+            return Err(JvmError::class_format(
+                &class.class_name,
+                "Not enough local slots for arguments",
+                None,
+            )
+            .into());
+        }
+        method.method_name = name.to_owned();
+        method.descriptor = descriptor.to_owned();
+        method.class_name = class.class_name.clone();
+        method.class_id = class.id as u32;
     }
 
-    let mut field_index = 0;
     let mut field_offset = class.instance_size;
-
-    //补充方法方法参数解析后信息
-    for (_key, field_info) in class.field_info.iter_mut() {
-        field_info.field_index = field_index;
-        field_info.offset = field_offset;
-        field_index += 1;
-        match &field_info.data_type {
-            DataType::Array {
-                element_type: _,
-                depth: _,
-            } => {
-                field_info.value = StackFrameValue::Null;
-                field_offset += 4;
-            }
-            DataType::Byte => {
-                field_info.value = StackFrameValue::Byte(0);
-                field_offset += 1;
-            }
-            DataType::Char => {
-                field_info.value = StackFrameValue::Char(0);
-                field_offset += 2;
-            }
-            DataType::Double => {
-                field_info.value = StackFrameValue::Double(0.0);
-                field_offset += 8;
-            }
-            DataType::Float => {
-                field_info.value = StackFrameValue::Float(0.0);
-                field_offset += 4;
-            }
-            DataType::Int => {
-                field_info.value = StackFrameValue::Int(0);
-                field_offset += 4;
-            }
-            DataType::Long => {
-                field_info.value = StackFrameValue::Long(0);
-                field_offset += 8;
-            }
-            DataType::Reference(_s) => {
-                field_info.value = StackFrameValue::Null;
-                field_offset += 4;
-            }
-            DataType::Short => {
-                field_info.value = StackFrameValue::Short(0);
-                field_offset += 2;
-            }
-            DataType::Boolean => {
-                field_info.value = StackFrameValue::Boolean(false);
-                field_offset += 1;
-            }
+    for (index, (_, field)) in class.field_info.iter_mut().enumerate() {
+        field.field_index = index as u16;
+        field.offset = field_offset;
+        let (value, width) = match &field.data_type {
+            DataType::Array { .. } | DataType::Reference(_) => (StackFrameValue::Null, 4),
+            DataType::Byte => (StackFrameValue::Byte(0), 1),
+            DataType::Char => (StackFrameValue::Char(0), 2),
+            DataType::Double => (StackFrameValue::Double(0.0), 8),
+            DataType::Float => (StackFrameValue::Float(0.0), 4),
+            DataType::Int => (StackFrameValue::Int(0), 4),
+            DataType::Long => (StackFrameValue::Long(0), 8),
+            DataType::Short => (StackFrameValue::Short(0), 2),
+            DataType::Boolean => (StackFrameValue::Boolean(false), 1),
             DataType::Unknown => {
-                 return Err(Throwable::Error(
-                            crate::common::error::JvmError::class_format(class.class_name.clone(), "class format error", None),
-                        ))
+                return Err(
+                    JvmError::class_format(&class.class_name, "Invalid field type", None).into(),
+                );
             }
-        }
-        // 静态字段不占对象空间。
-        if field_info.access_flag & 0x0008 != 0 {
-            field_offset = field_info.offset;
+        };
+        field.value = value;
+        if !FieldAccessFlag::Static.is_set(field.access_flag) {
+            field_offset += width;
         }
     }
     class.instance_size = field_offset;
+    for method in &class.method_info {
+        let key = format!(
+            "{}.{}.{}",
+            class.class_name, method.method_name, method.descriptor
+        );
+        method_info_map.insert(key, method.clone());
+    }
     Ok(())
 }
 
-/**
- * 获取魔数
- */
-pub fn get_magic(cursor: &mut Cursor<Vec<u8>>) -> u32 {
-    cursor.read_u32::<BigEndian>().unwrap()
+fn read_u16(cursor: &mut Cursor<Vec<u8>>, name: &str) -> Result<u16, JvmError> {
+    cursor.read_u16::<BigEndian>().map_err(|_| {
+        JvmError::class_format(name, "Truncated class file", Some(cursor.position() as u32))
+    })
 }
 
-/**
- * 读取一个U32
- */
-pub fn read_u32(file: &mut File) -> u32 {
-    let mut buffer = [0u8; 4];
-    let _ = file.read(&mut buffer);
-    u8s_to_u32(&buffer)
-}
-
-/**
- * 获取副版本号
- */
-pub fn get_minor_version(cursor: &mut Cursor<Vec<u8>>) -> u16 {
-    cursor.read_u16::<BigEndian>().unwrap()
-}
-
-/**
- * 获取主版本号
- */
-pub fn get_major_version(cursor: &mut Cursor<Vec<u8>>) -> u16 {
-    cursor.read_u16::<BigEndian>().unwrap()
-}
-
-/**
- * 获取常量池大小
- */
-
-pub fn get_constant_pool_count(cursor: &mut Cursor<Vec<u8>>) -> u16 {
-    cursor.read_u16::<BigEndian>().unwrap()
-}
-
-pub fn get_constant_pool(cnt: u16, file: &mut File) -> Vec<Vec<u8>> {
-    let mut ans: Vec<Vec<u8>> = Vec::new();
-    let mut i = 1;
-    //总数量是cnt - 1;
-    while i < cnt {
-        let mut buffer = [0u8; 1];
-        let _ = file.read(&mut buffer);
-        let tag: u8 = buffer[0];
-        let mut v: Vec<u8> = Vec::new();
-        v.push(tag);
-        if tag == 7 {
-            let mut buffer = vec![0; 2];
-            let _ = file.read(&mut buffer);
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-        } else if tag == 9 {
-            let mut buffer = [0u8; 4];
-            let _ = file.read(&mut buffer);
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-        } else if tag == 10 {
-            let mut buffer = [0u8; 4];
-            let _ = file.read(&mut buffer);
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-        } else if tag == 11 {
-            let mut buffer = [0u8; 4];
-            let _ = file.read(&mut buffer);
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-        } else if tag == 8 {
-            let mut buffer = [0u8; 2];
-            let _ = file.read(&mut buffer);
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-        } else if tag == 3 {
-            let mut buffer = [0u8; 4];
-            let _ = file.read(&mut buffer);
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-        } else if tag == 4 {
-            let mut buffer = [0u8; 4];
-            let _ = file.read(&mut buffer);
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-        } else if tag == 5 {
-            let mut buffer = [0u8; 8];
-            let _ = file.read(&mut buffer).unwrap();
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-            i += 1;
-        } else if tag == 6 {
-            let mut buffer = [0u8; 8];
-            let _ = file.read(&mut buffer);
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-            i += 1;
-        } else if tag == 12 {
-            let mut buffer = [0u8; 4];
-            let _ = file.read(&mut buffer);
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-        } else if tag == 1 {
-            let mut buffer = [0u8; 2];
-            let _ = file.read(&mut buffer);
-            v.push(buffer[0]);
-            v.push(buffer[1]);
-            let len = u8s_to_u16(&buffer);
-            for _j in 0..len {
-                let mut buffer = [0u8; 1];
-                let _ = file.read(&mut buffer);
-                v.push(buffer[0]);
-            }
-            ans.push(v);
-        } else if tag == 15 {
-            let mut buffer = [0u8; 3];
-            let _ = file.read(&mut buffer);
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-        } else if tag == 16 {
-            let mut buffer = [0u8; 2];
-            let _ = file.read(&mut buffer);
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-        } else if tag == 18 {
-            let mut buffer = [0u8; 4];
-            let _ = file.read(&mut buffer);
-            for j in 0..buffer.len() {
-                v.push(buffer[j]);
-            }
-            ans.push(v);
-        }
-        i += 1;
+fn utf8<'a>(pool: &'a [ConstantPoolInfo], index: u16, name: &str) -> Result<&'a str, JvmError> {
+    match pool.get(index as usize) {
+        Some(ConstantPoolInfo::Utf8(text)) if index != 0 => Ok(text),
+        _ => Err(JvmError::class_format(
+            name,
+            "Invalid UTF-8 constant index",
+            None,
+        )),
     }
-    ans
-}
-
-/**
- * 读取一个U16
- */
-pub fn read_u16(mut file: &File) -> u16 {
-    let mut buffer = [0u8; 2];
-    let _ = file.read(&mut buffer);
-    u8s_to_u16(&buffer)
-}
-
-/**
- * 读取 access_flag
- */
-pub fn get_access_flag(cursor: &mut Cursor<Vec<u8>>) -> u16 {
-    cursor.read_u16::<BigEndian>().unwrap()
-}
-
-/**
- * 读取 this_class
- */
-pub fn get_this_class(cursor: &mut Cursor<Vec<u8>>) -> u16 {
-    cursor.read_u16::<BigEndian>().unwrap()
-}
-
-/**
- * 读取 super_class
- */
-pub fn get_super_class(cursor: &mut Cursor<Vec<u8>>) -> u16 {
-    cursor.read_u16::<BigEndian>().unwrap()
-}
-
-/**
- * 读取 interface_count
- */
-pub fn get_interface_count(cursor: &mut Cursor<Vec<u8>>) -> u16 {
-    cursor.read_u16::<BigEndian>().unwrap()
-}
-
-/**
- * 读取 interface
- */
-pub fn get_interface(cnt: u16, cursor: &mut Cursor<Vec<u8>>) -> Vec<u16> {
-    let mut v: Vec<u16> = Vec::new();
-    for _j in 0..cnt {
-        let interface: u16 = cursor.read_u16::<BigEndian>().unwrap();
-        v.push(interface);
-    }
-    v
-}
-
-pub fn get_field_count(cursor: &mut Cursor<Vec<u8>>) -> u16 {
-    cursor.read_u16::<BigEndian>().unwrap()
 }
 
 pub fn get_field(
-    constant_pool: &Vec<ConstantPoolInfo>,
-    cnt: u16,
+    pool: &[ConstantPoolInfo],
+    count: u16,
     cursor: &mut Cursor<Vec<u8>>,
-    class_name: &String,
+    class_name: &str,
 ) -> Result<LinkedHashMap<String, FieldInfo>, Throwable> {
-    let mut v: LinkedHashMap<String, FieldInfo> = LinkedHashMap::new();
-    for _j in 0..cnt {
-        let mut f: FieldInfo = FieldInfo {
-            access_flag: cursor.read_u16::<BigEndian>().unwrap(),
-            name_index: cursor.read_u16::<BigEndian>().unwrap(),
-            descriptor_index: cursor.read_u16::<BigEndian>().unwrap(),
-            attribute_count: cursor.read_u16::<BigEndian>().unwrap(),
-            atrributes: Vec::new(),
+    let mut fields = LinkedHashMap::new();
+    for _ in 0..count {
+        let access_flag = read_u16(cursor, class_name)?;
+        let name_index = read_u16(cursor, class_name)?;
+        let descriptor_index = read_u16(cursor, class_name)?;
+        let attribute_count = read_u16(cursor, class_name)?;
+        let name = utf8(pool, name_index, class_name)?;
+        let descriptor = utf8(pool, descriptor_index, class_name)?;
+        let field = FieldInfo {
+            access_flag,
+            name_index,
+            descriptor_index,
+            attribute_count,
+            attributes: get_attribute(pool, attribute_count, cursor)?,
             value: StackFrameValue::Null,
-            field_name: String::from(""),
-            data_type: { DataType::Unknown },
-            descriptor: String::from(""),
+            field_name: name.to_owned(),
+            data_type: parse_field_descriptor(descriptor)?,
+            descriptor: descriptor.to_owned(),
             field_index: 0,
             offset: 0,
-            class_name: class_name.clone(),
+            class_name: class_name.to_owned(),
         };
-        let name_utf8 = &constant_pool[f.name_index as usize];
-        let field_name = match name_utf8 {
-            ConstantPoolInfo::Utf8(name) => name.clone(),
-            _ => {
-                return Err(Throwable::Error(
-                            crate::common::error::JvmError::class_format(class_name.clone(), "class format error", None),
-                        ))
-            }
-        };
-        f.field_name = field_name;
-
-        let descriptor = &constant_pool[f.descriptor_index as usize];
-        match descriptor {
-            ConstantPoolInfo::Utf8(str) => {
-                f.descriptor = str.clone();
-                f.data_type = parse_field_descriptor(str)?;
-            }
-            _ => {
-                return Err(Throwable::Error(
-                            crate::common::error::JvmError::class_format(class_name.clone(), "class format error", None),
-                        ))
-            }
-        }
-
-        f.atrributes = get_attribute(constant_pool, f.attribute_count, cursor)?;
-        v.insert(f.field_name.clone(), f);
+        fields.insert(name.to_owned(), field);
     }
-    Ok(v)
+    Ok(fields)
 }
 
-pub fn get_method_count(cursor: &mut Cursor<Vec<u8>>) -> u16 {
-    cursor.read_u16::<BigEndian>().unwrap()
-}
-
-pub fn get_method(
-    constant_pool: &Vec<ConstantPoolInfo>,
-    cnt: u16,
+fn get_method(
+    pool: &[ConstantPoolInfo],
+    count: u16,
     cursor: &mut Cursor<Vec<u8>>,
+    class_name: &str,
 ) -> Result<Vec<MethodInfo>, Throwable> {
-    let mut v: Vec<MethodInfo> = Vec::new();
-    for _j in 0..cnt {
-        let mut m: MethodInfo = MethodInfo {
-            access_flag: cursor.read_u16::<BigEndian>().unwrap(),
-            name_index: cursor.read_u16::<BigEndian>().unwrap(),
-            descriptor_index: cursor.read_u16::<BigEndian>().unwrap(),
-            attributes_count: cursor.read_u16::<BigEndian>().unwrap(),
-            attributes: Vec::new(),
+    let mut methods = Vec::new();
+    for _ in 0..count {
+        let access_flag = read_u16(cursor, class_name)?;
+        let name_index = read_u16(cursor, class_name)?;
+        let descriptor_index = read_u16(cursor, class_name)?;
+        let attributes_count = read_u16(cursor, class_name)?;
+        let attributes = get_attribute(pool, attributes_count, cursor)?;
+        let code_count = attributes
+            .iter()
+            .filter(|a| matches!(a, AttributeInfo::Code(_)))
+            .count();
+        let needs_code = !MethodAccessFlag::Native.is_set(access_flag)
+            && !MethodAccessFlag::Abstract.is_set(access_flag);
+        if code_count != usize::from(needs_code) {
+            return Err(JvmError::class_format(
+                class_name,
+                "Invalid number of Code attributes",
+                None,
+            )
+            .into());
+        }
+        methods.push(MethodInfo {
+            access_flag,
+            name_index,
+            descriptor_index,
+            attributes_count,
+            attributes,
             param: Vec::new(),
             class_name: String::new(),
             method_name: String::new(),
             descriptor: String::new(),
             class_id: 0,
-        };
-        m.attributes = get_attribute(constant_pool, m.attributes_count, cursor)?;
-        v.push(m);
+        });
     }
-    Ok(v)
+    Ok(methods)
 }
 
-pub fn get_attribute_count(cursor: &mut Cursor<Vec<u8>>) -> u16 {
-    cursor.read_u16::<BigEndian>().unwrap()
+// 在 Code 属性自己的边界内读取，不能借用后一个属性的字节。
+fn read_code(mut data: &[u8], pool: &[ConstantPoolInfo]) -> Result<CodeAttribute, Throwable> {
+    let invalid = || JvmError::class_format("class", "Invalid Code attribute", None);
+    let max_stack = data.read_u16::<BigEndian>().map_err(|_| invalid())?;
+    let max_locals = data.read_u16::<BigEndian>().map_err(|_| invalid())?;
+    let length = data.read_u32::<BigEndian>().map_err(|_| invalid())?;
+    if !(1..=65535).contains(&length) {
+        return Err(invalid().into());
+    }
+    let bytes = data.get(..length as usize).ok_or_else(invalid)?;
+    data = &data[bytes.len()..];
+    let count = data.read_u16::<BigEndian>().map_err(|_| invalid())?;
+    let mut handlers = Vec::new();
+    for _ in 0..count {
+        let start = data.read_u16::<BigEndian>().map_err(|_| invalid())?;
+        let end = data.read_u16::<BigEndian>().map_err(|_| invalid())?;
+        let handler = data.read_u16::<BigEndian>().map_err(|_| invalid())?;
+        let catch = data.read_u16::<BigEndian>().map_err(|_| invalid())?;
+        if start >= end
+            || u32::from(end) > length
+            || u32::from(handler) >= length
+            || (catch != 0 && !matches!(pool.get(catch as usize), Some(ConstantPoolInfo::Class(_))))
+        {
+            return Err(invalid().into());
+        }
+        handlers.push(ExceptionTable::new(start, end, handler, catch));
+    }
+    let mut code = CodeAttribute::new(
+        max_stack,
+        max_locals,
+        length,
+        bytes.to_vec(),
+        count,
+        handlers,
+    );
+    code.line_numbers = line_numbers(data, pool)?;
+    Ok(code)
 }
 
-// Code 的嵌套属性在异常表之后。没有调试信息时保留空行号表。
 fn line_numbers(mut data: &[u8], pool: &[ConstantPoolInfo]) -> Result<Vec<(u16, u16)>, Throwable> {
     let invalid = || JvmError::class_format("class", "Invalid Code attribute", None);
     let count = data.read_u16::<BigEndian>().map_err(|_| invalid())?;
@@ -673,14 +510,20 @@ fn line_numbers(mut data: &[u8], pool: &[ConstantPoolInfo]) -> Result<Vec<(u16, 
         let len = data.read_u32::<BigEndian>().map_err(|_| invalid())? as usize;
         let mut body = data.get(..len).ok_or_else(invalid)?;
         data = &data[len..];
-        if matches!(pool.get(index), Some(ConstantPoolInfo::Utf8(name)) if name == "LineNumberTable") {
+        if utf8(pool, index as u16, "class")? == "LineNumberTable" {
             let n = body.read_u16::<BigEndian>().map_err(|_| invalid())?;
             for _ in 0..n {
                 let pc = body.read_u16::<BigEndian>().map_err(|_| invalid())?;
                 let line = body.read_u16::<BigEndian>().map_err(|_| invalid())?;
                 lines.push((pc, line));
             }
+            if !body.is_empty() {
+                return Err(invalid().into());
+            }
         }
+    }
+    if !data.is_empty() {
+        return Err(invalid().into());
     }
     lines.sort_unstable_by_key(|&(pc, _)| pc);
     Ok(lines)
@@ -707,7 +550,7 @@ fn bootstrap_methods(bytes: &[u8]) -> Result<AttributeInfo, Throwable> {
 }
 
 pub fn get_attribute(
-    constant_pool: &Vec<ConstantPoolInfo>,
+    constant_pool: &[ConstantPoolInfo],
     cnt: u16,
     cursor: &mut Cursor<Vec<u8>>,
 ) -> Result<Vec<AttributeInfo>, Throwable> {
@@ -721,309 +564,169 @@ pub fn get_attribute(
         }
         let mut attr_info = vec![0; attribute_length as usize];
         cursor.read_exact(&mut attr_info).map_err(|_| invalid())?;
-        let mut index: usize = 0;
-        let cons = constant_pool.get(attribute_name_index as usize).ok_or_else(invalid)?;
-        match cons {
-            ConstantPoolInfo::Utf8(attr_name) => {
-                if matches!(attr_name.as_str(), "InnerClasses" | "EnclosingMethod" | "Signature" | "RuntimeVisibleAnnotations" | "RuntimeVisibleParameterAnnotations" | "AnnotationDefault" | "MethodParameters") {
-                    ans.push(AttributeInfo::Reflection(attr_name.clone(), attr_info));
-                } else if attr_name == "BootstrapMethods" {
-                    if ans.iter().any(|a| matches!(a, AttributeInfo::BootstrapMethods(_))) {
-                        return Err(invalid().into());
-                    }
-                    ans.push(bootstrap_methods(&attr_info)?);
-                } else if attr_name == "SourceFile" {
-                    if attr_info.len() != 2 {
-                        return Err(JvmError::class_format("class", "Invalid SourceFile length", None).into());
-                    }
-                    let idx = u8s_to_u16(&attr_info) as usize;
-                    let Some(ConstantPoolInfo::Utf8(name)) = constant_pool.get(idx) else {
-                        return Err(JvmError::class_format("class", "Invalid SourceFile index", None).into());
-                    };
-                    ans.push(AttributeInfo::SourceFile(name.clone()));
-                } else if attr_name == "Exceptions" {
-                    // throws 声明使用 CONSTANT_Class 索引，与 Code 内的异常处理表相互独立。
-                    if attr_info.len() < 2 || attr_info.len() != 2 + 2 * u8s_to_u16(&attr_info[..2]) as usize {
-                        return Err(JvmError::class_format("class", "Invalid Exceptions length", None).into());
-                    }
-                    let indices = attr_info[2..].chunks_exact(2).map(u8s_to_u16).collect();
-                    ans.push(AttributeInfo::Exceptions(indices));
-                } else if "Code" == attr_name {
-                    let max_stack = u8s_to_u16(&attr_info[0..2]);
-                    let max_locals: u16 = u8s_to_u16(&attr_info[2..4]);
-                    let code_length: u32 = u8s_to_u32(&attr_info[4..8]);
-                    index += 8;
-                    let mut code: Vec<u8> = Vec::new();
-                    for i in index..index + code_length as usize {
-                        code.push(attr_info[i]);
-                    }
-                    index += code_length as usize;
-                    let exception_table_length = u8s_to_u16(&attr_info[index..index + 2]);
-                    let mut exception_table = Vec::new();
-                    index += 2;
-                    for _i in 0..exception_table_length {
-                        let start_pc = u8s_to_u16(&attr_info[index..index + 2]);
-                        index += 2;
-                        let end_pc = u8s_to_u16(&attr_info[index..index + 2]);
-                        index += 2;
-                        let handler_pc = u8s_to_u16(&attr_info[index..index + 2]);
-                        index += 2;
-                        let catch_type = u8s_to_u16(&attr_info[index..index + 2]);
-                        index += 2;
-                        exception_table.push(ExceptionTable::new(
-                            start_pc, end_pc, handler_pc, catch_type,
-                        ));
-                    }
-                    let mut code = CodeAttribute::new(
-                        max_stack,
-                        max_locals,
-                        code_length,
-                        code,
-                        exception_table_length,
-                        exception_table,
-                    );
-                    code.line_numbers = line_numbers(&attr_info[index..], constant_pool)?;
-                    ans.push(AttributeInfo::Code(code));
-                }
+        let attr_name = utf8(constant_pool, attribute_name_index, "class")?;
+        if matches!(
+            attr_name,
+            "InnerClasses"
+                | "EnclosingMethod"
+                | "Signature"
+                | "RuntimeVisibleAnnotations"
+                | "RuntimeVisibleParameterAnnotations"
+                | "AnnotationDefault"
+                | "MethodParameters"
+        ) {
+            ans.push(AttributeInfo::Reflection(attr_name.to_owned(), attr_info));
+        } else if attr_name == "BootstrapMethods" {
+            if ans
+                .iter()
+                .any(|a| matches!(a, AttributeInfo::BootstrapMethods(_)))
+            {
+                return Err(invalid().into());
             }
-            _ => {
-                 return Err(Throwable::Error(
-                            crate::common::error::JvmError::class_format("class".to_string(), "class format error", None),
-                        ))
+            ans.push(bootstrap_methods(&attr_info)?);
+        } else if attr_name == "SourceFile" {
+            if attr_info.len() != 2 {
+                return Err(
+                    JvmError::class_format("class", "Invalid SourceFile length", None).into(),
+                );
             }
+            let idx = u8s_to_u16(&attr_info) as usize;
+            let Some(ConstantPoolInfo::Utf8(name)) = constant_pool.get(idx) else {
+                return Err(
+                    JvmError::class_format("class", "Invalid SourceFile index", None).into(),
+                );
+            };
+            ans.push(AttributeInfo::SourceFile(name.clone()));
+        } else if attr_name == "Exceptions" {
+            // throws 声明使用 CONSTANT_Class 索引，与 Code 内的异常处理表相互独立。
+            if attr_info.len() < 2
+                || attr_info.len() != 2 + 2 * u8s_to_u16(&attr_info[..2]) as usize
+            {
+                return Err(
+                    JvmError::class_format("class", "Invalid Exceptions length", None).into(),
+                );
+            }
+            let indices = attr_info[2..].chunks_exact(2).map(u8s_to_u16).collect();
+            ans.push(AttributeInfo::Exceptions(indices));
+        } else if attr_name == "Code" {
+            ans.push(AttributeInfo::Code(read_code(&attr_info, constant_pool)?));
         }
     }
     Ok(ans)
 }
 
-fn read_constant_pool_info<R: Read>(
-    constant_pool_count: u16,
-    reader: &mut R,
-    class_name: &String,
-) -> Result<Vec<ConstantPoolInfo>, Throwable> {
-    let mut constant_pool = Vec::new();
-    constant_pool.push(ConstantPoolInfo::Utf8(String::from("")));
-    let mut index = 1;
-    while index <= constant_pool_count - 1 {
-        let tag = reader.read_u8().expect("Failed to read constant tag");
-        match tag {
-            1 => {
-                let length = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read UTF-8 length");
-                let mut data = vec![0; length as usize];
-                reader
-                    .read_exact(&mut data)
-                    .expect("Failed to read UTF-8 data");
-                let s = u8c::decode_java_mutf8(&data);
-                constant_pool.push(ConstantPoolInfo::Utf8(s));
-                index += 1;
-            }
-            3 => {
-                constant_pool.push(ConstantPoolInfo::Integer(
-                    reader
-                        .read_i32::<BigEndian>()
-                        .expect("Failed to read integer"),
-                ));
-                index += 1;
-            }
-            4 => {
-                constant_pool.push(ConstantPoolInfo::Float(
-                    reader
-                        .read_f32::<BigEndian>()
-                        .expect("Failed to read float"),
-                ));
-                index += 1;
-            }
-            5 => {
-                constant_pool.push(ConstantPoolInfo::Long(
-                    reader.read_i64::<BigEndian>().expect("Failed to read long"),
-                ));
-                constant_pool.push(ConstantPoolInfo::Integer(0));
-                index += 2;
-            }
-            6 => {
-                constant_pool.push(ConstantPoolInfo::Double(
-                    reader
-                        .read_f64::<BigEndian>()
-                        .expect("Failed to read double"),
-                ));
-                constant_pool.push(ConstantPoolInfo::Integer(0));
-                index += 2;
-            }
-            7 => {
-                constant_pool.push(ConstantPoolInfo::Class(
-                    reader
-                        .read_u16::<BigEndian>()
-                        .expect("Failed to read class index"),
-                ));
-                index += 1;
-            }
-            8 => {
-                constant_pool.push(ConstantPoolInfo::String(
-                    reader
-                        .read_u16::<BigEndian>()
-                        .expect("Failed to read string index"),
-                ));
-                index += 1;
-            }
-            9 => {
-                let class_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read fieldref class index");
-                let name_and_type_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read fieldref name and type index");
-                constant_pool.push(ConstantPoolInfo::Fieldref(class_index, name_and_type_index));
-                index += 1;
-            }
-            10 => {
-                let class_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read methodref class index");
-                let name_and_type_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read methodref name and type index");
-                constant_pool.push(ConstantPoolInfo::Methodref(
-                    class_index,
-                    name_and_type_index,
-                ));
-                index += 1;
-            }
-            11 => {
-                let class_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read interface methodref class index");
-                let name_and_type_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read interface methodref name and type index");
-                constant_pool.push(ConstantPoolInfo::InterfaceMethodref(
-                    class_index,
-                    name_and_type_index,
-                ));
-                index += 1;
-            }
-            12 => {
-                let name_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read name and type name index");
-                let descriptor_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read name and type descriptor index");
-                constant_pool.push(ConstantPoolInfo::NameAndType(name_index, descriptor_index));
-                index += 1;
-            }
-            15 => {
-                let reference_kind = reader
-                    .read_u8()
-                    .expect("Failed to read method handle reference kind");
-                let reference_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read method handle reference index");
-                constant_pool.push(ConstantPoolInfo::MethodHandle(
-                    reference_kind,
-                    reference_index,
-                ));
-                index += 1;
-            }
-            16 => {
-                constant_pool.push(ConstantPoolInfo::MethodType(
-                    reader
-                        .read_u16::<BigEndian>()
-                        .expect("Failed to read method type descriptor index"),
-                ));
-                index += 1;
-            }
-            18 => {
-                let bootstrap_method_attr_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read invoke dynamic bootstrap method attribute index");
-                let name_and_type_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read invoke dynamic name and type index");
-                constant_pool.push(ConstantPoolInfo::InvokeDynamic(
-                    bootstrap_method_attr_index,
-                    name_and_type_index,
-                ));
-                index += 1;
-            }
-            19 => {
-                constant_pool.push(ConstantPoolInfo::Module(
-                    reader
-                        .read_u16::<BigEndian>()
-                        .expect("Failed to read module index"),
-                ));
-                index += 1;
-            }
-            20 => {
-                constant_pool.push(ConstantPoolInfo::Package(
-                    reader
-                        .read_u16::<BigEndian>()
-                        .expect("Failed to read package index"),
-                ));
-                index += 1;
-            }
-            21 => {
-                let method_handle_reference_kind = reader
-                    .read_u8()
-                    .expect("Failed to read method handle reference kind");
-                let method_handle_reference_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read method handle reference index");
-                constant_pool.push(ConstantPoolInfo::MethodPointer(
-                    method_handle_reference_kind,
-                    method_handle_reference_index,
-                ));
-                index += 1;
-            }
-            22 => {
-                let invoke_static_dynamic_name_and_type_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read invoke static dynamic name and type index");
-                let invoke_static_dynamic_bootstrap_method_attr_index =
-                    reader.read_u16::<BigEndian>().expect(
-                        "Failed to read invoke static dynamic bootstrap method attribute index",
-                    );
-                constant_pool.push(ConstantPoolInfo::InvokeStaticDynamic(
-                    invoke_static_dynamic_bootstrap_method_attr_index,
-                    invoke_static_dynamic_name_and_type_index,
-                ));
-                index += 1;
-            }
-            23 => {
-                let bootstrap_method_attr_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read bootstrap method attribute index");
-                let name_and_type_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read bootstrap method name and type index");
-                constant_pool.push(ConstantPoolInfo::BootstrapMethod(
-                    bootstrap_method_attr_index,
-                    name_and_type_index,
-                ));
-                index += 1;
-            }
-            24 => {
-                let method_type_reference_index = reader
-                    .read_u16::<BigEndian>()
-                    .expect("Failed to read method type reference index");
-                constant_pool.push(ConstantPoolInfo::MethodTypeReference(
-                    method_type_reference_index,
-                ));
-                index += 1;
-            }
-            // 添加更多常量类型的处理
-            _ => {
-                return Err(Throwable::Error(
-                            crate::common::error::JvmError::class_format(class_name.clone(), "class format error", None),
-                        ))
-            }
+fn read_constant(reader: &mut impl Read) -> io::Result<ConstantPoolInfo> {
+    use ConstantPoolInfo as Cp;
+    let tag = reader.read_u8()?;
+    Ok(match tag {
+        1 => {
+            let length = reader.read_u16::<BigEndian>()?;
+            let mut bytes = vec![0; length as usize];
+            reader.read_exact(&mut bytes)?;
+            Cp::Utf8(u8c::decode_java_mutf8(&bytes))
         }
-        //index += 1;
-        // constant_pool_count -= 1;
-    }
+        3 => Cp::Integer(reader.read_i32::<BigEndian>()?),
+        4 => Cp::Float(reader.read_f32::<BigEndian>()?),
+        5 => Cp::Long(reader.read_i64::<BigEndian>()?),
+        6 => Cp::Double(reader.read_f64::<BigEndian>()?),
+        7 => Cp::Class(reader.read_u16::<BigEndian>()?),
+        8 => Cp::String(reader.read_u16::<BigEndian>()?),
+        9 => Cp::Fieldref(
+            reader.read_u16::<BigEndian>()?,
+            reader.read_u16::<BigEndian>()?,
+        ),
+        10 => Cp::Methodref(
+            reader.read_u16::<BigEndian>()?,
+            reader.read_u16::<BigEndian>()?,
+        ),
+        11 => Cp::InterfaceMethodref(
+            reader.read_u16::<BigEndian>()?,
+            reader.read_u16::<BigEndian>()?,
+        ),
+        12 => Cp::NameAndType(
+            reader.read_u16::<BigEndian>()?,
+            reader.read_u16::<BigEndian>()?,
+        ),
+        15 => Cp::MethodHandle(reader.read_u8()?, reader.read_u16::<BigEndian>()?),
+        16 => Cp::MethodType(reader.read_u16::<BigEndian>()?),
+        18 => Cp::InvokeDynamic(
+            reader.read_u16::<BigEndian>()?,
+            reader.read_u16::<BigEndian>()?,
+        ),
+        19 => Cp::Module(reader.read_u16::<BigEndian>()?),
+        20 => Cp::Package(reader.read_u16::<BigEndian>()?),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unknown constant pool tag",
+            ))
+        }
+    })
+}
 
-    Ok(constant_pool)
+fn read_constant_pool_info(
+    count: u16,
+    reader: &mut Cursor<Vec<u8>>,
+    name: &str,
+) -> Result<Vec<ConstantPoolInfo>, Throwable> {
+    use ConstantPoolInfo as Cp;
+    if count == 0 {
+        return Err(JvmError::class_format(name, "Empty constant pool", Some(8)).into());
+    }
+    // 索引 0 和 long/double 后面的槽不可引用。
+    let mut pool = vec![Cp::Unusable];
+    while pool.len() < usize::from(count) {
+        let entry = read_constant(reader).map_err(|e| {
+            JvmError::class_format(
+                name,
+                format!("Invalid constant pool entry: {e}"),
+                Some(reader.position() as u32),
+            )
+        })?;
+        let wide = matches!(entry, Cp::Long(_) | Cp::Double(_));
+        pool.push(entry);
+        if wide {
+            if pool.len() == usize::from(count) {
+                return Err(
+                    JvmError::class_format(name, "Missing wide constant slot", None).into(),
+                );
+            }
+            pool.push(Cp::Unusable);
+        }
+    }
+    // 允许向后引用，因此要等常量池读完再检查索引和目标类型。
+    let at = |index: u16| pool.get(usize::from(index));
+    for entry in &pool {
+        let valid = match *entry {
+            Cp::Class(i) | Cp::String(i) | Cp::MethodType(i) | Cp::Module(i) | Cp::Package(i) => {
+                matches!(at(i), Some(Cp::Utf8(_)))
+            }
+            Cp::NameAndType(n, d) => {
+                matches!(at(n), Some(Cp::Utf8(_))) && matches!(at(d), Some(Cp::Utf8(_)))
+            }
+            Cp::Fieldref(owner, sig)
+            | Cp::Methodref(owner, sig)
+            | Cp::InterfaceMethodref(owner, sig) => {
+                matches!(at(owner), Some(Cp::Class(_)))
+                    && matches!(at(sig), Some(Cp::NameAndType(..)))
+            }
+            Cp::InvokeDynamic(_, sig) => matches!(at(sig), Some(Cp::NameAndType(..))),
+            Cp::MethodHandle(kind, i) => match kind {
+                1..=4 => matches!(at(i), Some(Cp::Fieldref(..))),
+                5 | 8 => matches!(at(i), Some(Cp::Methodref(..))),
+                6 | 7 => matches!(at(i), Some(Cp::Methodref(..) | Cp::InterfaceMethodref(..))),
+                9 => matches!(at(i), Some(Cp::InterfaceMethodref(..))),
+                _ => false,
+            },
+            _ => true,
+        };
+        if !valid {
+            return Err(
+                JvmError::class_format(name, "Invalid constant pool reference", None).into(),
+            );
+        }
+    }
+    Ok(pool)
 }
 
 // 只加载并缓存类信息。查字段、查方法、读反射信息都不执行 Java 代码。
@@ -1092,7 +795,7 @@ fn run_clinit(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let class = &metaspace.classes[metaspace.class_map[class_name]];
-    if class.access_flags & 0x0200 == 0 && !class.super_class_name.is_empty() {
+    if !class.is_interface() && !class.super_class_name.is_empty() {
         let parent = class.super_class_name.clone();
         let id = class.id;
         init_class(&parent, vm_stack, heap, metaspace)?;
@@ -1162,5 +865,59 @@ mod descriptor_tests {
                 DataType::Long,
             ])
         );
+    }
+}
+
+#[cfg(test)]
+mod class_file_tests {
+    use super::*;
+
+    #[test]
+    fn every_truncated_prefix_of_a_class_is_a_format_error() {
+        // Java 8 空类 A，常量池含 A、java/lang/Object 和对应的两个 Class 项。
+        let bytes = b"\xca\xfe\xba\xbe\0\0\0\x34\0\x05\x01\0\x01A\x07\0\x01\x01\0\x10java/lang/Object\x07\0\x03\
+            \0\x21\0\x02\0\x04\0\0\0\0\0\0\0\0";
+        let name = "A".to_owned();
+        parse_class(&name, bytes.to_vec()).unwrap();
+        for end in 0..bytes.len() {
+            let err = parse_class(&name, bytes[..end].to_vec()).unwrap_err();
+            assert!(
+                matches!(err, Throwable::Error(JvmError::ClassFormatError { class_name, offset: Some(_), .. }) if class_name == name),
+                "end={end}"
+            );
+        }
+    }
+
+    #[test]
+    fn constant_pool_rejects_invalid_links_and_reserved_slots() {
+        for (count, data) in [
+            (0, &[][..]),
+            (2, &[7, 0, 0]),                            // Class 指向索引 0
+            (2, &[8, 0, 9]),                            // String 索引越界
+            (2, &[7, 0, 1]),                            // Class 必须指向 Utf8
+            (2, &[5, 0, 0, 0, 0, 0, 0, 0, 0]),          // long 缺第二槽
+            (4, &[6, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 2]), // 引用 double 的第二槽
+        ] {
+            let err = read_constant_pool_info(count, &mut Cursor::new(data.to_vec()), "Test")
+                .unwrap_err();
+            assert_eq!(err.type_name(), "ClassFormatError");
+        }
+    }
+
+    #[test]
+    fn code_checks_bounds_and_exception_table_entries() {
+        let header = [0, 0, 0, 1, 0, 0, 0, 1, 0xb1, 0, 1];
+        let valid = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        let data = [&header[..], &valid].concat();
+        read_code(&data, &[]).unwrap();
+        for end in 0..data.len() {
+            assert!(read_code(&data[..end], &[]).is_err());
+        }
+        for index in [1, 3, 5, 7] {
+            let mut invalid = valid;
+            invalid[index] += 1;
+            let data = [&header[..], &invalid].concat();
+            assert!(read_code(&data, &[]).is_err());
+        }
     }
 }

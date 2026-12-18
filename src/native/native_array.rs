@@ -12,7 +12,7 @@ use crate::{
 };
 
 pub fn get_length(frame: &mut StackFrame, heap: &Heap) -> Result<(), Throwable> {
-    let Some(StackFrameValue::Reference(id)) = frame.op_stack.pop() else {
+    let StackFrameValue::Reference(id) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Array.getLength").into());
     };
     if !heap.is_array(id as usize) {
@@ -30,11 +30,8 @@ pub fn new_array(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
-    let length = frame
-        .op_stack
-        .pop()
-        .ok_or_else(|| Exception::null_pointer("Array length"))?;
-    let Some(StackFrameValue::Reference(component)) = frame.op_stack.pop() else {
+    let length = frame.pop_operand()?;
+    let StackFrameValue::Reference(component) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Null component type").into());
     };
     // 两个重载分别传入 int 和 int[]。先检查所有维度，即使外层长度为 0。
@@ -54,12 +51,15 @@ pub fn new_array(
                 let n = value.ok_or_else(|| {
                     Exception::IllegalArgumentException("Invalid dimension".into())
                 })?;
-                dimensions.push(checked_length(StackFrameValue::Int(n as i32))?);
+                dimensions.push(checked_length(n as i32)?);
             }
             &dimensions
         }
         value => {
-            single = [checked_length(value)?];
+            let n = value
+                .int_value()
+                .ok_or_else(|| frame.verify_error("Expected int array length"))?;
+            single = [checked_length(n)?];
             &single
         }
     };

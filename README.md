@@ -350,7 +350,7 @@ LC_ALL=C awk '
 ' target/java-tests.log
 ```
 
-当前实测 **1514 条结果，1514 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。[ReflectArrayMatrixTest](jre/src/tomato/test/ReflectArrayMatrixTest.java) 用 16 种元素类型和 25 组维度检查反射创建的数组，包括零长度、负长度和元素本身为数组的情况。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
+当前实测 **1517 条结果，1517 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。[ReflectArrayMatrixTest](jre/src/tomato/test/ReflectArrayMatrixTest.java) 用 16 种元素类型和 25 组维度检查反射创建的数组，包括零长度、负长度和元素本身为数组的情况。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
 
 用 [test_reports.py](tests/test_reports.py) 可以检查控制台输出。脚本使用构建好的 `bin/tomato` 和 `bin/rt-mod.jar`，先运行 `Test` 和旧入口 `Test0`，再逐个启动带有结果检查的独立测试，核对类名和状态行数。两个总入口出现额外的标准输出时，脚本也会报错。默认检查 204 个独立入口，增加 `--loopback` 后还会检查三个需要本机端口的测试。
 
@@ -377,7 +377,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-Rust 测试共 **45 条，全部通过**。[指令边界测试](tests/invalid_bytecode.rs) 检查空栈、类型不匹配、局部变量越界和不完整的跳转表。[数组指令测试](tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引和操作数不足。[共享运行时测试](tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查持锁期间纯栈指令仍能执行。[动态调用测试](tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)、[操作数栈的槽位宽度](tests/operand_stack.rs)和[宽指令及长跳转](tests/wide.rs)。
+Rust 测试共 **52 条，全部通过**。[指令边界测试](tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查持锁期间纯栈指令仍能执行。[动态调用测试](tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)、[操作数栈的槽位宽度](tests/operand_stack.rs)和[宽指令及长跳转](tests/wide.rs)。
 
 ## 与 OpenJDK 做差分测试
 
@@ -402,15 +402,16 @@ python3 tests/differential.py
 | [NioProbe](tests/java/NioProbe.java) | 400 组路径组合，以及目录权限、文件复制、通道读写、定位和截断等操作 | 414 |
 | [ZipProbe](tests/java/ZipProbe.java) | 分块压缩与解压，覆盖空输入、压缩级别、原始 DEFLATE 流及异常 | 31 |
 | [JarProbe](tests/launcher/JarProbe.java) | 从单独的应用 JAR 启动，检查清单、参数、资源、内部类和 JarFile 读取 | 14 |
-| InvalidBytecode | 修改空 main 方法的单条指令，核对两边都报告 VerifyError 并以 1 退出 | 7 |
-| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 241 |
+| InvalidBytecode | 构造损坏的类文件、截断指令、错误的局部变量和 Native 调用，比较两边的 `ClassFormatError` 或 `VerifyError` 及退出码 | 30 |
+| [OperandProbe](tests/launcher/OperandProbe.java) | 对照窄整数截断、字段和方法返回类型、接口参数槽数、接口声明和实现缺失时的错误 | 17 |
+| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 244 |
 | WideProbe | 临时生成超过 255 个局部变量和超过 32 KiB 跳转距离的方法，检查返回值 | 3 |
 | [StandardStreamsProbe](tests/java/StandardStreamsProbe.java) | UTF-8 输入、对象输出、错误流和格式化，检查是否存在多余输出 | 4 |
 | [UncaughtProbe](tests/java/UncaughtProbe.java) | 对比未捕获异常的整段堆栈，包含原因链和 suppressed 异常 | 1 |
 
-这 **2099 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
+这 **2142 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
 
-如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **2104 项**。
+如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **2147 项**。
 
 ```sh
 python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
@@ -443,7 +444,7 @@ done
 python3 tests/differential.py --spring target/spring-5.3.39
 ```
 
-脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `rt-mod.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2112 项**，同时传入 `--gson` 时共 **2117 项**。
+脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `rt-mod.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2155 项**，同时传入 `--gson` 时共 **2160 项**。
 
 [系统类加载器](jre/src/sun/misc/Launcher.java) 和运行时生成的代理类共用现有类表。测试使用默认的 `@Configuration`，由 Spring 通过 CGLIB 增强配置类。直接调用配置对象的 `@Bean` 方法也会返回容器里的单例。当前示例未验证组件扫描、通用 AOP 或 Spring Boot。
 
@@ -461,7 +462,7 @@ python3 tests/benchmark/run.py
 
 [Unsafe](src/native/native_unsafe.rs) 支持查询布局，以及对 int、long 和引用类型的实例字段和数组元素做读写与 CAS。原子性由现有的运行时锁保证。`java.nio.Bits` 可通过 `allocateMemory`、`putLong`、`getByte` 和 `freeMemory` 判断字节序。堆外缓冲区使用虚拟地址，单独设有与 `-Xmx` 等大的总容量限制，不暴露宿主机指针。
 
-Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 JAR 启动。未绑定的 Native 方法会抛出 `UnsatisfiedLinkError`。暂未实现旧式 `jsr` / `ret` 子例程。遇到未知操作码、算术指令空栈或局部变量越界时，解释器会报告 `VerifyError`，附带方法名和字节码偏移。当前只在执行时检查部分指令，尚无完整的字节码验证器。损坏的类文件仍可能触发 Rust `panic`，请用小型、可信的程序进行实验。
+Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 JAR 启动。未绑定的 Native 方法会抛出 `UnsatisfiedLinkError`。暂未实现旧式 `jsr` / `ret` 子例程。读取常量池、方法体或异常表时遇到文件截断，类加载器会报告 `ClassFormatError`。遇到未知操作码、算术指令空栈或读取未初始化的局部变量时，解释器会报告 `VerifyError`，附带方法名和字节码偏移。当前只在执行时检查部分指令，尚无完整的字节码验证器。损坏的类文件仍可能触发 Rust `panic`，请用小型、可信的程序进行实验。
 
 [异常堆栈](src/native/native_throwable.rs) 支持获取 Java 调用帧、源码文件和行号，未捕获异常输出到标准错误。Native 调用没有独立 Java 栈帧。
 

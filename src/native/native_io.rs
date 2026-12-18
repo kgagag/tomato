@@ -20,8 +20,8 @@ pub(super) fn io_error(error: io::Error) -> Throwable {
 }
 
 pub(super) fn pop_ref(frame: &mut StackFrame) -> Result<u32, Throwable> {
-    match frame.op_stack.pop() {
-        Some(Reference(id)) => Ok(id),
+    match frame.pop_reference()? {
+        Reference(id) => Ok(id),
         _ => Err(Exception::null_pointer("Missing file argument").into()),
     }
 }
@@ -365,7 +365,7 @@ pub fn stream_op(
             });
         }
         "write" | "writeBytes" => {
-            frame.op_stack.pop(); // append 已在打开文件时设置。
+            frame.pop_int()?; // append 已在打开文件时设置。
             let buf = if op == "write" {
                 vec![frame.pop_int()? as u8]
             } else {

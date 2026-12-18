@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use crate::{
-    classfile::class::{Class, MethodInfo},
+    classfile::class::{Class, FieldAccessFlag, MethodInfo},
     common::{
         error::Throwable,
         param::DataType,
@@ -169,7 +169,7 @@ impl Metaspace {
         loop {
             let class = &mut self.classes[id];
             if let Some(field) = class.field_info.get_mut(field_name) {
-                if field.access_flag & 8 != 0 && matches!(field.data_type,
+                if FieldAccessFlag::Static.is_set(field.access_flag) && matches!(field.data_type,
                     DataType::Reference(_) | DataType::Array { .. }) {
                     let key = (id, field.field_index);
                     let mut roots = self.world.statics.lock().unwrap();

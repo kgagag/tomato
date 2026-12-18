@@ -18,8 +18,8 @@ pub(crate) enum Pause {
 }
 
 fn receiver(frame: &mut StackFrame) -> Result<u32, Throwable> {
-    match frame.op_stack.pop() {
-        Some(Reference(id)) => Ok(id),
+    match frame.pop_reference()? {
+        Reference(id) => Ok(id),
         _ => Err(Exception::null_pointer("Null monitor").into()),
     }
 }

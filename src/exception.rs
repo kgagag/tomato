@@ -26,7 +26,7 @@ fn code<'a>(frame: &StackFrame, metaspace: &'a Metaspace) -> Option<&'a CodeAttr
 }
 
 // Most built-in exceptions are in java.lang; keep package exceptions here.
-fn class_name(error: &Throwable) -> String {
+pub fn class_name(error: &Throwable) -> String {
     let package = match error {
         Throwable::Exception(
             Exception::IOException { .. } | Exception::FileNotFoundException { .. },

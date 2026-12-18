@@ -1,5 +1,5 @@
 use crate::{
-    classfile::class::{AttributeInfo, Class, ConstantPoolInfo},
+    classfile::class::{AttributeInfo, Class, ConstantPoolInfo, FieldAccessFlag, MethodAccessFlag},
     classloader::class_loader::{find_class, init_class},
     common::{
         error::{Exception, JvmError, Throwable},
@@ -20,10 +20,10 @@ pub fn constant(
     use crate::common::value::StackFrameValue::{Double, Float, Long};
     let frame = stack.last_mut().unwrap();
     let index = frame.pop_int()? as usize;
-    let Some(Reference(owner)) = frame.op_stack.pop() else {
+    let Reference(owner) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("constantPoolOop").into());
     };
-    frame.op_stack.pop();
+    frame.pop_reference()?;
     let name = super::native_access::class_name(owner, heap, space)?;
     let class = find_class(&name, stack, heap, space)?;
     let entry = class.constant_pool.get(index).filter(|_| index != 0);
@@ -51,13 +51,13 @@ pub fn define_class(
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
     if op == "defineClass1" {
-        frame.op_stack.pop(); // source
-        frame.op_stack.pop(); // protectionDomain
+        frame.pop_reference()?; // source
+        frame.pop_reference()?; // protectionDomain
     }
     let (id, range) = super::native_io::byte_range(frame, heap)?;
     let bytes = range.map(|i| heap.get_basic_array_element(id, i).1.unwrap() as u8).collect();
-    let name = frame.op_stack.pop().unwrap();
-    frame.op_stack.pop(); // Tomato 共用一张类表。
+    let name = frame.pop_reference()?;
+    frame.pop_reference()?; // Tomato 共用一张类表。
     let name = java::convert_to_rust_string(name, stack, heap, space)?.replace('.', "/");
     crate::classloader::class_loader::define_class(&name, bytes, stack, heap, space)?;
     let mirror = java::create_class_object(&name, stack, heap, space)?;
@@ -187,7 +187,7 @@ fn members(class: &Class, kind: &str, public_only: bool) -> Result<Vec<Member>, 
     let mut result = Vec::new();
     if kind == "Field" {
         for (slot, f) in class.field_info.values().enumerate() {
-            if !public_only || f.access_flag & 1 != 0 {
+            if !public_only || FieldAccessFlag::Public.is_set(f.access_flag) {
                 result.push(Member {
                     slot,
                     name: f.field_name.clone(),
@@ -196,8 +196,8 @@ fn members(class: &Class, kind: &str, public_only: bool) -> Result<Vec<Member>, 
                     exceptions: Vec::new(),
                     parameter_annotations: None,
                     annotation_default: None,
-                    signature: signature_text(class, &f.atrributes),
-                    annotations: attribute(&f.atrributes, "RuntimeVisibleAnnotations")
+                    signature: signature_text(class, &f.attributes),
+                    annotations: attribute(&f.attributes, "RuntimeVisibleAnnotations")
                         .map(Vec::from),
                 });
             }
@@ -213,7 +213,7 @@ fn members(class: &Class, kind: &str, public_only: bool) -> Result<Vec<Member>, 
         )),
     };
     for (slot, m) in class.method_info.iter().enumerate() {
-        if public_only && m.access_flag & 1 == 0 {
+        if public_only && !MethodAccessFlag::Public.is_set(m.access_flag) {
             continue;
         }
         let name = utf8(m.name_index)?;
@@ -261,6 +261,9 @@ fn mirrors(
     Ok(array)
 }
 
+const DEFAULT_MODIFIERS: i32 = 0x0411; // public final abstract
+const CLASS_MODIFIERS: u16 = 0x7611; // 排除 ACC_SUPER 等不对反射暴露的标志
+
 pub fn query(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -269,7 +272,7 @@ pub fn query(
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
     let public_only = matches!(op, "getDeclaredMethods0" | "getDeclaredFields0" | "getDeclaredConstructors0") && frame.pop_int()? != 0;
-    let Some(Reference(owner)) = frame.op_stack.pop() else {
+    let Reference(owner) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Class").into());
     };
     let offset = space.classes[space.class_map["java/lang/Class"]].field_info["name"].offset;
@@ -287,11 +290,11 @@ pub fn query(
     } else {
         Some(find_class(&name, stack, heap, space)?)
     };
-    let interface = class.is_some_and(|c| c.access_flags & 0x0200 != 0);
+    let interface = class.is_some_and(Class::is_interface);
     let value = match op {
-        "getClassAccessFlags" => Int(class.map_or(0x0411, |c| c.access_flags as i32)),
-        "getModifiers" => Int(class.map_or(0x0411, |c| {
-            inner(c).map_or(c.access_flags & 0x7611, |(_, flags)| flags) as i32
+        "getClassAccessFlags" => Int(class.map_or(DEFAULT_MODIFIERS, |c| c.access_flags as i32)),
+        "getModifiers" => Int(class.map_or(DEFAULT_MODIFIERS, |c| {
+            inner(c).map_or(c.access_flags & CLASS_MODIFIERS, |(_, flags)| flags) as i32
         })),
         "getGenericSignature0" => match class.and_then(|c| signature_text(c, &c.attribute_info)) {
             Some(text) => Reference(java::create_string_object(text, stack, heap, space)?),
@@ -475,7 +478,7 @@ pub fn parameters(
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    let Some(Reference(executable)) = frame.op_stack.pop() else {
+    let Reference(executable) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Executable").into());
     };
     let (owner, slot) = super::native_access::member(executable, heap, space)?;

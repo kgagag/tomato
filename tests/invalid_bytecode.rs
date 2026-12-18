@@ -130,7 +130,7 @@ fn invalid_local_access_does_not_advance_or_overwrite_slots() {
         let mut f = frame(code, &[Long(7)]);
         assert!(store(&mut f, code[0]).is_err());
         assert_eq!(f.pc, 0);
-        assert_eq!(f.local, [Byte(0); 5]);
+        assert_eq!(f.local, [Uninitialized; 5]);
         assert_eq!(f.op_stack, [Long(7)]);
     }
     let mut f = frame(&[0xc4, 0x36, 0, 1], &[Null]);
@@ -190,4 +190,59 @@ fn invalid_return_does_not_remove_the_callee() {
         assert!(stack[0].op_stack.is_empty());
     }
     assert!(return_value(&mut vec![frame(&[0xac], &[Int(1)])], 0xac).is_err());
+}
+
+#[test]
+fn wide_locals_keep_their_type_and_cannot_be_recombined() {
+    // 写入相邻的 long 后，不能把前一个 long 的第一槽和后一个的第一槽拼在一起。
+    let mut f = frame(&[0x3f, 0x40, 0x1e, 0x1f], &[Long(8), Long(7)]);
+    store(&mut f, 0x3f).unwrap();
+    store(&mut f, 0x40).unwrap();
+    assert!(load(&mut f, 0x1e).is_err());
+    assert_eq!(f.pc, 2);
+    f.pc = 3;
+    load(&mut f, 0x1f).unwrap();
+    assert_eq!(f.op_stack, [Long(8)]);
+
+    let mut f = frame(&[0xc4, 0x39, 0, 1, 0xc4, 0x16, 0, 1], &[Double(-0.0)]);
+    wide(&mut f).unwrap();
+    assert!(wide(&mut f).is_err());
+    assert!(f.op_stack.is_empty());
+    assert_eq!(f.pc, 4);
+}
+
+#[test]
+fn uninitialized_locals_cannot_be_loaded_or_incremented() {
+    for op in [0x1a, 0x1e, 0x22, 0x26, 0x2a] {
+        assert!(load(&mut frame(&[op], &[]), op).is_err());
+    }
+    assert!(iinc(&mut frame(&[0x84, 0, 1], &[])).is_err());
+    assert!(wide(&mut frame(&[0xc4, 0x84, 0, 0, 0, 1], &[])).is_err());
+}
+
+#[test]
+fn native_arguments_distinguish_missing_wrong_and_null_values() {
+    use tomato::{
+        native::{native_object::hash_code, native_system::array_copy},
+        runtime::vm::Vm,
+    };
+    let mut vm = Vm::create();
+    for values in [&[][..], &[Int(0)]] {
+        let mut f = frame(&[], values);
+        assert_eq!(hash_code(&mut f).unwrap_err().type_name(), "VerifyError");
+    }
+    let mut f = frame(&[], &[Null]);
+    hash_code(&mut f).unwrap();
+    assert_eq!(f.op_stack, [Int(0)]);
+    for (args, expected) in [
+        (&[Int(0), Null, Int(0), Int(0)][..], "VerifyError"),
+        (&[Null, Int(0), Null, Int(0), Long(0)], "VerifyError"),
+        (
+            &[Null, Int(0), Null, Int(0), Int(0)],
+            "NullPointerException",
+        ),
+    ] {
+        let err = array_copy(&mut frame(&[], args), &mut vm.heap, &vm.metaspace).unwrap_err();
+        assert_eq!(err.type_name(), expected);
+    }
 }

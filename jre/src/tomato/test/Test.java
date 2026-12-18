@@ -32,6 +32,9 @@ public class Test {
         reportTest("OperandStack", OperandStackTest.testLongAssignment());
         reportTest("OperandStack", OperandStackTest.testFieldIncrement());
         reportTest("OperandStack", OperandStackTest.testArrayIncrement());
+        reportTest("OperandStack", OperandStackTest.testArrayOfArrays());
+        reportTest("OperandStack", OperandStackTest.testNarrowArrayElements());
+        reportTest("OperandStack", OperandStackTest.testInterfaceSlots());
 
         // for 循环执行 100次 invokeVirtual
         report(8, new Test8().test());

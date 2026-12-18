@@ -3,7 +3,8 @@
 use super::class_loader::parse_field_descriptor;
 use crate::{
     classfile::class::{
-        AttributeInfo, Class, CodeAttribute, ConstantPoolInfo as Cp, FieldInfo, MethodInfo,
+        AttributeInfo, Class, CodeAttribute, ConstantPoolInfo as Cp, FieldAccessFlag, FieldInfo,
+        MethodAccessFlag, MethodInfo,
     },
     common::{
         error::{JvmError, Throwable},
@@ -217,7 +218,8 @@ pub(crate) fn link(caller: &Class, index: u16, space: &Metaspace) -> Result<Clas
         suffix += 1;
     }
     class.major_version = 52;
-    class.access_flags = 0x1030; // synthetic final super
+    const LAMBDA_FLAGS: u16 = 0x1030; // ACC_SYNTHETIC | ACC_FINAL | ACC_SUPER
+    class.access_flags = LAMBDA_FLAGS;
     class.super_class_name = object.class_name.clone();
     class.super_class_id = object.id;
     class.instance_size = object.instance_size;
@@ -274,11 +276,11 @@ impl Builder {
     fn capture(&mut self, i: usize, desc: &str) -> Result<(), Throwable> {
         let name = format!("arg${i}");
         let field = FieldInfo {
-            access_flag: 0x0012, // private final
+            access_flag: FieldAccessFlag::Private as u16 | FieldAccessFlag::Final as u16,
             name_index: self.add(Cp::Utf8(name.clone()))?,
             descriptor_index: self.add(Cp::Utf8(desc.into()))?,
             attribute_count: 0,
-            atrributes: Vec::new(),
+            attributes: Vec::new(),
             field_name: name.clone(),
             class_name: self.class.class_name.clone(),
             value: StackFrameValue::Null,
@@ -399,7 +401,7 @@ impl Builder {
         let max_stack = (args.len() * 2 + 4) as u16;
         let attr = CodeAttribute::new(max_stack, local as u16, code.len() as u32, code, 0, vec![]);
         let method = MethodInfo {
-            access_flag: 0x0001, // public
+            access_flag: MethodAccessFlag::Public as u16,
             name_index: self.add(Cp::Utf8(name.into()))?,
             descriptor_index: self.add(Cp::Utf8(desc.into()))?,
             attributes_count: 1,

@@ -39,7 +39,7 @@ pub fn invokedynamic(
         let result = lambda::link(&space.classes[frame.class], index, space).and_then(|class| {
             for name in class.interface_names() {
                 let interface = class_loader::find_class(&name, stack, heap, space)?;
-                if interface.access_flags & 0x0200 == 0 {
+                if !interface.is_interface() {
                     return Err(JvmError::BootstrapMethodError {
                         method_name: "invokedynamic".into(),
                         cause: None,

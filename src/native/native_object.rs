@@ -14,7 +14,7 @@ pub fn clone_object(
     heap: &mut Heap,
     metaspace: &Metaspace,
 ) -> Result<(), Throwable> {
-    let Some(StackFrameValue::Reference(id)) = frame.op_stack.pop() else {
+    let StackFrameValue::Reference(id) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Object.clone").into());
     };
     let copy = if heap.is_array(id as usize) {
@@ -46,14 +46,14 @@ pub fn clone_object(
     Ok(())
 }
 
-pub fn hash_code(frame: &mut StackFrame) {
-    let sfv: StackFrameValue = frame.op_stack.pop().unwrap();
-    match sfv {
-        StackFrameValue::Reference(id) => frame.op_stack.push(StackFrameValue::Int(id as i32)),
-        // Object.hashCode 的空接收者已由调用指令拦截。identityHashCode(null) 返回 0。
-        StackFrameValue::Null => frame.op_stack.push(StackFrameValue::Int(0)),
-        _ => panic!(),
-    }
+pub fn hash_code(frame: &mut StackFrame) -> Result<(), Throwable> {
+    // Object.hashCode 的空接收者已经由调用指令拦截，identityHashCode(null) 返回 0。
+    let hash = match frame.pop_reference()? {
+        StackFrameValue::Reference(id) => id as i32,
+        _ => 0,
+    };
+    frame.op_stack.push(StackFrameValue::Int(hash));
+    Ok(())
 }
 
 pub fn get_class(
@@ -61,7 +61,7 @@ pub fn get_class(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let Some(StackFrameValue::Reference(id)) = vm_stack.last_mut().unwrap().op_stack.pop() else {
+    let StackFrameValue::Reference(id) = vm_stack.last_mut().unwrap().pop_reference()? else {
         return Err(Exception::null_pointer("Object.getClass").into());
     };
     let name = reference_name(id, heap, metaspace)?;

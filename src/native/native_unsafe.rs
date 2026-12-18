@@ -1,5 +1,6 @@
 use super::native_access::{class_name, member};
 use crate::{
+    classfile::class::FieldAccessFlag,
     common::{
         error::{Exception, Throwable},
         param::DataType,
@@ -26,25 +27,24 @@ pub(super) fn layout(
     space: &Metaspace,
     op: &str,
 ) -> Result<(), Throwable> {
-    let stack = &mut frame.op_stack;
     if op == "addressSize" {
-        stack.pop();
-        stack.push(Int(4)); // Tomato 堆地址为 32 位
+        frame.pop_reference()?;
+        frame.op_stack.push(Int(4)); // Tomato 堆地址为 32 位
         return Ok(());
     }
-    let Some(Reference(arg)) = stack.pop() else {
+    let Reference(arg) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Unsafe layout").into());
     };
-    stack.pop();
+    frame.pop_reference()?;
     if op == "objectFieldOffset" {
         let (owner, slot) = member(arg, heap, space)?;
         let field = space.classes[space.class_map[&owner]]
             .field_info
             .values()
             .nth(slot)
-            .filter(|f| f.access_flag & 8 == 0)
+            .filter(|f| !FieldAccessFlag::Static.is_set(f.access_flag))
             .ok_or_else(invalid)?;
-        stack.push(Long(field.offset as i64));
+        frame.op_stack.push(Long(field.offset as i64));
         return Ok(());
     }
     let (base, scale) = match class_name(arg, heap, space)?.as_str() {
@@ -57,7 +57,7 @@ pub(super) fn layout(
         }
         _ => return Err(invalid().into()),
     };
-    stack.push(Int(if op == "arrayBaseOffset" {
+    frame.op_stack.push(Int(if op == "arrayBaseOffset" {
         base as i32
     } else {
         scale
@@ -72,7 +72,7 @@ fn field_type(space: &Metaspace, class_id: usize, offset: u32) -> Result<&DataTy
         if let Some(field) = class
             .field_info
             .values()
-            .find(|f| f.offset == offset && f.access_flag & 8 == 0)
+            .find(|f| f.offset == offset && !FieldAccessFlag::Static.is_set(f.access_flag))
         {
             return Ok(&field.data_type);
         }
@@ -163,16 +163,15 @@ pub(super) fn atomic(
     space: &Metaspace,
     op: &str,
 ) -> Result<(), Throwable> {
-    let stack = &mut frame.op_stack;
     let cas = op.starts_with("compareAndSwap");
     // bipush、sipush 等指令可能保留了窄整数类型，CAS 必须按 Java int 比较。
     let mut operand = || {
-        let value = stack.pop().ok_or_else(invalid)?;
-        match value {
-            _ if op.contains("Int") => crate::common::value::as_i32(&value).map(Int),
-            Long(_) if op.contains("Long") => Ok(value),
-            Reference(_) | Null if op.contains("Object") => Ok(value),
-            _ => Err(invalid().into()),
+        if op.contains("Int") {
+            frame.pop_int().map(Int)
+        } else if op.contains("Long") {
+            frame.pop_long().map(Long)
+        } else {
+            frame.pop_reference()
         }
     };
     let update = if cas || op.starts_with("put") {
@@ -181,20 +180,18 @@ pub(super) fn atomic(
         None
     };
     let expected = if cas { Some(operand()?) } else { None };
-    let Some(Long(offset)) = stack.pop() else {
-        return Err(invalid().into());
-    };
+    let offset = frame.pop_long()?;
     let offset = u32::try_from(offset).map_err(|_| invalid())?;
-    let Some(Reference(id)) = stack.pop() else {
+    let Reference(id) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Unsafe receiver").into());
     };
-    stack.pop();
+    frame.pop_reference()?;
 
     let slot = if heap.is_array(id as usize) {
         if matches!(heap.get_array_info(id), (None, 8 | 5, 1)) {
             match (op, update) {
-                ("getInt", _) => stack.push(Int(i32::from_ne_bytes(bytes(heap, id, offset)?))),
-                ("getLong", _) => stack.push(Long(i64::from_ne_bytes(bytes(heap, id, offset)?))),
+                ("getInt", _) => frame.op_stack.push(Int(i32::from_ne_bytes(bytes(heap, id, offset)?))),
+                ("getLong", _) => frame.op_stack.push(Long(i64::from_ne_bytes(bytes(heap, id, offset)?))),
                 ("putInt", Some(Int(n))) => put_bytes(heap, id, offset, &n.to_ne_bytes())?,
                 ("putLong", Some(Long(n))) => put_bytes(heap, id, offset, &n.to_ne_bytes())?,
                 _ => return Err(invalid().into()),
@@ -232,11 +229,11 @@ pub(super) fn atomic(
         }
     };
     let Some(new) = update else {
-        stack.push(old);
+        frame.op_stack.push(old);
         return Ok(());
     };
     if let Some(expected) = expected {
-        stack.push(Int((old == expected) as i32));
+        frame.op_stack.push(Int((old == expected) as i32));
         if old != expected {
             return Ok(());
         }
@@ -264,7 +261,7 @@ pub(super) fn memory(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Resul
         None
     };
     let arg = u32::try_from(frame.pop_long()?).map_err(|_| invalid())?;
-    frame.op_stack.pop();
+    frame.pop_reference()?;
     match op {
         "allocateMemory" if arg == 0 => frame.op_stack.push(Long(0)),
         "allocateMemory" => {

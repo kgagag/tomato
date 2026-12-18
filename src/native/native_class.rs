@@ -9,10 +9,11 @@ use crate::{
     utils::java,
 };
 
-pub fn desired_assertion_status0(frame: &mut StackFrame) {
-    frame.op_stack.pop();
+pub fn desired_assertion_status0(frame: &mut StackFrame) -> Result<(), Throwable> {
+    frame.pop_reference()?;
     // 暂时默认不开启
-    frame.op_stack.push(StackFrameValue::Int(0))
+    frame.op_stack.push(StackFrameValue::Int(0));
+    Ok(())
 }
 
 pub fn for_name(
@@ -22,8 +23,7 @@ pub fn for_name(
     initialize: bool,
 ) -> Result<(), Throwable> {
     let frame_index = vm_stack.len() - 1;
-    let sfv = vm_stack[frame_index].op_stack.pop()
-        .ok_or_else(|| Exception::null_pointer("Class.forName"))?;
+    let sfv = vm_stack[frame_index].pop_reference()?;
     let rust_string = java::convert_to_rust_string(sfv, vm_stack, heap, metaspace)?;
     let not_found = || Exception::class_not_found(&rust_string, &rust_string);
     // forName 接受 Java 二进制名称，不能把外部传入的斜杠当成包分隔符。
@@ -63,7 +63,7 @@ pub fn get_primitive_class(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let value = vm_stack.last_mut().unwrap().op_stack.pop().unwrap();
+    let value = vm_stack.last_mut().unwrap().pop_reference()?;
     let name = java::convert_to_rust_string(value, vm_stack, heap, metaspace)?;
     match name.as_str() {
         "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double" | "void" => {}
@@ -87,8 +87,8 @@ pub fn test_type(
             .ok_or_else(|| Exception::null_pointer("Class.name"))?;
         Ok(String::from_utf16_lossy(&java::string_units(name, heap, space)?).replace('.', "/"))
     };
-    let arg = frame.op_stack.pop().unwrap();
-    let Some(StackFrameValue::Reference(owner)) = frame.op_stack.pop() else {
+    let arg = frame.pop_reference()?;
+    let StackFrameValue::Reference(owner) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Class").into());
     };
     let target = mirror(owner)?;
@@ -111,7 +111,7 @@ pub fn read_resource(
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
     let source = frame.pop_int()?;
-    let arg = frame.op_stack.pop().unwrap();
+    let arg = frame.pop_reference()?;
     let name = java::convert_to_rust_string(arg, stack, heap, space)?;
     let result = match crate::classloader::class_loader::read_resource(&name, source.into()) {
         Some(bytes) => {

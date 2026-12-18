@@ -8,7 +8,6 @@ use crate::{
         value::StackFrameValue,
     },
     runtime::{heap::Heap, metaspace::Metaspace},
-    utils::u8c::u8s_to_u16,
 };
 
 // 对尚未加载的父接口只读取 class 文件，不能因为类型检查执行 <clinit>。
@@ -111,6 +110,43 @@ pub(crate) fn reference_name(id: u32, heap: &Heap, space: &Metaspace) -> Result<
     Ok(name)
 }
 
+// 常见的精确类型和父类匹配不需要构造数组描述符或遍历接口。
+pub(super) fn matches_reference(
+    id: u32,
+    target: &str,
+    heap: &Heap,
+    space: &Metaspace,
+) -> Result<bool, Throwable> {
+    if target == "java/lang/Object" {
+        return Ok(true);
+    }
+    if heap.is_array(id as usize) {
+        return assignable(&reference_name(id, heap, space)?, target, space);
+    }
+    let actual = &space.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
+    if actual == target || space.is_subclass(actual, target) {
+        return Ok(true);
+    }
+    assignable(actual, target, space)
+}
+
+pub(super) fn matches_descriptor(
+    id: u32,
+    descriptor: &str,
+    heap: &Heap,
+    space: &Metaspace,
+) -> Result<bool, Throwable> {
+    let target = match descriptor
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+    {
+        Some(name) => name,
+        None if descriptor.starts_with('[') => descriptor,
+        None => return Ok(false),
+    };
+    matches_reference(id, target, heap, space)
+}
+
 pub(crate) fn check_store(
     array: u32,
     value: u32,
@@ -131,18 +167,13 @@ pub(super) fn target_name<'a>(
     frame: &StackFrame,
     space: &'a Metaspace,
 ) -> Result<&'a str, Throwable> {
-    let index = u8s_to_u16(&frame.code[frame.pc + 1..frame.pc + 3]);
+    let Some(&[_, hi, lo, ..]) = frame.code.get(frame.pc..) else {
+        return Err(frame.verify_error("Truncated type instruction"));
+    };
     space.classes[frame.class]
-        .class_name_at(index)
+        .class_name_at(u16::from_be_bytes([hi, lo]))
         .map(String::as_str)
-        .ok_or_else(|| {
-            JvmError::class_format(
-                &frame.class_name,
-                "Invalid type reference",
-                Some(frame.pc as u32),
-            )
-            .into()
-        })
+        .ok_or_else(|| frame.verify_error("Invalid type reference"))
 }
 
 pub fn instanceof(

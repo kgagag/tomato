@@ -18,7 +18,7 @@ fn input(
 ) -> Result<(u32, Range<usize>), Throwable> {
     let len = frame.pop_int()?;
     let off = frame.pop_int()?;
-    let Some(StackFrameValue::Reference(id)) = frame.op_stack.pop() else {
+    let StackFrameValue::Reference(id) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("StringCoding input").into());
     };
     if !heap.is_array(id as usize) || heap.get_array_info(id) != (None, expected, 1) {

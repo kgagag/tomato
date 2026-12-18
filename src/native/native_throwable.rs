@@ -57,7 +57,7 @@ pub fn fill_in_stack_trace(
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    frame.op_stack.pop(); // dummy，this 留作返回值
+    frame.pop_int()?; // dummy，this 留作返回值
     let Some(&Reference(id)) = frame.op_stack.last() else {
         return Err(Exception::null_pointer("Throwable.fillInStackTrace").into());
     };
@@ -72,7 +72,7 @@ pub fn trace(
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
     let index = if op == "getStackTraceElement" { Some(frame.pop_int()? as usize) } else { None };
-    let Some(Reference(id)) = frame.op_stack.pop() else {
+    let Reference(id) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Throwable").into());
     };
     let data = heap.get_field_ptr(id, offset(space));

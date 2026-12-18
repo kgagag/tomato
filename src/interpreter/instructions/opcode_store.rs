@@ -1,8 +1,4 @@
-use crate::common::{
-    error::Throwable,
-    stack_frame::StackFrame,
-    value::{number_to_u32tuple, StackFrameValue as Value},
-};
+use crate::common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue as Value};
 
 // istore 到 astore 的索引编码与 load 对称。
 #[inline]
@@ -30,21 +26,13 @@ pub(super) fn store_at(frame: &mut StackFrame, opcode: u8, index: usize) -> Resu
         .op_stack
         .last()
         .ok_or_else(|| frame.verify_error("Operand stack underflow"))?;
-    let width = match (opcode, value) {
-        (0x36, v) if v.int_value().is_some() => 1, // istore
-        (0x38, Value::Float(_)) | (0x3a, Value::Reference(_) | Value::Null) => 1,
-        (0x37, Value::Long(_)) | (0x39, Value::Double(_)) => 2,
+    match (opcode, value) {
+        (0x36, v) if v.int_value().is_some() => {} // istore
+        (0x38, Value::Float(_)) | (0x3a, Value::Reference(_) | Value::Null) => {}
+        (0x37, Value::Long(_)) | (0x39, Value::Double(_)) => {}
         _ => return Err(frame.verify_error("Invalid operand for store")),
     };
-    let Some(dest) = frame.local.get_mut(index..index + width) else {
-        return Err(frame.verify_error("Invalid local variable for store"));
-    };
-    if width == 1 {
-        dest[0] = value;
-    } else {
-        let (low, high) = number_to_u32tuple(&value);
-        dest.copy_from_slice(&[Value::U32(low), Value::U32(high)]);
-    }
+    frame.store_local(index, value)?;
     frame.op_stack.pop();
     Ok(())
 }

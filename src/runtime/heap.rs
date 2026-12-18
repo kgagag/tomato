@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    classfile::class::Class,
+    classfile::class::{Class, FieldAccessFlag},
     common::{
         error::{JvmError, Throwable},
         param::DataType,
@@ -100,7 +100,7 @@ impl Heap {
                 .unwrap_or_default()
         };
         for field in class.field_info.values() {
-            if field.access_flag & 8 == 0
+            if !FieldAccessFlag::Static.is_set(field.access_flag)
                 && matches!(
                     field.data_type,
                     DataType::Reference(_) | DataType::Array { .. }

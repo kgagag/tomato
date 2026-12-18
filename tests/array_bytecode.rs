@@ -9,7 +9,7 @@ use tomato::{
     runtime::vm::Vm,
 };
 
-fn malformed(code: &[u8], values: &[StackFrameValue]) {
+fn malformed(code: &[u8], values: &[StackFrameValue]) -> Throwable {
     let mut vm = Vm::create();
     let mut class = Class::new();
     class.constant_pool = vec![
@@ -40,11 +40,8 @@ fn malformed(code: &[u8], values: &[StackFrameValue]) {
         _ => unreachable!(),
     };
     let result = instruction(&mut stack, &mut vm.heap, &mut vm.metaspace);
-    assert!(matches!(
-        result,
-        Err(Throwable::Error(JvmError::ClassFormatError { .. }))
-    ));
     assert_eq!(stack[0].pc, 0);
+    result.unwrap_err()
 }
 
 #[test]
@@ -61,16 +58,77 @@ fn creation_rejects_bad_type_codes_indices_and_missing_dimensions() {
         &[0xc5, 0, 1, 3],
         &[0xc5, 0, 1, 2],
     ] {
-        malformed(code, &[Int(2)]);
+        assert!(matches!(
+            malformed(code, &[Int(2)]),
+            Throwable::Error(JvmError::ClassFormatError { .. })
+        ));
     }
 }
 
 #[test]
 fn array_instructions_reject_missing_operands_and_non_references() {
-    malformed(&[0xbc, 10], &[]);
-    malformed(&[0xbd, 0, 1], &[]);
-    malformed(&[0x2e], &[]);
-    malformed(&[0x2e], &[Int(1), Int(0)]);
-    malformed(&[0x4f], &[Int(1), Int(0)]);
-    malformed(&[0x4f], &[Int(1), Int(0), Int(42)]);
+    let verify = |code: &[u8], values: &[StackFrameValue]| {
+        assert!(matches!(
+            malformed(code, values),
+            Throwable::Error(JvmError::VerifyError { .. })
+        ));
+    };
+    verify(&[0xbc, 10], &[]);
+    verify(&[0xbd, 0, 1], &[]);
+    verify(&[0x2e], &[]);
+    verify(&[0x2e], &[Int(1), Int(0)]);
+    verify(&[0x4f], &[Int(1), Int(0)]);
+    verify(&[0x4f], &[Int(1), Int(0), Int(42)]);
+}
+
+#[test]
+fn array_opcodes_check_element_type_even_for_same_width_values() {
+    use tomato::runtime::{heap::Heap, metaspace::Metaspace};
+    use StackFrameValue::{Double, Float, Long, Null, Reference};
+    type Instruction = fn(&mut Vec<StackFrame>, &mut Heap, &mut Metaspace) -> Result<(), Throwable>;
+    let loads: [Instruction; 8] = [
+        iaload, laload, faload, daload, aaload, baload, caload, saload,
+    ];
+    let stores: [Instruction; 8] = [
+        iastore, lastore, fastore, dastore, aastore, bastore, castore, sastore,
+    ];
+    let mut vm = Vm::create();
+    for (atype, expected, value) in [
+        (4, 5, Int(3)),
+        (5, 6, Int(-1)),
+        (6, 2, Float(1.5)),
+        (7, 3, Double(-1.5)),
+        (8, 5, Int(255)),
+        (9, 7, Int(65535)),
+        (10, 0, Int(-1)),
+        (11, 1, Long(-1)),
+        (12, 4, Null),
+    ] {
+        let array = if atype == 12 {
+            vm.heap.create_reference_array(0, 1, 1, 12).unwrap()
+        } else {
+            vm.heap.create_basic_array(atype, 1, 1).unwrap()
+        } as u32;
+        for kind in 0..8 {
+            for (instruction, write) in [(loads[kind], false), (stores[kind], true)] {
+                let mut f =
+                    StackFrame::new(0, 4, 0, vec![], "test".into(), "()V".into(), "Test".into());
+                f.op_stack.extend([Reference(array), Int(0)]);
+                if write {
+                    f.op_stack.push(value);
+                }
+                let mut stack = vec![f];
+                let before = vm.heap.get_array_element(array, 0);
+                let result = instruction(&mut stack, &mut vm.heap, &mut vm.metaspace);
+                if kind == expected {
+                    result.unwrap();
+                    assert_eq!(stack[0].pc, 1);
+                } else {
+                    assert_eq!(result.unwrap_err().type_name(), "VerifyError");
+                    assert_eq!(stack[0].pc, 0);
+                    assert_eq!(vm.heap.get_array_element(array, 0), before);
+                }
+            }
+        }
+    }
 }

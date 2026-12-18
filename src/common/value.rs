@@ -1,4 +1,4 @@
-use crate::{common::error::{Exception, Throwable}, utils::u8c::*};
+use crate::common::error::{Exception, Throwable};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StackFrameValue {
@@ -14,11 +14,14 @@ pub enum StackFrameValue {
     U32(u32),
     U64(u64),
     CHARACTER(char),
-    Null
+    Null,
+    // 这两种状态只用于局部变量表，不能加载到操作数栈。
+    Uninitialized,
+    WideTail,
 }
 
 impl StackFrameValue {
-    // JVM 的窄整数在操作数栈中按 int 计算，U32 仅用于局部变量表中的宽类型槽。
+    // JVM 的窄整数在操作数栈中按 int 计算。
     #[inline]
     pub fn int_value(self) -> Option<i32> {
         match self {
@@ -31,36 +34,18 @@ impl StackFrameValue {
             _ => None,
         }
     }
-}
 
-pub fn number_to_u32tuple(v: &StackFrameValue) -> (u32, u32) {
-    let fv = match v {
-        StackFrameValue::Int(data) => *data as u64,
-        StackFrameValue::Byte(data) => *data as u64,
-        StackFrameValue::Char(data) => *data as u64,
-        StackFrameValue::Double(data) => return f64_to_u32_tuple(*data),
-        StackFrameValue::Float(data) => *data as u64,
-        StackFrameValue::Long(data) => *data as u64,
-        StackFrameValue::Short(data) => *data as u64,
-        StackFrameValue::U64(data) => *data,
-        StackFrameValue::U32(data) => *data as u64,
-        _ => panic!("wrong value type"),
-    };
-    u64_to_u32_tuple(fv)
-}
-
-pub fn number_u64(v: &StackFrameValue) -> u64 {
-    match v {
-        StackFrameValue::Int(data) => *data as u64,
-        StackFrameValue::Byte(data) => *data as u64,
-        StackFrameValue::Char(data) => *data as u64,
-        StackFrameValue::Double(data) => *data as u64,
-        StackFrameValue::Float(data) => *data as u64,
-        StackFrameValue::Long(data) => *data as u64,
-        StackFrameValue::Short(data) => *data as u64,
-        StackFrameValue::CHARACTER(data) => *data as u64,
-        StackFrameValue::U32(data) => *data as u64,
-        _ => panic!("wrong value type"),
+    // ireturn 和字段写入按声明类型截断，boolean 只取最低位。
+    pub(crate) fn narrow_int(self, descriptor: u8) -> Option<Self> {
+        let n = self.int_value()?;
+        Some(match descriptor {
+            b'Z' => Self::Boolean(n & 1 != 0),
+            b'B' => Self::Byte(n as i8),
+            b'S' => Self::Short(n as i16),
+            b'C' => Self::Int(n as u16 as i32),
+            b'I' => Self::Int(n),
+            _ => return None,
+        })
     }
 }
 

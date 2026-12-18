@@ -1,4 +1,5 @@
 use crate::{
+    classfile::class::MethodAccessFlag,
     common::{
         error::{Exception, JvmError, Throwable},
         stack_frame::{push_stack_frame, StackFrame},
@@ -26,13 +27,13 @@ pub fn do_privileged(
         &"()Ljava/lang/Object;".to_owned(),
     );
     let method = method
-        .filter(|m| m.access_flag & 0x0400 == 0)
+        .filter(|m| !MethodAccessFlag::Abstract.is_set(m.access_flag))
         .ok_or_else(|| JvmError::AbstractMethodError {
             class_name: owner,
             method_name: "run".into(),
             message: "Missing PrivilegedAction.run".into(),
         })?;
-    if method.access_flag & 0x0100 != 0 {
+    if MethodAccessFlag::Native.is_set(method.access_flag) {
         return super::native::run_native(&method.clone(), stack, heap, metaspace);
     }
     push_stack_frame(stack, method)

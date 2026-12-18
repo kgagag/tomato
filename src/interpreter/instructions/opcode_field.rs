@@ -54,10 +54,35 @@ pub(super) fn check_field_kind(
     Ok(())
 }
 
-fn instance_field(
+// 字段描述符指定存储宽度。窄整数在操作数栈上仍然使用 int 的计算规则。
+pub(super) fn field_value(
+    frame: &StackFrame,
+    descriptor: &str,
+    value: StackFrameValue,
+    heap: &Heap,
+    space: &Metaspace,
+) -> Result<StackFrameValue, Throwable> {
+    use StackFrameValue::*;
+    let invalid = || frame.verify_error("Value does not match field descriptor");
+    match (descriptor.as_bytes(), value) {
+        (b"J", Long(_)) | (b"F", Float(_)) | (b"D", Double(_)) => Ok(value),
+        ([b'L' | b'[', ..], Null) => Ok(Null),
+        ([b'L' | b'[', ..], Reference(id)) => {
+            if !super::opcode_instanceof::matches_descriptor(id, descriptor, heap, space)? {
+                return Err(invalid());
+            }
+            Ok(value)
+        }
+        ([ty], v) => v.narrow_int(*ty).ok_or_else(invalid),
+        _ => Err(invalid()),
+    }
+}
+
+fn instance_field<'a>(
     frame: &mut StackFrame,
-    metaspace: &Metaspace,
-) -> Result<(u32, u32, DataType), Throwable> {
+    heap: &Heap,
+    metaspace: &'a Metaspace,
+) -> Result<(u32, u32, DataType, &'a str), Throwable> {
     let (owner, name, descriptor) = field_ref(frame, &metaspace.classes[frame.class])?;
     let id = match frame.pop_operand()? {
         StackFrameValue::Reference(id) => id,
@@ -66,7 +91,15 @@ fn instance_field(
     };
     let (_, offset, ty, flags, _) = metaspace.get_field_tuple(owner, name, descriptor)?;
     check_field_kind(owner, name, flags, false)?;
-    Ok((id, offset, ty))
+    // 在按偏移读写内存前确认接收者确实包含该字段。
+    if heap.is_array(id as usize) {
+        return Err(frame.verify_error("Expected object field receiver"));
+    }
+    let actual = &metaspace.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
+    if actual != owner && !metaspace.is_subclass(actual, owner) {
+        return Err(frame.verify_error("Wrong field receiver class"));
+    }
+    Ok((id, offset, ty, descriptor))
 }
 
 pub fn putfield(
@@ -76,7 +109,8 @@ pub fn putfield(
 ) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
     let value = frame.pop_operand()?;
-    let (id, offset, ty) = instance_field(frame, metaspace)?;
+    let (id, offset, ty, descriptor) = instance_field(frame, heap, metaspace)?;
+    let value = field_value(frame, descriptor, value, heap, metaspace)?;
     write_value(heap, id, offset, &ty, value)?;
     frame.pc += 3;
     Ok(())
@@ -88,7 +122,7 @@ pub fn getfield(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
-    let (id, offset, ty) = instance_field(frame, metaspace)?;
+    let (id, offset, ty, _) = instance_field(frame, heap, metaspace)?;
     frame.op_stack.push(read_value(heap, id, offset, &ty));
     frame.pc += 3;
     Ok(())

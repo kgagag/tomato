@@ -25,9 +25,49 @@ public class OperandStackTest {
                 ? Result.SUCCESS : Result.FAILED;
     }
 
+    private interface Mixed {
+        long combine(long a, double b, long[] c);
+    }
+
+    private static class Combiner implements Mixed {
+        public long combine(long a, double b, long[] c) {
+            return a + (long) b + c[0];
+        }
+    }
+
+    public static int testInterfaceSlots() {
+        Mixed m = new Combiner();
+        long result = m.combine(0x100000000L, -2.5, new long[]{7});
+        return result == 0x100000005L ? Result.SUCCESS : Result.FAILED;
+    }
+
+    public static int testNarrowArrayElements() {
+        int n = 65535;
+        byte[] bytes = {(byte)n};
+        short[] shorts = {(short)n};
+        char[] chars = {(char)n};
+        boolean[] flags = {false, true};
+        return bytes[0] == -1 && shorts[0] == -1 && chars[0] == n && !flags[0] && flags[1]
+                ? Result.SUCCESS : Result.FAILED;
+    }
+
+    public static int testArrayOfArrays() {
+        Object[] rows = new int[2][];
+        rows[0] = new int[]{42};
+        try {
+            rows[1] = new long[]{1};
+            return Result.FAILED;
+        } catch (ArrayStoreException expected) {
+            return ((int[])rows[0])[0] == 42 && rows[1] == null ? Result.SUCCESS : Result.FAILED;
+        }
+    }
+
     public static void main(String[] args) {
         Result.check("OperandStackTest", testLongAssignment(), "testLongAssignment");
         Result.check("OperandStackTest", testFieldIncrement(), "testFieldIncrement");
         Result.check("OperandStackTest", testArrayIncrement(), "testArrayIncrement");
+        Result.check("OperandStackTest", testArrayOfArrays(), "testArrayOfArrays");
+        Result.check("OperandStackTest", testNarrowArrayElements(), "testNarrowArrayElements");
+        Result.check("OperandStackTest", testInterfaceSlots(), "testInterfaceSlots");
     }
 }

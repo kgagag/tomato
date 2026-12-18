@@ -1,4 +1,5 @@
 use crate::{
+    classfile::class::{FieldAccessFlag, MethodAccessFlag},
     classloader::class_loader::{find_class, init_class},
     common::{
         error::{Exception, JvmError, Throwable},
@@ -78,9 +79,9 @@ pub fn field(
     write: bool,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    let value = write.then(|| frame.op_stack.pop().unwrap());
-    let receiver = frame.op_stack.pop().unwrap();
-    let (name, slot) = member(reference(frame.op_stack.pop().unwrap())?, heap, space)?;
+    let value = if write { Some(frame.pop_reference()?) } else { None };
+    let receiver = frame.pop_reference()?;
+    let (name, slot) = member(reference(frame.pop_reference()?)?, heap, space)?;
     let class = find_class(&name, stack, heap, space)?;
     let f = class
         .field_info
@@ -88,7 +89,7 @@ pub fn field(
         .nth(slot)
         .ok_or_else(invalid)?
         .clone();
-    let is_static = f.access_flag & 8 != 0;
+    let is_static = FieldAccessFlag::Static.is_set(f.access_flag);
     if is_static {
         init_class(&name, stack, heap, space)?;
     }
@@ -126,7 +127,7 @@ pub fn allocate(
     heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let mirror = reference(stack.last_mut().unwrap().op_stack.pop().unwrap())?;
+    let mirror = reference(stack.last_mut().unwrap().pop_reference()?)?;
     let name = class_name(mirror, heap, space)?;
     let class = init_class(&name, stack, heap, space)?;
     let id = heap.create_object(class)?;
@@ -144,16 +145,16 @@ pub fn call(
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    let args = reference(frame.op_stack.pop().unwrap())?;
-    let receiver = frame.op_stack.pop().unwrap();
-    let (name, slot) = member(reference(frame.op_stack.pop().unwrap())?, heap, space)?;
+    let args = reference(frame.pop_reference()?)?;
+    let receiver = frame.pop_reference()?;
+    let (name, slot) = member(reference(frame.pop_reference()?)?, heap, space)?;
     let class = find_class(&name, stack, heap, space)?;
     let mut method = class.method_info.get(slot).ok_or_else(invalid)?.clone();
-    let is_static = method.access_flag & 8 != 0;
+    let is_static = MethodAccessFlag::Static.is_set(method.access_flag);
     if is_static {
         init_class(&name, stack, heap, space)?;
     }
-    if !is_static && method.access_flag & 2 == 0 && method.method_name != "<init>" {
+    if !is_static && !MethodAccessFlag::Private.is_set(method.access_flag) && method.method_name != "<init>" {
         let id = reference(receiver)?;
         if !heap.is_array(id as usize) {
             let actual = space.classes[heap.get_object_class_id(id as usize)? as usize]
@@ -166,7 +167,7 @@ pub fn call(
             }
         }
     }
-    if method.access_flag & 0x0400 != 0 {
+    if MethodAccessFlag::Abstract.is_set(method.access_flag) {
         return Err(JvmError::AbstractMethodError {
             class_name: name,
             method_name: method.method_name,
@@ -187,7 +188,7 @@ pub fn call(
             .map_or(Null, |id| Reference(id as u32));
         frame.op_stack.push(unbox_value(arg, ty, heap, space)?);
     }
-    if method.access_flag & 0x0100 != 0 {
+    if MethodAccessFlag::Native.is_set(method.access_flag) {
         return super::native::run_native(&method, stack, heap, space);
     }
     push_stack_frame(stack, &method)

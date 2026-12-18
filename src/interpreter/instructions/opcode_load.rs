@@ -1,7 +1,4 @@
-use crate::{
-    common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue as Value},
-    utils::u8c::{u32_tuple_to_f64, u32_tuple_to_i64},
-};
+use crate::common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue as Value};
 
 // iload 到 aload 带一个索引字节。其后的短指令每种类型占四个连续操作码。
 #[inline]
@@ -31,15 +28,12 @@ pub(super) fn load_at(frame: &mut StackFrame, opcode: u8, index: usize) -> Resul
         (0x15, v) if v.int_value().is_some() => v, // iload
         (0x17, Value::Float(_)) => value,
         (0x19, Value::Reference(_) | Value::Null) => value,
-        (0x16 | 0x18, Value::U32(low)) => {
-            let Some(&Value::U32(high)) = frame.local.get(index + 1) else {
+        (0x16, Value::Long(_)) | (0x18, Value::Double(_)) => {
+            // 后一槽被其他 store 覆盖后，原来的宽值也不再有效。
+            if frame.local.get(index + 1) != Some(&Value::WideTail) {
                 return Err(invalid());
-            };
-            if opcode == 0x16 {
-                Value::Long(u32_tuple_to_i64((low, high)))
-            } else {
-                Value::Double(u32_tuple_to_f64((low, high)))
             }
+            value
         }
         _ => return Err(invalid()),
     };

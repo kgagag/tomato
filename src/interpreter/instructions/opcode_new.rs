@@ -1,12 +1,7 @@
 use crate::{
-    classfile::class::ConstantPoolInfo,
     classloader::class_loader,
     common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue},
-    runtime::{
-        heap::Heap,
-        metaspace::Metaspace,
-    },
-    utils::u8c::u8s_to_u16,
+    runtime::{heap::Heap, metaspace::Metaspace},
 };
 
 /**
@@ -18,44 +13,12 @@ pub fn _new(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame_index = vm_stack.len() - 1;
-    let mut target_class_name = {
-        let this_class = &metaspace.classes[vm_stack[frame_index].class];
-        let classfile_pool_index = u8s_to_u16(
-            &vm_stack[frame_index].code
-                [(vm_stack[frame_index].pc + 1)..(vm_stack[frame_index].pc + 3)],
-        );
-        let classfile_pool_class = &this_class.constant_pool[classfile_pool_index as usize];
-        match classfile_pool_class {
-            ConstantPoolInfo::Class(name_index) => {
-                let class_name_utf8 = &this_class.constant_pool[*name_index as usize];
-                match class_name_utf8 {
-                    ConstantPoolInfo::Utf8(class_name) => class_name.clone(),
-                    _ => {
-                        return Err(Throwable::Error(
-                            crate::common::error::JvmError::InternalError {
-                                message: "Internal error".to_string(),
-                                line_number: line!(),
-                                file_name: file!().to_string(),
-                            },
-                        ));
-                    }
-                }
-            }
-            _ => {
-                return Err(Throwable::Error(
-                    crate::common::error::JvmError::class_format(this_class.class_name.clone(), "ClassFormatError", None)
-                ));
-            }
-        }
-    };
-    let target_class: &crate::classfile::class::Class =
-        { class_loader::init_class(&mut target_class_name, vm_stack, heap, metaspace)? };
-    let obj: usize = heap.create_object(target_class)?;
-    //初始化属性
+    let name = super::opcode_instanceof::target_name(&vm_stack[frame_index], metaspace)?.to_owned();
+    let target = class_loader::init_class(&name, vm_stack, heap, metaspace)?;
+    let id = heap.create_object(target)? as u32;
     vm_stack[frame_index]
         .op_stack
-        .push(StackFrameValue::Reference(obj as u32));
-
+        .push(StackFrameValue::Reference(id));
     vm_stack[frame_index].pc += 3;
     Ok(())
 }

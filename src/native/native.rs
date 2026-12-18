@@ -29,14 +29,16 @@ pub fn run_native(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
+    let caller = vm_stack.last().ok_or_else(|| {
+        JvmError::class_format(&method.class_name, "Missing native caller", None)
+    })?;
+    let args = caller.arguments(method)?;
     // Native 没有单独的 Java 栈帧。先保存参数和锁对象，交还 Vm 锁后再竞争监视器。
     if MethodAccessFlag::Synchronized.is_set(method.access_flag) {
         let object = if MethodAccessFlag::Static.is_set(method.access_flag) {
             crate::utils::java::create_class_object(&method.class_name, vm_stack, heap, metaspace)?
         } else {
-            // 操作数栈上 long / double 各占一个值，接收者在所有实参下方。
-            let frame = vm_stack.last().unwrap();
-            match frame.op_stack.iter().rev().nth(method.param.len()) {
+            match args.first() {
                 Some(StackFrameValue::Reference(id)) => *id,
                 _ => return Err(Exception::null_pointer("Null native receiver").into()),
             }
@@ -155,10 +157,10 @@ pub(crate) fn run_native_body(
         }
         ("sun/misc/Unsafe", "throwException", "(Ljava/lang/Throwable;)V") => {
             let frame = vm_stack.last_mut().unwrap();
-            let cause = frame.op_stack.pop();
-            frame.op_stack.pop();
+            let cause = frame.pop_reference()?;
+            frame.pop_reference()?;
             match cause {
-                Some(StackFrameValue::Reference(id)) => Err(Throwable::JavaObject(id)),
+                StackFrameValue::Reference(id) => Err(Throwable::JavaObject(id)),
                 _ => Err(Exception::null_pointer("throwException").into()),
             }
         }
@@ -201,7 +203,7 @@ pub(crate) fn run_native_body(
                 "setOut0" => "out",
                 _ => "err",
             };
-            let stream = vm_stack.last_mut().unwrap().op_stack.pop().unwrap();
+            let stream = vm_stack.last_mut().unwrap().pop_reference()?;
             metaspace.put_field_value_to_root(&method.class_name, &field.into(), stream)
         }
         ("java/lang/System", "registerNatives", "()V") => {
@@ -258,19 +260,19 @@ pub(crate) fn run_native_body(
             super::native_reflect::constant(vm_stack, heap, metaspace, key.1)
         }
         ("java/lang/Runtime", "gc", "()V") => {
-            vm_stack.last_mut().unwrap().op_stack.pop();
+            vm_stack.last_mut().unwrap().pop_reference()?;
             heap.collect()
         }
         ("java/lang/Runtime", method @ ("maxMemory" | "totalMemory" | "freeMemory"), "()J") => {
             let frame = vm_stack.last_mut().unwrap();
-            frame.op_stack.pop();
+            frame.pop_reference()?;
             let bytes = if method == "freeMemory" { heap.free_bytes() } else { heap.capacity() };
             frame.op_stack.push(StackFrameValue::Long(bytes as i64));
             Ok(())
         }
         ("java/lang/Runtime", "availableProcessors", "()I") => {
             let frame = vm_stack.last_mut().unwrap();
-            frame.op_stack.pop();
+            frame.pop_reference()?;
             let count = std::thread::available_parallelism().map_or(1, |n| n.get());
             frame.op_stack.push(StackFrameValue::Int(count as i32));
             Ok(())
@@ -334,9 +336,7 @@ pub(crate) fn run_native_body(
             native_reflect::query(vm_stack, heap, metaspace, key.1)
         }
         ("java/lang/Class", "desiredAssertionStatus0", "(Ljava/lang/Class;)Z") => {
-            let frame_index = vm_stack.len() - 1;
-            desired_assertion_status0(&mut vm_stack[frame_index]);
-            Ok(())
+            desired_assertion_status0(vm_stack.last_mut().unwrap())
         }
         ("java/lang/Class", "forName" | "lookupClass", "(Ljava/lang/String;)Ljava/lang/Class;") => {
             for_name(vm_stack, heap, metaspace, key.1 == "forName")
@@ -431,9 +431,7 @@ pub(crate) fn run_native_body(
         }
         ("java/lang/Object", "hashCode", "()I")
         | ("java/lang/System", "identityHashCode", "(Ljava/lang/Object;)I") => {
-            let frame_index = vm_stack.len() - 1;
-            hash_code(&mut vm_stack[frame_index]);
-            Ok(())
+            hash_code(vm_stack.last_mut().unwrap())
         }
         ("java/lang/Object", "getClass", "()Ljava/lang/Class;") => {
             get_class(vm_stack, heap, metaspace)
@@ -447,7 +445,7 @@ pub(crate) fn run_native_body(
         }
         ("java/lang/String", "intern", "()Ljava/lang/String;") => {
             let frame = vm_stack.last_mut().unwrap();
-            let Some(StackFrameValue::Reference(id)) = frame.op_stack.pop() else {
+            let StackFrameValue::Reference(id) = frame.pop_reference()? else {
                 return Err(Exception::null_pointer("String.intern").into());
             };
             let units = crate::utils::java::string_units(id, heap, metaspace)?;

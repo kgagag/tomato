@@ -3,10 +3,7 @@ use crate::{interpreter::instructions::opcode_thread::MethodLock, native::native
 use crate::classfile::class::{AttributeInfo, MethodAccessFlag, MethodInfo};
 use crate::common::error::{JvmError, Throwable};
 
-use super::{
-    param::DataType,
-    value::{number_to_u32tuple, StackFrameValue as Value},
-};
+use super::{param::DataType, value::StackFrameValue as Value};
 
 #[derive(Debug)]
 pub struct StackFrame {
@@ -45,7 +42,7 @@ impl StackFrame {
         StackFrame {
             pc: 0,
             class,
-            local: vec![Value::Byte(0); max_locals as usize],
+            local: vec![Value::Uninitialized; max_locals as usize],
             op_stack: Vec::new(),
             max_stack,
             max_locals,
@@ -120,6 +117,51 @@ impl StackFrame {
             _ => Err(self.verify_error("Expected reference")),
         }
     }
+
+    // long 和 double 保留类型并占用两个槽，第二槽不能单独读。
+    #[inline]
+    pub(crate) fn store_local(&mut self, slot: usize, value: Value) -> Result<usize, Throwable> {
+        let wide = matches!(value, Value::Long(_) | Value::Double(_));
+        let end = slot + if wide { 2 } else { 1 };
+        let Some(dest) = self.local.get_mut(slot..end) else {
+            return Err(self.verify_error("Local variable index out of bounds"));
+        };
+        dest[0] = value;
+        if wide {
+            dest[1] = Value::WideTail;
+        }
+        Ok(end)
+    }
+
+    // Java 和 Native 共用调用前的检查，避免参数不足时误取其他类型的值。
+    pub(crate) fn arguments(&self, method: &MethodInfo) -> Result<&[Value], Throwable> {
+        let receiver = usize::from(!MethodAccessFlag::Static.is_set(method.access_flag));
+        let start = self
+            .op_stack
+            .len()
+            .checked_sub(receiver + method.param.len())
+            .ok_or_else(|| self.verify_error("Missing invocation arguments"))?;
+        let args = &self.op_stack[start..];
+        if receiver != 0 && !matches!(args[0], Value::Reference(_)) {
+            return Err(self.verify_error("Invalid receiver"));
+        }
+        for (param, value) in method.param.iter().zip(&args[receiver..]) {
+            let valid = match param {
+                DataType::Long => matches!(value, Value::Long(_)),
+                DataType::Double => matches!(value, Value::Double(_)),
+                DataType::Float => matches!(value, Value::Float(_)),
+                DataType::Reference(_) | DataType::Array { .. } => {
+                    matches!(value, Value::Reference(_) | Value::Null)
+                }
+                DataType::Unknown => false,
+                _ => value.int_value().is_some(),
+            };
+            if !valid {
+                return Err(self.verify_error("Invalid invocation argument type"));
+            }
+        }
+        Ok(args)
+    }
 }
 
 const MAX_STACK_FRAMES: usize = 1024;
@@ -146,49 +188,12 @@ pub(crate) fn push_stack_frame(
         create_stack_frame(method).ok_or_else(|| caller.verify_error("Missing method code"))?;
     callee.thread_object = caller.thread_object;
 
-    // 操作数栈里的 long/double 各占一个值，进入局部变量表后各占两个槽。
-    let receiver = usize::from(!MethodAccessFlag::Static.is_set(method.access_flag));
-    let start = caller
-        .op_stack
-        .len()
-        .checked_sub(method.param.len() + receiver)
-        .ok_or_else(|| caller.verify_error("Missing invocation arguments"))?;
-    let args = &caller.op_stack[start..];
+    let args = caller.arguments(method)?;
     let mut slot = 0;
-    if receiver != 0 {
-        let dest = callee
-            .local
-            .first_mut()
-            .ok_or_else(|| caller.verify_error("Missing receiver slot"))?;
-        *dest = args[0];
-        slot += 1;
+    for &value in args {
+        slot = callee.store_local(slot, value)?;
     }
-    for (param, &value) in method.param.iter().zip(&args[receiver..]) {
-        let invalid = || caller.verify_error("Invalid method argument or local slot");
-        match param {
-            DataType::Long | DataType::Double => {
-                if !matches!(
-                    (param, value),
-                    (DataType::Long, Value::Long(_)) | (DataType::Double, Value::Double(_))
-                ) {
-                    return Err(invalid());
-                }
-                let (low, high) = number_to_u32tuple(&value);
-                callee
-                    .local
-                    .get_mut(slot..slot + 2)
-                    .ok_or_else(invalid)?
-                    .copy_from_slice(&[Value::U32(low), Value::U32(high)]);
-                slot += 2;
-            }
-            DataType::Unknown => return Err(invalid()),
-            _ => {
-                *callee.local.get_mut(slot).ok_or_else(invalid)? = value;
-                slot += 1;
-            }
-        }
-    }
-    caller.op_stack.truncate(start);
+    caller.op_stack.truncate(caller.op_stack.len() - args.len());
     stack.push(callee);
     Ok(())
 }
@@ -220,19 +225,4 @@ pub fn create_stack_frame(method_info: &MethodInfo) -> Option<StackFrame> {
         }
     }
     None
-}
-
-pub fn update_stack_frame(frame: &mut StackFrame, method_info: &MethodInfo) {
-    for attr in &method_info.attributes {
-        match attr {
-            AttributeInfo::Code(code_attr) => {
-                frame.max_stack = code_attr.max_stack;
-                frame.max_locals = code_attr.max_locals;
-                frame.code = code_attr.code.clone();
-                frame.class_name = method_info.class_name.clone();
-                frame.class = method_info.class_id as usize;
-            }
-            _ => continue,
-        }
-    }
 }

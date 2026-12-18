@@ -1,5 +1,4 @@
 use crate::{
-    classfile::class::Class,
     classloader::class_loader,
     common::{
         error::{Exception, JvmError, Throwable},
@@ -23,17 +22,20 @@ pub fn create_class_object(class_name: &String,vm_stack:&mut Vec<StackFrame>,hea
             heap.intern_string(units, id)
         }
     };
-    let mirror_class = String::from("java/lang/Class");
-    let class0 = class_loader::init_class(&mirror_class, vm_stack, heap, metaspace)?;
-    let obj_id: u32 = heap.create_object(class0)? as u32;
-    for(key,v) in &class0.field_info {
-       if key == "name" {
-           heap.put_field_reference(obj_id,  v.offset, id);
-           break;
-       }
-    }
-    heap.put_into_class_constant_pool(class_name.clone(), obj_id as u32);
-    Ok(obj_id as u32)
+    // 动态 intern 表不保活字符串，创建 Class 的过程中还需要它。
+    let base = heap.roots.enter();
+    heap.roots.temporary.push(id);
+    let result = (|| {
+        let class_id = class_loader::init_class(&"java/lang/Class".into(), vm_stack, heap, metaspace)?.id;
+        let obj_id = heap.alloc(vm_stack, metaspace).object(class_id)? as u32;
+        if let Some(field) = metaspace.classes[class_id].field_info.get("name") {
+            heap.put_field_reference(obj_id, field.offset, id);
+        }
+        heap.put_into_class_constant_pool(class_name.clone(), obj_id);
+        Ok(obj_id)
+    })();
+    heap.roots.leave(base);
+    result
 }
 
 pub fn string_units(id: u32, heap: &Heap, metaspace: &Metaspace) -> Result<Vec<u16>, Throwable> {
@@ -63,16 +65,16 @@ pub fn convert_to_rust_string(
 pub fn create_string_object(str_value: String,vm_stack:&mut Vec<StackFrame>,heap:&mut Heap,metaspace:&mut Metaspace) -> Result<u32,Throwable> {
     let char_array_id = {
         let len = str_value.encode_utf16().count();
-        let char_array_id = heap.create_basic_array(5, len as u32, 1)?;
+        let char_array_id = heap.alloc(vm_stack, metaspace).basic_array(5, len as u32, 1)?;
         for (i, unit) in str_value.encode_utf16().enumerate() {
             heap.put_array_element(char_array_id as u32, i, u64::from(unit));
         }
         char_array_id
     };
     let class_name = String::from("java/lang/String");
-    let class: &mut Class = class_loader::init_class(&class_name,vm_stack,heap,metaspace)?;
-    let obj_id = heap.create_object(class)?;
-    for (key,field) in &class.field_info {
+    let class_id = class_loader::init_class(&class_name,vm_stack,heap,metaspace)?.id;
+    let obj_id = heap.alloc(vm_stack, metaspace).object(class_id)?;
+    for (key,field) in &metaspace.classes[class_id].field_info {
         if key == "value" {
             heap.put_field_reference(obj_id as u32, field.offset, char_array_id as u32 );
         }
@@ -86,10 +88,10 @@ pub fn main_args(
     heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<u32, Throwable> {
-    let base = heap.roots.enter(stack);
+    let base = heap.roots.enter();
     let result = (|| {
-        let class = class_loader::find_class(&"java/lang/String".into(), stack, heap, space)?;
-        let array = heap.create_reference_array(class.id as u32, args.len() as u32, 1, 12)? as u32;
+        let class = class_loader::find_class(&"java/lang/String".into(), stack, heap, space)?.id;
+        let array = heap.alloc(stack, space).reference_array(class as u32, args.len() as u32, 1, 12)? as u32;
         for (i, arg) in args.into_iter().enumerate() {
             let id = create_string_object(arg, stack, heap, space)?;
             heap.put_reference_array_element(array, i, id.into());

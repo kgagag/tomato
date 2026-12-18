@@ -18,6 +18,8 @@ pub struct StackFrame {
     // 所属 java.lang.Thread 的对象 ID。启动阶段未绑定时为 0。
     pub thread_object: u32,
     pub(crate) method_lock: MethodLock,
+    // Native 已弹出参数，阻塞期间仍可能需要这些对象。
+    pub(crate) native_roots: Vec<u32>,
     pub(crate) pause: Option<Pause>,
 
     pub method_name: String,
@@ -49,6 +51,7 @@ impl StackFrame {
             code,
             thread_object: 0,
             method_lock: MethodLock::None,
+            native_roots: Vec::new(),
             pause: None,
             method_name,
             descriptor,

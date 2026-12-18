@@ -103,6 +103,13 @@ public class Test {
         reportTest("MethodDispatch", MethodDispatchTest.testNullReceivers());
         reportTest("MethodDispatch", MethodDispatchTest.testInterfaceThrow());
         reportTest("MethodDispatch", MethodDispatchTest.testArrayObjectMethod());
+        reportTest("MethodDispatch", MethodDispatchTest.testAcrossPackages());
+        reportTest("MethodDispatch", MethodDispatchTest.testLocalOverride());
+        reportTest("MethodDispatch", MethodDispatchTest.testTransitiveOverride());
+        reportTest("MethodDispatch", MethodDispatchTest.testProtected());
+        reportTest("MethodDispatch", MethodDispatchTest.testDefaultMethod());
+        reportTest("MethodDispatch", MethodDispatchTest.testPrivateAndDefault());
+        reportTest("MethodDispatch", MethodDispatchTest.testPrivate());
         reportTest("DefaultMethod", DefaultMethodTest.testInherited());
         reportTest("DefaultMethod", DefaultMethodTest.testSpecificDefault());
         reportTest("DefaultMethod", DefaultMethodTest.testClassWins());
@@ -302,6 +309,9 @@ public class Test {
         reportTest("InvokeDynamic", InvokeDynamicTest.testGc());
         reportTest("FullGc", FullGcTest.test());
         reportTest("FullGc", FullGcTest.testExplicit());
+        reportTest("FullGc", FullGcTest.testOperand());
+        reportTest("FullGc", FullGcTest.testNestedInit());
+        reportTest("FullGc", FullGcTest.testDeepFrames());
         reportTest("FullGcThread", FullGcThreadTest.test());
         reportTest("FullGcThread", FullGcThreadTest.testConcurrent());
         reportTest("FullGcRecovery", FullGcRecoveryTest.test());

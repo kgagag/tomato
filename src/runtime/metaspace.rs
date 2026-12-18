@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use crate::{
-    classfile::class::{Class, FieldAccessFlag, MethodInfo},
+    classfile::class::{Class, FieldInfo, MethodInfo},
     common::{
         error::Throwable,
         param::DataType,
@@ -11,7 +11,6 @@ use crate::{
 
 #[derive(Debug)]
 pub struct Metaspace {
-    pub(crate) world: Arc<crate::memory::gc::World>,
     pub threads: Arc<super::threads::Threads>,
     pub classes: Vec<Class>,
     pub class_map: HashMap<String, usize>,
@@ -23,14 +22,8 @@ pub struct Metaspace {
 impl Metaspace {
     //创建元空间
     pub fn create() -> Metaspace {
-        let threads = Arc::default();
-        let world = Arc::new(crate::memory::gc::World {
-            threads: Arc::downgrade(&threads),
-            ..Default::default()
-        });
         Metaspace {
-            threads,
-            world,
+            threads: Arc::default(),
             classes: vec![],
             class_map: HashMap::new(),
             method_area: HashMap::new(),
@@ -38,30 +31,41 @@ impl Metaspace {
         }
     }
 
-    /// 从 Fieldref 指定的类向上查找，字段名和描述符必须同时匹配。
     pub fn get_field_tuple(
         &self,
         class_name: &str,
         field_name: &str,
         descriptor: &str,
     ) -> Result<(u16, u32, DataType, u16, String), Throwable> {
+        let (_, field) = self.resolve_field(class_name, field_name, descriptor)?;
+        Ok((
+            field.field_index,
+            field.offset,
+            field.data_type.clone(),
+            field.access_flag,
+            field.class_name.clone(),
+        ))
+    }
+
+    /// 保留 Fieldref 指向的类和实际声明字段的信息，分别检查类和成员的访问权限。
+    pub(crate) fn resolve_field(
+        &self,
+        class_name: &str,
+        field_name: &str,
+        descriptor: &str,
+    ) -> Result<(&Class, &FieldInfo), Throwable> {
         let id = self.class_map.get(class_name).ok_or_else(|| {
             crate::common::error::JvmError::no_class_def_found(class_name, "Field owner not loaded", None)
         })?;
-        let mut class = &self.classes[*id];
+        let owner = &self.classes[*id];
+        let mut class = owner;
         loop {
             if let Some(field) = class
                 .field_info
                 .get(field_name)
                 .filter(|f| f.descriptor == descriptor)
             {
-                return Ok((
-                    field.field_index,
-                    field.offset,
-                    field.data_type.clone(),
-                    field.access_flag,
-                    field.class_name.clone(),
-                ));
+                return Ok((owner, field));
             }
             if class.super_class_name.is_empty() {
                 break;
@@ -79,7 +83,7 @@ impl Metaspace {
     }
 
     pub fn get_method_from_pool(
-        &mut self,
+        &self,
         class_name: &String,
         method_name: &String,
         descriptor: &String,
@@ -92,7 +96,7 @@ impl Metaspace {
      * 获取方法
      */
     pub fn get_method_from_root(
-        &mut self,
+        &self,
         class_name: &String,
         method_name: &String,
         descriptor: &String,
@@ -169,16 +173,6 @@ impl Metaspace {
         loop {
             let class = &mut self.classes[id];
             if let Some(field) = class.field_info.get_mut(field_name) {
-                if FieldAccessFlag::Static.is_set(field.access_flag) && matches!(field.data_type,
-                    DataType::Reference(_) | DataType::Array { .. }) {
-                    let key = (id, field.field_index);
-                    let mut roots = self.world.statics.lock().unwrap();
-                    if let StackFrameValue::Reference(object) = value {
-                        roots.insert(key, object);
-                    } else {
-                        roots.remove(&key);
-                    }
-                }
                 field.value = value;
                 return Ok(());
             }

@@ -59,7 +59,7 @@ pub fn invokedynamic(
         class_loader::init_class(&name, stack, heap, space)?;
     }
     let class = &space.classes[id];
-    let frame = stack.last_mut().unwrap();
+    let frame = stack.last().unwrap();
     let start = frame
         .op_stack
         .len()
@@ -67,7 +67,8 @@ pub fn invokedynamic(
         .ok_or_else(|| {
             JvmError::class_format(&frame.class_name, "Missing captured values", None)
         })?;
-    let object = heap.create_object(class)? as u32;
+    let object = heap.alloc(stack, space).object(id)? as u32;
+    let frame = stack.last_mut().unwrap();
     for (field, &value) in class.field_info.values().zip(&frame.op_stack[start..]) {
         write_value(heap, object, field.offset, &field.data_type, value)?;
     }

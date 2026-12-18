@@ -38,7 +38,7 @@ fn input(
 pub fn encode0(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
-    _metaspace: &mut Metaspace,
+    metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
     let (src, range) = input(frame, heap, ARRAY_TYPE_CHAR)?;
@@ -47,18 +47,18 @@ pub fn encode0(
     let text: String = char::decode_utf16(units)
         .map(|ch| ch.unwrap_or('?'))
         .collect();
-    let dst = heap.create_basic_array(ARRAY_TYPE_BYTE, text.len() as u32, 1)? as u32;
+    let dst = heap.alloc(vm_stack, metaspace).basic_array(ARRAY_TYPE_BYTE, text.len() as u32, 1)? as u32;
     for (i, byte) in text.bytes().enumerate() {
         heap.put_basic_array_element(dst, i, u64::from(byte));
     }
-    frame.op_stack.push(StackFrameValue::Reference(dst));
+    vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(dst));
     Ok(())
 }
 
 pub fn decode0(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
-    _metaspace: &mut Metaspace,
+    metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
     let (src, range) = input(frame, heap, ARRAY_TYPE_BYTE)?;
@@ -67,10 +67,10 @@ pub fn decode0(
         .collect();
     let text = String::from_utf8_lossy(&bytes);
     let len = text.encode_utf16().count();
-    let dst = heap.create_basic_array(ARRAY_TYPE_CHAR, len as u32, 1)? as u32;
+    let dst = heap.alloc(vm_stack, metaspace).basic_array(ARRAY_TYPE_CHAR, len as u32, 1)? as u32;
     for (i, unit) in text.encode_utf16().enumerate() {
         heap.put_basic_array_element(dst, i, u64::from(unit));
     }
-    frame.op_stack.push(StackFrameValue::Reference(dst));
+    vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(dst));
     Ok(())
 }

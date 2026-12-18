@@ -50,8 +50,53 @@ public class FullGcTest {
         return array[0] == live ? Result.SUCCESS : Result.FAILED;
     }
 
+    private static int collect() {
+        System.gc();
+        return 42;
+    }
+
+    private static int check(int[] values, int expected) {
+        return values[0] == expected ? Result.SUCCESS : Result.FAILED;
+    }
+
+    public static int testOperand() {
+        // The first argument exists only on the caller's operand stack.
+        return check(new int[]{42}, collect());
+    }
+
+    private static class Outer {
+        static int value = check(new int[]{42}, Inner.value);
+    }
+
+    private static class Inner {
+        static int value = collect();
+    }
+
+    public static int testNestedInit() {
+        int[] local = {17};
+        int result = Outer.value;
+        return local[0] == 17 ? result : Result.FAILED;
+    }
+
+    private static int descend(int depth) {
+        int[] local = {depth};
+        if (depth == 0) {
+            System.gc();
+        } else if (descend(depth - 1) != Result.SUCCESS) {
+            return Result.FAILED;
+        }
+        return local[0] == depth ? Result.SUCCESS : Result.FAILED;
+    }
+
+    public static int testDeepFrames() {
+        return descend(64);
+    }
+
     public static void main(String[] args) {
         if (Result.report("FullGcTest", test()) != Result.SUCCESS) throw new AssertionError();
         Result.check("FullGcTest", testExplicit(), "testExplicit");
+        Result.check("FullGcTest", testOperand(), "testOperand");
+        Result.check("FullGcTest", testNestedInit(), "testNestedInit");
+        Result.check("FullGcTest", testDeepFrames(), "testDeepFrames");
     }
 }

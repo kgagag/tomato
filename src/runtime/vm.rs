@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     common::{error::Throwable, stack_frame::StackFrame},
-    interpreter::instructions::op_code::op_code::do_opcode,
+    interpreter::instructions::op_code::run_shared,
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 
@@ -20,9 +20,9 @@ impl Vm {
     }
 
     pub fn with_limit(limit: usize) -> Self {
-        let metaspace = Metaspace::create();
-        let mut heap = Heap::with_limit(limit);
-        heap.roots.world = Arc::clone(&metaspace.world);
+        let heap = Heap::with_limit(limit);
+        let mut metaspace = Metaspace::create();
+        metaspace.threads = heap.roots.world.threads.clone();
         Self { heap, metaspace }
     }
 
@@ -55,7 +55,7 @@ impl JavaThread {
     pub fn run(&mut self, mut entry: StackFrame) -> Result<(), Throwable> {
         entry.thread_object = self.object_id;
         self.stack.push(entry);
-        let result = do_opcode(&mut self.stack, &self.runtime, &self.world.gate);
+        let result = run_shared(&mut self.stack, &self.runtime, &self.world);
         // 异常分发本身失败时也不保留旧帧，避免报告异常时恢复已终止的入口。
         self.stack.clear();
         result

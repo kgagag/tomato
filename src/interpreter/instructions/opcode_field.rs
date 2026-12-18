@@ -1,5 +1,7 @@
+use super::access;
 use crate::{
-    classfile::class::{Class, ConstantPoolInfo, FieldAccessFlag},
+    classfile::class::{Class, ConstantPoolInfo, FieldAccessFlag, FieldInfo},
+    classloader::class_loader,
     common::{
         error::{ClassChangeType, Exception, JvmError, Throwable},
         param::DataType,
@@ -54,6 +56,35 @@ pub(super) fn check_field_kind(
     Ok(())
 }
 
+pub(super) fn check_write(
+    frame: &StackFrame,
+    space: &Metaspace,
+    declaring: &str,
+    name: &str,
+    flags: u16,
+) -> Result<(), Throwable> {
+    if !FieldAccessFlag::Final.is_set(flags) {
+        return Ok(());
+    }
+    // OpenJDK 对 Java 8 及更早的 class 文件只限制写入者，53 起还限制初始化方法。
+    let init = if FieldAccessFlag::Static.is_set(flags) {
+        "<clinit>"
+    } else {
+        "<init>"
+    };
+    if frame.class_name != declaring
+        || (space.classes[frame.class].major_version >= 53 && frame.method_name != init)
+    {
+        return Err(access::denied(
+            declaring,
+            name,
+            "final field",
+            &frame.class_name,
+        ));
+    }
+    Ok(())
+}
+
 // 字段描述符指定存储宽度。窄整数在操作数栈上仍然使用 int 的计算规则。
 pub(super) fn field_value(
     frame: &StackFrame,
@@ -78,28 +109,56 @@ pub(super) fn field_value(
     }
 }
 
+// null 可能是首次引用该类。先加载字段所属的类，不执行 <clinit>。
+fn field_receiver(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<StackFrameValue, Throwable> {
+    let frame = stack.last_mut().unwrap();
+    let receiver = frame.pop_operand()?;
+    if receiver == StackFrameValue::Null {
+        let (owner, _, _) = field_ref(frame, &space.classes[frame.class])?;
+        if !space.class_map.contains_key(owner) {
+            class_loader::find_class(&owner.clone(), stack, heap, space)?;
+        }
+    }
+    Ok(receiver)
+}
+
 fn instance_field<'a>(
-    frame: &mut StackFrame,
+    frame: &StackFrame,
     heap: &Heap,
     metaspace: &'a Metaspace,
-) -> Result<(u32, u32, DataType, &'a str), Throwable> {
+    receiver: StackFrameValue,
+    write: bool,
+) -> Result<(u32, &'a FieldInfo), Throwable> {
     let (owner, name, descriptor) = field_ref(frame, &metaspace.classes[frame.class])?;
-    let id = match frame.pop_operand()? {
-        StackFrameValue::Reference(id) => id,
-        StackFrameValue::Null => return Err(Exception::null_pointer("Null field receiver").into()),
-        _ => return Err(frame.verify_error("Expected field receiver")),
+    let (class, field) = metaspace.resolve_field(owner, name, descriptor)?;
+    access::check_class(&frame.class_name, class)?;
+    let flags = field.access_flag;
+    let declaring = &field.class_name;
+    let actual = match receiver {
+        StackFrameValue::Reference(id) if !heap.is_array(id as usize) => Some(
+            metaspace.classes[heap.get_object_class_id(id as usize)? as usize]
+                .class_name
+                .as_str(),
+        ),
+        StackFrameValue::Null => None,
+        _ => return Err(frame.verify_error("Expected object field receiver")),
     };
-    let (_, offset, ty, flags, _) = metaspace.get_field_tuple(owner, name, descriptor)?;
+    access::check_member(frame, metaspace, declaring, name, flags, "field", actual)?;
     check_field_kind(owner, name, flags, false)?;
-    // 在按偏移读写内存前确认接收者确实包含该字段。
-    if heap.is_array(id as usize) {
-        return Err(frame.verify_error("Expected object field receiver"));
+    if write {
+        check_write(frame, metaspace, declaring, name, flags)?;
     }
-    let actual = &metaspace.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
+    let (StackFrameValue::Reference(id), Some(actual)) = (receiver, actual) else {
+        return Err(Exception::null_pointer("Null field receiver").into());
+    };
     if actual != owner && !metaspace.is_subclass(actual, owner) {
         return Err(frame.verify_error("Wrong field receiver class"));
     }
-    Ok((id, offset, ty, descriptor))
+    Ok((id, field))
 }
 
 pub fn putfield(
@@ -107,11 +166,12 @@ pub fn putfield(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
+    let value = vm_stack.last_mut().unwrap().pop_operand()?;
+    let receiver = field_receiver(vm_stack, heap, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
-    let value = frame.pop_operand()?;
-    let (id, offset, ty, descriptor) = instance_field(frame, heap, metaspace)?;
-    let value = field_value(frame, descriptor, value, heap, metaspace)?;
-    write_value(heap, id, offset, &ty, value)?;
+    let (id, field) = instance_field(frame, heap, metaspace, receiver, true)?;
+    let value = field_value(frame, &field.descriptor, value, heap, metaspace)?;
+    write_value(heap, id, field.offset, &field.data_type, value)?;
     frame.pc += 3;
     Ok(())
 }
@@ -121,9 +181,12 @@ pub fn getfield(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
+    let receiver = field_receiver(vm_stack, heap, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
-    let (id, offset, ty, _) = instance_field(frame, heap, metaspace)?;
-    frame.op_stack.push(read_value(heap, id, offset, &ty));
+    let (id, field) = instance_field(frame, heap, metaspace, receiver, false)?;
+    frame
+        .op_stack
+        .push(read_value(heap, id, field.offset, &field.data_type));
     frame.pc += 3;
     Ok(())
 }

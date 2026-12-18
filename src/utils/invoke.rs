@@ -1,9 +1,12 @@
-use crate::{classfile::class::ConstantPoolInfo, common::{error::Throwable, stack_frame::create_stack_frame}, interpreter::instructions::op_code::op_code::do_nested, runtime::{heap::Heap, metaspace::Metaspace}};
+use crate::{
+    common::{
+        error::{JvmError, Throwable},
+        stack_frame::create_stack_frame,
+    },
+    interpreter::instructions::op_code::do_nested,
+    runtime::{heap::Heap, metaspace::Metaspace},
+};
 
-
-/**
- * 类加载完成之后执行初始化静态方法
- */
 pub fn invoke(
     class_name: &String,
     method_name: String,
@@ -11,37 +14,24 @@ pub fn invoke(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let class_id = *metaspace.class_map.get(class_name).unwrap();
-    let class = &metaspace.classes[class_id];
-    //创建VM
-    //找到main方法
-    for i in 0..*&class.method_info.len() {
-        let method_info = &class.method_info[i];
-        //let methond_index = (method_info.name_index as usize) - 1;
-        let u8_vec = &class.constant_pool[method_info.name_index as usize];
-        match u8_vec {
-            ConstantPoolInfo::Utf8(name) => {
-                if name == &method_name {
-                    let mut stack_frame = create_stack_frame(method_info).unwrap();
-                    let mut vm_stack = Vec::new();
-                    stack_frame.thread_object = thread_object;
-                    vm_stack.push(stack_frame);
-                    do_nested(&mut vm_stack, heap, metaspace)?;
-                    break;
-                }
-            }
-            _ => {
-                // return Err(Throwable::Exception(
-                //     crate::common::error::j::ClassFormat {
-                //         class_name: (class.class_name.clone()),
-                //         message: ("class format error".to_string()),
-                //     },
-                // ))
-                return Err(Throwable::Error(
-                    crate::common::error::JvmError::class_format(class.class_name.clone(), "class format error", None)
-                ))
-            }
-        }
-    }
-    return Ok(());
+    let method = if method_name == "<clinit>" {
+        metaspace.get_method_from_pool(class_name, &method_name, &"()V".into())
+    } else {
+        let id = metaspace
+            .class_map
+            .get(class_name)
+            .ok_or_else(|| JvmError::no_class_def_found(class_name, "Class not loaded", None))?;
+        metaspace.classes[*id]
+            .method_info
+            .iter()
+            .find(|m| m.method_name == method_name)
+    };
+    let Some(method) = method else {
+        return Ok(());
+    };
+    let mut frame = create_stack_frame(method).ok_or_else(|| {
+        JvmError::class_format(class_name, format!("Missing Code for {method_name}"), None)
+    })?;
+    frame.thread_object = thread_object;
+    do_nested(&mut vec![frame], heap, metaspace)
 }

@@ -29,12 +29,12 @@ pub fn run_native(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let caller = vm_stack.last().ok_or_else(|| {
-        JvmError::class_format(&method.class_name, "Missing native caller", None)
-    })?;
-    let args = caller.arguments(method)?;
     // Native 没有单独的 Java 栈帧。先保存参数和锁对象，交还 Vm 锁后再竞争监视器。
     if MethodAccessFlag::Synchronized.is_set(method.access_flag) {
+        let caller = vm_stack.last().ok_or_else(|| {
+            JvmError::class_format(&method.class_name, "Missing native caller", None)
+        })?;
+        let args = caller.arguments(method)?;
         let object = if MethodAccessFlag::Static.is_set(method.access_flag) {
             crate::utils::java::create_class_object(&method.class_name, vm_stack, heap, metaspace)?
         } else {
@@ -53,6 +53,33 @@ pub fn run_native(
 }
 
 pub(crate) fn run_native_body(
+    method: &MethodInfo,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    // Native 没有独立栈帧，弹出参数后仍可能分配对象或阻塞。
+    let frame = vm_stack.last().ok_or_else(|| {
+        JvmError::class_format(&method.class_name, "Missing native caller", None)
+    })?;
+    let args = frame.arguments(method)?;
+    let base = heap.roots.temporary.len();
+    for arg in args {
+        if let StackFrameValue::Reference(id) = arg {
+            heap.roots.temporary.push(*id);
+        }
+    }
+    let result = invoke_native(method, vm_stack, heap, metaspace);
+    if let Some(frame) = vm_stack.last_mut() {
+        if frame.pause.is_some() {
+            frame.native_roots.extend_from_slice(&heap.roots.temporary[base..]);
+        }
+    }
+    heap.roots.temporary.truncate(base);
+    result
+}
+
+fn invoke_native(
     method: &MethodInfo,
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -87,7 +114,7 @@ pub(crate) fn run_native_body(
         | ("java/net/Socket", "read0", "([BII)I")
         | ("java/net/Socket", "write0", "([BII)V")
         | ("java/net/Socket", "close0", "()V") => {
-            native_socket::socket(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
+            native_socket::socket(vm_stack, heap, metaspace, key.1)
         }
         ("java/io/FileInputStream" | "java/io/FileOutputStream", "initIDs", "()V") => Ok(()),
         ("java/io/File", "canonicalize", "(Ljava/lang/String;)Ljava/lang/String;") => {
@@ -103,7 +130,7 @@ pub(crate) fn run_native_body(
         }
         ("sun/nio/fs/TomatoAttributes", "stat", "(Ljava/lang/String;Z)[J")
         | ("sun/nio/fs/TomatoAttributes", "setTimes0", "(Ljava/lang/String;JJ)V") => {
-            native_io::attributes(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
+            native_io::attributes(vm_stack, heap, metaspace, key.1)
         }
         ("sun/nio/fs/DefaultFileSystemProvider", "sameFile0" | "access0", "(Ljava/lang/String;Ljava/lang/String;)Z") => {
             native_io::file_check(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
@@ -240,7 +267,7 @@ pub(crate) fn run_native_body(
             native_system::time_zone_id(vm_stack, heap, metaspace)
         }
         ("java/lang/ProcessEnvironment", "environ", "()[[B") => {
-            native_system::environ(vm_stack.last_mut().unwrap(), heap)
+            native_system::environ(vm_stack, heap, metaspace)
         }
         ("java/lang/ProcessEnvironment", "environmentBlock", "()Ljava/lang/String;") => {
             native_system::environment_block(vm_stack, heap, metaspace)
@@ -261,7 +288,7 @@ pub(crate) fn run_native_body(
         }
         ("java/lang/Runtime", "gc", "()V") => {
             vm_stack.last_mut().unwrap().pop_reference()?;
-            heap.collect()
+            heap.alloc(vm_stack, metaspace).collect()
         }
         ("java/lang/Runtime", method @ ("maxMemory" | "totalMemory" | "freeMemory"), "()J") => {
             let frame = vm_stack.last_mut().unwrap();
@@ -427,7 +454,7 @@ pub(crate) fn run_native_body(
             super::native_thread::invoke(key.1, vm_stack.last_mut().unwrap(), metaspace)
         }
         ("java/lang/Object", "clone", "()Ljava/lang/Object;") => {
-            clone_object(vm_stack.last_mut().unwrap(), heap, metaspace)
+            clone_object(vm_stack, heap, metaspace)
         }
         ("java/lang/Object", "hashCode", "()I")
         | ("java/lang/System", "identityHashCode", "(Ljava/lang/Object;)I") => {

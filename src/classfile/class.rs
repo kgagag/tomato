@@ -13,6 +13,7 @@ pub enum InitState {
 #[derive(Debug, Clone)]
 pub struct Class {
     pub init_state: InitState,
+    pub(crate) lambda_host: Option<usize>,
     pub magic: u32,
     pub minor_version: u16,
     pub major_version: u16,
@@ -60,6 +61,7 @@ impl Class {
     pub fn new() -> Self {
         Self {
             init_state: InitState::Loaded,
+            lambda_host: None,
             magic: 0,
             minor_version: 0,
             major_version: 0,

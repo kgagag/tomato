@@ -46,8 +46,8 @@ pub fn class_name(error: &Throwable) -> String {
 // 堆完全耗尽时，创建异常本身也会失败。启动时预留一个无栈轨迹的实例。
 pub fn reserve_oom(heap: &mut Heap, metaspace: &mut Metaspace) -> Result<(), Throwable> {
     let name = "java/lang/OutOfMemoryError".into();
-    let class = init_class(&name, &mut Vec::new(), heap, metaspace)?;
-    let id = heap.create_object(class)? as u32;
+    let class_id = init_class(&name, &mut Vec::new(), heap, metaspace)?.id;
+    let id = heap.alloc(&[], metaspace).object(class_id)? as u32;
     let fields = &metaspace.classes[metaspace.class_map["java/lang/Throwable"]].field_info;
     heap.put_field_u32(id, fields["cause"].offset, id);
     heap.roots.emergency = Some(id);
@@ -67,12 +67,14 @@ pub(crate) fn initialization_error(
     }
 
     // 嵌套解释器的栈已经退出，创建包装异常时仍需保活原异常。
-    let base = heap.roots.enter(stack);
+    let base = heap.roots.enter();
     heap.roots.temporary.push(cause);
     let result = (|| {
         let class = init_class(&"java/lang/ExceptionInInitializerError".into(), stack, heap, metaspace)?;
-        let id = heap.create_object(class)? as u32;
-        heap.put_field_reference(id, class.field_info["exception"].offset, cause);
+        let offset = class.field_info["exception"].offset;
+        let class_id = class.id;
+        let id = heap.alloc(stack, metaspace).object(class_id)? as u32;
+        heap.put_field_reference(id, offset, cause);
         crate::native::native_throwable::capture(id, stack, heap, metaspace, false)?;
         Err(Throwable::JavaObject(id))
     })();
@@ -90,8 +92,8 @@ fn materialize(
         return Ok(id);
     }
     let name = class_name(&error);
-    let class = init_class(&name, stack, heap, metaspace)?;
-    let id = heap.create_object(class)? as u32;
+    let class_id = init_class(&name, stack, heap, metaspace)?.id;
+    let id = heap.alloc(stack, metaspace).object(class_id)? as u32;
     // An implicit exception has no Java constructor frame. Initialize Throwable's
     // message, cause sentinel and lazy stack trace just as its constructor would.
     // 自动抛出的 StackOverflowError 和 OpenJDK 一样，getMessage() 返回 null。

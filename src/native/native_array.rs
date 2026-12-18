@@ -82,9 +82,9 @@ pub fn new_array(
         _ => 12,
     };
     let id = if atype == 12 {
-        new_reference_array(&name.replace('.', "/"), lengths, heap, metaspace)?
+        new_reference_array(&name.replace('.', "/"), lengths, heap, vm_stack, metaspace)?
     } else {
-        allocate_dimensions(heap, metaspace, None, lengths.len() as u8, atype, lengths)?
+        allocate_dimensions(heap, vm_stack, metaspace, None, lengths.len() as u8, atype, lengths)?
     };
     vm_stack
         .last_mut()

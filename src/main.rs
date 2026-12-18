@@ -92,7 +92,9 @@ fn run(main_class_path: String, args: Vec<String>, limit: usize, trace_gc: bool)
         let Vm { heap, metaspace } = &mut *guard;
         let slot = entry.local.first_mut()
             .ok_or_else(|| JvmError::class_format(&main_class_path, "Missing main argument slot", None))?;
-        *slot = Reference(tomato::utils::java::main_args(args, &mut bootstrap, heap, metaspace)?);
+        let args = tomato::utils::java::main_args(args, &mut bootstrap, heap, metaspace)?;
+        *slot = Reference(args);
+        threads.set_pending(main_thread, Some(args));
     }
     let mut thread = JavaThread::new(runtime, main_thread);
     let start = Instant::now();

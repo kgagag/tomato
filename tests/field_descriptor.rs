@@ -147,3 +147,47 @@ fn invalid_field_reference_and_missing_receiver_do_not_panic() {
         assert_eq!(err.type_name(), "VerifyError");
     }
 }
+
+#[test]
+fn final_field_checks_the_declaring_class_and_class_file_version() {
+    let (mut vm, id) = classes();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    // Child.value:I 解析到 Parent.value:I，子类构造器也不能写入。
+    let field = space.classes[0].field_info.get_mut("value").unwrap();
+    field.access_flag |= FieldAccessFlag::Final as u16;
+    let offset = field.offset;
+    heap.put_field_i32(id, offset, 7);
+    space.classes[0].constant_pool = space.classes[1].constant_pool.clone();
+    space.classes[0].constant_pool[3] = Cp::Utf8("Parent".into());
+
+    for (caller, version, method, allowed) in [
+        (1, 52, "<init>", false),
+        (0, 52, "update", true),
+        (0, 53, "update", false),
+        (0, 53, "<init>", true),
+    ] {
+        let class = &mut space.classes[caller];
+        class.major_version = version;
+        let mut frame = StackFrame::new(
+            caller,
+            2,
+            1,
+            vec![0xb5, 0, 1],
+            method.into(),
+            "()V".into(),
+            class.class_name.clone(),
+        );
+        let before = heap.get_field_i32(id, offset);
+        frame.op_stack.extend([Reference(id), Int(before + 1)]);
+        let result = putfield(&mut vec![frame], heap, space);
+        if allowed {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(Throwable::Error(JvmError::IllegalAccessError { .. }))
+            ));
+        }
+        assert_eq!(heap.get_field_i32(id, offset), before + i32::from(allowed));
+    }
+}

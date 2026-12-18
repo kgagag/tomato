@@ -35,14 +35,15 @@ fn array_class<'a>(frame: &StackFrame, space: &'a Metaspace) -> Result<&'a str, 
 pub fn newarray(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
-    _metaspace: &mut Metaspace,
+    metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
     let Some(atype @ 4..=11) = frame.code.get(frame.pc + 1).copied() else {
         return Err(invalid(frame, "Invalid newarray type").into());
     };
     let len = checked_length(frame.pop_int()?)?;
-    let reference = heap.create_basic_array(atype, len, 1)?;
+    let reference = heap.alloc(vm_stack, metaspace).basic_array(atype, len, 1)?;
+    let frame = vm_stack.last_mut().unwrap();
     frame
         .op_stack
         .push(StackFrameValue::Reference(reference as u32));
@@ -85,7 +86,8 @@ pub fn anewarray(
     let frame = vm_stack.last_mut().unwrap();
     let name = array_class(frame, metaspace)?;
     let len = checked_length(frame.pop_int()?)?;
-    let reference = new_reference_array(name, &[len], heap, metaspace)?;
+    let reference = new_reference_array(name, &[len], heap, vm_stack, metaspace)?;
+    let frame = vm_stack.last_mut().unwrap();
     frame
         .op_stack
         .push(StackFrameValue::Reference(reference as u32));
@@ -97,6 +99,7 @@ pub(crate) fn new_reference_array(
     class_name: &str,
     lengths: &[u32],
     heap: &mut Heap,
+    stack: &[StackFrame],
     metaspace: &Metaspace,
 ) -> Result<usize, Throwable> {
     // 元素本身可以是数组，例如 new int[2][] 的元素类型是 [I。
@@ -108,11 +111,12 @@ pub(crate) fn new_reference_array(
     };
     let total = u8::try_from(rank as usize + lengths.len())
         .map_err(|_| Exception::IllegalArgumentException("Too many array dimensions".into()))?;
-    allocate_dimensions(heap, metaspace, name, total, atype, lengths)
+    allocate_dimensions(heap, stack, metaspace, name, total, atype, lengths)
 }
 
 fn allocate_array(
     heap: &mut Heap,
+    stack: &[StackFrame],
     space: &Metaspace,
     name: Option<&str>,
     len: u32,
@@ -120,10 +124,10 @@ fn allocate_array(
     atype: u8,
 ) -> Result<usize, Throwable> {
     if depth == 1 && atype != 12 {
-        return heap.create_basic_array(atype, len, depth);
+        return heap.alloc(stack, space).basic_array(atype, len, depth);
     }
     let class_id = name.and_then(|n| space.class_map.get(n)).copied();
-    let array = heap.create_reference_array(class_id.unwrap_or(0) as u32, len, depth, atype)?;
+    let array = heap.alloc(stack, space).reference_array(class_id.unwrap_or(0) as u32, len, depth, atype)?;
     if let (Some(name), None) = (name, class_id) {
         heap.unresolved_components
             .insert(array as u32, name.to_owned());
@@ -155,7 +159,8 @@ pub fn multianewarray(
         lengths.push(checked_length(n)?);
     }
     frame.op_stack.truncate(first);
-    let root = allocate_dimensions(heap, metaspace, name, rank, atype, &lengths)?;
+    let root = allocate_dimensions(heap, vm_stack, metaspace, name, rank, atype, &lengths)?;
+    let frame = vm_stack.last_mut().unwrap();
     frame.op_stack.push(StackFrameValue::Reference(root as u32));
     frame.pc += 4;
     Ok(())
@@ -164,6 +169,7 @@ pub fn multianewarray(
 // 字节码和反射都只分配给定长度的前几维，其余元素保持 null。
 pub(crate) fn allocate_dimensions(
     heap: &mut Heap,
+    stack: &[StackFrame],
     metaspace: &Metaspace,
     name: Option<&str>,
     rank: u8,
@@ -173,7 +179,7 @@ pub(crate) fn allocate_dimensions(
     if lengths.is_empty() || lengths.len() > rank as usize {
         return Err(Exception::IllegalArgumentException("Invalid array dimensions".into()).into());
     }
-    let root = allocate_array(heap, metaspace, name, lengths[0], rank, atype)?;
+    let root = allocate_array(heap, stack, metaspace, name, lengths[0], rank, atype)?;
     if lengths.len() == 1 {
         return Ok(root);
     }
@@ -186,7 +192,7 @@ pub(crate) fn allocate_dimensions(
             let parent = queue.pop_front().unwrap();
             for index in 0..lengths[i - 1] {
                 let child =
-                    allocate_array(heap, metaspace, name, lengths[i], rank - i as u8, atype)?;
+                    allocate_array(heap, stack, metaspace, name, lengths[i], rank - i as u8, atype)?;
                 heap.put_array_element(parent as u32, index as usize, child as u64);
                 if i + 1 < lengths.len() {
                     queue.push_back(child);

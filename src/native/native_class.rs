@@ -115,7 +115,7 @@ pub fn read_resource(
     let name = java::convert_to_rust_string(arg, stack, heap, space)?;
     let result = match crate::classloader::class_loader::read_resource(&name, source.into()) {
         Some(bytes) => {
-            let array = heap.create_basic_array(8, bytes.len() as u32, 1)? as u32;
+            let array = heap.alloc(stack, space).basic_array(8, bytes.len() as u32, 1)? as u32;
             for (i, byte) in bytes.into_iter().enumerate() {
                 heap.put_array_element(array, i, byte.into());
             }

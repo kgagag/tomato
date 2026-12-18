@@ -33,7 +33,7 @@ pub fn capture(
             frames.next();
         }
     }
-    let data = heap.create_basic_array(11, frames.len() as u32, 1)? as u32;
+    let data = heap.alloc(stack, space).basic_array(11, frames.len() as u32, 1)? as u32;
     for (i, frame) in frames.enumerate() {
         let class = &space.classes[frame.class];
         let method = class
@@ -112,9 +112,9 @@ pub fn trace(
         .map(|file| java::create_string_object(file, stack, heap, space))
         .transpose()?;
     let element_name = "java/lang/StackTraceElement".to_owned();
-    let element = init_class(&element_name, stack, heap, space)?;
-    let object = heap.create_object(element)? as u32;
-    let fields = &element.field_info;
+    let element = init_class(&element_name, stack, heap, space)?.id;
+    let object = heap.alloc(stack, space).object(element)? as u32;
+    let fields = &space.classes[element].field_info;
     heap.put_field_reference(object, fields["declaringClass"].offset, class_name);
     heap.put_field_reference(object, fields["methodName"].offset, method_name);
     if let Some(file) = file_name {

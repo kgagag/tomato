@@ -6,7 +6,9 @@ use crate::{
         error::{JvmError, Throwable},
         param::DataType,
     },
-    memory::gc::{Collector, Roots},
+    common::stack_frame::StackFrame,
+    memory::gc::{scan_current, Collector, Roots},
+    runtime::metaspace::Metaspace,
     utils::u8c,
 };
 // 常量定义
@@ -50,7 +52,23 @@ pub struct Heap {
     pub(crate) sockets: HashMap<u32, std::net::TcpStream>,
 }
 
+// 这里只借用栈和类表。分配快路径不遍历它们。
+pub(crate) struct Allocator<'a> {
+    heap: &'a mut Heap,
+    stack: &'a [StackFrame],
+    classes: &'a [Class],
+}
+
 impl Heap {
+    pub(crate) fn alloc<'a>(&'a mut self, stack: &'a [StackFrame], space: &'a Metaspace) -> Allocator<'a> {
+        Allocator { heap: self, stack, classes: &space.classes }
+    }
+
+    // 独立使用 Heap 时没有解释器栈和元空间。
+    fn standalone(&mut self) -> Allocator<'_> {
+        Allocator { heap: self, stack: &[], classes: &[] }
+    }
+
     pub fn create() -> Heap {
         Self::with_limit(DEFAULT_HEAP_SIZE)
     }
@@ -112,58 +130,6 @@ impl Heap {
         self.roots.fields.insert(class.id as u32, offsets);
     }
 
-    pub(crate) fn collect(&mut self) -> Result<(), Throwable> {
-        // 移交 Vec 和表的所有权，既不复制整块堆，也不让 GC 线程再申请 Vm 锁。
-        let collector = match self.collector.take() {
-            Some(worker) => worker,
-            None => Collector::start().map_err(|e| {
-                JvmError::out_of_memory(self.capacity() as u64, 0, format!("Cannot start GC: {e}"))
-            })?,
-        };
-        let heap = std::mem::replace(self, Self::with_limit(0));
-        *self = collector.collect(heap);
-        self.collector = Some(collector);
-        Ok(())
-    }
-
-    // 每次 Full GC 后只剩一段连续的空闲空间。
-    fn malloc(&mut self, size: u32) -> Result<usize, Throwable> {
-        let bytes = size as usize;
-        if bytes > self.free_bytes() && bytes <= self.capacity() {
-            self.collect()?;
-        }
-        if bytes > self.free_bytes() {
-            return Err(JvmError::out_of_memory(
-                self.capacity() as u64,
-                size as u64,
-                "Java heap space",
-            )
-            .into());
-        }
-        let id = self.free_ids.pop().unwrap_or_else(|| {
-            self.address_map.push(0);
-            (self.address_map.len() - 1) as u32
-        });
-        self.address_map[id as usize] = self.used as u32;
-        self.order.push(id);
-        self.used += bytes;
-        Ok(id as usize)
-    }
-
-    // 对象头初始化完才能扫描。Native 和多维数组在一条指令中可分配多个对象。
-    fn allocated(&mut self, id: usize) -> Result<usize, Throwable> {
-        if self.roots.depth != 0 {
-            self.roots.temporary.push(id as u32);
-        }
-        if self.used == self.capacity() {
-            self.roots.temporary.push(id as u32);
-            let result = self.collect();
-            self.roots.temporary.pop();
-            result?;
-        }
-        Ok(id)
-    }
-
     pub(crate) fn compact(&mut self, marked: &[bool]) {
         let mut dest = 0;
         let mut count = 0;
@@ -201,13 +167,87 @@ impl Heap {
         self.listeners.retain(|&id, _| marked[id as usize]);
     }
 
-    // 设计对象
+    pub fn create_object(&mut self, class: &Class) -> Result<usize, Throwable> {
+        self.standalone().create_object(class)
+    }
 
-    //非数组
+    pub fn create_basic_array(&mut self, atype: u8, len: u32, dimension: u8) -> Result<usize, Throwable> {
+        self.standalone().basic_array(atype, len, dimension)
+    }
+
+    pub fn create_reference_array(&mut self, class_id: u32, len: u32, dimension: u8, atype: u8) -> Result<usize, Throwable> {
+        self.standalone().reference_array(class_id, len, dimension, atype)
+    }
+
+    pub fn clone_instance(&mut self, id: u32, class: &Class) -> Result<usize, Throwable> {
+        self.standalone().clone_instance(id, class)
+    }
+}
+
+impl Allocator<'_> {
+    pub(crate) fn collect(&mut self) -> Result<(), Throwable> {
+        // 移交 Vec 和表的所有权，既不复制整块堆，也不让 GC 线程再申请 Vm 锁。
+        let collector = match self.heap.collector.take() {
+            Some(worker) => worker,
+            None => Collector::start().map_err(|e| {
+                JvmError::out_of_memory(self.heap.capacity() as u64, 0, format!("Cannot start GC: {e}"))
+            })?,
+        };
+        let roots = scan_current(self.stack, self.classes);
+        let heap = std::mem::replace(self.heap, Heap::with_limit(0));
+        *self.heap = collector.collect(heap, roots);
+        self.heap.collector = Some(collector);
+        Ok(())
+    }
+
+    // 每次 Full GC 后只剩一段连续的空闲空间。
+    fn malloc(&mut self, size: u32) -> Result<usize, Throwable> {
+        let bytes = size as usize;
+        if bytes > self.heap.free_bytes() && bytes <= self.heap.capacity() {
+            self.collect()?;
+        }
+        if bytes > self.heap.free_bytes() {
+            return Err(JvmError::out_of_memory(
+                self.heap.capacity() as u64,
+                size as u64,
+                "Java heap space",
+            )
+            .into());
+        }
+        let id = self.heap.free_ids.pop().unwrap_or_else(|| {
+            self.heap.address_map.push(0);
+            (self.heap.address_map.len() - 1) as u32
+        });
+        self.heap.address_map[id as usize] = self.heap.used as u32;
+        self.heap.order.push(id);
+        self.heap.used += bytes;
+        Ok(id as usize)
+    }
+
+    // 对象头初始化完才能扫描。Native 和多维数组在一条指令中可分配多个对象。
+    fn allocated(&mut self, id: usize) -> Result<usize, Throwable> {
+        let full = self.heap.used == self.heap.capacity();
+        if self.heap.roots.depth != 0 || full {
+            self.heap.roots.temporary.push(id as u32);
+        }
+        if full {
+            let result = self.collect();
+            if self.heap.roots.depth == 0 {
+                self.heap.roots.temporary.pop();
+            }
+            result?;
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn object(&mut self, class_id: usize) -> Result<usize, Throwable> {
+        self.create_object(&self.classes[class_id])
+    }
+
     // 对象头（2个字节，第1位 1） class_id（4个字节）+ 对象数据 + 对齐
-    pub fn create_object(&mut self, class: & Class) -> Result<usize,Throwable> {
-        if !self.roots.fields.contains_key(&(class.id as u32)) {
-            self.register_class(class);
+    fn create_object(&mut self, class: &Class) -> Result<usize,Throwable> {
+        if !self.heap.roots.fields.contains_key(&(class.id as u32)) {
+            self.heap.register_class(class);
         }
         let mut size = OBJECT_HEADER_SIZE + class.instance_size;
         // 确保size是8的倍数
@@ -217,56 +257,35 @@ impl Heap {
             size = ((size + 7) / 8) * 8;
         }
         let object_id = self.malloc(size)?;
-        let start = self.address_map[object_id] as usize;
+        let start = self.heap.address_map[object_id] as usize;
 
-        self.memory[start] = OBJECT_FLAG;
+        self.heap.memory[start] = OBJECT_FLAG;
         // 设置class_id
         let cid = u8c::split_u32_to_u8(class.id as u32);
-        self.memory[start + 2] = cid[0];
-        self.memory[start + 3] = cid[1];
-        self.memory[start + 4] = cid[2];
-        self.memory[start + 5] = cid[3];
+        self.heap.memory[start + 2] = cid[0];
+        self.heap.memory[start + 3] = cid[1];
+        self.heap.memory[start + 4] = cid[2];
+        self.heap.memory[start + 5] = cid[3];
 
         self.allocated(object_id)
     }
 
 
-   /**
-    * 检查一个对象是否是数组
-    */
-    pub fn is_array(&self, object_id: usize) -> bool {
-        let start = self.address_map[object_id] as usize;
-        self.memory[start] & 0b10000000 == 0
-    }
-
     // 只复制实例字段，引用仍然指向原对象，保留新分配的对象头。
-    pub fn clone_instance(&mut self, id: u32, class: &Class) -> Result<usize, Throwable> {
+    pub(crate) fn clone_instance(&mut self, id: u32, class: &Class) -> Result<usize, Throwable> {
         let copy = self.create_object(class)?;
-        let src = (self.address_map[id as usize] + OBJECT_HEADER_SIZE) as usize;
-        let dst = (self.address_map[copy] + OBJECT_HEADER_SIZE) as usize;
-        self.memory.copy_within(src..src + class.instance_size as usize, dst);
+        let src = (self.heap.address_map[id as usize] + OBJECT_HEADER_SIZE) as usize;
+        let dst = (self.heap.address_map[copy] + OBJECT_HEADER_SIZE) as usize;
+        self.heap.memory.copy_within(src..src + class.instance_size as usize, dst);
         Ok(copy)
     }
-
-    pub fn get_object_class_id(&self, object_id: usize) -> Result<u32,Throwable> {
-        let start = self.address_map[object_id] as usize;
-        let mut array = [0u8;4];
-        array[0] = self.memory[start + 2];
-        array[1] = self.memory[start + 3];
-        array[2] = self.memory[start + 4];
-        array[3] = self.memory[start + 5];
-        Ok(u8c::combine_u8_to_u32(
-           array
-        ))
-    }
-
 
     fn allocate_array(&mut self, header: u32, len: u32, width: u32) -> Result<usize, Throwable> {
         // 先在 u64 中算出包含对象头和对齐填充的字节数，防止大数组回绕成小分配。
         let bytes = u64::from(header) + u64::from(len) * u64::from(width);
         let aligned = (bytes + 7) & !7;
         let size = u32::try_from(aligned).map_err(|_| {
-            JvmError::out_of_memory(self.memory.len() as u64, aligned, "Requested array size exceeds VM limit")
+            JvmError::out_of_memory(self.heap.memory.len() as u64, aligned, "Requested array size exceeds VM limit")
         })?;
         self.malloc(size)
     }
@@ -275,7 +294,7 @@ impl Heap {
      * 创建基本类型数组对象
      * 对象头（2个字节，第1位 0,第 2 位 0）+ 数组长度 4 +维度 1个字 + data_type 1个字节 + 数组数据 + 对齐
      */
-    pub fn create_basic_array(&mut self, atype: u8, len: u32, dimension: u8) -> Result<usize,Throwable> {
+    pub(crate) fn basic_array(&mut self, atype: u8, len: u32, dimension: u8) -> Result<usize,Throwable> {
         //let start_size = ARRAY_HEADER_SIZE_BASIC;
         let size = {
             if atype == 4 {
@@ -307,21 +326,20 @@ impl Heap {
             }
         };
         let object_id = self.allocate_array(ARRAY_HEADER_SIZE_BASIC, len, size)?;
-        let start = self.address_map[object_id] as usize;
+        let start = self.heap.address_map[object_id] as usize;
 
         //设置数组长度
         let lena = u8c::split_u32_to_u8(len);
-        self.memory[start + 2] = lena[0];
-        self.memory[start + 3] = lena[1];
-        self.memory[start + 4] = lena[2];
-        self.memory[start + 5] = lena[3];
+        self.heap.memory[start + 2] = lena[0];
+        self.heap.memory[start + 3] = lena[1];
+        self.heap.memory[start + 4] = lena[2];
+        self.heap.memory[start + 5] = lena[3];
 
         //设置数组维度
-        self.memory[start + 6] = dimension;
+        self.heap.memory[start + 6] = dimension;
 
-        //self.memory[start] = 0b10000000;
         //设置数组类型
-        self.memory[start + 7] = atype;
+        self.heap.memory[start + 7] = atype;
 
         self.allocated(object_id)
     }
@@ -330,7 +348,7 @@ impl Heap {
      * 创建引用类型数组对象
      * 对象头（2个字节，第1位 0,第2位 1 如果atype != 12 第3位为0否则为1）  + 数组长度4个字节 +  维度 1个字节   + class_id 4个字节  + 数组数据 + 对齐
      */
-    pub fn create_reference_array(
+    pub(crate) fn reference_array(
         &mut self,
         class_id: u32,
         len: u32,
@@ -338,37 +356,61 @@ impl Heap {
         atype: u8,
     ) -> Result<usize, Throwable> {
         let object_id = self.allocate_array(ARRAY_HEADER_SIZE_REFERENCE, len, 4)?;
-        let start = self.address_map[object_id] as usize;
+        let start = self.heap.address_map[object_id] as usize;
 
         //第二位必须是1 ，用于区分基本类型数组和引用类型数组
         //如果为引用类型数组第3位为1，如果为基本类型的多维数组，第3位为0
         if atype == 12 {
-            self.memory[start] = REFERENCE_ARRAY_FLAG;
+            self.heap.memory[start] = REFERENCE_ARRAY_FLAG;
         } else {
-            self.memory[start] = REFERENCE_ARRAY_MULTI_FLAG;
+            self.heap.memory[start] = REFERENCE_ARRAY_MULTI_FLAG;
         }
 
         let lena = u8c::split_u32_to_u8(len);
-        self.memory[start + 2] = lena[0];
-        self.memory[start + 3] = lena[1];
-        self.memory[start + 4] = lena[2];
-        self.memory[start + 5] = lena[3];
+        self.heap.memory[start + 2] = lena[0];
+        self.heap.memory[start + 3] = lena[1];
+        self.heap.memory[start + 4] = lena[2];
+        self.heap.memory[start + 5] = lena[3];
 
-        self.memory[start + 6] = dimension;
+        self.heap.memory[start + 6] = dimension;
 
         //如果为基本类型的多维数组这里暂时不设置
         if atype == 12 {
             let cid = u8c::split_u32_to_u8(class_id);
-            self.memory[start + 7] = cid[0];
-            self.memory[start + 8] = cid[1];
-            self.memory[start + 9] = cid[2];
-            self.memory[start + 10] = cid[3];
+            self.heap.memory[start + 7] = cid[0];
+            self.heap.memory[start + 8] = cid[1];
+            self.heap.memory[start + 9] = cid[2];
+            self.heap.memory[start + 10] = cid[3];
         }else{
-            self.memory[start + 7] = atype;
+            self.heap.memory[start + 7] = atype;
         }
 
         self.allocated(object_id)
     }
+
+}
+
+impl Heap {
+   /**
+    * 检查一个对象是否是数组
+    */
+    pub fn is_array(&self, object_id: usize) -> bool {
+        let start = self.address_map[object_id] as usize;
+        self.memory[start] & 0b10000000 == 0
+    }
+
+    pub fn get_object_class_id(&self, object_id: usize) -> Result<u32,Throwable> {
+        let start = self.address_map[object_id] as usize;
+        let mut array = [0u8;4];
+        array[0] = self.memory[start + 2];
+        array[1] = self.memory[start + 3];
+        array[2] = self.memory[start + 4];
+        array[3] = self.memory[start + 5];
+        Ok(u8c::combine_u8_to_u32(
+           array
+        ))
+    }
+
 
     /**
      * 设置基本类型数组元素

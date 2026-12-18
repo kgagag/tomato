@@ -30,6 +30,8 @@ struct Table {
 struct Thread {
     daemon: bool,
     interrupted: bool,
+    // 主线程入口参数或未捕获异常在两次进入解释器之间仍然存活。
+    pending: Option<u32>,
     state: State,
 }
 
@@ -81,12 +83,12 @@ impl Table {
 }
 
 impl Threads {
-    pub(crate) fn gc_roots(&self, roots: &mut Vec<u32>, stacks: &mut HashMap<u32, Vec<u32>>) {
+    pub(crate) fn gc_roots(&self, roots: &mut Vec<u32>) {
         let table = self.table.lock().unwrap();
-        stacks.retain(|id, _| table.live.contains_key(id));
         roots.extend(table.live.keys().copied());
         roots.extend(table.monitors.keys().copied());
         for thread in table.live.values() {
+            roots.extend(thread.pending);
             if let State::Waiting { object, .. } = thread.state {
                 roots.push(object);
             }
@@ -97,6 +99,12 @@ impl Threads {
         self.runtime
             .set(Arc::downgrade(runtime))
             .expect("VM already attached");
+    }
+
+    pub fn set_pending(&self, id: u32, object: Option<u32>) {
+        if let Some(thread) = self.table.lock().unwrap().live.get_mut(&id) {
+            thread.pending = object;
+        }
     }
 
     pub fn register_main(&self, id: u32) {
@@ -114,6 +122,7 @@ impl Threads {
             Thread {
                 daemon,
                 interrupted: false,
+                pending: None,
                 state: State::Runnable,
             },
         );

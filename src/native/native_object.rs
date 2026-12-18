@@ -10,20 +10,20 @@ use crate::{
 };
 
 pub fn clone_object(
-    frame: &mut StackFrame,
+    stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &Metaspace,
 ) -> Result<(), Throwable> {
-    let StackFrameValue::Reference(id) = frame.pop_reference()? else {
+    let StackFrameValue::Reference(id) = stack.last_mut().unwrap().pop_reference()? else {
         return Err(Exception::null_pointer("Object.clone").into());
     };
     let copy = if heap.is_array(id as usize) {
         let (component, atype, rank) = heap.get_array_info(id);
         let len = heap.get_array_length(id);
         let copy = if rank == 1 && atype != 12 {
-            heap.create_basic_array(atype, len, rank)?
+            heap.alloc(stack, metaspace).basic_array(atype, len, rank)?
         } else {
-            heap.create_reference_array(component.unwrap_or(0), len, rank, atype)?
+            heap.alloc(stack, metaspace).reference_array(component.unwrap_or(0), len, rank, atype)?
         };
         if let Some(name) = heap.unresolved_components.get(&id).cloned() {
             heap.unresolved_components.insert(copy as u32, name);
@@ -40,9 +40,9 @@ pub fn clone_object(
             let name = class.class_name.replace('/', ".");
             return Err(Exception::CloneNotSupportedException(name).into());
         }
-        heap.clone_instance(id, class)?
+        heap.alloc(stack, metaspace).clone_instance(id, class)?
     };
-    frame.op_stack.push(StackFrameValue::Reference(copy as u32));
+    stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(copy as u32));
     Ok(())
 }
 

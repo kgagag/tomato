@@ -1,8 +1,9 @@
+use super::access;
 use super::opcode_instanceof::{matches_descriptor, matches_reference};
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    classfile::class::{ConstantPoolInfo as Cp, InitState, MethodAccessFlag},
+    classfile::class::{ConstantPoolInfo as Cp, InitState, MethodAccessFlag, MethodInfo},
     classloader::class_loader,
     common::{
         error::{ClassChangeType, Exception, JvmError, Throwable},
@@ -163,6 +164,9 @@ fn resolve_interface_method(
             }
         }
         pending.extend(class.interface_names());
+        if !class.is_interface() && !class.super_class_name.is_empty() {
+            pending.push(class.super_class_name.clone());
+        }
     }
     // 接口也能调用 Object 声明的 public 实例方法。
     let object = class_loader::find_class(&"java/lang/Object".into(), stack, heap, space)?;
@@ -181,6 +185,55 @@ fn resolve_interface_method(
         message: "Interface method not found".into(),
     }
     .into())
+}
+
+// 从实际类向上查找。private 和 static 方法不能重写父类方法，也不能实现接口方法。
+fn implementations<'a>(
+    space: &'a Metaspace,
+    receiver: &str,
+    name: &'a String,
+    descriptor: &'a String,
+) -> impl Iterator<Item = &'a MethodInfo> {
+    let class = &space.classes[space.class_map[receiver]];
+    std::iter::successors(Some(class), |c| {
+        (!c.super_class_name.is_empty()).then(|| &space.classes[c.super_class_id])
+    })
+    .filter_map(move |c| space.get_method_from_pool(&c.class_name, name, descriptor))
+    .filter(|m| {
+        !MethodAccessFlag::Private.is_set(m.access_flag)
+            && !MethodAccessFlag::Static.is_set(m.access_flag)
+    })
+}
+
+// 反射调用和 invokevirtual 都从原声明出发。
+pub(crate) fn select_override<'a>(
+    space: &'a Metaspace,
+    receiver: &str,
+    resolved: &'a MethodInfo,
+) -> &'a MethodInfo {
+    if receiver == resolved.class_name || MethodAccessFlag::Private.is_set(resolved.access_flag) {
+        return resolved;
+    }
+    let visible = |m: &MethodInfo| {
+        MethodAccessFlag::Public.is_set(m.access_flag)
+            || MethodAccessFlag::Protected.is_set(m.access_flag)
+    };
+    let mut methods = implementations(space, receiver, &resolved.method_name, &resolved.descriptor);
+    if visible(resolved) {
+        return methods.next().unwrap_or(resolved);
+    }
+
+    // 包级方法沿继承链从父到子判断。中间类可以把访问权限扩大到 protected 或 public。
+    let candidates: Vec<_> = methods
+        .take_while(|m| m.class_id != resolved.class_id)
+        .collect();
+    let mut selected = resolved;
+    for method in candidates.into_iter().rev() {
+        if visible(selected) || access::same_package(&selected.class_name, &method.class_name) {
+            selected = method;
+        }
+    }
+    selected
 }
 
 fn invoke(
@@ -215,30 +268,35 @@ fn invoke(
     } else {
         match frame.op_stack[..start].last() {
             Some(StackFrameValue::Reference(id)) => Some(*id),
-            Some(StackFrameValue::Null) => {
-                return Err(Exception::null_pointer("Null receiver").into())
-            }
+            Some(StackFrameValue::Null) => None,
             _ => return Err(frame.verify_error("Invalid receiver")),
         }
     };
-    if owner.starts_with('[') && kind != Kind::Virtual {
+    let array = owner.starts_with('[');
+    if array && kind != Kind::Virtual {
         return Err(frame.verify_error("Invalid array method invocation"));
     }
-    if !owner.starts_with('[') {
-        let class = class_loader::find_class(&owner, stack, heap, metaspace)?;
-        if class.is_interface() != interface {
-            return Err(JvmError::IncompatibleClassChangeError {
-                class_name: owner,
-                change_type: ClassChangeType::InterfaceChanged,
-                message: "Method reference does not match declaring type".into(),
-            }
-            .into());
+    let object;
+    let target = if array {
+        object = "java/lang/Object".to_owned();
+        &object
+    } else {
+        &owner
+    };
+    let class = class_loader::find_class(target, stack, heap, metaspace)?;
+    access::check_class(&stack.last().unwrap().class_name, class)?;
+    if class.is_interface() != interface {
+        return Err(JvmError::IncompatibleClassChangeError {
+            class_name: owner,
+            change_type: ClassChangeType::InterfaceChanged,
+            message: "Method reference does not match declaring type".into(),
         }
+        .into());
     }
     if kind == Kind::Interface {
-        resolve_interface_method(&owner, &name, &descriptor, stack, heap, metaspace)?;
+        resolve_interface_method(target, &name, &descriptor, stack, heap, metaspace)?;
     }
-    let lookup = if let Some(id) = receiver {
+    let actual = if let Some(id) = receiver {
         if !matches_reference(id, &owner, heap, metaspace)? {
             if kind == Kind::Interface {
                 return Err(JvmError::IncompatibleClassChangeError {
@@ -253,77 +311,108 @@ fn invoke(
                 .unwrap()
                 .verify_error("Wrong method receiver class"));
         }
-        if kind == Kind::Special {
-            owner
-        } else if heap.is_array(id as usize) {
-            "java/lang/Object".to_owned()
+        if heap.is_array(id as usize) {
+            Some("java/lang/Object")
         } else {
             let id = heap.get_object_class_id(id as usize)?;
-            metaspace.classes[id as usize].class_name.clone()
-        }
-    } else {
-        owner
-    };
-    // 构造方法不继承。普通方法按名称和完整描述符沿父类查找。
-    let method = if name == "<init>" {
-        metaspace.get_method_from_pool(&lookup, &name, &descriptor)
-    } else if let (Some(method), declaring) =
-        metaspace.get_method_from_root(&lookup, &name, &descriptor)
-    {
-        // Child.read() 可能继承自 Parent，只初始化声明 read 的类。
-        if is_static
-            && MethodAccessFlag::Static.is_set(method.access_flag)
-            && declaring.init_state != InitState::Initialized
-        {
-            let owner = declaring.class_name.clone();
-            class_loader::init_class(&owner, stack, heap, metaspace)?;
-            metaspace.get_method_from_pool(&owner, &name, &descriptor)
-        } else {
-            Some(method)
-        }
-    } else if !is_static {
-        if let Some(owner) = default_owner(&lookup, &name, &descriptor, stack, heap, metaspace)? {
-            metaspace.get_method_from_pool(&owner, &name, &descriptor)
-        } else {
-            None
+            Some(metaspace.classes[id as usize].class_name.as_str())
         }
     } else {
         None
     };
-    if kind == Kind::Interface && method.is_none() {
-        return Err(JvmError::AbstractMethodError {
-            class_name: lookup,
-            method_name: name,
-            message: descriptor,
-        }
-        .into());
-    }
-    let method = method.ok_or_else(|| JvmError::NoSuchMethodError {
-        class_name: lookup.clone(),
+
+    // 先解析常量池指定的声明、检查访问权限，再用接收者选择实现。
+    let resolved = if kind == Kind::Interface {
+        None
+    } else if name == "<init>" || (is_static && interface) {
+        metaspace.get_method_from_pool(target, &name, &descriptor)
+    } else {
+        metaspace.get_method_from_root(target, &name, &descriptor).0
+    };
+    let missing = || JvmError::NoSuchMethodError {
+        class_name: owner.clone(),
         method_name: name.clone(),
         method_descriptor: Some(descriptor.clone()),
         message: "Method not found".into(),
-    })?;
-    if MethodAccessFlag::Static.is_set(method.access_flag) != is_static {
-        return Err(JvmError::IncompatibleClassChangeError {
-            class_name: lookup,
-            change_type: ClassChangeType::StaticNonStaticChanged,
-            message: name,
+    };
+    let null = || Exception::null_pointer("Null receiver");
+    let method = if let Some(method) = resolved {
+        // 数组的 clone 对外是 public，实际实现沿用 Object.clone。
+        if !(array && name == "clone") {
+            access::check_member(
+                stack.last().unwrap(),
+                metaspace,
+                &method.class_name,
+                &name,
+                method.access_flag,
+                "method",
+                actual,
+            )?;
         }
-        .into());
-    }
+        if MethodAccessFlag::Static.is_set(method.access_flag) != is_static {
+            return Err(JvmError::IncompatibleClassChangeError {
+                class_name: method.class_name.clone(),
+                change_type: ClassChangeType::StaticNonStaticChanged,
+                message: name,
+            }
+            .into());
+        }
+        if is_static {
+            if metaspace.classes[method.class_id as usize].init_state == InitState::Initialized {
+                method
+            } else {
+                let declaring = method.class_name.clone();
+                class_loader::init_class(&declaring, stack, heap, metaspace)?;
+                metaspace
+                    .get_method_from_pool(&declaring, &name, &descriptor)
+                    .ok_or_else(missing)?
+            }
+        } else {
+            let receiver = actual.ok_or_else(null)?;
+            if kind == Kind::Virtual {
+                select_override(metaspace, receiver, method)
+            } else {
+                method
+            }
+        }
+    } else if is_static || name == "<init>" {
+        return Err(missing().into());
+    } else {
+        // invokevirtual 也能引用类从接口继承的方法。
+        let receiver = actual.ok_or_else(null)?;
+        let lookup = if kind == Kind::Special {
+            target.clone()
+        } else {
+            receiver.to_owned()
+        };
+        if kind != Kind::Interface {
+            resolve_interface_method(target, &name, &descriptor, stack, heap, metaspace)?;
+        }
+        let implementation = implementations(metaspace, &lookup, &name, &descriptor).next();
+        if let Some(method) = implementation {
+            method
+        } else {
+            let default = default_owner(&lookup, &name, &descriptor, stack, heap, metaspace)?;
+            default
+                .and_then(|owner| metaspace.get_method_from_pool(&owner, &name, &descriptor))
+                .ok_or_else(|| JvmError::AbstractMethodError {
+                    class_name: lookup,
+                    method_name: name.clone(),
+                    message: descriptor.clone(),
+                })?
+        }
+    };
     if kind == Kind::Interface && !MethodAccessFlag::Public.is_set(method.access_flag) {
-        return Err(JvmError::IllegalAccessError {
-            class_name: lookup,
-            member_name: name,
-            member_type: "method".into(),
-            message: "Interface implementation must be public".into(),
-        }
-        .into());
+        return Err(access::denied(
+            &method.class_name,
+            &name,
+            "method",
+            &stack.last().unwrap().class_name,
+        ));
     }
     if MethodAccessFlag::Abstract.is_set(method.access_flag) {
         return Err(JvmError::AbstractMethodError {
-            class_name: lookup,
+            class_name: method.class_name.clone(),
             method_name: name,
             message: descriptor,
         }

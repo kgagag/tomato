@@ -446,11 +446,12 @@ fn millis(time: std::time::SystemTime) -> i64 {
 }
 
 pub fn attributes(
-    frame: &mut StackFrame,
+    stack: &mut [StackFrame],
     heap: &mut Heap,
     space: &Metaspace,
     op: &str,
 ) -> Result<(), Throwable> {
+    let frame = stack.last_mut().unwrap();
     if op == "setTimes0" {
         let accessed = frame.pop_long()?;
         let modified = frame.pop_long()?;
@@ -485,11 +486,11 @@ pub fn attributes(
     let modified = millis(m.modified().map_err(io_error)?);
     let values = [kind, m.len() as i64, modified, m.accessed().map(millis).unwrap_or(modified),
                   m.created().map(millis).unwrap_or(modified)];
-    let id = heap.create_basic_array(11, values.len() as u32, 1)? as u32;
+    let id = heap.alloc(stack, space).basic_array(11, values.len() as u32, 1)? as u32;
     for (i, v) in values.into_iter().enumerate() {
         heap.put_basic_array_element(id, i, v as u64);
     }
-    frame.op_stack.push(Reference(id));
+    stack.last_mut().unwrap().op_stack.push(Reference(id));
     Ok(())
 }
 

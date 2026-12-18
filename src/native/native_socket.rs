@@ -81,11 +81,12 @@ pub fn lookup(frame: &mut StackFrame, heap: &Heap, space: &Metaspace) -> Result<
 }
 
 pub fn socket(
-    frame: &mut StackFrame,
+    stack: &mut [StackFrame],
     heap: &mut Heap,
     space: &Metaspace,
     op: &str,
 ) -> Result<(), Throwable> {
+    let frame = stack.last_mut().unwrap();
     match op {
         "shutdown0" => {
             use std::net::Shutdown;
@@ -126,13 +127,11 @@ pub fn socket(
                 std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
                 std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
             };
-            let id = heap.create_basic_array(8, bytes.len() as u32, 1)? as u32;
+            let id = heap.alloc(stack, space).basic_array(8, bytes.len() as u32, 1)? as u32;
             for (i, b) in bytes.into_iter().enumerate() {
                 heap.put_basic_array_element(id, i, b.into());
             }
-            frame
-                .op_stack
-                .push(crate::common::value::StackFrameValue::Reference(id));
+            stack.last_mut().unwrap().op_stack.push(crate::common::value::StackFrameValue::Reference(id));
         }
         "connect0" => {
             let timeout = frame.pop_int()?;

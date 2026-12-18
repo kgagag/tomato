@@ -144,8 +144,8 @@ fn signature_text(class: &Class, attrs: &[AttributeInfo]) -> Option<String> {
     }
 }
 
-fn annotation_bytes(data: &[u8], heap: &mut Heap) -> Result<u32, Throwable> {
-    let array = heap.create_basic_array(8, data.len() as u32, 1)? as u32;
+fn annotation_bytes(data: &[u8], stack: &[StackFrame], heap: &mut Heap, space: &Metaspace) -> Result<u32, Throwable> {
+    let array = heap.alloc(stack, space).basic_array(8, data.len() as u32, 1)? as u32;
     for (i, b) in data.iter().enumerate() {
         heap.put_array_element(array, i, *b as u64);
     }
@@ -253,7 +253,7 @@ fn mirrors(
     space: &mut Metaspace,
 ) -> Result<u32, Throwable> {
     let class = space.class_map["java/lang/Class"];
-    let array = heap.create_reference_array(class as u32, names.len() as u32, 1, 12)? as u32;
+    let array = heap.alloc(stack, space).reference_array(class as u32, names.len() as u32, 1, 12)? as u32;
     for (i, name) in names.iter().enumerate() {
         let id = java::create_class_object(name, stack, heap, space)?;
         heap.put_array_element(array, i, id.into());
@@ -288,7 +288,8 @@ pub fn query(
     let class: Option<&Class> = if array || primitive {
         None
     } else {
-        Some(find_class(&name, stack, heap, space)?)
+        let id = find_class(&name, stack, heap, space)?.id;
+        Some(&space.classes[id])
     };
     let interface = class.is_some_and(Class::is_interface);
     let value = match op {
@@ -303,14 +304,14 @@ pub fn query(
         // 当前类表没有独立的保护域，Class.getProtectionDomain 使用 JDK 的缺省域。
         "getProtectionDomain0" => Null,
         "getConstantPool" => {
-            let cp = init_class(&"sun/reflect/ConstantPool".into(), stack, heap, space)?;
-            let id = heap.create_object(cp)? as u32;
-            heap.put_field_reference(id, cp.field_info["constantPoolOop"].offset, owner);
+            let cp = init_class(&"sun/reflect/ConstantPool".into(), stack, heap, space)?.id;
+            let id = heap.alloc(stack, space).object(cp)? as u32;
+            heap.put_field_reference(id, space.classes[cp].field_info["constantPoolOop"].offset, owner);
             Reference(id)
         }
         "getRawAnnotations" => {
             match class.and_then(|c| attribute(&c.attribute_info, "RuntimeVisibleAnnotations")) {
-                Some(bytes) => Reference(annotation_bytes(bytes, heap)?),
+                Some(bytes) => Reference(annotation_bytes(bytes, stack, heap, space)?),
                 None => Null,
             }
         }
@@ -336,7 +337,7 @@ pub fn query(
         "getEnclosingMethod0" => match class.and_then(enclosing) {
             None => Null,
             Some((owner, method)) => {
-                let a = heap.create_reference_array(
+                let a = heap.alloc(stack, space).reference_array(
                     space.class_map["java/lang/Object"] as u32,
                     3,
                     1,
@@ -397,7 +398,7 @@ pub fn query(
             let member_class =
                 init_class(&format!("java/lang/reflect/{kind}"), stack, heap, space)?.id;
             let result =
-                heap.create_reference_array(member_class as u32, items.len() as u32, 1, 12)? as u32;
+                heap.alloc(stack, space).reference_array(member_class as u32, items.len() as u32, 1, 12)? as u32;
             for (i, item) in items.into_iter().enumerate() {
                 let mut refs = vec![("clazz", owner)];
                 if let Some(text) = item.signature {
@@ -407,7 +408,7 @@ pub fn query(
                     ));
                 }
                 if let Some(bytes) = item.annotations {
-                    refs.push(("annotations", annotation_bytes(&bytes, heap)?));
+                    refs.push(("annotations", annotation_bytes(&bytes, stack, heap, space)?));
                 } else if kind == "Field" {
                     // 未声明运行时注解时，直接缓存空结果，避免为解析空字节调用 SharedSecrets。
                     let collections = "java/util/Collections".to_owned();
@@ -417,10 +418,10 @@ pub fn query(
                     }
                 }
                 if let Some(bytes) = item.parameter_annotations {
-                    refs.push(("parameterAnnotations", annotation_bytes(&bytes, heap)?));
+                    refs.push(("parameterAnnotations", annotation_bytes(&bytes, stack, heap, space)?));
                 }
                 if let Some(bytes) = item.annotation_default {
-                    refs.push(("annotationDefault", annotation_bytes(&bytes, heap)?));
+                    refs.push(("annotationDefault", annotation_bytes(&bytes, stack, heap, space)?));
                 }
                 if kind != "Constructor" {
                     // Class.searchFields 和 searchMethods 按引用比较已驻留的成员名。
@@ -455,7 +456,7 @@ pub fn query(
                     }
                 }
                 let class = &space.classes[member_class];
-                let obj = heap.create_object(class)? as u32;
+                let obj = heap.alloc(stack, space).object(class.id)? as u32;
                 for (key, value) in refs {
                     heap.put_field_reference(obj, class.field_info[key].offset, value);
                 }
@@ -505,14 +506,14 @@ pub fn parameters(
         parameters.push((name, u16_at(row, 2)));
     }
     let ty = init_class(&"java/lang/reflect/Parameter".into(), stack, heap, space)?.id;
-    let array = heap.create_reference_array(ty as u32, count.into(), 1, 12)? as u32;
+    let array = heap.alloc(stack, space).reference_array(ty as u32, count.into(), 1, 12)? as u32;
     for (i, (name, modifiers)) in parameters.into_iter().enumerate() {
         let name = match name {
             Some(s) => java::create_string_object(s, stack, heap, space)?,
             None => 0,
         };
         let class = &space.classes[ty];
-        let obj = heap.create_object(class)? as u32;
+        let obj = heap.alloc(stack, space).object(class.id)? as u32;
         let fields = &class.field_info;
         heap.put_field_u32(obj, fields["name"].offset, name);
         heap.put_field_i32(obj, fields["modifiers"].offset, modifiers.into());

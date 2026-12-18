@@ -804,7 +804,11 @@ fn run_clinit(
 
     let thread_object = vm_stack.last()
         .map_or_else(|| metaspace.threads.main_id(), |frame| frame.thread_object);
-    match invoke::invoke(class_name, "<clinit>".into(), thread_object, heap, metaspace) {
+    // <clinit> 使用单独的栈。GC 也要能遍历暂停的调用者。
+    heap.roots.callers.push(std::mem::take(vm_stack));
+    let result = invoke::invoke(class_name, "<clinit>".into(), thread_object, heap, metaspace);
+    *vm_stack = heap.roots.callers.pop().unwrap();
+    match result {
         Err(Throwable::JavaObject(id)) => crate::exception::initialization_error(id, vm_stack, heap, metaspace),
         result => result,
     }

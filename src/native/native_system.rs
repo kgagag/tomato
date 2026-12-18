@@ -32,18 +32,18 @@ pub fn init_properties(
 }
 
 // Unix 版 Java 8 按键、值交替读取 byte[][]。
-pub fn environ(frame: &mut StackFrame, heap: &mut Heap) -> Result<(), Throwable> {
+pub fn environ(stack: &mut [StackFrame], heap: &mut Heap, space: &Metaspace) -> Result<(), Throwable> {
     let entries = std::env::vars_os().flat_map(|(key, value)| [key, value]).collect::<Vec<_>>();
-    let array = heap.create_reference_array(0, entries.len() as u32, 2, 8)? as u32;
+    let array = heap.alloc(stack, space).reference_array(0, entries.len() as u32, 2, 8)? as u32;
     for (i, entry) in entries.iter().enumerate() {
         let bytes = entry.as_encoded_bytes();
-        let id = heap.create_basic_array(8, bytes.len() as u32, 1)? as u32;
+        let id = heap.alloc(stack, space).basic_array(8, bytes.len() as u32, 1)? as u32;
         for (index, &byte) in bytes.iter().enumerate() {
             heap.put_basic_array_element(id, index, byte.into());
         }
         heap.put_array_element(array, i, id.into());
     }
-    frame.op_stack.push(StackFrameValue::Reference(array));
+    stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(array));
     Ok(())
 }
 

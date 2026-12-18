@@ -7,7 +7,10 @@ use crate::{
         stack_frame::{push_stack_frame, StackFrame},
         value::StackFrameValue::{self, Null, Reference},
     },
-    interpreter::instructions::opcode_field::{read_value, write_value},
+    interpreter::instructions::{
+        opcode_field::{read_value, write_value},
+        opcode_invoke::select_override,
+    },
     runtime::{heap::Heap, metaspace::Metaspace},
     utils::java,
 };
@@ -129,8 +132,8 @@ pub fn allocate(
 ) -> Result<(), Throwable> {
     let mirror = reference(stack.last_mut().unwrap().pop_reference()?)?;
     let name = class_name(mirror, heap, space)?;
-    let class = init_class(&name, stack, heap, space)?;
-    let id = heap.create_object(class)?;
+    let class = init_class(&name, stack, heap, space)?.id;
+    let id = heap.alloc(stack, space).object(class)?;
     stack
         .last_mut()
         .unwrap()
@@ -157,14 +160,8 @@ pub fn call(
     if !is_static && !MethodAccessFlag::Private.is_set(method.access_flag) && method.method_name != "<init>" {
         let id = reference(receiver)?;
         if !heap.is_array(id as usize) {
-            let actual = space.classes[heap.get_object_class_id(id as usize)? as usize]
-                .class_name
-                .clone();
-            if let (Some(overridden), _) =
-                space.get_method_from_root(&actual, &method.method_name, &method.descriptor)
-            {
-                method = overridden.clone();
-            }
+            let actual = &space.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
+            method = select_override(space, actual, &method).clone();
         }
     }
     if MethodAccessFlag::Abstract.is_set(method.access_flag) {

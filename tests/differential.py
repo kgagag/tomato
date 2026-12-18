@@ -257,6 +257,25 @@ def compare_invalid_bytecode(work, binary, timeout):
     return count
 
 
+def compare_access(work, binary, timeout):
+    # Keep the client's original symbolic references after an incompatible library update.
+    source = ROOT / "tests/launcher/access"
+    classes = work / "access"
+    classes.mkdir()
+    compiler = ["javac", "--release", "8", "-d", classes]
+    subprocess.run([*compiler, source / "before/Library.java", source / "AccessProbe.java"], check=True)
+    subprocess.run([*compiler, source / "after/Library.java"], check=True)
+    subprocess.run(["jar", "cfe", work / "access.jar", "client.AccessProbe", "-C", classes, "."],
+                   check=True)
+    args = ["-jar", "access.jar"]
+    expected = observe(work, ["java", *args], timeout)
+    actual = observe(work, [binary, *args], timeout)
+    if len(expected) != 22 or expected != actual:
+        raise RuntimeError(f"AccessProbe: OpenJDK={expected!r}, Tomato={actual!r}")
+    print(f"AccessProbe: {len(expected)} matched")
+    return len(expected)
+
+
 def compare_operands(work, binary, timeout):
     source = ROOT / "tests/launcher/OperandProbe.java"
     subprocess.run(["javac", "--release", "8", "-g:none", "-d", work, source], check=True)
@@ -383,10 +402,11 @@ def main():
             compare(work, binary, suite, count, args.timeout)
         jar = compare_jar(work, binary, args.timeout)
         invalid = compare_invalid_bytecode(work, binary, args.timeout)
+        access = compare_access(work, binary, args.timeout)
         operands = compare_operands(work, binary, args.timeout)
         streams = compare_streams(work, binary, args.timeout)
         uncaught = compare_uncaught(work, binary, args.timeout)
-        print(f"Total: {sum(suites.values()) + streams + uncaught + jar + invalid + operands} matched")
+        print(f"Total: {sum(suites.values()) + streams + uncaught + jar + invalid + access + operands} matched")
 
 
 if __name__ == "__main__":

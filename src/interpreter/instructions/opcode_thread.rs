@@ -47,34 +47,9 @@ impl Drop for MethodGuard {
     }
 }
 
-pub(crate) fn enter_method(
-    frame: &mut StackFrame,
-    object: u32,
-    threads: Arc<Threads>,
-    nested: bool,
-) -> Result<(), Throwable> {
-    frame.method_lock = MethodLock::Held {
-        _guard: MethodGuard::acquire(threads, frame.thread_object, object, nested)?,
-    };
-    Ok(())
-}
-
-pub(crate) fn monitor(
-    frame: &mut StackFrame,
-    threads: &Threads,
-    enter: bool,
-    nested: bool,
-) -> Result<(), Throwable> {
-    match frame.op_stack.pop() {
-        Some(StackFrameValue::Reference(object)) => {
-            if enter {
-                threads.enter(frame.thread_object, object, nested)?;
-            } else {
-                threads.exit(frame.thread_object, object)?;
-            }
-            frame.pc += 1;
-            Ok(())
-        }
+pub(crate) fn monitor_object(frame: &StackFrame) -> Result<u32, Throwable> {
+    match frame.op_stack.last() {
+        Some(StackFrameValue::Reference(object)) => Ok(*object),
         Some(StackFrameValue::Null) => Err(Exception::null_pointer("Null monitor").into()),
         _ => Err(JvmError::class_format(
             &frame.class_name,

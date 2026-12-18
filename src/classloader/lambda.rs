@@ -218,6 +218,7 @@ pub(crate) fn link(caller: &Class, index: u16, space: &Metaspace) -> Result<Clas
         suffix += 1;
     }
     class.major_version = 52;
+    class.lambda_host = Some(caller.id);
     const LAMBDA_FLAGS: u16 = 0x1030; // ACC_SYNTHETIC | ACC_FINAL | ACC_SUPER
     class.access_flags = LAMBDA_FLAGS;
     class.super_class_name = object.class_name.clone();

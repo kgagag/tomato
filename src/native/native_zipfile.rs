@@ -25,11 +25,11 @@ fn invalid() -> Throwable {
     io_error(io::Error::other("Invalid ZIP handle"))
 }
 
-fn array(heap: &mut Heap, data: &[u8]) -> Result<StackFrameValue, Throwable> {
+fn array(stack: &[StackFrame], heap: &mut Heap, space: &Metaspace, data: &[u8]) -> Result<StackFrameValue, Throwable> {
     if data.is_empty() {
         return Ok(Null);
     }
-    let id = heap.create_basic_array(8, data.len() as u32, 1)? as u32;
+    let id = heap.alloc(stack, space).basic_array(8, data.len() as u32, 1)? as u32;
     for (i, b) in data.iter().enumerate() {
         heap.put_basic_array_element(id, i, (*b).into());
     }
@@ -86,7 +86,7 @@ pub(super) fn run(
                 "startsWithLOC" => Int((!zip.is_empty() && zip.offset() == 0) as i32),
                 _ => {
                     let bytes = zip.comment().to_vec();
-                    array(heap, &bytes)?
+                    array(stack, heap, space, &bytes)?
                 }
             }
         }
@@ -102,7 +102,7 @@ pub(super) fn run(
                 .map(str::to_owned)
                 .collect();
             let class = space.class_map["java/lang/String"];
-            let dest = heap.create_reference_array(class as u32, names.len() as u32, 1, 12)? as u32;
+            let dest = heap.alloc(stack, space).reference_array(class as u32, names.len() as u32, 1, 12)? as u32;
             for (i, name) in names.into_iter().enumerate() {
                 let text = java::create_string_object(name, stack, heap, space)?;
                 heap.put_reference_array_element(dest, i, text.into());
@@ -205,7 +205,7 @@ pub(super) fn run(
                     }
                     .to_vec();
                     drop(entry);
-                    array(heap, &bytes)?
+                    array(stack, heap, space, &bytes)?
                 }
                 _ => unreachable!(),
             }

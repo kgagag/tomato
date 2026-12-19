@@ -3,6 +3,7 @@ name = "tomato"
 version = "0.1.0"
 edition = "2021"
 authors = ["kgagag@163.com"]
+license = "MIT"
 
 [dependencies]
 crc32fast = "1.5"

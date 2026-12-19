@@ -1,24 +1,23 @@
-/target
-/.vscode
-/jre/.idea
-/jre/.idea/misc.xml
-/jre/.idea/workspace.xml
-/jre/target/rt-mod.jar
-/bin/rt.jar
-/bin/lib/currency.data
-/bin/lib/tzdb.dat
-/bin/lib/rt.jar
-/bin/lib/jsse.jar
-/bin/lib/resources.jar
-/bin/lib/security/cacerts
-/bin/lib/jce.jar
-/bin/lib/ext/sunjce_provider.jar
-/bin/lib/security/java.security
-/bin/lib/security/policy/
-/bin/rt-mod.jar
-jre/rt-mod.iml
-jre/target/classes/
-jre/target/classes/
-jre/target/maven-status/
-/bin/tomato-tests.jar
-/jre/target/tomato-tests.jar
+# Rust, Java and installed runtime files
+/target/
+/bin/
+/jre/target/
+/jre/src/target/
+/jre/out/
+/jre/net
+/jre/output.txt
+/output.txt
+
+# Local development tools
+.idea/
+*.iml
+.vscode/
+.CodeCounter/
+.DS_Store
+__pycache__/
+*.pyc
+
+# Local environment and database settings
+.env
+.env.*
+!.env.example

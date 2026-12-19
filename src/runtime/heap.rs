@@ -2,11 +2,11 @@ use std::collections::HashMap;
 
 use crate::{
     classfile::class::{Class, FieldAccessFlag},
+    common::stack_frame::StackFrame,
     common::{
         error::{JvmError, Throwable},
         param::DataType,
     },
-    common::stack_frame::StackFrame,
     memory::gc::{scan_current, Collector, Roots},
     runtime::metaspace::Metaspace,
     utils::u8c,
@@ -73,13 +73,25 @@ pub(crate) struct Allocator<'a> {
 }
 
 impl Heap {
-    pub(crate) fn alloc<'a>(&'a mut self, stack: &'a [StackFrame], space: &'a Metaspace) -> Allocator<'a> {
-        Allocator { heap: self, stack, classes: &space.classes }
+    pub(crate) fn alloc<'a>(
+        &'a mut self,
+        stack: &'a [StackFrame],
+        space: &'a Metaspace,
+    ) -> Allocator<'a> {
+        Allocator {
+            heap: self,
+            stack,
+            classes: &space.classes,
+        }
     }
 
     // 独立使用 Heap 时没有解释器栈和元空间。
     fn standalone(&mut self) -> Allocator<'_> {
-        Allocator { heap: self, stack: &[], classes: &[] }
+        Allocator {
+            heap: self,
+            stack: &[],
+            classes: &[],
+        }
     }
 
     pub fn create() -> Heap {
@@ -187,12 +199,24 @@ impl Heap {
         self.standalone().create_object(class)
     }
 
-    pub fn create_basic_array(&mut self, atype: u8, len: u32, dimension: u8) -> Result<usize, Throwable> {
+    pub fn create_basic_array(
+        &mut self,
+        atype: u8,
+        len: u32,
+        dimension: u8,
+    ) -> Result<usize, Throwable> {
         self.standalone().basic_array(atype, len, dimension)
     }
 
-    pub fn create_reference_array(&mut self, class_id: u32, len: u32, dimension: u8, atype: u8) -> Result<usize, Throwable> {
-        self.standalone().reference_array(class_id, len, dimension, atype)
+    pub fn create_reference_array(
+        &mut self,
+        class_id: u32,
+        len: u32,
+        dimension: u8,
+        atype: u8,
+    ) -> Result<usize, Throwable> {
+        self.standalone()
+            .reference_array(class_id, len, dimension, atype)
     }
 
     pub fn clone_instance(&mut self, id: u32, class: &Class) -> Result<usize, Throwable> {
@@ -206,7 +230,11 @@ impl Allocator<'_> {
         let collector = match self.heap.collector.take() {
             Some(worker) => worker,
             None => Collector::start().map_err(|e| {
-                JvmError::out_of_memory(self.heap.capacity() as u64, 0, format!("Cannot start GC: {e}"))
+                JvmError::out_of_memory(
+                    self.heap.capacity() as u64,
+                    0,
+                    format!("Cannot start GC: {e}"),
+                )
             })?,
         };
         let roots = scan_current(self.stack, self.classes);
@@ -261,7 +289,7 @@ impl Allocator<'_> {
     }
 
     // 对象头（2个字节，第1位 1） class_id（4个字节）+ 对象数据 + 对齐
-    fn create_object(&mut self, class: &Class) -> Result<usize,Throwable> {
+    fn create_object(&mut self, class: &Class) -> Result<usize, Throwable> {
         if !self.heap.roots.fields.contains_key(&(class.id as u32)) {
             self.heap.register_class(class);
         }
@@ -286,13 +314,14 @@ impl Allocator<'_> {
         self.allocated(object_id)
     }
 
-
     // 只复制实例字段，引用仍然指向原对象，保留新分配的对象头。
     pub(crate) fn clone_instance(&mut self, id: u32, class: &Class) -> Result<usize, Throwable> {
         let copy = self.create_object(class)?;
         let src = (self.heap.address_map[id as usize] + OBJECT_HEADER_SIZE) as usize;
         let dst = (self.heap.address_map[copy] + OBJECT_HEADER_SIZE) as usize;
-        self.heap.memory.copy_within(src..src + class.instance_size as usize, dst);
+        self.heap
+            .memory
+            .copy_within(src..src + class.instance_size as usize, dst);
         Ok(copy)
     }
 
@@ -301,7 +330,11 @@ impl Allocator<'_> {
         let bytes = u64::from(header) + u64::from(len) * u64::from(width);
         let aligned = (bytes + 7) & !7;
         let size = u32::try_from(aligned).map_err(|_| {
-            JvmError::out_of_memory(self.heap.memory.len() as u64, aligned, "Requested array size exceeds VM limit")
+            JvmError::out_of_memory(
+                self.heap.memory.len() as u64,
+                aligned,
+                "Requested array size exceeds VM limit",
+            )
         })?;
         self.malloc(size)
     }
@@ -310,7 +343,12 @@ impl Allocator<'_> {
      * 创建基本类型数组对象
      * 对象头（2个字节，第1位 0,第 2 位 0）+ 数组长度 4 +维度 1个字 + data_type 1个字节 + 数组数据 + 对齐
      */
-    pub(crate) fn basic_array(&mut self, atype: u8, len: u32, dimension: u8) -> Result<usize,Throwable> {
+    pub(crate) fn basic_array(
+        &mut self,
+        atype: u8,
+        len: u32,
+        dimension: u8,
+    ) -> Result<usize, Throwable> {
         let size = primitive_width(atype);
         let object_id = self.allocate_array(ARRAY_HEADER_SIZE_BASIC, len, size)?;
         let start = self.heap.address_map[object_id] as usize;
@@ -368,36 +406,32 @@ impl Allocator<'_> {
             self.heap.memory[start + 8] = cid[1];
             self.heap.memory[start + 9] = cid[2];
             self.heap.memory[start + 10] = cid[3];
-        }else{
+        } else {
             self.heap.memory[start + 7] = atype;
         }
 
         self.allocated(object_id)
     }
-
 }
 
 impl Heap {
-   /**
-    * 检查一个对象是否是数组
-    */
+    /**
+     * 检查一个对象是否是数组
+     */
     pub fn is_array(&self, object_id: usize) -> bool {
         let start = self.address_map[object_id] as usize;
         self.memory[start] & 0b10000000 == 0
     }
 
-    pub fn get_object_class_id(&self, object_id: usize) -> Result<u32,Throwable> {
+    pub fn get_object_class_id(&self, object_id: usize) -> Result<u32, Throwable> {
         let start = self.address_map[object_id] as usize;
-        let mut array = [0u8;4];
+        let mut array = [0u8; 4];
         array[0] = self.memory[start + 2];
         array[1] = self.memory[start + 3];
         array[2] = self.memory[start + 4];
         array[3] = self.memory[start + 5];
-        Ok(u8c::combine_u8_to_u32(
-           array
-        ))
+        Ok(u8c::combine_u8_to_u32(array))
     }
-
 
     /**
      * 设置基本类型数组元素
@@ -498,7 +532,12 @@ impl Heap {
 
     // arraycopy 已检查类型和下标。copy_within 也能处理同一数组内的重叠区间。
     pub(crate) fn copy_primitive_array(
-        &mut self, src: u32, src_pos: usize, dst: u32, dst_pos: usize, len: usize,
+        &mut self,
+        src: u32,
+        src_pos: usize,
+        dst: u32,
+        dst_pos: usize,
+        len: usize,
     ) {
         let src = self.address_map[src as usize] as usize;
         let dst = self.address_map[dst as usize] as usize;
@@ -551,22 +590,30 @@ impl Heap {
     /**
      * 读取数组的atype,dimension,class_id
      */
-    pub fn get_array_info(&self, reference_id: u32) -> (Option<u32>,u8, u8) {
+    pub fn get_array_info(&self, reference_id: u32) -> (Option<u32>, u8, u8) {
         let start_index = self.address_map[reference_id as usize] as usize;
         //0b01100000 为引用类型数组
         //0b00000000 为基本类型数组
         //0b01000000 基本类型多维数组
-       if self.memory[start_index] & 0b00100000 != 0 {
+        if self.memory[start_index] & 0b00100000 != 0 {
             let cid = [
                 self.memory[start_index + 7],
                 self.memory[start_index + 8],
                 self.memory[start_index + 9],
                 self.memory[start_index + 10],
             ];
-            (Some(u32::from_be_bytes(cid)),12,self.memory[start_index + 6])
-         }else{
-            (None,self.memory[start_index + 7],self.memory[start_index + 6])
-         }
+            (
+                Some(u32::from_be_bytes(cid)),
+                12,
+                self.memory[start_index + 6],
+            )
+        } else {
+            (
+                None,
+                self.memory[start_index + 7],
+                self.memory[start_index + 6],
+            )
+        }
     }
 
     /**
@@ -639,7 +686,7 @@ impl Heap {
             self.memory[base_index + 3],
         ];
 
-         if bytes == [0, 0, 0, 0] {
+        if bytes == [0, 0, 0, 0] {
             return None;
         }
         // 使用大端字节序转换为u32，再转为u64
@@ -830,7 +877,6 @@ impl Heap {
         *self.str_pool.entry(units).or_insert(id)
     }
 }
-
 
 #[cfg(test)]
 mod tests {

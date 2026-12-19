@@ -29,11 +29,17 @@ fn code<'a>(frame: &StackFrame, metaspace: &'a Metaspace) -> Option<&'a CodeAttr
 pub fn class_name(error: &Throwable) -> String {
     let package = match error {
         Throwable::Exception(
-            Exception::IOException { .. } | Exception::FileNotFoundException { .. } | Exception::SyncFailedException(_),
+            Exception::IOException { .. }
+            | Exception::FileNotFoundException { .. }
+            | Exception::SyncFailedException(_),
         )
         | Throwable::Error(JvmError::IOError { .. }) => "java/io",
         Throwable::Exception(Exception::ConcurrentModificationException(_)) => "java/util",
-        Throwable::Exception(Exception::SocketTimeoutException(_) | Exception::ConnectException(_) | Exception::UnknownHostException(_)) => "java/net",
+        Throwable::Exception(
+            Exception::SocketTimeoutException(_)
+            | Exception::ConnectException(_)
+            | Exception::UnknownHostException(_),
+        ) => "java/net",
         Throwable::Exception(Exception::TimeoutException(_)) => "java/util/concurrent",
         Throwable::Exception(Exception::DataFormatException(_)) => "java/util/zip",
         Throwable::Exception(Exception::ParseException { .. }) => "java/text",
@@ -70,7 +76,12 @@ pub(crate) fn initialization_error(
     let base = heap.roots.enter();
     heap.roots.temporary.push(cause);
     let result = (|| {
-        let class = init_class(&"java/lang/ExceptionInInitializerError".into(), stack, heap, metaspace)?;
+        let class = init_class(
+            &"java/lang/ExceptionInInitializerError".into(),
+            stack,
+            heap,
+            metaspace,
+        )?;
         let offset = class.field_info["exception"].offset;
         let class_id = class.id;
         let id = heap.alloc(stack, metaspace).object(class_id)? as u32;

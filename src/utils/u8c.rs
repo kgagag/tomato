@@ -28,66 +28,63 @@ pub fn bytes_to_chars(bytes: Vec<u8>) -> Vec<char> {
 
 pub fn split_u64_to_u8(value: u64) -> [u8; 8] {
     [
-        ((value >> 56) & 0xFF) as u8,  // 最高字节（第7字节）
-        ((value >> 48) & 0xFF) as u8,  // 第6字节
-        ((value >> 40) & 0xFF) as u8,  // 第5字节
-        ((value >> 32) & 0xFF) as u8,  // 第4字节
-        ((value >> 24) & 0xFF) as u8,  // 第3字节
-        ((value >> 16) & 0xFF) as u8,  // 第2字节
-        ((value >> 8) & 0xFF) as u8,   // 第1字节
-        (value & 0xFF) as u8,          // 最低字节（第0字节）
+        ((value >> 56) & 0xFF) as u8, // 最高字节（第7字节）
+        ((value >> 48) & 0xFF) as u8, // 第6字节
+        ((value >> 40) & 0xFF) as u8, // 第5字节
+        ((value >> 32) & 0xFF) as u8, // 第4字节
+        ((value >> 24) & 0xFF) as u8, // 第3字节
+        ((value >> 16) & 0xFF) as u8, // 第2字节
+        ((value >> 8) & 0xFF) as u8,  // 第1字节
+        (value & 0xFF) as u8,         // 最低字节（第0字节）
     ]
 }
 
 pub fn combine_u8_to_u32(bytes: [u8; 4]) -> u32 {
-    (bytes[0] as u32) << 24 |
-    (bytes[1] as u32) << 16 |
-    (bytes[2] as u32) << 8 |
-    (bytes[3] as u32)
+    (bytes[0] as u32) << 24 | (bytes[1] as u32) << 16 | (bytes[2] as u32) << 8 | (bytes[3] as u32)
 }
 
 pub fn split_i32_to_u8(value: i32) -> [u8; 4] {
     [
-        ((value >> 24) & 0xFF) as u8,  // 最高字节
+        ((value >> 24) & 0xFF) as u8, // 最高字节
         ((value >> 16) & 0xFF) as u8,
         ((value >> 8) & 0xFF) as u8,
-        (value & 0xFF) as u8,          // 最低字节
+        (value & 0xFF) as u8, // 最低字节
     ]
 }
 
 pub fn split_u32_to_u8(value: u32) -> [u8; 4] {
     [
-        ((value >> 24) & 0xFF) as u8,  // 最高字节
+        ((value >> 24) & 0xFF) as u8, // 最高字节
         ((value >> 16) & 0xFF) as u8,
         ((value >> 8) & 0xFF) as u8,
-        (value & 0xFF) as u8,          // 最低字节
+        (value & 0xFF) as u8, // 最低字节
     ]
 }
 
 pub fn split_i64_to_u8(value: i64) -> [u8; 8] {
     [
-        ((value >> 56) & 0xFF) as u8,  // 最高字节
+        ((value >> 56) & 0xFF) as u8, // 最高字节
         ((value >> 48) & 0xFF) as u8,
         ((value >> 40) & 0xFF) as u8,
         ((value >> 32) & 0xFF) as u8,
         ((value >> 24) & 0xFF) as u8,
         ((value >> 16) & 0xFF) as u8,
         ((value >> 8) & 0xFF) as u8,
-        (value & 0xFF) as u8,          // 最低字节
+        (value & 0xFF) as u8, // 最低字节
     ]
 }
 
 pub fn split_i16_to_u8(value: i16) -> [u8; 2] {
     [
-        ((value >> 8) & 0xFF) as u8,  // 高字节
-        (value & 0xFF) as u8,         // 低字节
+        ((value >> 8) & 0xFF) as u8, // 高字节
+        (value & 0xFF) as u8,        // 低字节
     ]
 }
 
 pub fn split_u16_to_u8(value: u16) -> [u8; 2] {
     [
-        ((value >> 8) & 0xFF) as u8,  // 高字节
-        (value & 0xFF) as u8,         // 低字节
+        ((value >> 8) & 0xFF) as u8, // 高字节
+        (value & 0xFF) as u8,        // 低字节
     ]
 }
 
@@ -95,10 +92,10 @@ pub fn decode_java_mutf8(bytes: &[u8]) -> String {
     // MUTF-8 逐个编码 UTF-16 码元，补充字符由两个三字节序列组成。
     let mut units = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    
+
     while i < bytes.len() {
         let b1 = bytes[i];
-        
+
         // 1. ASCII 字符 (0x01-0x7F)
         if b1 < 0x80 && b1 != 0 {
             units.push(b1 as u16);
@@ -138,25 +135,23 @@ pub fn decode_java_mutf8(bytes: &[u8]) -> String {
             }
             let b2 = bytes[i + 1];
             let b3 = bytes[i + 2];
-            
+
             // 检查后续字节有效性
             if !(0x80..=0xBF).contains(&b2) || !(0x80..=0xBF).contains(&b3) {
                 units.push(0xfffd);
                 i += 1;
                 continue;
             }
-            
-            let code = ((b1 as u32 & 0x0F) << 12) 
-                     | ((b2 as u32 & 0x3F) << 6) 
-                     | (b3 as u32 & 0x3F);
-            
+
+            let code = ((b1 as u32 & 0x0F) << 12) | ((b2 as u32 & 0x3F) << 6) | (b3 as u32 & 0x3F);
+
             // 检查码点有效性
             if code < 0x800 {
                 units.push(0xfffd);
                 i += 3;
                 continue;
             }
-            
+
             units.push(code as u16);
             i += 3;
         }
@@ -173,7 +168,7 @@ pub fn decode_java_mutf8(bytes: &[u8]) -> String {
             i += 1;
         }
     }
-    
+
     String::from_utf16_lossy(&units)
 }
 

@@ -60,7 +60,10 @@ pub fn ldc(
         _ => return Err(invalid()),
     };
     let frame = &mut stack[frame_index];
-    if matches!(value, Value::Int(_) | Value::Float(_) | Value::Long(_) | Value::Double(_)) {
+    if matches!(
+        value,
+        Value::Int(_) | Value::Float(_) | Value::Long(_) | Value::Double(_)
+    ) {
         frame.last_numeric_ldc = Some((frame.pc, value));
     }
     frame.op_stack.push(value);

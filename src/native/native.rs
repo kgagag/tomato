@@ -14,7 +14,8 @@ use super::{
     native_class::{desired_assertion_status0, for_name, get_primitive_class},
     native_io,
     native_math::{
-        self, double_to_raw_long_bits, float_to_raw_int_bits, int_bits_to_float, long_bits_to_double,
+        self, double_to_raw_long_bits, float_to_raw_int_bits, int_bits_to_float,
+        long_bits_to_double,
     },
     native_object::{clone_object, get_class, hash_code},
     native_reflect, native_socket,
@@ -42,10 +43,11 @@ pub fn run_native(
                 _ => return Err(Exception::null_pointer("Null native receiver").into()),
             }
         };
-        vm_stack.last_mut().unwrap().pause = Some(super::native_thread::Pause::SynchronizedNative {
-            method: Box::new(method.clone()),
-            object,
-        });
+        vm_stack.last_mut().unwrap().pause =
+            Some(super::native_thread::Pause::SynchronizedNative {
+                method: Box::new(method.clone()),
+                object,
+            });
         return Ok(());
     }
     run_native_body(method, vm_stack, heap, metaspace)
@@ -58,9 +60,9 @@ pub(crate) fn run_native_body(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     // Native 没有独立栈帧，弹出参数后仍可能分配对象或阻塞。
-    let frame = vm_stack.last().ok_or_else(|| {
-        JvmError::class_format(&method.class_name, "Missing native caller", None)
-    })?;
+    let frame = vm_stack
+        .last()
+        .ok_or_else(|| JvmError::class_format(&method.class_name, "Missing native caller", None))?;
     let args = frame.arguments(method)?;
     let base = heap.roots.temporary.len();
     for arg in args {
@@ -71,7 +73,9 @@ pub(crate) fn run_native_body(
     let result = invoke_native(method, vm_stack, heap, metaspace);
     if let Some(frame) = vm_stack.last_mut() {
         if frame.pause.is_some() {
-            frame.native_roots.extend_from_slice(&heap.roots.temporary[base..]);
+            frame
+                .native_roots
+                .extend_from_slice(&heap.roots.temporary[base..]);
         }
     }
     heap.roots.temporary.truncate(base);

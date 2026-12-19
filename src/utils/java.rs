@@ -8,7 +8,12 @@ use crate::{
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 
-pub fn create_class_object(class_name: &String,vm_stack:&mut Vec<StackFrame>,heap:&mut Heap,metaspace:&mut Metaspace) -> Result<u32,Throwable> {
+pub fn create_class_object(
+    class_name: &String,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<u32, Throwable> {
     if let Some(&id) = heap.get_constant_pool_class(class_name) {
         return Ok(id);
     }
@@ -26,20 +31,30 @@ pub fn create_class_object(class_name: &String,vm_stack:&mut Vec<StackFrame>,hea
     let base = heap.roots.enter();
     heap.roots.temporary.push(id);
     let result = (|| {
-        let class_id = class_loader::init_class(&"java/lang/Class".into(), vm_stack, heap, metaspace)?.id;
+        let class_id =
+            class_loader::init_class(&"java/lang/Class".into(), vm_stack, heap, metaspace)?.id;
         let obj_id = heap.alloc(vm_stack, metaspace).object(class_id)? as u32;
         if let Some(field) = metaspace.classes[class_id].field_info.get("name") {
             heap.put_field_reference(obj_id, field.offset, id);
         }
         // JDK 8 从 Class.classLoader 读取定义加载器。数组沿用最内层元素的加载器。
         let element = class_name.trim_start_matches('[');
-        let element = element.strip_prefix('L').and_then(|s| s.strip_suffix(';')).unwrap_or(element);
+        let element = element
+            .strip_prefix('L')
+            .and_then(|s| s.strip_suffix(';'))
+            .unwrap_or(element);
         let primitive = (class_name.starts_with('[') && element.len() == 1)
             || crate::interpreter::instructions::opcode_instanceof::primitive(element);
         if !primitive && class_loader::bootstrap_jar(element).is_none() {
             if let Some(&loader) = metaspace.class_map.get("java/lang/ClassLoader") {
-                if let StackFrameValue::Reference(scl) = metaspace.classes[loader].field_info["scl"].value {
-                    heap.put_field_reference(obj_id, metaspace.classes[class_id].field_info["classLoader"].offset, scl);
+                if let StackFrameValue::Reference(scl) =
+                    metaspace.classes[loader].field_info["scl"].value
+                {
+                    heap.put_field_reference(
+                        obj_id,
+                        metaspace.classes[class_id].field_info["classLoader"].offset,
+                        scl,
+                    );
                 }
             }
         }
@@ -52,9 +67,11 @@ pub fn create_class_object(class_name: &String,vm_stack:&mut Vec<StackFrame>,hea
 
 pub fn string_units(id: u32, heap: &Heap, metaspace: &Metaspace) -> Result<Vec<u16>, Throwable> {
     let class = &metaspace.classes[heap.get_object_class_id(id as usize)? as usize];
-    let field = class.field_info.get("value")
-        .ok_or_else(|| JvmError::no_such_field(&class.class_name, "value", "Missing String.value"))?;
-    let array = heap.get_field_ptr(id, field.offset)
+    let field = class.field_info.get("value").ok_or_else(|| {
+        JvmError::no_such_field(&class.class_name, "value", "Missing String.value")
+    })?;
+    let array = heap
+        .get_field_ptr(id, field.offset)
         .ok_or_else(|| Exception::null_pointer("String.value"))?;
     let units = (0..heap.get_array_length(array) as usize)
         .map(|i| heap.get_basic_array_element(array, i).1.unwrap() as u16)
@@ -71,24 +88,33 @@ pub fn convert_to_rust_string(
     let StackFrameValue::Reference(id) = msg else {
         return Err(Exception::null_pointer("Null string").into());
     };
-    Ok(String::from_utf16_lossy(&string_units(id, heap, metaspace)?))
+    Ok(String::from_utf16_lossy(&string_units(
+        id, heap, metaspace,
+    )?))
 }
 
-pub fn create_string_object(str_value: String,vm_stack:&mut Vec<StackFrame>,heap:&mut Heap,metaspace:&mut Metaspace) -> Result<u32,Throwable> {
+pub fn create_string_object(
+    str_value: String,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<u32, Throwable> {
     let char_array_id = {
         let len = str_value.encode_utf16().count();
-        let char_array_id = heap.alloc(vm_stack, metaspace).basic_array(5, len as u32, 1)?;
+        let char_array_id = heap
+            .alloc(vm_stack, metaspace)
+            .basic_array(5, len as u32, 1)?;
         for (i, unit) in str_value.encode_utf16().enumerate() {
             heap.put_array_element(char_array_id as u32, i, u64::from(unit));
         }
         char_array_id
     };
     let class_name = String::from("java/lang/String");
-    let class_id = class_loader::init_class(&class_name,vm_stack,heap,metaspace)?.id;
+    let class_id = class_loader::init_class(&class_name, vm_stack, heap, metaspace)?.id;
     let obj_id = heap.alloc(vm_stack, metaspace).object(class_id)?;
-    for (key,field) in &metaspace.classes[class_id].field_info {
+    for (key, field) in &metaspace.classes[class_id].field_info {
         if key == "value" {
-            heap.put_field_reference(obj_id as u32, field.offset, char_array_id as u32 );
+            heap.put_field_reference(obj_id as u32, field.offset, char_array_id as u32);
         }
     }
     Ok(obj_id as u32)
@@ -122,7 +148,9 @@ pub fn string_array(
     let base = heap.roots.enter();
     let result = (|| {
         let class = class_loader::find_class(&"java/lang/String".into(), stack, heap, space)?.id;
-        let array = heap.alloc(stack, space).reference_array(class as u32, args.len() as u32, 1, 12)? as u32;
+        let array =
+            heap.alloc(stack, space)
+                .reference_array(class as u32, args.len() as u32, 1, 12)? as u32;
         for (i, arg) in args.into_iter().enumerate() {
             let id = create_string_object(arg, stack, heap, space)?;
             heap.put_reference_array_element(array, i, id.into());

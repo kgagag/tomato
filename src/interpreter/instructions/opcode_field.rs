@@ -147,7 +147,9 @@ fn resolve_instance_field(
     });
     let class = &mut space.classes[caller];
     if class.instance_fields.is_empty() {
-        class.instance_fields.resize_with(class.constant_pool.len(), || None);
+        class
+            .instance_fields
+            .resize_with(class.constant_pool.len(), || None);
     }
     class.instance_fields[index] = Some(resolved);
     Ok((receiver, index))
@@ -217,7 +219,11 @@ pub fn getfield(
     // 等待和唤醒在 Vm 锁外发生，读取时以线程表中的实时状态为准。
     let value = if field.field_name == "threadStatus" && field.declaring == "java/lang/Thread" {
         let state = metaspace.threads.state(id);
-        StackFrameValue::Int(if state == 0 { heap.get_field_i32(id, field.offset) } else { state })
+        StackFrameValue::Int(if state == 0 {
+            heap.get_field_i32(id, field.offset)
+        } else {
+            state
+        })
     } else {
         read_value(heap, id, field.offset, &field.data_type)
     };

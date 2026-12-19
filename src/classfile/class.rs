@@ -52,15 +52,15 @@ pub struct Class {
     pub fields_count: u16,
     /// Bytes occupied by inherited and declared instance fields.
     pub instance_size: u32,
-    pub field_info: LinkedHashMap<String,FieldInfo>,
+    pub field_info: LinkedHashMap<String, FieldInfo>,
     pub methods_count: u16,
     pub method_info: Vec<MethodInfo>,
     pub attributes_count: u16,
     pub attribute_info: Vec<AttributeInfo>,
     pub id: usize,
     pub class_name: String,
-    pub super_class_name:String,
-    pub super_class_id:usize,
+    pub super_class_name: String,
+    pub super_class_id: usize,
 }
 
 impl Default for Class {
@@ -76,13 +76,16 @@ impl Class {
     }
 
     pub fn interface_names(&self) -> Vec<String> {
-        self.interfaces.iter()
+        self.interfaces
+            .iter()
             .filter_map(|&index| self.class_name_at(index).cloned())
             .collect()
     }
 
     pub fn class_name_at(&self, index: u16) -> Option<&String> {
-        let ConstantPoolInfo::Class(name) = self.constant_pool.get(index as usize)? else { return None };
+        let ConstantPoolInfo::Class(name) = self.constant_pool.get(index as usize)? else {
+            return None;
+        };
         match self.constant_pool.get(*name as usize)? {
             ConstantPoolInfo::Utf8(name) => Some(name),
             _ => None,
@@ -118,8 +121,8 @@ impl Class {
             attribute_info: Vec::new(),
             id: 0,
             class_name: String::new(),
-            super_class_name:String::new(),
-            super_class_id:0,
+            super_class_name: String::new(),
+            super_class_id: 0,
         }
     }
 }
@@ -206,9 +209,9 @@ pub struct FieldInfo {
     pub value: StackFrameValue,
     pub data_type: DataType,
     pub descriptor: String,
-    pub field_index:u16,
-    pub offset:u32,
-    pub class_name:String
+    pub field_index: u16,
+    pub offset: u32,
+    pub class_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -260,7 +263,10 @@ impl CodeAttribute {
             max_stack,
             max_locals,
             code_length,
-            body: Arc::new(MethodBody { code, ..Default::default() }),
+            body: Arc::new(MethodBody {
+                code,
+                ..Default::default()
+            }),
             exception_table_length,
             exception_table,
             line_numbers: Vec::new(),

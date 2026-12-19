@@ -84,11 +84,7 @@ pub fn init_properties(
     let class = crate::classloader::class_loader::init_class(&owner, stack, heap, metaspace)?.id;
     let reader = heap.alloc(stack, metaspace).object(class)? as u32;
     let load = metaspace
-        .get_method_from_pool(
-            "java/util/Properties",
-            "load",
-            "(Ljava/io/Reader;)V",
-        )
+        .get_method_from_pool("java/util/Properties", "load", "(Ljava/io/Reader;)V")
         .ok_or_else(|| {
             JvmError::no_such_method("java/util/Properties", "load", "Missing JDK 8 method")
         })?;
@@ -283,16 +279,27 @@ pub(super) fn runtime_info(
         stack.last_mut().unwrap().pop_reference()?;
     }
     let value = match op {
-        "getVersion0" => Reference(java::create_string_object("1.2".into(), stack, heap, space)?),
+        "getVersion0" => Reference(java::create_string_object(
+            "1.2".into(),
+            stack,
+            heap,
+            space,
+        )?),
         "getProcessId" => Int(std::process::id() as i32),
         "getStartupTime" => {
-            let start = space.start_time.duration_since(UNIX_EPOCH).unwrap_or_default();
+            let start = space
+                .start_time
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
             Long(start.as_millis() as i64)
         }
         "getUptime0" => Long(space.uptime.elapsed().as_millis() as i64),
-        "getVmArguments0" => {
-            Reference(java::string_array(space.vm_options.clone(), stack, heap, space)?)
-        }
+        "getVmArguments0" => Reference(java::string_array(
+            space.vm_options.clone(),
+            stack,
+            heap,
+            space,
+        )?),
         _ => unreachable!(),
     };
     stack.last_mut().unwrap().op_stack.push(value);
@@ -340,7 +347,8 @@ pub fn library(
             heap.put_field_i8(
                 id,
                 offset,
-                (builtin && matches!(name.as_str(), "net" | "zip" | "awt" | "nio" | "management")) as i8,
+                (builtin && matches!(name.as_str(), "net" | "zip" | "awt" | "nio" | "management"))
+                    as i8,
             );
             return Ok(());
         }

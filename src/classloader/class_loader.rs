@@ -1,9 +1,9 @@
-use crate::classfile::class::{AttributeInfo, BootstrapMethod};
-use crate::classfile::class::{Class, InitState};
 use crate::classfile::class::CodeAttribute;
 use crate::classfile::class::ConstantPoolInfo;
 use crate::classfile::class::ExceptionTable;
 use crate::classfile::class::FieldInfo;
+use crate::classfile::class::{AttributeInfo, BootstrapMethod};
+use crate::classfile::class::{Class, InitState};
 use crate::classfile::class::{FieldAccessFlag, MethodAccessFlag, MethodIndex, MethodInfo};
 use crate::common::error::JvmError;
 use crate::common::error::Throwable;
@@ -53,7 +53,13 @@ fn read_type(desc: &str) -> Option<(DataType, &str)> {
     if depth == 0 {
         Some((ty, rest))
     } else {
-        Some((DataType::Array { element_type: Box::new(ty), depth }, rest))
+        Some((
+            DataType::Array {
+                element_type: Box::new(ty),
+                depth,
+            },
+            rest,
+        ))
     }
 }
 
@@ -116,11 +122,18 @@ fn read_jar_entry(jar_path: &str, name: &str) -> Option<Vec<u8>> {
 
 pub(crate) fn runtime_jar(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     let path = dir.join(name);
-    if path.exists() { return path; }
+    if path.exists() {
+        return path;
+    }
     let bin = dir.join("bin").join(name);
-    if bin.exists() { return bin; }
-    env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(name)))
-        .filter(|jar| jar.exists()).unwrap_or(bin)
+    if bin.exists() {
+        return bin;
+    }
+    env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
+        .filter(|jar| jar.exists())
+        .unwrap_or(bin)
 }
 
 // 命令行启动一次只运行一个应用，所有 Java 线程共享相同的入口 JAR。
@@ -131,8 +144,13 @@ pub fn open_application(path: String) -> Result<String, String> {
         .ok_or_else(|| format!("-jar 无法读取 {path} 或缺少 META-INF/MANIFEST.MF"))?;
     // 续行的第一个空格不属于属性值。只查主段，忽略各条目的属性。
     let text = String::from_utf8(manifest).map_err(|_| "-jar 清单编码无效")?;
-    let text = text.replace("\r\n", "\n").replace('\r', "\n").replace("\n ", "");
-    let main = text.lines().take_while(|line| !line.is_empty())
+    let text = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\n ", "");
+    let main = text
+        .lines()
+        .take_while(|line| !line.is_empty())
         .filter_map(|line| line.split_once(':'))
         .find(|(key, _)| key.eq_ignore_ascii_case("Main-Class"))
         .map(|(_, value)| value.trim().replace('.', "/"))
@@ -156,10 +174,18 @@ pub(crate) fn boot_jars(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let lib = rt.parent().unwrap_or(dir).join("lib");
     let installed = lib.join("rt.jar");
     let mut jars = vec![if installed.is_file() { installed } else { rt }];
-    for name in ["jce.jar", "jsse.jar", "resources.jar", "charsets.jar",
-                 "ext/sunjce_provider.jar", "ext/bcprov.jar"] {
+    for name in [
+        "jce.jar",
+        "jsse.jar",
+        "resources.jar",
+        "charsets.jar",
+        "ext/sunjce_provider.jar",
+        "ext/bcprov.jar",
+    ] {
         let jar = lib.join(name);
-        if jar.is_file() { jars.push(jar); }
+        if jar.is_file() {
+            jars.push(jar);
+        }
     }
     jars
 }
@@ -180,8 +206,12 @@ pub(crate) fn package_source(package: &str) -> Option<String> {
     for path in paths {
         let name = path.to_string_lossy();
         let found = with_archive(&name, |jar| {
-            jar.file_names().find(|entry| entry.strip_prefix(package)
-                .is_some_and(|class| class.ends_with(".class") && !class.contains('/')))
+            jar.file_names()
+                .find(|entry| {
+                    entry
+                        .strip_prefix(package)
+                        .is_some_and(|class| class.ends_with(".class") && !class.contains('/'))
+                })
                 .map(|_| ())
         });
         if found.is_some() {
@@ -290,13 +320,18 @@ pub fn load_class(
 
 // 运行时生成的类与 JAR 中的类共用解析、父类布局和注册过程。
 pub(crate) fn define_class(
-    name: &String, bytes: Vec<u8>, stack: &mut Vec<StackFrame>, heap: &mut Heap, space: &mut Metaspace,
+    name: &String,
+    bytes: Vec<u8>,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
 ) -> Result<(), Throwable> {
     if space.class_map.contains_key(name) {
         return Err(JvmError::class_format(name, "Invalid or duplicate class", None).into());
     }
     let class = parse_class(name, bytes)?;
-    if class.class_name_at(class.this_class) != Some(name) || class.super_class == class.this_class {
+    if class.class_name_at(class.this_class) != Some(name) || class.super_class == class.this_class
+    {
         return Err(JvmError::class_format(name, "Invalid class name or superclass", None).into());
     }
     let class = link_parent(class, stack, heap, space)?;
@@ -305,12 +340,17 @@ pub(crate) fn define_class(
 }
 
 fn link_parent(
-    mut class: Class, vm_stack: &mut Vec<StackFrame>, heap: &mut Heap, metaspace: &mut Metaspace,
+    mut class: Class,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
 ) -> Result<Class, Throwable> {
     let name = &class.class_name;
     if class.super_class != 0x00 {
-        let parent = class.class_name_at(class.super_class)
-            .ok_or_else(|| JvmError::class_format(name, "Invalid superclass", None))?.clone();
+        let parent = class
+            .class_name_at(class.super_class)
+            .ok_or_else(|| JvmError::class_format(name, "Invalid superclass", None))?
+            .clone();
         let super_class = find_class(&parent, vm_stack, heap, metaspace)?;
         class.super_class_id = super_class.id;
         // 子类必须为父类的实例字段预留空间，包括 Throwable 的私有字段。
@@ -621,10 +661,17 @@ pub fn get_attribute(
         ) {
             ans.push(AttributeInfo::Reflection(attr_name.to_owned(), attr_info));
         } else if attr_name == "ConstantValue" {
-            if attr_info.len() != 2 || ans.iter().any(|a| matches!(a, AttributeInfo::ConstantValue(_))) {
+            if attr_info.len() != 2
+                || ans
+                    .iter()
+                    .any(|a| matches!(a, AttributeInfo::ConstantValue(_)))
+            {
                 return Err(invalid().into());
             }
-            ans.push(AttributeInfo::ConstantValue(u16::from_be_bytes([attr_info[0], attr_info[1]])));
+            ans.push(AttributeInfo::ConstantValue(u16::from_be_bytes([
+                attr_info[0],
+                attr_info[1],
+            ])));
         } else if attr_name == "BootstrapMethods" {
             if ans
                 .iter()
@@ -822,7 +869,12 @@ pub fn init_class<'a>(
         // 当前执行 <clinit> 时仍持有 Vm 锁，只有本线程能递归进入。
         InitState::Initialized | InitState::Initializing => return Ok(&mut metaspace.classes[id]),
         InitState::Failed => {
-            return Err(JvmError::no_class_def_found(class_name, "Could not initialize class", None).into());
+            return Err(JvmError::no_class_def_found(
+                class_name,
+                "Could not initialize class",
+                None,
+            )
+            .into());
         }
         InitState::Loaded => class.init_state = InitState::Initializing,
     }
@@ -853,14 +905,23 @@ fn run_clinit(
         init_default_interfaces(id, vm_stack, heap, metaspace)?;
     }
 
-    let thread_object = vm_stack.last()
+    let thread_object = vm_stack
+        .last()
         .map_or_else(|| metaspace.threads.main_id(), |frame| frame.thread_object);
     // <clinit> 使用单独的栈。GC 也要能遍历暂停的调用者。
     heap.roots.callers.push(std::mem::take(vm_stack));
-    let result = invoke::invoke(class_name, "<clinit>".into(), thread_object, heap, metaspace);
+    let result = invoke::invoke(
+        class_name,
+        "<clinit>".into(),
+        thread_object,
+        heap,
+        metaspace,
+    );
     *vm_stack = heap.roots.callers.pop().unwrap();
     match result {
-        Err(Throwable::JavaObject(id)) => crate::exception::initialization_error(id, vm_stack, heap, metaspace),
+        Err(Throwable::JavaObject(id)) => {
+            crate::exception::initialization_error(id, vm_stack, heap, metaspace)
+        }
         result => result,
     }
 }
@@ -875,12 +936,17 @@ fn init_constants(
 ) -> Result<(), Throwable> {
     use ConstantPoolInfo as Cp;
     use StackFrameValue as Value;
-    let fields = space.classes[id].field_info.iter()
+    let fields = space.classes[id]
+        .field_info
+        .iter()
         .filter(|(_, field)| FieldAccessFlag::Static.is_set(field.access_flag))
-        .filter_map(|(name, field)| field.attributes.iter().find_map(|attr| match attr {
-            AttributeInfo::ConstantValue(index) => Some((name.clone(), *index as usize)),
-            _ => None,
-        })).collect::<Vec<_>>();
+        .filter_map(|(name, field)| {
+            field.attributes.iter().find_map(|attr| match attr {
+                AttributeInfo::ConstantValue(index) => Some((name.clone(), *index as usize)),
+                _ => None,
+            })
+        })
+        .collect::<Vec<_>>();
     for (name, index) in fields {
         let class = &space.classes[id];
         let invalid = || JvmError::class_format(&class.class_name, "Invalid ConstantValue", None);
@@ -889,12 +955,14 @@ fn init_constants(
             ("J", Some(Cp::Long(n))) => Value::Long(*n),
             ("F", Some(Cp::Float(n))) => Value::Float(*n),
             ("D", Some(Cp::Double(n))) => Value::Double(*n),
-            ("I" | "C" | "Z" | "B" | "S", Some(Cp::Integer(n))) => {
-                Value::Int(*n).narrow_int(desc.as_bytes()[0]).ok_or_else(invalid)?
-            }
+            ("I" | "C" | "Z" | "B" | "S", Some(Cp::Integer(n))) => Value::Int(*n)
+                .narrow_int(desc.as_bytes()[0])
+                .ok_or_else(invalid)?,
             ("Ljava/lang/String;", Some(Cp::String(i))) => {
                 let text = utf8(&class.constant_pool, *i, &class.class_name)?.to_owned();
-                Value::Reference(crate::utils::java::string_literal(text, stack, heap, space)?)
+                Value::Reference(crate::utils::java::string_literal(
+                    text, stack, heap, space,
+                )?)
             }
             _ => return Err(invalid().into()),
         };

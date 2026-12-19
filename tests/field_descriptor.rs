@@ -226,7 +226,9 @@ fn cached_instance_field_still_checks_receiver_and_final_write() {
     assert_eq!(heap.get_field_i32(id, offset), 8);
 
     frames[0].pc = 0;
-    frames[0].op_stack.push(tomato::common::value::StackFrameValue::Null);
+    frames[0]
+        .op_stack
+        .push(tomato::common::value::StackFrameValue::Null);
     let error = getfield(&mut frames, heap, space).unwrap_err();
     assert_eq!(error.type_name(), "NullPointerException");
 }

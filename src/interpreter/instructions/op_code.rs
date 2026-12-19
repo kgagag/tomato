@@ -231,10 +231,14 @@ fn interpret(
             0xc0 => runtime.execute(vm_stack, |stack, heap, space| {
                 checkcast(&mut stack[frame_index], heap, space)
             }),
-            0xc1 => runtime.execute(vm_stack, |stack, heap, space| instanceof(stack, heap, space)),
+            0xc1 => runtime.execute(vm_stack, |stack, heap, space| {
+                instanceof(stack, heap, space)
+            }),
             0xc2 | 0xc3 => runtime.monitor(vm_stack, code == 0xc2),
             0xc4 => opcode_wide::wide(&mut vm_stack[frame_index]),
-            0xc5 => runtime.execute(vm_stack, |stack, heap, space| multianewarray(stack, heap, space)),
+            0xc5 => runtime.execute(vm_stack, |stack, heap, space| {
+                multianewarray(stack, heap, space)
+            }),
             0xc6 => ifnull(&mut vm_stack[frame_index]),
             0xc7 => ifnonnull(&mut vm_stack[frame_index]),
             0xc8 => goto_w(&mut vm_stack[frame_index]),
@@ -407,7 +411,8 @@ impl<'a> RuntimeAccess<'a> {
             return Ok(());
         };
         let Some(pause) = frame.pause.take() else {
-            if let Some(crate::native::native_access::Callback::Reflect(ty)) = frame.callback.take() {
+            if let Some(crate::native::native_access::Callback::Reflect(ty)) = frame.callback.take()
+            {
                 return self.execute(stack, |stack, heap, space| {
                     crate::native::native_access::box_result(ty, stack, heap, space)
                 });
@@ -439,7 +444,9 @@ impl<'a> RuntimeAccess<'a> {
             Pause::Yield => std::thread::yield_now(),
             Pause::Io(task) => {
                 let completed = self.pause(stack, || task.run())?;
-                self.execute(stack, |stack, heap, space| completed.apply(stack, heap, space))?;
+                self.execute(stack, |stack, heap, space| {
+                    completed.apply(stack, heap, space)
+                })?;
             }
             Pause::Park { absolute, time } => {
                 let threads = self.threads();
@@ -464,7 +471,10 @@ impl<'a> RuntimeAccess<'a> {
 }
 
 #[doc(hidden)]
-#[expect(clippy::module_inception, reason = "兼容旧的 op_code::op_code::do_opcode 调用路径")]
+#[expect(
+    clippy::module_inception,
+    reason = "兼容旧的 op_code::op_code::do_opcode 调用路径"
+)]
 pub mod op_code {
     pub use super::do_opcode;
 }

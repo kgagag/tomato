@@ -152,7 +152,9 @@ impl Threads {
                 // 即使解释器异常退出也要唤醒 join 调用者。
                 let _exit = OnExit(threads, id);
                 let mut worker = JavaThread::new(runtime, id);
-                if let Err(error @ (Throwable::Exception(_) | Throwable::Error(_))) = worker.run_entry(entry) {
+                if let Err(error @ (Throwable::Exception(_) | Throwable::Error(_))) =
+                    worker.run_entry(entry)
+                {
                     eprintln!("Java thread {id}: {error:?}");
                 }
             });

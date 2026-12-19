@@ -1,9 +1,9 @@
 pub mod classfile;
 pub mod classloader;
-pub mod interpreter;
-pub mod runtime;
-pub mod memory;
-pub mod native;
-pub mod utils;
 pub mod common;
 pub mod exception;
+pub mod interpreter;
+pub mod memory;
+pub mod native;
+pub mod runtime;
+pub mod utils;

@@ -114,7 +114,9 @@ pub fn file_op(
         "list" => {
             // 空目录返回空数组，非目录或读取失败返回 null。
             let names = fs::read_dir(path).and_then(|entries| {
-                entries.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned())).collect()
+                entries
+                    .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                    .collect()
             });
             match names {
                 Ok(names) => Reference(java::string_array(names, stack, heap, metaspace)?),
@@ -181,7 +183,8 @@ pub fn sync(frame: &mut StackFrame, heap: &Heap) -> Result<(), Throwable> {
     let id = pop_ref(frame)?;
     if heap
         .files
-        .get(&id).is_none_or(|file| file.sync_all().is_err())
+        .get(&id)
+        .is_none_or(|file| file.sync_all().is_err())
     {
         return Err(Exception::SyncFailedException("Cannot sync file".into()).into());
     }

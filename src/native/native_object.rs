@@ -25,7 +25,12 @@ pub fn clone_object(
             heap.copy_primitive_array(id, 0, copy as u32, 0, len as usize);
             copy
         } else {
-            let copy = heap.alloc(stack, metaspace).reference_array(component.unwrap_or(0), len, rank, atype)?;
+            let copy = heap.alloc(stack, metaspace).reference_array(
+                component.unwrap_or(0),
+                len,
+                rank,
+                atype,
+            )?;
             if let Some(name) = heap.unresolved_components.get(&id).cloned() {
                 heap.unresolved_components.insert(copy as u32, name);
             }
@@ -44,7 +49,11 @@ pub fn clone_object(
         }
         heap.alloc(stack, metaspace).clone_instance(id, class)?
     };
-    stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(copy as u32));
+    stack
+        .last_mut()
+        .unwrap()
+        .op_stack
+        .push(StackFrameValue::Reference(copy as u32));
     Ok(())
 }
 

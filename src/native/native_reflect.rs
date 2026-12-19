@@ -37,7 +37,12 @@ pub fn constant(
         ("getLongAt0", Some(ConstantPoolInfo::Long(i))) => Long(*i),
         ("getFloatAt0", Some(ConstantPoolInfo::Float(f))) => Float(*f),
         ("getDoubleAt0", Some(ConstantPoolInfo::Double(f))) => Double(*f),
-        _ => return Err(Exception::IllegalArgumentException(format!("Invalid constant {name}#{index}")).into()),
+        _ => {
+            return Err(Exception::IllegalArgumentException(format!(
+                "Invalid constant {name}#{index}"
+            ))
+            .into())
+        }
     };
     stack.last_mut().unwrap().op_stack.push(value);
     Ok(())
@@ -55,7 +60,9 @@ pub fn define_class(
         frame.pop_reference()?; // protectionDomain
     }
     let (id, range) = super::native_io::byte_range(frame, heap)?;
-    let bytes = range.map(|i| heap.get_basic_array_element(id, i).1.unwrap() as u8).collect();
+    let bytes = range
+        .map(|i| heap.get_basic_array_element(id, i).1.unwrap() as u8)
+        .collect();
     let name = frame.pop_reference()?;
     frame.pop_reference()?; // Tomato 共用一张类表。
     let name = java::convert_to_rust_string(name, stack, heap, space)?.replace('.', "/");
@@ -144,8 +151,15 @@ fn signature_text(class: &Class, attrs: &[AttributeInfo]) -> Option<String> {
     }
 }
 
-fn annotation_bytes(data: &[u8], stack: &[StackFrame], heap: &mut Heap, space: &Metaspace) -> Result<u32, Throwable> {
-    let array = heap.alloc(stack, space).basic_array(8, data.len() as u32, 1)? as u32;
+fn annotation_bytes(
+    data: &[u8],
+    stack: &[StackFrame],
+    heap: &mut Heap,
+    space: &Metaspace,
+) -> Result<u32, Throwable> {
+    let array = heap
+        .alloc(stack, space)
+        .basic_array(8, data.len() as u32, 1)? as u32;
     for (i, b) in data.iter().enumerate() {
         heap.put_array_element(array, i, *b as u64);
     }
@@ -237,7 +251,8 @@ fn members(class: &Class, kind: &str, public_only: bool) -> Result<Vec<Member>, 
             descriptor: utf8(m.descriptor_index)?,
             flags: m.access_flag,
             signature: signature_text(class, &m.attributes),
-            parameter_annotations: attribute(&m.attributes, "RuntimeVisibleParameterAnnotations").map(Vec::from),
+            parameter_annotations: attribute(&m.attributes, "RuntimeVisibleParameterAnnotations")
+                .map(Vec::from),
             annotation_default: attribute(&m.attributes, "AnnotationDefault").map(Vec::from),
             annotations: attribute(&m.attributes, "RuntimeVisibleAnnotations").map(Vec::from),
             exceptions,
@@ -253,7 +268,9 @@ fn mirrors(
     space: &mut Metaspace,
 ) -> Result<u32, Throwable> {
     let class = space.class_map["java/lang/Class"];
-    let array = heap.alloc(stack, space).reference_array(class as u32, names.len() as u32, 1, 12)? as u32;
+    let array = heap
+        .alloc(stack, space)
+        .reference_array(class as u32, names.len() as u32, 1, 12)? as u32;
     for (i, name) in names.iter().enumerate() {
         let id = java::create_class_object(name, stack, heap, space)?;
         heap.put_array_element(array, i, id.into());
@@ -271,7 +288,10 @@ pub fn query(
     op: &str,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    let public_only = matches!(op, "getDeclaredMethods0" | "getDeclaredFields0" | "getDeclaredConstructors0") && frame.pop_int()? != 0;
+    let public_only = matches!(
+        op,
+        "getDeclaredMethods0" | "getDeclaredFields0" | "getDeclaredConstructors0"
+    ) && frame.pop_int()? != 0;
     let Reference(owner) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Class").into());
     };
@@ -306,11 +326,19 @@ pub fn query(
         "getConstantPool" => {
             let cp = init_class(&"sun/reflect/ConstantPool".into(), stack, heap, space)?.id;
             let id = heap.alloc(stack, space).object(cp)? as u32;
-            heap.put_field_reference(id, space.classes[cp].field_info["constantPoolOop"].offset, owner);
+            heap.put_field_reference(
+                id,
+                space.classes[cp].field_info["constantPoolOop"].offset,
+                owner,
+            );
             Reference(id)
         }
         "getRawAnnotations" | "getRawTypeAnnotations" => {
-            let key = if op == "getRawAnnotations" { "RuntimeVisibleAnnotations" } else { "RuntimeVisibleTypeAnnotations" };
+            let key = if op == "getRawAnnotations" {
+                "RuntimeVisibleAnnotations"
+            } else {
+                "RuntimeVisibleTypeAnnotations"
+            };
             match class.and_then(|c| attribute(&c.attribute_info, key)) {
                 Some(bytes) => Reference(annotation_bytes(bytes, stack, heap, space)?),
                 None => Null,
@@ -319,7 +347,9 @@ pub fn query(
         "getDeclaredClasses0" => {
             let mut names = Vec::new();
             if let Some(c) = class {
-                if let Some(data) = attribute(&c.attribute_info, "InnerClasses").and_then(|d| d.get(2..)) {
+                if let Some(data) =
+                    attribute(&c.attribute_info, "InnerClasses").and_then(|d| d.get(2..))
+                {
                     for row in data.chunks_exact(8) {
                         if u16_at(row, 2) == c.this_class {
                             if let Some(name) = c.class_name_at(u16_at(row, 0)) {
@@ -358,7 +388,12 @@ pub fn query(
         "isArray" => Int(array as i32),
         "isPrimitive" => Int(primitive as i32),
         "getComponentType" => match name.strip_prefix('[') {
-            Some(component) => Reference(java::create_class_object(&type_name(component)?, stack, heap, space)?),
+            Some(component) => Reference(java::create_class_object(
+                &type_name(component)?,
+                stack,
+                heap,
+                space,
+            )?),
             None => Null,
         },
         "isInterface" => Int(interface as i32),
@@ -404,8 +439,12 @@ pub fn query(
             };
             let member_class =
                 init_class(&format!("java/lang/reflect/{kind}"), stack, heap, space)?.id;
-            let result =
-                heap.alloc(stack, space).reference_array(member_class as u32, items.len() as u32, 1, 12)? as u32;
+            let result = heap.alloc(stack, space).reference_array(
+                member_class as u32,
+                items.len() as u32,
+                1,
+                12,
+            )? as u32;
             for (i, item) in items.into_iter().enumerate() {
                 let mut refs = vec![("clazz", owner)];
                 if let Some(text) = item.signature {
@@ -425,10 +464,16 @@ pub fn query(
                     }
                 }
                 if let Some(bytes) = item.parameter_annotations {
-                    refs.push(("parameterAnnotations", annotation_bytes(&bytes, stack, heap, space)?));
+                    refs.push((
+                        "parameterAnnotations",
+                        annotation_bytes(&bytes, stack, heap, space)?,
+                    ));
                 }
                 if let Some(bytes) = item.annotation_default {
-                    refs.push(("annotationDefault", annotation_bytes(&bytes, stack, heap, space)?));
+                    refs.push((
+                        "annotationDefault",
+                        annotation_bytes(&bytes, stack, heap, space)?,
+                    ));
                 }
                 if kind != "Constructor" {
                     // Class.searchFields 和 searchMethods 按引用比较已驻留的成员名。
@@ -495,7 +540,8 @@ pub(super) fn type_annotations(
         class.field_info.values().nth(slot).map(|f| &f.attributes)
     } else {
         class.method_info.get(slot).map(|m| &m.attributes)
-    }.ok_or_else(|| Exception::IllegalArgumentException("Invalid member slot".into()))?;
+    }
+    .ok_or_else(|| Exception::IllegalArgumentException("Invalid member slot".into()))?;
     let result = match attribute(attrs, "RuntimeVisibleTypeAnnotations") {
         Some(bytes) => Reference(annotation_bytes(bytes, stack, heap, space)?),
         None => Null,
@@ -538,7 +584,9 @@ pub fn parameters(
         parameters.push((name, u16_at(row, 2)));
     }
     let ty = init_class(&"java/lang/reflect/Parameter".into(), stack, heap, space)?.id;
-    let array = heap.alloc(stack, space).reference_array(ty as u32, count.into(), 1, 12)? as u32;
+    let array = heap
+        .alloc(stack, space)
+        .reference_array(ty as u32, count.into(), 1, 12)? as u32;
     for (i, (name, modifiers)) in parameters.into_iter().enumerate() {
         let name = match name {
             Some(s) => java::create_string_object(s, stack, heap, space)?,

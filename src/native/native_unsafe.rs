@@ -332,7 +332,9 @@ pub(super) fn memory(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Resul
         };
         let address = frame.pop_long()?;
         frame.pop_reference()?;
-        let (bytes, _) = buffer(heap, address)?.split_first_chunk_mut::<4>().ok_or_else(invalid)?;
+        let (bytes, _) = buffer(heap, address)?
+            .split_first_chunk_mut::<4>()
+            .ok_or_else(invalid)?;
         if let Some(value) = value {
             *bytes = value.to_ne_bytes();
         } else {

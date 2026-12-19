@@ -9,7 +9,9 @@ pub fn unary(frame: &mut StackFrame, op: fn(f64) -> f64) -> Result<(), Throwable
 pub fn binary(frame: &mut StackFrame, op: fn(f64, f64) -> f64) -> Result<(), Throwable> {
     let right = frame.pop_double()?;
     let left = frame.pop_double()?;
-    frame.op_stack.push(StackFrameValue::Double(op(left, right)));
+    frame
+        .op_stack
+        .push(StackFrameValue::Double(op(left, right)));
     Ok(())
 }
 

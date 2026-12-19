@@ -127,7 +127,12 @@ fn allocate_array(
         return heap.alloc(stack, space).basic_array(atype, len, depth);
     }
     let class_id = name.and_then(|n| space.class_map.get(n)).copied();
-    let array = heap.alloc(stack, space).reference_array(class_id.unwrap_or(0) as u32, len, depth, atype)?;
+    let array = heap.alloc(stack, space).reference_array(
+        class_id.unwrap_or(0) as u32,
+        len,
+        depth,
+        atype,
+    )?;
     if let (Some(name), None) = (name, class_id) {
         heap.unresolved_components
             .insert(array as u32, name.to_owned());
@@ -191,8 +196,15 @@ pub(crate) fn allocate_dimensions(
         for _ in 0..queue.len() {
             let parent = queue.pop_front().unwrap();
             for index in 0..lengths[i - 1] {
-                let child =
-                    allocate_array(heap, stack, metaspace, name, lengths[i], rank - i as u8, atype)?;
+                let child = allocate_array(
+                    heap,
+                    stack,
+                    metaspace,
+                    name,
+                    lengths[i],
+                    rank - i as u8,
+                    atype,
+                )?;
                 heap.put_array_element(parent as u32, index as usize, child as u64);
                 if i + 1 < lengths.len() {
                     queue.push_back(child);

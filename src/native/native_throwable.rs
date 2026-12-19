@@ -45,7 +45,9 @@ pub fn capture(
             frames.next();
         }
     }
-    let data = heap.alloc(stack, space).basic_array(11, frames.len() as u32, 1)? as u32;
+    let data = heap
+        .alloc(stack, space)
+        .basic_array(11, frames.len() as u32, 1)? as u32;
     for (i, frame) in frames.enumerate() {
         let class = &space.classes[frame.class];
         let method = class
@@ -83,7 +85,11 @@ pub fn trace(
     op: &str,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    let index = if op == "getStackTraceElement" { Some(frame.pop_int()? as usize) } else { None };
+    let index = if op == "getStackTraceElement" {
+        Some(frame.pop_int()? as usize)
+    } else {
+        None
+    };
     let Reference(id) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Throwable").into());
     };

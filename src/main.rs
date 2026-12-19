@@ -30,7 +30,10 @@ fn main() {
             eprintln!("-jar 缺少 JAR 文件路径");
             std::process::exit(2);
         }
-        None => cmd.main_class.unwrap_or_else(|| "tomato/test/Test".into()).replace('.', "/"),
+        None => cmd
+            .main_class
+            .unwrap_or_else(|| "tomato/test/Test".into())
+            .replace('.', "/"),
     };
     if let Err(error) = run(class, cmd.app_args, limit, cmd.vm_options) {
         if !matches!(error, Throwable::JavaObject(_)) {
@@ -41,7 +44,12 @@ fn main() {
     }
 }
 
-fn run(main_class_path: String, args: Vec<String>, limit: usize, mut vm_options: Vec<String>) -> Result<(), Throwable> {
+fn run(
+    main_class_path: String,
+    args: Vec<String>,
+    limit: usize,
+    mut vm_options: Vec<String>,
+) -> Result<(), Throwable> {
     let mut vm = Vm::with_limit(limit);
     vm.heap.trace_gc = vm_options.iter().any(|s| s == "-verbose:gc");
     // -jar 是启动器参数，不属于 RuntimeMXBean.getInputArguments()。
@@ -86,8 +94,9 @@ fn run(main_class_path: String, args: Vec<String>, limit: usize, mut vm_options:
     {
         let mut guard = runtime.lock().expect("runtime lock poisoned");
         let Vm { heap, metaspace } = &mut *guard;
-        let slot = entry.local.first_mut()
-            .ok_or_else(|| JvmError::class_format(&main_class_path, "Missing main argument slot", None))?;
+        let slot = entry.local.first_mut().ok_or_else(|| {
+            JvmError::class_format(&main_class_path, "Missing main argument slot", None)
+        })?;
         let args = tomato::utils::java::string_array(args, &mut bootstrap, heap, metaspace)?;
         *slot = Reference(args);
         threads.set_pending(main_thread, Some(args));

@@ -2,11 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     classfile::class::{Class, FieldInfo, MethodIndex, MethodInfo},
-    common::{
-        error::Throwable,
-        param::DataType,
-        value::StackFrameValue,
-    },
+    common::{error::Throwable, param::DataType, value::StackFrameValue},
 };
 
 #[derive(Debug)]
@@ -62,7 +58,11 @@ impl Metaspace {
         descriptor: &str,
     ) -> Result<(&Class, &FieldInfo), Throwable> {
         let id = self.class_map.get(class_name).ok_or_else(|| {
-            crate::common::error::JvmError::no_class_def_found(class_name, "Field owner not loaded", None)
+            crate::common::error::JvmError::no_class_def_found(
+                class_name,
+                "Field owner not loaded",
+                None,
+            )
         })?;
         let owner = &self.classes[*id];
         let mut class = owner;
@@ -174,7 +174,7 @@ impl Metaspace {
                 class_name: class_name.clone(),
                 field_name: field_name.clone(),
                 field_descriptor: None,
-                message:"NoSuchFieldError".to_string(),
+                message: "NoSuchFieldError".to_string(),
             },
         ))
     }
@@ -202,19 +202,18 @@ impl Metaspace {
                 class_name: class_name.clone(),
                 field_name: field_name.clone(),
                 field_descriptor: None,
-                message:"NoSuchFieldError".to_string(),
+                message: "NoSuchFieldError".to_string(),
             },
         ))
     }
 
-
     /**
      * 判断一个类是否是另一个类的子类，需要考虑多级集成的问题
      */
-    pub fn is_subclass(&self,class_name:&str,sub_class_name:&str) ->bool{
+    pub fn is_subclass(&self, class_name: &str, sub_class_name: &str) -> bool {
         if let Some(mut class_id) = self.class_map.get(class_name) {
             while !self.classes[*class_id].super_class_name.is_empty() {
-                if self.classes[*class_id].super_class_name == sub_class_name{
+                if self.classes[*class_id].super_class_name == sub_class_name {
                     return true;
                 }
                 class_id = &self.classes[*class_id].super_class_id;
@@ -222,5 +221,4 @@ impl Metaspace {
         }
         false
     }
-    
 }

@@ -5,6 +5,8 @@ pub mod native;
 pub mod native_class;
 pub mod native_io;
 mod native_nio;
+#[cfg(unix)]
+pub(crate) mod native_channel;
 pub mod native_math;
 pub mod native_object;
 mod native_reflect;

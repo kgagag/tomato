@@ -26,7 +26,7 @@ fn fd(heap: &Heap, space: &Metaspace, owner: u32) -> Result<u32, Throwable> {
         .ok_or_else(|| closed().into())
 }
 
-fn ip_address(heap: &Heap, space: &Metaspace, addr: u32) -> Result<IpAddr, Throwable> {
+pub(super) fn ip_address(heap: &Heap, space: &Metaspace, addr: u32) -> Result<IpAddr, Throwable> {
     let fields = &space.classes[space.class_map["java/net/InetAddress"]].field_info;
     let holder = heap
         .get_field_ptr(addr, fields["holder"].offset)
@@ -56,7 +56,7 @@ fn ip_address(heap: &Heap, space: &Metaspace, addr: u32) -> Result<IpAddr, Throw
     Ok(IpAddr::from(octets))
 }
 
-fn address(
+pub(super) fn address(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     space: &mut Metaspace,

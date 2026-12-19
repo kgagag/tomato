@@ -309,8 +309,9 @@ pub fn query(
             heap.put_field_reference(id, space.classes[cp].field_info["constantPoolOop"].offset, owner);
             Reference(id)
         }
-        "getRawAnnotations" => {
-            match class.and_then(|c| attribute(&c.attribute_info, "RuntimeVisibleAnnotations")) {
+        "getRawAnnotations" | "getRawTypeAnnotations" => {
+            let key = if op == "getRawAnnotations" { "RuntimeVisibleAnnotations" } else { "RuntimeVisibleTypeAnnotations" };
+            match class.and_then(|c| attribute(&c.attribute_info, key)) {
                 Some(bytes) => Reference(annotation_bytes(bytes, stack, heap, space)?),
                 None => Null,
             }
@@ -475,6 +476,31 @@ pub fn query(
         _ => unreachable!(),
     };
     stack.last_mut().unwrap().op_stack.push(value);
+    Ok(())
+}
+
+// 类型注解的目标位置和类型路径由 JDK 的 TypeAnnotationParser 解析。
+pub(super) fn type_annotations(
+    stack: &mut [StackFrame],
+    heap: &mut Heap,
+    space: &Metaspace,
+    field: bool,
+) -> Result<(), Throwable> {
+    let Reference(id) = stack.last_mut().unwrap().pop_reference()? else {
+        return Err(Exception::null_pointer("Missing member").into());
+    };
+    let (owner, slot) = super::native_access::member(id, heap, space)?;
+    let class = &space.classes[space.class_map[&owner]];
+    let attrs = if field {
+        class.field_info.values().nth(slot).map(|f| &f.attributes)
+    } else {
+        class.method_info.get(slot).map(|m| &m.attributes)
+    }.ok_or_else(|| Exception::IllegalArgumentException("Invalid member slot".into()))?;
+    let result = match attribute(attrs, "RuntimeVisibleTypeAnnotations") {
+        Some(bytes) => Reference(annotation_bytes(bytes, stack, heap, space)?),
+        None => Null,
+    };
+    stack.last_mut().unwrap().op_stack.push(result);
     Ok(())
 }
 

@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.StringJoiner;
 import java.util.Properties;
 import java.nio.file.FileSystem;
@@ -24,6 +25,8 @@ public class RuntimeData {
         Path dest = Files.createDirectories(Paths.get(args[0]));
         String home = System.getenv("TOMATO_JAVA8_HOME");
         if (home != null && !home.isEmpty()) installJava8(Paths.get(home), dest);
+        String provider = System.getenv("TOMATO_BCPROV_JAR");
+        if (provider != null && !provider.isEmpty()) installProvider(Paths.get(provider), dest);
         if (!Files.isRegularFile(dest.resolve("rt.jar"))) {
             Files.copy(lib.resolve("tzdb.dat"), dest.resolve("tzdb.dat"), StandardCopyOption.REPLACE_EXISTING);
             Files.write(dest.resolve("currency.data"), currencyData(currency));
@@ -49,6 +52,10 @@ public class RuntimeData {
             java.util.Collections.addAll(files, "jsse.jar", "resources.jar", "security/cacerts",
                     "tzdb.dat", "currency.data", "rt.jar");
         }
+        // 差分测试也会从已安装的 bin/lib 构建临时运行库。
+        for (String name : new String[]{"charsets.jar", "ext/bcprov.jar"}) {
+            if (Files.isRegularFile(lib.resolve(name))) files.add(name);
+        }
         for (String name : files) {
             if (!Files.isRegularFile(lib.resolve(name))) throw new IOException("Missing " + lib.resolve(name));
         }
@@ -57,6 +64,28 @@ public class RuntimeData {
             Files.createDirectories(file.getParent());
             Files.copy(lib.resolve(name), file, StandardCopyOption.REPLACE_EXISTING);
         }
+    }
+
+    // 只修改 Tomato 安装目录中的配置副本，保留原有提供者的顺序。
+    private static void installProvider(Path jar, Path dest) throws IOException {
+        Path config = dest.resolve("security/java.security");
+        Properties properties = new Properties();
+        try (java.io.InputStream in = Files.newInputStream(config)) {
+            properties.load(in);
+        }
+        String provider = "org.bouncycastle.jce.provider.BouncyCastleProvider";
+        try (java.util.jar.JarFile file = new java.util.jar.JarFile(jar.toFile())) {
+            if (file.getJarEntry(provider.replace('.', '/') + ".class") == null)
+                throw new IOException("Missing BouncyCastleProvider in " + jar);
+        }
+        Files.copy(jar, dest.resolve("ext/bcprov.jar"), StandardCopyOption.REPLACE_EXISTING);
+        int index = 1;
+        while (properties.containsKey("security.provider." + index)) {
+            if (provider.equals(properties.getProperty("security.provider." + index))) return;
+            index++;
+        }
+        String entry = "\nsecurity.provider." + index + "=" + provider + "\n";
+        Files.write(config, entry.getBytes(java.nio.charset.StandardCharsets.US_ASCII), StandardOpenOption.APPEND);
     }
 
     // 仓库中的 rt.jar 只含类文件。Java 8 的 XML 序列化器还需要实体表、编码别名和默认输出属性。

@@ -310,6 +310,7 @@ public class Test {
         reportTest("NativeCall", NativeCallTest.testMissingVirtual());
         reportTest("NativeCall", NativeCallTest.testReservedNames());
         reportTest("NativeCall", NativeCallTest.testNativeReturn());
+        reportTest("NativeCall", NativeCallTest.testMissingVirtualHandle());
         reportTest("SynchronizedNative", SynchronizedNativeTest.testInstance());
         reportTest("SynchronizedNative", SynchronizedNativeTest.testStatic());
         reportTest("SynchronizedNative", SynchronizedNativeTest.testReentrant());
@@ -480,6 +481,11 @@ public class Test {
         reportTest("ThreadLocal", ThreadLocalTest.test());
         reportTest("ThreadLifecycle", ThreadLifecycleTest.test());
         reportTest("ThreadInterrupt", ThreadInterruptTest.test());
+        reportTest("ThreadPark", ThreadParkTest.testPermit());
+        reportTest("ThreadPark", ThreadParkTest.testInterrupt());
+        reportTest("ThreadPark", ThreadParkTest.testTimeout());
+        reportTest("ThreadPark", ThreadParkTest.testLock());
+        reportTest("ThreadPark", ThreadParkTest.testExecutor());
         reportTest("ThreadJoinInterrupt", ThreadJoinInterruptTest.test());
         reportTest("ThreadBlocked", ThreadBlockedTest.test());
         reportTest("ThreadBlocked", ThreadBlockedTest.testWaitReleasesContendedLock());

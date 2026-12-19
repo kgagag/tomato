@@ -246,6 +246,70 @@ pub fn call(
     }
 }
 
+fn mirror_descriptor(id: u32, heap: &Heap, space: &Metaspace) -> Result<String, Throwable> {
+    let name = class_name(id, heap, space)?;
+    Ok(match name.as_str() {
+        "void" => "V".into(),
+        s if s.starts_with('[') => name,
+        _ => match primitive_code(&name) {
+            Some(code) => (code as char).to_string(),
+            None => format!("L{name};"),
+        },
+    })
+}
+
+// Java 8 的 MemberName 会把查找失败的 NoSuchMethodError 转成 NoSuchMethodException。
+pub(super) fn resolve_handle(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let frame = stack.last_mut().unwrap();
+    frame.pop_reference()?; // caller
+    let member = reference(frame.pop_reference()?)?;
+    let fields = &space.classes[heap.get_object_class_id(member as usize)? as usize].field_info;
+    let kind = (heap.get_field_i32(member, fields["flags"].offset) >> 24) & 0xf;
+    if matches!(kind, 5 | 9) {
+        // REF_invokeVirtual / REF_invokeInterface
+        let field = |key: &str| {
+            heap.get_field_ptr(member, fields[key].offset)
+                .ok_or_else(invalid)
+        };
+        let owner = class_name(field("clazz")?, heap, space)?;
+        let name = String::from_utf16_lossy(&java::string_units(field("name")?, heap, space)?);
+        let ty = field("type")?;
+        let class = &space.classes[heap.get_object_class_id(ty as usize)? as usize];
+        if class.class_name == "java/lang/invoke/MethodType" && !owner.starts_with('[') {
+            let types = &class.field_info;
+            let params = heap
+                .get_field_ptr(ty, types["ptypes"].offset)
+                .ok_or_else(invalid)?;
+            let result = heap
+                .get_field_ptr(ty, types["rtype"].offset)
+                .ok_or_else(invalid)?;
+            let mut descriptor = String::from("(");
+            for i in 0..heap.get_array_length(params) as usize {
+                let param = heap
+                    .get_reference_array_element(params, i)
+                    .ok_or_else(invalid)?;
+                descriptor.push_str(&mirror_descriptor(param as u32, heap, space)?);
+            }
+            descriptor.push(')');
+            descriptor.push_str(&mirror_descriptor(result, heap, space)?);
+            crate::interpreter::instructions::opcode_invoke::resolve_interface_method(
+                &owner,
+                &name,
+                &descriptor,
+                stack,
+                heap,
+                space,
+            )?;
+        }
+    }
+    // 找到目标后还需要访问检查和可调用的句柄，不能直接返回未解析的 MemberName。
+    Err(Exception::UnsupportedOperationException("Method handle creation".into()).into())
+}
+
 fn primitive_code(name: &str) -> Option<u8> {
     Some(match name {
         "boolean" => b'Z',

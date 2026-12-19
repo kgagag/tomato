@@ -93,8 +93,27 @@ pub fn create_string_object(str_value: String,vm_stack:&mut Vec<StackFrame>,heap
     }
     Ok(obj_id as u32)
 }
-// 构造实参期间可能触发 GC，先保护尚未交给 main 栈帧的数组和字符串。
-pub fn main_args(
+// ConstantValue 与 ldc 必须返回同一个驻留字符串。
+pub(crate) fn string_literal(
+    text: String,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<u32, Throwable> {
+    let units = text.encode_utf16().collect::<Vec<_>>();
+    let id = match heap.get_constant_string_pool(&units) {
+        Some(id) => id,
+        None => {
+            let id = create_string_object(text, stack, heap, space)?;
+            heap.intern_string(units, id)
+        }
+    };
+    heap.roots.literals.insert(id);
+    Ok(id)
+}
+
+// 构造 String[] 期间可能触发 GC，先保护尚未交给调用方的数组和字符串。
+pub fn string_array(
     args: Vec<String>,
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,

@@ -7,6 +7,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.lang.management.ManagementFactory;
+import java.lang.management.RuntimeMXBean;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.AccessController;
@@ -28,6 +30,31 @@ import java.util.zip.CRC32;
 public class RuntimeApiProbe {
     public static class Bean {
         public Bean() {}
+    }
+
+    public interface Constants {
+        int DEFAULT = -1;
+        int HIGH = 8;
+        boolean ENABLED = true;
+        byte SMALL = -7;
+        short SHORT = -1234;
+        char LETTER = '中';
+        long ID = 4294967297L;
+        float RATIO = 1.5f;
+        double AMOUNT = -4.25;
+        String NAME = "常量";
+    }
+
+    // 直接使用常量会被 javac 内联，反射才能检查 JVM 实际写入的字段值。
+    private static void constants() throws ReflectiveOperationException {
+        Class<?> c = Constants.class;
+        check("intConstants", c.getField("DEFAULT").getInt(null) == -1 && c.getField("HIGH").getInt(null) == 8);
+        check("narrowConstants", c.getField("ENABLED").getBoolean(null)
+                && c.getField("SMALL").getByte(null) == -7 && c.getField("SHORT").getShort(null) == -1234
+                && c.getField("LETTER").getChar(null) == '中');
+        check("numericConstants", c.getField("ID").getLong(null) == 4294967297L
+                && c.getField("RATIO").getFloat(null) == 1.5f && c.getField("AMOUNT").getDouble(null) == -4.25);
+        check("stringConstant", c.getField("NAME").get(null) == "常量");
     }
 
     private static void check(String name, boolean ok) {
@@ -85,10 +112,37 @@ public class RuntimeApiProbe {
                 && Currency.getInstance("XAU").getDefaultFractionDigits() == -1);
     }
 
+    private static void runtimeBean() {
+        RuntimeMXBean vm = ManagementFactory.getRuntimeMXBean();
+        check("pid", vm.getName().matches("[0-9]+@.+"));
+        check("startupTime", vm.getStartTime() > 0 && vm.getStartTime() <= System.currentTimeMillis());
+        check("uptime", vm.getUptime() >= 0);
+        check("vmArguments", vm.getInputArguments().contains("-Xmx64m")
+                && !vm.getInputArguments().contains("-Xmx12m"));
+    }
+
+    private static void directoryListing() throws IOException {
+        File dir = new File("listing-test");
+        File file = new File(dir, "子目录.txt");
+        if (!dir.mkdir()) throw new IOException("mkdir");
+        try {
+            check("emptyDirectory", dir.list().length == 0);
+            if (!file.createNewFile()) throw new IOException("createNewFile");
+            check("listDirectory", Arrays.equals(dir.list(), new String[] {file.getName()}));
+            check("listFile", file.list() == null);
+        } finally {
+            file.delete();
+            dir.delete();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         atomics();
         encoding();
         runtimeData();
+        runtimeBean();
+        directoryListing();
+        constants();
         AtomicInteger counter = new AtomicInteger(7);
         check("cas", !counter.compareAndSet(6, 0) && counter.compareAndSet(7, 9));
         check("increment", counter.incrementAndGet() == 10);

@@ -214,6 +214,7 @@ pub struct BootstrapMethod {
 #[derive(Debug, Clone)]
 pub enum AttributeInfo {
     Code(CodeAttribute),
+    ConstantValue(u16),
     BootstrapMethods(Vec<BootstrapMethod>),
     Exceptions(Vec<u16>),
     SourceFile(String),

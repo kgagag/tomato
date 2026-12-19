@@ -55,17 +55,7 @@ pub fn ldc(
             let Some(Cp::Utf8(text)) = pool.get(*index as usize) else {
                 return Err(invalid());
             };
-            let units = text.encode_utf16().collect::<Vec<_>>();
-            let id = match heap.get_constant_string_pool(&units) {
-                Some(id) => id,
-                None => {
-                    let id = java::create_string_object(text.clone(), stack, heap, metaspace)?;
-                    heap.intern_string(units, id)
-                }
-            };
-            // 即使先由 String.intern() 驻留，ldc 解析出的字面量也跟随类存活。
-            heap.roots.literals.insert(id);
-            Value::Reference(id)
+            Value::Reference(java::string_literal(text.clone(), stack, heap, metaspace)?)
         }
         _ => return Err(invalid()),
     };

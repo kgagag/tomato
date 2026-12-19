@@ -279,6 +279,15 @@ pub(super) fn file(
         id,
         space.classes[space.class_map["java/io/FileDescriptor"]].field_info["fd"].offset,
     );
+    #[cfg(unix)]
+    if heap.channels.owns(fd, id) {
+        if op == "close0" {
+            heap.channels.close(fd);
+            set_fd(heap, space, id, false);
+            return Ok(());
+        }
+        return super::native_channel::transfer(frame, heap, fd, op, offset, len);
+    }
     if op == "close0" {
         if heap.files.remove(&id).is_none() {
             heap.nio_files.remove(&fd);
@@ -341,7 +350,7 @@ pub(super) fn file(
                 }?;
                 if read && n > 0 {
                     bytes.truncate(n);
-                    Ok(IoResult::DirectBuffer(offset, bytes))
+                    Ok(IoResult::DirectBuffer(offset, bytes, n as i32))
                 } else {
                     Ok(IoResult::Byte(if read && len != 0 { -1 } else { n as i32 }))
                 }

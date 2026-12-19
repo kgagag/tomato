@@ -441,7 +441,13 @@ impl<'a> RuntimeAccess<'a> {
                 let completed = self.pause(stack, || task.run())?;
                 self.execute(stack, |stack, heap, space| completed.apply(stack, heap, space))?;
             }
-            Pause::Park { object, millis } => {
+            Pause::Park { absolute, time } => {
+                let threads = self.threads();
+                let owner = stack.last().unwrap().thread_object;
+                let nested = matches!(self, Self::Borrowed(..));
+                self.pause(stack, || threads.park(owner, absolute, time, nested))?;
+            }
+            Pause::WaitOrSleep { object, millis } => {
                 if matches!(self, Self::Borrowed(..)) && object.is_some() {
                     return Err(Exception::UnsupportedOperationException(
                         "wait during nested class initialization".into(),
@@ -450,7 +456,7 @@ impl<'a> RuntimeAccess<'a> {
                 }
                 let threads = self.threads();
                 let owner = stack.last().unwrap().thread_object;
-                self.pause(stack, || threads.park(owner, object, millis))?;
+                self.pause(stack, || threads.wait_or_sleep(owner, object, millis))?;
             }
         }
         Ok(())

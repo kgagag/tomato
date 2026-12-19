@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Condvar, Mutex, OnceLock, Weak},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use super::vm::{JavaThread, SharedRuntime, Vm};
@@ -30,6 +30,7 @@ struct Table {
 struct Thread {
     daemon: bool,
     interrupted: bool,
+    permit: bool,
     // 主线程入口参数或未捕获异常在两次进入解释器之间仍然存活。
     pending: Option<u32>,
     state: State,
@@ -40,6 +41,7 @@ enum State {
     Runnable,
     Blocked,
     Sleeping,
+    Parked { timed: bool },
     Waiting { object: u32, timed: bool },
 }
 
@@ -124,6 +126,7 @@ impl Threads {
             Thread {
                 daemon,
                 interrupted: false,
+                permit: false,
                 pending: None,
                 state: State::Runnable,
             },
@@ -189,6 +192,8 @@ impl Threads {
             None => 0,
             Some(State::Runnable) => 0x0005,
             Some(State::Blocked) => 0x0401,
+            Some(State::Parked { timed: false }) => 0x0291,
+            Some(State::Parked { timed: true }) => 0x02a1,
             Some(State::Waiting { timed: false, .. }) => 0x0011,
             Some(State::Waiting { timed: true, .. } | State::Sleeping) => 0x0021,
         }
@@ -269,8 +274,72 @@ impl Threads {
         Ok(())
     }
 
+    // 每个线程最多存一张许可。即使先 unpark 后 park，也不会丢失唤醒。
+    pub(crate) fn unpark(&self, id: u32) {
+        let mut table = self.table.lock().unwrap();
+        if let Some(thread) = table.live.get_mut(&id) {
+            thread.permit = true;
+            if matches!(thread.state, State::Parked { .. }) {
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    pub(crate) fn park(
+        &self,
+        id: u32,
+        absolute: bool,
+        time: i64,
+        nested: bool,
+    ) -> Result<(), Throwable> {
+        let start = Instant::now();
+        let mut table = self.table.lock().unwrap();
+        loop {
+            let thread = table
+                .live
+                .get_mut(&id)
+                .ok_or_else(|| Exception::IllegalStateException("Thread not registered".into()))?;
+            // park 不释放监视器，也不清除中断标志。
+            if std::mem::take(&mut thread.permit) || thread.interrupted || time < 0 {
+                break;
+            }
+            // parkUntil 使用绝对毫秒时间，parkNanos 使用相对纳秒时间。
+            let left = if absolute {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                Duration::from_millis(time as u64).saturating_sub(now)
+            } else {
+                Duration::from_nanos(time as u64).saturating_sub(start.elapsed())
+            };
+            let timed = absolute || time != 0;
+            if timed && left.is_zero() {
+                break;
+            }
+            if nested {
+                return Err(Exception::UnsupportedOperationException(
+                    "Blocking park during nested class initialization".into(),
+                )
+                .into());
+            }
+            thread.state = State::Parked { timed };
+            table = if timed {
+                self.changed.wait_timeout(table, left).unwrap().0
+            } else {
+                self.changed.wait(table).unwrap()
+            };
+        }
+        table.set_state(id, State::Runnable);
+        Ok(())
+    }
+
     // sleep 保留所有监视器；wait 仅释放目标监视器，并在返回或抛中断前恢复重入深度。
-    pub(crate) fn park(&self, id: u32, object: Option<u32>, millis: i64) -> Result<(), Throwable> {
+    pub(crate) fn wait_or_sleep(
+        &self,
+        id: u32,
+        object: Option<u32>,
+        millis: i64,
+    ) -> Result<(), Throwable> {
         if millis < 0 {
             return Err(Exception::IllegalArgumentException("Negative timeout".into()).into());
         }

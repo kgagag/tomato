@@ -128,7 +128,7 @@ fn default_owner(
 }
 
 // 先解析接口声明，再去实际接收者上选择实现。实现类的同名方法不能代替接口声明。
-fn resolve_interface_method(
+pub(crate) fn resolve_interface_method(
     owner: &String,
     name: &str,
     descriptor: &str,

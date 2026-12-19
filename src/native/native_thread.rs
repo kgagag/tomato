@@ -17,9 +17,13 @@ pub(crate) enum Pause {
     },
     Yield,
     Io(super::native_io::BlockingIo),
-    Park {
+    WaitOrSleep {
         object: Option<u32>,
         millis: i64,
+    },
+    Park {
+        absolute: bool,
+        time: i64,
     },
 }
 
@@ -76,7 +80,20 @@ pub(super) fn invoke(
             } else {
                 None
             };
-            frame.pause = Some(Pause::Park { object, millis });
+            frame.pause = Some(Pause::WaitOrSleep { object, millis });
+        }
+        "park" => {
+            let time = frame.pop_long()?;
+            let absolute = frame.pop_int()? != 0;
+            frame.pop_reference()?; // Unsafe
+            frame.pause = Some(Pause::Park { absolute, time });
+        }
+        "unpark" => {
+            let target = frame.pop_reference()?;
+            frame.pop_reference()?; // Unsafe
+            if let Reference(thread) = target {
+                space.threads.unpark(thread);
+            }
         }
         "interrupt0" => space.threads.interrupt(receiver(frame)?),
         "isInterrupted" => {

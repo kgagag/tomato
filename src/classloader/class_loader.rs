@@ -156,7 +156,8 @@ pub(crate) fn boot_jars(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let lib = rt.parent().unwrap_or(dir).join("lib");
     let installed = lib.join("rt.jar");
     let mut jars = vec![if installed.is_file() { installed } else { rt }];
-    for name in ["jce.jar", "jsse.jar", "resources.jar", "ext/sunjce_provider.jar"] {
+    for name in ["jce.jar", "jsse.jar", "resources.jar", "charsets.jar",
+                 "ext/sunjce_provider.jar", "ext/bcprov.jar"] {
         let jar = lib.join(name);
         if jar.is_file() { jars.push(jar); }
     }
@@ -613,11 +614,17 @@ pub fn get_attribute(
                 | "EnclosingMethod"
                 | "Signature"
                 | "RuntimeVisibleAnnotations"
+                | "RuntimeVisibleTypeAnnotations"
                 | "RuntimeVisibleParameterAnnotations"
                 | "AnnotationDefault"
                 | "MethodParameters"
         ) {
             ans.push(AttributeInfo::Reflection(attr_name.to_owned(), attr_info));
+        } else if attr_name == "ConstantValue" {
+            if attr_info.len() != 2 || ans.iter().any(|a| matches!(a, AttributeInfo::ConstantValue(_))) {
+                return Err(invalid().into());
+            }
+            ans.push(AttributeInfo::ConstantValue(u16::from_be_bytes([attr_info[0], attr_info[1]])));
         } else if attr_name == "BootstrapMethods" {
             if ans
                 .iter()
@@ -836,7 +843,9 @@ fn run_clinit(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let class = &metaspace.classes[metaspace.class_map[class_name]];
+    let id = metaspace.class_map[class_name];
+    init_constants(id, vm_stack, heap, metaspace)?;
+    let class = &metaspace.classes[id];
     if !class.is_interface() && !class.super_class_name.is_empty() {
         let parent = class.super_class_name.clone();
         let id = class.id;
@@ -854,6 +863,44 @@ fn run_clinit(
         Err(Throwable::JavaObject(id)) => crate::exception::initialization_error(id, vm_stack, heap, metaspace),
         result => result,
     }
+}
+
+// javac 把编译期常量放在字段的 ConstantValue 属性里，<clinit> 不会再给它赋值。
+// 父类初始化也可能读子类的常量，因此先写入这些静态字段。
+fn init_constants(
+    id: usize,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    use ConstantPoolInfo as Cp;
+    use StackFrameValue as Value;
+    let fields = space.classes[id].field_info.iter()
+        .filter(|(_, field)| FieldAccessFlag::Static.is_set(field.access_flag))
+        .filter_map(|(name, field)| field.attributes.iter().find_map(|attr| match attr {
+            AttributeInfo::ConstantValue(index) => Some((name.clone(), *index as usize)),
+            _ => None,
+        })).collect::<Vec<_>>();
+    for (name, index) in fields {
+        let class = &space.classes[id];
+        let invalid = || JvmError::class_format(&class.class_name, "Invalid ConstantValue", None);
+        let desc = class.field_info[&name].descriptor.as_str();
+        let value = match (desc, class.constant_pool.get(index)) {
+            ("J", Some(Cp::Long(n))) => Value::Long(*n),
+            ("F", Some(Cp::Float(n))) => Value::Float(*n),
+            ("D", Some(Cp::Double(n))) => Value::Double(*n),
+            ("I" | "C" | "Z" | "B" | "S", Some(Cp::Integer(n))) => {
+                Value::Int(*n).narrow_int(desc.as_bytes()[0]).ok_or_else(invalid)?
+            }
+            ("Ljava/lang/String;", Some(Cp::String(i))) => {
+                let text = utf8(&class.constant_pool, *i, &class.class_name)?.to_owned();
+                Value::Reference(crate::utils::java::string_literal(text, stack, heap, space)?)
+            }
+            _ => return Err(invalid().into()),
+        };
+        space.classes[id].field_info.get_mut(&name).unwrap().value = value;
+    }
+    Ok(())
 }
 
 // Java 8 初始化一个类时，按父接口优先的顺序初始化声明了 default 方法的接口。

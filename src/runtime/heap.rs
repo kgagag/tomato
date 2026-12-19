@@ -61,6 +61,8 @@ pub struct Heap {
     // Unsafe 的堆外地址只在当前 VM 的缓冲区内有效，不能访问宿主指针。
     pub(crate) buffers: std::collections::BTreeMap<u32, Vec<u8>>,
     pub(crate) sockets: HashMap<u32, socket2::Socket>,
+    #[cfg(unix)]
+    pub(crate) channels: crate::native::native_channel::Channels,
 }
 
 // 这里只借用栈和类表。分配快路径不遍历它们。
@@ -105,6 +107,8 @@ impl Heap {
             zip_streams: HashMap::new(),
             buffers: Default::default(),
             sockets: HashMap::new(),
+            #[cfg(unix)]
+            channels: Default::default(),
         }
     }
 
@@ -175,6 +179,8 @@ impl Heap {
         self.archives.retain(|&id, _| marked[id as usize]);
         self.zip_streams.retain(|&id, _| marked[id as usize]);
         self.sockets.retain(|&id, _| marked[id as usize]);
+        #[cfg(unix)]
+        self.channels.collect(marked);
     }
 
     pub fn create_object(&mut self, class: &Class) -> Result<usize, Throwable> {

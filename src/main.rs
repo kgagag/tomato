@@ -21,7 +21,6 @@ fn main() {
         eprintln!("{message}");
         std::process::exit(1);
     });
-    let trace_gc = cmd.vm_options.iter().any(|s| s == "-verbose:gc");
     let class = match cmd.jar_path {
         Some(path) => class_loader::open_application(path).unwrap_or_else(|message| {
             eprintln!("{message}");
@@ -33,7 +32,7 @@ fn main() {
         }
         None => cmd.main_class.unwrap_or_else(|| "tomato/test/Test".into()).replace('.', "/"),
     };
-    if let Err(error) = run(class, cmd.app_args, limit, trace_gc) {
+    if let Err(error) = run(class, cmd.app_args, limit, cmd.vm_options) {
         if !matches!(error, Throwable::JavaObject(_)) {
             let name = tomato::exception::class_name(&error).replace('/', ".");
             eprintln!("{name}: {}", error.message());
@@ -42,9 +41,12 @@ fn main() {
     }
 }
 
-fn run(main_class_path: String, args: Vec<String>, limit: usize, trace_gc: bool) -> Result<(), Throwable> {
+fn run(main_class_path: String, args: Vec<String>, limit: usize, mut vm_options: Vec<String>) -> Result<(), Throwable> {
     let mut vm = Vm::with_limit(limit);
-    vm.heap.trace_gc = trace_gc;
+    vm.heap.trace_gc = vm_options.iter().any(|s| s == "-verbose:gc");
+    // -jar 是启动器参数，不属于 RuntimeMXBean.getInputArguments()。
+    vm_options.retain(|arg| arg != "-jar");
+    vm.metaspace.vm_options = vm_options;
     let runtime = vm.into_shared();
     let main_thread = {
         let mut vm = runtime.lock().unwrap();
@@ -86,7 +88,7 @@ fn run(main_class_path: String, args: Vec<String>, limit: usize, trace_gc: bool)
         let Vm { heap, metaspace } = &mut *guard;
         let slot = entry.local.first_mut()
             .ok_or_else(|| JvmError::class_format(&main_class_path, "Missing main argument slot", None))?;
-        let args = tomato::utils::java::main_args(args, &mut bootstrap, heap, metaspace)?;
+        let args = tomato::utils::java::string_array(args, &mut bootstrap, heap, metaspace)?;
         *slot = Reference(args);
         threads.set_pending(main_thread, Some(args));
     }

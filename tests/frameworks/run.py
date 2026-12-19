@@ -147,6 +147,9 @@ def run(work, group, case, vm, binary, port, timeout):
                     (cwd / "lib" / name).parent.mkdir(exist_ok=True)
                     shutil.copyfile(lib / name, cwd / "lib" / name)
                 shutil.copytree(lib / "security/policy", cwd / "lib/security/policy")
+            for name in ("charsets.jar", "ext/bcprov.jar"):
+                if (lib / name).is_file():
+                    shutil.copyfile(lib / name, cwd / "lib" / name)
             if (lib / "rt.jar").is_file():
                 for name in ("rt.jar", "jsse.jar", "resources.jar", "security/cacerts"):
                     try:

@@ -77,8 +77,8 @@ public class WideProbe {
 def compile_tests(work, gson, spring=None):
     suites = {"ComparisonMatrixTest": 328, "RegexMatrixTest": 196,
               "TypeMatrixTest": 196, "ReflectArrayMatrixTest": 400,
-              "NetworkProbe": 14, "AnnotationProbe": 8, "NioProbe": 414, "ZipProbe": 31,
-              "ArithmeticProbe": 220, "RuntimeApiProbe": 22,
+              "NetworkProbe": 14, "AnnotationProbe": 12, "NioProbe": 414, "ZipProbe": 31,
+              "ArithmeticProbe": 220, "RuntimeApiProbe": 33,
               "RegressionProbe": regression_probe(work), "WideProbe": wide_probe(work)}
     classes = work / "classes"
     classes.mkdir()
@@ -148,10 +148,12 @@ def observe(work, command, timeout):
 
 def compare(work, binary, suite, count, timeout):
     name = "tomato.test." + suite
-    expected = observe(work, ["java", "-cp", "tomato-tests.jar", name], timeout)
+    # Keep application arguments distinct from the options exposed by RuntimeMXBean.
+    options, args = (["-Xmx64m"], ["-Xmx12m"]) if suite == "RuntimeApiProbe" else ([], [])
+    expected = observe(work, ["java", *options, "-cp", "tomato-tests.jar", name, *args], timeout)
     if not expected or len(expected) != count:
         raise RuntimeError(f"{suite}: expected {count} OpenJDK observations, got {len(expected)}")
-    actual = observe(work, [binary, name.replace(".", "/")], timeout)
+    actual = observe(work, [binary, *options, name.replace(".", "/"), *args], timeout)
     for key in dict.fromkeys([*expected, *actual]):
         if expected.get(key) != actual.get(key):
             raise RuntimeError(f"{suite} {key}: OpenJDK={expected.get(key)!r}, "

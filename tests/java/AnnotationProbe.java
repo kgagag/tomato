@@ -2,11 +2,24 @@ package tomato.test;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Target;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE_USE)
+@interface Usage {
+    String value();
+}
+
 @AnnotationProbe.Mark("中文")
-public class AnnotationProbe {
+public class AnnotationProbe extends @Usage("base") Object {
+    public @Usage("field") String field;
+
+    public @Usage("return") String echo(@Usage("argument") String value) {
+        return value;
+    }
     @Retention(RetentionPolicy.RUNTIME)
     public @interface Mark {
         String value();
@@ -35,5 +48,10 @@ public class AnnotationProbe {
         System.out.println("@@annotation/nested=" + type.getDeclaredClasses()[0].getName());
         System.out.println("@@annotation/package=" + type.getPackage().getName()
                 + "/" + (type.getPackage() == Mark.class.getPackage()));
+        Method echo = type.getMethod("echo", String.class);
+        System.out.println("@@annotation/superType=" + type.getAnnotatedSuperclass().getAnnotation(Usage.class).value());
+        System.out.println("@@annotation/fieldType=" + type.getField("field").getAnnotatedType().getAnnotation(Usage.class).value());
+        System.out.println("@@annotation/returnType=" + echo.getAnnotatedReturnType().getAnnotation(Usage.class).value());
+        System.out.println("@@annotation/parameterType=" + echo.getAnnotatedParameterTypes()[0].getAnnotation(Usage.class).value());
     }
 }

@@ -9,7 +9,7 @@ use crate::{
     common::{
         error::{Exception, IOErrorKind, Throwable},
         stack_frame::StackFrame,
-        value::StackFrameValue::{Int, Long, Reference},
+        value::StackFrameValue::{Int, Long, Null, Reference},
     },
     runtime::{heap::Heap, metaspace::Metaspace},
     utils::java,
@@ -83,11 +83,12 @@ pub fn create_file_exclusively(
 }
 
 pub fn file_op(
-    frame: &mut StackFrame,
-    heap: &Heap,
-    metaspace: &Metaspace,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
     op: &str,
 ) -> Result<(), Throwable> {
+    let frame = stack.last_mut().unwrap();
     let mode = if op == "checkAccess" {
         frame.pop_int()?
     } else {
@@ -110,6 +111,16 @@ pub fn file_op(
     )?;
     let path = Path::new(&name);
     let result = match op {
+        "list" => {
+            // 空目录返回空数组，非目录或读取失败返回 null。
+            let names = fs::read_dir(path).and_then(|entries| {
+                entries.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned())).collect()
+            });
+            match names {
+                Ok(names) => Reference(java::string_array(names, stack, heap, metaspace)?),
+                Err(_) => Null,
+            }
+        }
         "getBooleanAttributes" | "getBooleanAttributes0" => Int(path.metadata().map_or(0, |m| {
             let hidden = path
                 .file_name()
@@ -151,7 +162,7 @@ pub fn file_op(
         }
         _ => unreachable!(),
     };
-    frame.op_stack.push(result);
+    stack.last_mut().unwrap().op_stack.push(result);
     Ok(())
 }
 
@@ -288,9 +299,11 @@ impl std::fmt::Debug for BlockingIo {
 
 pub(crate) enum IoResult {
     Connected(u32, socket2::Socket),
+    #[cfg(unix)]
+    Accepted(u32, u32, socket2::Socket),
     Addresses(u32, Vec<std::net::IpAddr>),
     Bytes(u32, usize, Vec<u8>),
-    DirectBuffer(i64, Vec<u8>),
+    DirectBuffer(i64, Vec<u8>, i32),
     Byte(i32),
     Written,
 }
@@ -348,6 +361,10 @@ impl IoResult {
     ) -> Result<(), Throwable> {
         let frame = stack.last_mut().unwrap();
         match self {
+            #[cfg(unix)]
+            Self::Accepted(fd, addresses, socket) => {
+                super::native_channel::accepted(stack, heap, space, fd, addresses, socket)?
+            }
             Self::Connected(id, stream) => {
                 super::native_socket::connected(stack, heap, space, id, stream)?
             }
@@ -364,14 +381,14 @@ impl IoResult {
                     bytes.len() as i32
                 }));
             }
-            Self::DirectBuffer(offset, bytes) => {
+            Self::DirectBuffer(offset, bytes, count) => {
                 let dst = super::native_unsafe::buffer(heap, offset)?
                     .get_mut(..bytes.len())
                     .ok_or_else(|| {
                         Exception::IllegalArgumentException("Invalid NIO buffer".into())
                     })?;
                 dst.copy_from_slice(&bytes);
-                frame.op_stack.push(Int(bytes.len() as i32));
+                frame.op_stack.push(Int(count));
             }
             Self::Byte(value) => frame.op_stack.push(Int(value)),
             Self::Written => {}

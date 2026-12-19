@@ -15,4 +15,4 @@ linked-hash-map = "0.5.6"
 socket2 = "0.6"
 
 [target."cfg(unix)".dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "event"] }

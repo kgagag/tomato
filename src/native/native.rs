@@ -92,6 +92,13 @@ fn invoke_native(
     );
 
     match key {
+        ("sun/management/VMManagementImpl", "initOptionalSupportFields", "()V") => Ok(()),
+        ("sun/management/VMManagementImpl", "getVersion0", "()Ljava/lang/String;")
+        | ("sun/management/VMManagementImpl", "getProcessId", "()I")
+        | ("sun/management/VMManagementImpl", "getStartupTime" | "getUptime0", "()J")
+        | ("sun/management/VMManagementImpl", "getVmArguments0", "()[Ljava/lang/String;") => {
+            native_system::runtime_info(vm_stack, heap, metaspace, key.1)
+        }
         ("java/lang/System", "mapLibraryName", "(Ljava/lang/String;)Ljava/lang/String;")
         | ("java/lang/ClassLoader", "findBuiltinLib", "(Ljava/lang/String;)Ljava/lang/String;")
         | ("java/lang/ClassLoader$NativeLibrary", "load", "(Ljava/lang/String;Z)V") => {
@@ -126,13 +133,33 @@ fn invoke_native(
         }
         ("java/io/UnixFileSystem" | "java/io/WinNTFileSystem",
             "getBooleanAttributes0" | "getBooleanAttributes" | "getLength" | "getLastModifiedTime"
-            | "setLastModifiedTime" | "delete0" | "createDirectory" | "checkAccess", _) => {
-            native_io::file_op(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
+            | "setLastModifiedTime" | "delete0" | "createDirectory" | "checkAccess", _)
+        | ("java/io/UnixFileSystem" | "java/io/WinNTFileSystem", "list", "(Ljava/io/File;)[Ljava/lang/String;") => {
+            native_io::file_op(vm_stack, heap, metaspace, key.1)
         }
         ("sun/nio/fs/UnixNativeDispatcher", "getcwd" | "open0" | "close" | "access0" | "mkdir0"
             | "rmdir0" | "unlink0" | "stat0" | "lstat0" | "fstat" | "utimes0" | "strerror" | "fchmod" | "fchown", _)
         | ("sun/nio/fs/UnixCopyFile", "transfer", "(IIJ)V") => {
             super::native_nio::unix(vm_stack, heap, metaspace, key.1)
+        }
+        #[cfg(unix)]
+        ("sun/nio/ch/ServerSocketChannelImpl" | "sun/nio/ch/Net", "initIDs", "()V")
+        | ("sun/nio/ch/EPollArrayWrapper" | "sun/net/ExtendedOptionsImpl", "init", "()V") => Ok(()),
+        #[cfg(unix)]
+        ("sun/net/ExtendedOptionsImpl", "flowSupported" | "keepAliveOptionsSupported", "()Z") => {
+            vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Int(0));
+            Ok(())
+        }
+        #[cfg(unix)]
+        ("sun/nio/ch/Net", "socket0" | "bind0" | "listen" | "shutdown" | "isIPv6Available0"
+            | "isExclusiveBindAvailable" | "localPort" | "localInetAddress" | "getIntOption0"
+            | "setIntOption0" | "pollinValue" | "polloutValue" | "pollconnValue" | "pollerrValue"
+            | "pollhupValue" | "pollnvalValue", _)
+        | ("sun/nio/ch/ServerSocketChannelImpl", "accept0", "(Ljava/io/FileDescriptor;Ljava/io/FileDescriptor;[Ljava/net/InetSocketAddress;)I")
+        | ("sun/nio/ch/IOUtil", "fdVal" | "setfdVal" | "configureBlocking" | "makePipe" | "drain" | "fdLimit", _)
+        | ("sun/nio/ch/FileDispatcherImpl", "preClose0" | "closeIntFD", _)
+        | ("sun/nio/ch/EPollArrayWrapper", "epollCreate" | "epollCtl" | "epollWait" | "interrupt" | "sizeofEPollEvent" | "offsetofData", _) => {
+            super::native_channel::invoke(vm_stack, heap, metaspace, key.1)
         }
         ("sun/nio/ch/FileDispatcherImpl", "read0" | "write0" | "pread0" | "pwrite0" | "seek0" | "size0" | "close0" | "truncate0" | "force0", _) => {
             super::native_nio::file(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
@@ -199,10 +226,24 @@ fn invoke_native(
         // Tomato 的内建方法由此表静态注册，普通用户类的同名方法仍要走查找失败路径。
         (
             "java/lang/Object" | "java/lang/Class" | "java/lang/Thread"
-            | "java/lang/ClassLoader" | "sun/misc/Unsafe" | "sun/misc/Perf",
+            | "java/lang/ClassLoader" | "java/lang/invoke/MethodHandleNatives"
+            | "sun/misc/Unsafe" | "sun/misc/Perf",
             "registerNatives",
             "()V",
         ) => Ok(()),
+        ("java/lang/invoke/MethodHandleNatives", "getConstant", "(I)I") => {
+            // Java 8 初始化时查询 COUNT_GWT。解释器不统计 guardWithTest 分支。
+            let frame = vm_stack.last_mut().unwrap();
+            if frame.pop_int()? != 4 {
+                return Err(Exception::UnsupportedOperationException("Unknown method handle constant".into()).into());
+            }
+            frame.op_stack.push(StackFrameValue::Int(0));
+            Ok(())
+        }
+        ("java/lang/invoke/MethodHandleNatives", "resolve",
+         "(Ljava/lang/invoke/MemberName;Ljava/lang/Class;)Ljava/lang/invoke/MemberName;") => {
+            super::native_access::resolve_handle(vm_stack, heap, metaspace)
+        }
         ("sun/misc/VM", "initialize", "()V") | ("java/lang/System", "registerNatives", "()V") => Ok(()),
         ("sun/misc/Signal", "findSignal", "(Ljava/lang/String;)I") => {
             // 不接管宿主进程的信号，Terminator 会跳过不支持的信号。
@@ -250,6 +291,8 @@ fn invoke_native(
         ("sun/misc/Unsafe", "allocateMemory", "(J)J")
         | ("sun/misc/Unsafe", "freeMemory", "(J)V")
         | ("sun/misc/Unsafe", "getByte", "(J)B")
+        | ("sun/misc/Unsafe", "getInt", "(J)I")
+        | ("sun/misc/Unsafe", "putInt", "(JI)V")
         | ("sun/misc/Unsafe", "putLong", "(JJ)V") => {
             super::native_unsafe::memory(vm_stack.last_mut().unwrap(), heap, key.1)
         }
@@ -415,6 +458,9 @@ fn invoke_native(
         ("java/lang/reflect/Executable", "getParameters0", "()[Ljava/lang/reflect/Parameter;") => {
             native_reflect::parameters(vm_stack, heap, metaspace)
         }
+        ("java/lang/reflect/Field" | "java/lang/reflect/Executable", "getTypeAnnotationBytes0", "()[B") => {
+            native_reflect::type_annotations(vm_stack, heap, metaspace, key.0 == "java/lang/reflect/Field")
+        }
         ("sun/reflect/Reflection", "getCallerClass", "()Ljava/lang/Class;") => {
             native_reflect::caller_class(vm_stack, heap, metaspace)
         }
@@ -429,7 +475,7 @@ fn invoke_native(
         | ("java/lang/Class", "getDeclaringClass0", "()Ljava/lang/Class;")
         | ("java/lang/Class", "getGenericSignature0", "()Ljava/lang/String;")
         | ("java/lang/Class", "getConstantPool", "()Lsun/reflect/ConstantPool;")
-        | ("java/lang/Class", "getRawAnnotations", "()[B")
+        | ("java/lang/Class", "getRawAnnotations" | "getRawTypeAnnotations", "()[B")
         | ("java/lang/Class", "getModifiers", "()I")
         | ("java/lang/Class", "isInterface" | "isArray" | "isPrimitive", "()Z")
         | ("java/lang/Class", "getComponentType", "()Ljava/lang/Class;")
@@ -525,7 +571,9 @@ fn invoke_native(
         ("java/lang/Float", "intBitsToFloat", "(I)F") => {
             int_bits_to_float(vm_stack.last_mut().unwrap())
         }
-        ("java/lang/Thread", "start0", "()V")
+        ("sun/misc/Unsafe", "park", "(ZJ)V")
+        | ("sun/misc/Unsafe", "unpark", "(Ljava/lang/Object;)V")
+        | ("java/lang/Thread", "start0", "()V")
         | ("java/lang/Thread", "isAlive", "()Z")
         | ("java/lang/Thread", "setPriority0", "(I)V")
         | ("java/lang/Thread", "setNativeName", "(Ljava/lang/String;)V")

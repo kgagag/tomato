@@ -12,6 +12,9 @@ use crate::{
 #[derive(Debug)]
 pub struct Metaspace {
     pub threads: Arc<super::threads::Threads>,
+    pub(crate) start_time: std::time::SystemTime,
+    pub(crate) uptime: std::time::Instant,
+    pub vm_options: Vec<String>,
     pub classes: Vec<Class>,
     pub class_map: HashMap<String, usize>,
     // 每条 invokedynamic 指令首次链接后，缓存目标类或链接错误。
@@ -25,6 +28,9 @@ impl Metaspace {
     pub fn create() -> Metaspace {
         Metaspace {
             threads: Arc::default(),
+            start_time: std::time::SystemTime::now(),
+            uptime: std::time::Instant::now(),
+            vm_options: Vec::new(),
             classes: vec![],
             class_map: HashMap::new(),
             method_area: HashMap::new(),

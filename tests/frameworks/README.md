@@ -2,6 +2,10 @@
 
 以 OpenJDK 17 为对照，编译目标为 Java 8。**在 macOS 上使用 Linux 版 Corretto 8 类库，25 项全部通过。** 结果仅覆盖表中的操作。仓库自带的 Windows 版 `rt.jar` 缺少配套的加密和 TLS 类库，且 Windows NIO 无法处理 Unix 工作目录。
 
+需要连接 MySQL 的 [JDBC 和 MyBatis 测试](../../README.md#mysql-jdbc-和-mybatis) 由 [jdbc.py](jdbc.py) 单独运行，不占这 25 项。默认只读，批量写入和事务测试需要显式传入 `--transactions`。
+
+[Spring Boot Web 测试](../../README.md#运行-spring-boot-web) 由 [boot.py](boot.py) 单独运行。独立 HTTP 客户端访问本机内嵌 Tomcat，验证三次请求和应用关闭。
+
 ## 复现
 
 先在仓库根目录构建 Tomato，确保 `bin/` 中有 `tomato`、`rt.jar`、`tomato-tests.jar`、`lib/tzdb.dat` 和 `lib/currency.data`。需要 Python 3、支持 `javac --release 8` 的 JDK 和 curl。

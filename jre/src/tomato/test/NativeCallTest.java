@@ -1,5 +1,8 @@
 package tomato.test;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+
 public class NativeCallTest {
     private static native int missing(long value, double scale);
     public native Object missing(Object value);
@@ -50,10 +53,24 @@ public class NativeCallTest {
         return n + value * 2 + small == 0.0 ? Result.SUCCESS : Result.FAILED;
     }
 
+    public static int testMissingVirtualHandle() {
+        try {
+            // String 有 substring(int)，没有 substring(long)。
+            MethodHandles.lookup().findVirtual(String.class, "substring",
+                    MethodType.methodType(String.class, long.class));
+        } catch (NoSuchMethodException expected) {
+            return Result.SUCCESS;
+        } catch (IllegalAccessException wrongException) {
+            return Result.FAILED;
+        }
+        return Result.FAILED;
+    }
+
     public static void main(String[] args) {
         Result.check("NativeCallTest", testMissingStatic(), "testMissingStatic");
         Result.check("NativeCallTest", testMissingVirtual(), "testMissingVirtual");
         Result.check("NativeCallTest", testReservedNames(), "testReservedNames");
         Result.check("NativeCallTest", testNativeReturn(), "testNativeReturn");
+        Result.check("NativeCallTest", testMissingVirtualHandle(), "testMissingVirtualHandle");
     }
 }

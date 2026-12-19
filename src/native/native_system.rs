@@ -51,6 +51,7 @@ pub fn init_properties(
         ("user.dir", &dir.to_string_lossy()),
         ("java.home", &home.to_string_lossy()),
         ("java.class.path", &app.to_string_lossy()),
+        ("java.library.path", ""), // 只使用内建 Native，不搜索宿主机的 JNI 库。
         ("sun.boot.class.path", &boot_path.to_string_lossy()),
         // 保持 JDK 的 Native 反射路径，Tomato 不支持 HotSpot 特权访问器字节码。
         ("sun.reflect.inflationThreshold", "2147483647"),
@@ -270,6 +271,34 @@ pub fn nano_time(frame: &mut StackFrame) {
         .push(StackFrameValue::Long(elapsed.as_nanos() as i64));
 }
 
+// RuntimeMXBean 的启动时间按墙上时钟记录，运行时长使用单调时钟。
+pub(super) fn runtime_info(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+    op: &str,
+) -> Result<(), Throwable> {
+    use StackFrameValue::{Int, Long, Reference};
+    if op != "getVersion0" {
+        stack.last_mut().unwrap().pop_reference()?;
+    }
+    let value = match op {
+        "getVersion0" => Reference(java::create_string_object("1.2".into(), stack, heap, space)?),
+        "getProcessId" => Int(std::process::id() as i32),
+        "getStartupTime" => {
+            let start = space.start_time.duration_since(UNIX_EPOCH).unwrap_or_default();
+            Long(start.as_millis() as i64)
+        }
+        "getUptime0" => Long(space.uptime.elapsed().as_millis() as i64),
+        "getVmArguments0" => {
+            Reference(java::string_array(space.vm_options.clone(), stack, heap, space)?)
+        }
+        _ => unreachable!(),
+    };
+    stack.last_mut().unwrap().op_stack.push(value);
+    Ok(())
+}
+
 // 内建库只使用 Tomato 已注册的 native，不加载宿主机的 JNI 动态库。
 pub fn library(
     stack: &mut Vec<StackFrame>,
@@ -295,6 +324,7 @@ pub fn library(
         "findBuiltinLib" if name == mapped("zip") => "zip".into(),
         "findBuiltinLib" if name == mapped("nio") => "nio".into(),
         "findBuiltinLib" if name == mapped("awt") => "awt".into(),
+        "findBuiltinLib" if name == mapped("management") => "management".into(),
         "findBuiltinLib" => {
             stack
                 .last_mut()
@@ -310,7 +340,7 @@ pub fn library(
             heap.put_field_i8(
                 id,
                 offset,
-                (builtin && matches!(name.as_str(), "net" | "zip" | "awt" | "nio")) as i8,
+                (builtin && matches!(name.as_str(), "net" | "zip" | "awt" | "nio" | "management")) as i8,
             );
             return Ok(());
         }

@@ -324,6 +324,22 @@ pub(super) fn atomic(
 // java.nio.Bits 通过写入 long 再读取第一个字节判断本机字节序。
 // 地址是 32 位的虚拟偏移，0 表示空指针，堆外缓冲区总量单独限制为 Xmx。
 pub(super) fn memory(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Result<(), Throwable> {
+    if matches!(op, "getInt" | "putInt") {
+        let value = if op == "putInt" {
+            Some(frame.pop_int()?)
+        } else {
+            None
+        };
+        let address = frame.pop_long()?;
+        frame.pop_reference()?;
+        let (bytes, _) = buffer(heap, address)?.split_first_chunk_mut::<4>().ok_or_else(invalid)?;
+        if let Some(value) = value {
+            *bytes = value.to_ne_bytes();
+        } else {
+            frame.op_stack.push(Int(i32::from_ne_bytes(*bytes)));
+        }
+        return Ok(());
+    }
     let value = if op == "putLong" {
         Some(frame.pop_long()?.to_ne_bytes())
     } else {
@@ -499,6 +515,23 @@ mod tests {
         }
         assert!(array_slot(&heap, id, base, "putObject").is_err());
         assert!(array_slot(&heap, id, base, "compareAndSwapInt").is_err());
+    }
+
+    #[test]
+    fn selector_int_access_stays_in_the_allocated_buffer() {
+        let mut heap = Heap::with_limit(16);
+        heap.buffers.insert(8, vec![0; 12]);
+        let mut frame =
+            StackFrame::new(0, 4, 0, vec![], String::new(), String::new(), String::new());
+        frame.op_stack = vec![Reference(1), Long(16), Int(-42)];
+        memory(&mut frame, &mut heap, "putInt").unwrap();
+        frame.op_stack = vec![Reference(1), Long(16)];
+        memory(&mut frame, &mut heap, "getInt").unwrap();
+        assert_eq!(frame.pop_int().unwrap(), -42);
+        frame.op_stack = vec![Reference(1), Long(17), Int(0)];
+        assert!(memory(&mut frame, &mut heap, "putInt").is_err());
+        frame.op_stack = vec![Reference(1), Long(17)];
+        assert!(memory(&mut frame, &mut heap, "getInt").is_err());
     }
 
     #[test]

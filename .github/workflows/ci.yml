@@ -1,0 +1,38 @@
+name: Tomato CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check Rust formatting and lints
+        run: |
+          rustup show active-toolchain
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Run Rust tests
+        run: cargo test --locked
+      - name: Build Tomato and the Java 8 test suite
+        run: ./build.sh
+      - name: Check Java test reports
+        run: python3 tests/test_reports.py
+      - name: Check for unexpected files or changes
+        run: |
+          git status --short
+          test -z "$(git status --porcelain)"

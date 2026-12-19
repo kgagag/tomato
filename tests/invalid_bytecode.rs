@@ -31,6 +31,43 @@ fn frame(code: &[u8], values: &[Value]) -> StackFrame {
 }
 
 #[test]
+fn cached_interface_layout_still_checks_wide_slots_and_array_types() {
+    use tomato::{
+        classfile::class::{Class, ConstantPoolInfo as Cp},
+        interpreter::instructions::opcode_invoke::invokeinterface,
+        runtime::vm::Vm,
+    };
+    let mut vm = Vm::create();
+    let mut class = Class::new();
+    class.constant_pool = vec![
+        Cp::Unusable,
+        Cp::InterfaceMethodref(2, 4),
+        Cp::Class(3),
+        Cp::Utf8("Op".into()),
+        Cp::NameAndType(5, 6),
+        Cp::Utf8("run".into()),
+        Cp::Utf8("(JD[I)V".into()),
+    ];
+    vm.metaspace.classes.push(class);
+    let wrong_array = vm.heap.create_basic_array(11, 1, 1).unwrap() as u32;
+    // this、long、double、int[] 共占 6 个槽。第二次仍需识别传入的 long[]。
+    for (slots, reason) in [
+        (5, "Incorrect invokeinterface argument count"),
+        (6, "Wrong reference argument type"),
+    ] {
+        let mut stack = vec![frame(
+            &[0xb9, 0, 1, slots, 0],
+            &[Null, Long(1), Double(2.0), Reference(wrong_array)],
+        )];
+        let error = invokeinterface(&mut stack, &mut vm.heap, &mut vm.metaspace).unwrap_err();
+        assert!(matches!(error, Throwable::Error(JvmError::VerifyError {
+            verification_error, ..
+        }) if verification_error == reason));
+        assert_eq!(stack[0].pc, 0);
+    }
+}
+
+#[test]
 fn underflow_identifies_the_instruction_and_method() {
     for values in [&[][..], &[Int(3)]] {
         let mut f = frame(&[0, 0x60], values);

@@ -47,6 +47,8 @@ enum State {
 struct Monitor {
     owner: u32,
     depth: usize,
+    // 有线程等着拿这把锁时，最后一次解锁才需要唤醒它们。
+    contended: bool,
 }
 
 impl Table {
@@ -165,7 +167,8 @@ impl Threads {
         let mut table = self.table.lock().unwrap();
         table.monitors.retain(|_, lock| lock.owner != id);
         self.changed.notify_all();
-        while table.monitors.contains_key(&id) {
+        while let Some(lock) = table.monitors.get_mut(&id) {
+            lock.contended = true;
             table = self.changed.wait(table).unwrap();
         }
         table.live.remove(&id);
@@ -227,6 +230,7 @@ impl Threads {
                 )
                 .into());
             }
+            lock.contended = true;
             table.set_state(id, State::Blocked);
             table = self.changed.wait(table).unwrap();
         }
@@ -236,6 +240,7 @@ impl Threads {
             Monitor {
                 owner: id,
                 depth: 1,
+                contended: false,
             },
         );
         Ok(())
@@ -247,8 +252,11 @@ impl Threads {
         let lock = table.monitors.get_mut(&object).unwrap();
         lock.depth -= 1;
         if lock.depth == 0 {
+            let contended = lock.contended;
             table.monitors.remove(&object);
-            self.changed.notify_all();
+            if contended {
+                self.changed.notify_all();
+            }
         }
         Ok(())
     }
@@ -284,8 +292,12 @@ impl Threads {
                 object: key,
                 timed: millis != 0,
             };
-            self.changed.notify_all();
-            table.monitors.remove(&key)
+            let mut lock = table.monitors.remove(&key).unwrap();
+            if lock.contended {
+                self.changed.notify_all();
+                lock.contended = false;
+            }
+            Some(lock)
         } else {
             thread.state = State::Sleeping;
             None
@@ -309,7 +321,8 @@ impl Threads {
         };
         if let (Some(key), Some(lock)) = (object, held) {
             table.set_state(id, State::Blocked);
-            while table.monitors.contains_key(&key) {
+            while let Some(owner) = table.monitors.get_mut(&key) {
+                owner.contended = true;
                 table = self.changed.wait(table).unwrap();
             }
             table.monitors.insert(key, lock);
@@ -327,5 +340,36 @@ struct OnExit(Arc<Threads>, u32);
 impl Drop for OnExit {
     fn drop(&mut self) {
         self.0.finish(self.1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_exit_waits_for_last_unlock_of_thread_object() {
+        let threads = Arc::new(Threads::default());
+        threads.register(2, false);
+        threads.enter(1, 2, false).unwrap();
+        threads.enter(1, 2, false).unwrap();
+        let worker = threads.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            worker.finish(2);
+            done.send(()).unwrap();
+        });
+
+        let start = Instant::now();
+        while !threads.table.lock().unwrap().monitors[&2].contended {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::yield_now();
+        }
+        threads.exit(1, 2).unwrap();
+        assert_ne!(threads.state(2), 0);
+        threads.exit(1, 2).unwrap();
+        finished.recv_timeout(Duration::from_secs(3)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(threads.state(2), 0);
     }
 }

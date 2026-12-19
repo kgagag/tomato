@@ -7,7 +7,7 @@ import static tomato.test.Result.report;
 import static tomato.test.Result.reportTest;
 
 public class Test {
-    public static void main(String[] args) throws IOException, InterruptedException, ClassNotFoundException {
+    public static void main(String[] args) throws IOException, InterruptedException, ReflectiveOperationException {
         //  两个int相加
         report(1, new Test1().test());
 
@@ -337,6 +337,7 @@ public class Test {
         reportTest("Invoke", InvokeTest.test());
         reportTest("NewInstance", NewInstanceTest.test());
         reportTest("ReflectDispatch", ReflectDispatchTest.test());
+        reportTest("ReflectDispatch", ReflectDispatchTest.testRepeatedCallback());
         reportTest("ReflectFailure", ReflectFailureTest.test());
         reportTest("ReflectFieldKinds", ReflectFieldKindsTest.test());
         reportTest("ReflectArrayAccess", ReflectArrayAccessTest.test());
@@ -481,6 +482,7 @@ public class Test {
         reportTest("ThreadInterrupt", ThreadInterruptTest.test());
         reportTest("ThreadJoinInterrupt", ThreadJoinInterruptTest.test());
         reportTest("ThreadBlocked", ThreadBlockedTest.test());
+        reportTest("ThreadBlocked", ThreadBlockedTest.testWaitReleasesContendedLock());
         reportTest("ThreadWaitInterrupt", ThreadWaitInterruptTest.test());
         reportTest("ThreadNotify", ThreadNotifyTest.test());
         reportTest("ThreadMonitor", ThreadMonitorTest.test());

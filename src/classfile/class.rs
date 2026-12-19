@@ -19,6 +19,13 @@ pub struct MethodIndex {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ParameterLayout {
+    pub slots: usize,
+    // 每个参数在原始描述符中的字节范围，避免复制类名。
+    pub parameters: Vec<std::ops::Range<usize>>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Class {
     pub init_state: InitState,
     pub(crate) lambda_host: Option<usize>,
@@ -29,6 +36,7 @@ pub struct Class {
     pub constant_pool: Vec<ConstantPoolInfo>,
     // 按调用方的常量池下标，缓存声明方法的位置。
     pub(crate) resolved_methods: Vec<Option<MethodIndex>>,
+    pub(crate) parameter_layouts: Vec<Option<Box<ParameterLayout>>>,
     // 每个方法引用只记住上一次的接收者类型和实际调用的方法。
     pub(crate) dispatch_cache: HashMap<usize, (u32, MethodIndex)>,
     // 按调用类的常量池下标缓存 new 的目标类，以及静态字段的声明类和字段名。
@@ -85,6 +93,7 @@ impl Class {
             constant_pool_count: 0,
             constant_pool: Vec::new(),
             resolved_methods: Vec::new(),
+            parameter_layouts: Vec::new(),
             dispatch_cache: HashMap::new(),
             new_classes: HashMap::new(),
             static_fields: HashMap::new(),

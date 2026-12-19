@@ -11,6 +11,25 @@ public class ReflectDispatchTest {
         public long add(long x, double y) { return super.add(x, y) + 1; }
     }
 
+    public interface Operation {
+        long sum(long x, double y, int[] values, String text);
+    }
+
+    public static long calculate(Operation op, int[] values, String text) {
+        return op.sum(10L, 2.0, values, text);
+    }
+
+    public static int testRepeatedCallback() throws ReflectiveOperationException {
+        Method method = ReflectDispatchTest.class.getMethod(
+                "calculate", Operation.class, int[].class, String.class);
+        Operation op = (x, y, values, text) -> x + (long) y + values[0] + text.length();
+        for (int i = 0; i < 3; i++) {
+            Object result = method.invoke(null, op, new int[] {i}, "abc");
+            if (!Long.valueOf(15 + i).equals(result)) return Result.FAILED;
+        }
+        return Result.SUCCESS;
+    }
+
     public static int test() {
         try {
             Method add = Base.class.getMethod("add", long.class, double.class);
@@ -23,7 +42,8 @@ public class ReflectDispatchTest {
         }
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws ReflectiveOperationException {
         Result.check("ReflectDispatchTest", test());
+        Result.check("ReflectDispatchTest", testRepeatedCallback());
     }
 }

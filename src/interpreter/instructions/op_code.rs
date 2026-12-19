@@ -242,7 +242,11 @@ fn interpret(
                 Err(vm_stack[frame_index].verify_error(&format!("Unsupported opcode 0x{code:02x}")))
             }
         };
-        let result = result.and_then(|_| runtime.resume(vm_stack));
+        // 调用可能挂起 native，返回可能回到等待装箱的反射调用者。
+        let result = match code {
+            0xac..=0xb1 | 0xb6..=0xba => result.and_then(|_| runtime.resume(vm_stack)),
+            _ => result,
+        };
         if let Err(error) = result {
             runtime.dispatch(error, vm_stack)?;
         }

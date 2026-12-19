@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     classfile::class::{
         ConstantPoolInfo as Cp, InitState, MethodAccessFlag, MethodIndex, MethodInfo,
+        ParameterLayout,
     },
     classloader::class_loader,
     common::{
@@ -28,7 +29,8 @@ fn method_ref<'a>(
     frame: &StackFrame,
     metaspace: &'a Metaspace,
     kind: Kind,
-) -> Result<(usize, &'a String, &'a String, &'a String, bool), Throwable> {
+    index: usize,
+) -> Result<(&'a String, &'a String, &'a String, bool), Throwable> {
     let class = &metaspace.classes[frame.class];
     let invalid = || {
         JvmError::class_format(
@@ -38,13 +40,6 @@ fn method_ref<'a>(
         )
     };
     let pool = &class.constant_pool;
-    let Some(&[_, hi, lo, ref tail @ ..]) = frame.code.get(frame.pc..) else {
-        return Err(frame.verify_error("Truncated invocation"));
-    };
-    if kind == Kind::Interface && !matches!(tail, [1..=255, 0, ..]) {
-        return Err(frame.verify_error("Invalid invokeinterface operands"));
-    }
-    let index = u16::from_be_bytes([hi, lo]) as usize;
     let (owner, signature, interface) = match pool.get(index) {
         Some(Cp::Methodref(owner, signature)) if kind != Kind::Interface => {
             (owner, signature, false)
@@ -67,7 +62,7 @@ fn method_ref<'a>(
     if name == "<clinit>" || (name == "<init>" && (kind != Kind::Special || interface)) {
         return Err(frame.verify_error("Invalid initializer invocation"));
     }
-    Ok((index, owner, name, desc, interface))
+    Ok((owner, name, desc, interface))
 }
 
 // 只有类及其父类都没有实现时才搜索接口。子接口的声明会遮蔽父接口的声明。
@@ -246,20 +241,48 @@ fn invoke(
 ) -> Result<(), Throwable> {
     let frame = stack.last().unwrap();
     let caller = frame.class;
-    let (cp_index, owner, name, descriptor, interface) = method_ref(frame, metaspace, kind)?;
+    let Some(&[_, hi, lo, ref tail @ ..]) = frame.code.get(frame.pc..) else {
+        return Err(frame.verify_error("Truncated invocation"));
+    };
+    if kind == Kind::Interface && !matches!(tail, [1..=255, 0, ..]) {
+        return Err(frame.verify_error("Invalid invokeinterface operands"));
+    }
+    let cp_index = u16::from_be_bytes([hi, lo]) as usize;
+    // 同一常量池项的参数布局固定，接收者和实际传入的引用仍需逐次检查。
+    if !matches!(
+        metaspace.classes[caller].parameter_layouts.get(cp_index),
+        Some(Some(_))
+    ) {
+        let (_, _, descriptor, _) = method_ref(frame, metaspace, kind, cp_index)?;
+        let layout = parameter_layout(descriptor)
+            .ok_or_else(|| frame.verify_error("Invalid invocation descriptor"))?;
+        let class = &mut metaspace.classes[caller];
+        class
+            .parameter_layouts
+            .resize_with(class.constant_pool.len(), || None);
+        class.parameter_layouts[cp_index] = Some(Box::new(layout));
+    }
+    let layout = metaspace.classes[caller].parameter_layouts[cp_index]
+        .as_ref()
+        .unwrap();
+    let (owner, name, descriptor, interface) = method_ref(frame, metaspace, kind, cp_index)?;
     let is_static = kind == Kind::Static;
-    let (count, slots) = parameter_layout(descriptor)
-        .ok_or_else(|| frame.verify_error("Invalid invocation descriptor"))?;
-    // count 是操作数栈中的值数，invokeinterface 的计数还包含 this 和宽参数的第二槽。
-    if kind == Kind::Interface && usize::from(frame.code[frame.pc + 3]) != slots + 1 {
+    // invokeinterface 的计数还包含 this 和 long、double 占用的第二个槽。
+    if kind == Kind::Interface && usize::from(frame.code[frame.pc + 3]) != layout.slots + 1 {
         return Err(frame.verify_error("Incorrect invokeinterface argument count"));
     }
     let start = frame
         .op_stack
         .len()
-        .checked_sub(count)
+        .checked_sub(layout.parameters.len())
         .ok_or_else(|| frame.verify_error("Missing invocation arguments"))?;
-    check_reference_arguments(frame, descriptor, &frame.op_stack[start..], heap, metaspace)?;
+    for (arg, range) in frame.op_stack[start..].iter().zip(&layout.parameters) {
+        if let StackFrameValue::Reference(id) = arg {
+            if !matches_descriptor(*id, &descriptor[range.clone()], heap, metaspace)? {
+                return Err(frame.verify_error("Wrong reference argument type"));
+            }
+        }
+    }
     let receiver = if is_static {
         None
     } else {
@@ -531,42 +554,24 @@ fn next_type(input: &str) -> Option<(&str, &str)> {
     Some(input.split_at(input.len() - base.len() + width))
 }
 
-fn parameter_layout(descriptor: &str) -> Option<(usize, usize)> {
+fn parameter_layout(descriptor: &str) -> Option<ParameterLayout> {
     let mut rest = descriptor.strip_prefix('(')?;
-    let (mut count, mut slots) = (0, 0);
+    let mut parameters = Vec::new();
+    let mut slots = 0;
     while !rest.starts_with(')') {
         let (ty, next) = next_type(rest)?;
+        let start = descriptor.len() - rest.len();
+        parameters.push(start..start + ty.len());
         rest = next;
-        count += 1;
         slots += if matches!(ty, "J" | "D") { 2 } else { 1 };
     }
     let result = &rest[1..];
     if result != "V" && !next_type(result)?.1.is_empty() {
         return None;
     }
-    Some((count, slots))
+    Some(ParameterLayout { slots, parameters })
 }
 
 pub fn get_parameter_count(descriptor: &str) -> usize {
-    parameter_layout(descriptor).map_or(0, |(count, _)| count)
-}
-
-fn check_reference_arguments(
-    frame: &StackFrame,
-    descriptor: &str,
-    args: &[StackFrameValue],
-    heap: &Heap,
-    space: &Metaspace,
-) -> Result<(), Throwable> {
-    let mut rest = &descriptor[1..];
-    for arg in args {
-        let (ty, next) = next_type(rest).ok_or_else(|| frame.verify_error("Invalid parameter"))?;
-        rest = next;
-        if let StackFrameValue::Reference(id) = arg {
-            if !matches_descriptor(*id, ty, heap, space)? {
-                return Err(frame.verify_error("Wrong reference argument type"));
-            }
-        }
-    }
-    Ok(())
+    parameter_layout(descriptor).map_or(0, |layout| layout.parameters.len())
 }

@@ -4,13 +4,13 @@ Tomato 是用 Rust 编写的 Java 8 虚拟机。它读取 `.class` 文件，逐�
 
 ## 为什么要自己写一个 JVM？
 
-**为了装逼。**
+**为了面试找工作。**
 
 我是个 Java 程序员。第一次写 JVM 用的是 C，当时连指针都没怎么弄明白，就要自己管内存，最后写崩了。
 
 后来换 Rust 重写。第一版我用 `HashMap` 模拟 JVM 的堆。嫌它慢，又折腾出了一块连续内存，自己算字段偏移，自己管对象地址。
 
-平时说“我用 Java 写了个 Web 服务”，没什么稀奇的。现在我还能多说一句，**跑这个服务的 JVM 也是我写的。**
+如果面试官问我“执行一条 `new` 指令时，JVM 做了什么？”，我希望能顺着自己写的代码，讲清楚类什么时候初始化、对象在堆上怎么分配、对象引用又是怎么压入操作数栈的。
 
 ## 从哪里开始
 
@@ -22,6 +22,7 @@ Tomato 是用 Rust 编写的 Java 8 虚拟机。它读取 `.class` 文件，逐�
 | 多线程 | [运行多线程示例](#运行多线程示例)，看操作系统线程如何执行 Java 代码、竞争对象锁 |
 | 内存管理 | [Full GC](#full-gc)，看独立 GC 线程如何暂停解释器、广度优先标记并压缩堆 |
 | 网络和标准库 | [在本机验证 HTTP](#在本机验证-http)，用浏览器或 curl 访问 Java 返回的中文页面 |
+| 若依 RuoYi | [查看若依支持情况](#若依-ruoyi-支持情况)，看菜单树、管理员判断和接口响应的实测结果 |
 | Spring 容器 | [运行 Spring IoC](#运行-spring-ioc)，验证构造器注入、`@Configuration`、`@Bean` 和 `@Autowired` |
 | 常用框架 | [JSON、网络、文件、加解密与 Excel 测试](tests/frameworks/README.md)，配齐 Corretto 8 运行库后通过 25/25 |
 | 兼容性 | [与 OpenJDK 做差分测试](#与-openjdk-做差分测试)，用同一份 Java 8 字节码比较执行结果 |
@@ -112,6 +113,18 @@ TOMATO_JAVA8_HOME=/path/to/jdk8 ./build.sh
 已在 macOS 上用 Amazon Corretto 8 的 Linux 版类库验证。可选文件不随仓库分发。后续构建会沿用已安装的文件。若要恢复仓库默认配置，可先将 `bin/lib/` 移到备份目录，取消设置 `TOMATO_JAVA8_HOME`，再运行 `./build.sh`。
 
 如果改了 Java 代码却仍看到旧结果，检查项目根目录是否有旧的 `tomato-tests.jar` 遮住了 `bin/` 下的新文件。Cargo 只负责编译 Rust 部分。
+
+## 若依 RuoYi 支持情况
+
+Tomato 已支持运行[若依（RuoYi）4.8.4](https://github.com/yangzongzhuan/RuoYi/tree/cb0a9123cb9a95ea0dc2755387b111e34b0ad905) 的部分业务代码。我把 `springboot2` 分支编译出的类和依赖合并成普通 JAR，用同一份 Java 8 字节码在 Tomato 和 OpenJDK 17 上做了对照测试。以下三项均通过。
+
+| 测试方法 | 验证内容 |
+| --- | --- |
+| `SysMenuServiceImpl.getChildPerms()` | 传入顺序打乱的四个菜单，检查生成的三级菜单树及同级节点顺序 |
+| `SysUser.isAdmin()` | 用户 ID 为 1 时返回 `true`，为 2 时返回 `false` |
+| `AjaxResult` | 检查成功、警告和错误三种状态，确认成功响应的 `data` 保留了传入的菜单树 |
+
+**完整后台目前在 OpenJDK 17 上跑通。** Tomato 直接启动若依原版 `ruoyi-admin.jar` 时，Spring Boot 的 `JarLauncher` 报错 `Unable to determine code source archive`，还没进入若依的启动类。
 
 ## 跟踪一次异常跳转
 

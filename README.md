@@ -1,6 +1,12 @@
 # Tomato
 
-Tomato 是用 Rust 编写的 Java 8 虚拟机。它读取 `.class` 文件，逐条解释字节码，用自己的堆管理 Java 对象。你可以在上面运行一个 [HTTP 服务器](jre/src/tomato/test/MyHttpServer2.java)，也可以把堆限制到 256 KiB，观察两个 Java 线程分配对象时如何触发 Full GC。
+简体中文 | [English](README.en.md)
+
+Tomato 是我用 Rust 写的 Java 8 虚拟机。它从 `.class` 文件读取字节码，逐条解释执行，自己管理 Java 堆、线程和垃圾回收。
+
+**Tomato 已经跑通了 [Spring Boot 2.7.18 Web 示例](#运行-spring-boot-web)。** 内嵌 Tomcat 监听本机端口，Spring MVC 把 `GET /hello?name=Tomato` 交给 Controller，客户端收到 HTTP 200 和 `Hello Tomato`。示例使用合并依赖的普通 JAR，暂不支持 Boot 的嵌套 JAR。
+
+想从小程序看起，可以先[跑两个线程](#快速运行)，或者把堆限制到 256 KiB，[观察一次 Full GC](#full-gc)。
 
 ## 为什么要自己写一个 JVM？
 
@@ -22,10 +28,13 @@ Tomato 是用 Rust 编写的 Java 8 虚拟机。它读取 `.class` 文件，逐�
 | 多线程 | [运行多线程示例](#运行多线程示例)，看操作系统线程如何执行 Java 代码、竞争对象锁 |
 | 内存管理 | [Full GC](#full-gc)，看独立 GC 线程如何暂停解释器、广度优先标记并压缩堆 |
 | 网络和标准库 | [在本机验证 HTTP](#在本机验证-http)，用浏览器或 curl 访问 Java 返回的中文页面 |
-| 若依 RuoYi | [查看若依支持情况](#若依-ruoyi-支持情况)，看菜单树、管理员判断和接口响应的实测结果 |
+| Spring Web | [运行 Spring Boot Web](#运行-spring-boot-web)，用独立 HTTP 客户端访问内嵌 Tomcat |
+| 若依 RuoYi | [查看若依支持情况](#若依-ruoyi-支持情况)，看如何启动若依后台和验证登录页 |
 | Spring 容器 | [运行 Spring IoC](#运行-spring-ioc)，验证构造器注入、`@Configuration`、`@Bean` 和 `@Autowired` |
-| 常用框架 | [JSON、网络、文件、加解密与 Excel 测试](tests/frameworks/README.md)，配齐 Corretto 8 运行库后通过 25/25 |
+| 数据库 | [MySQL JDBC 和 MyBatis](#mysql-jdbc-和-mybatis)，验证 TLS、事务、Mapper 代理、XML 映射和动态 SQL |
+| 常用框架 | [测过哪些框架和类库](#测过哪些框架和类库)，查看 Jackson、Fastjson2、OkHttp、Hutool、Apache POI 等的版本和实测范围 |
 | 兼容性 | [与 OpenJDK 做差分测试](#与-openjdk-做差分测试)，用同一份 Java 8 字节码比较执行结果 |
+| 解释器性能 | [运行性能基准](#运行性能基准)，对比优化前后的 Tomato、OpenJDK 纯解释模式和默认模式 |
 
 ## 快速运行
 
@@ -40,7 +49,7 @@ cd tomato
 
 [ThreadCounterDemo](jre/src/tomato/test/ThreadCounterDemo.java) 启动两个线程，各调用 1000 次同一个实例的同步方法。主线程用 `join()` 等待它们结束，成功时会看到 `synchronized count=2000`。
 
-[build.sh](build.sh) 把解释器、原版 Java 8 类库和独立的测试包 放进 `bin/`。macOS 也可以在 Finder 中双击 [build.command](build.command)。Windows 用户可在项目根目录运行 [build.bat](build.bat)，然后执行 `bin\tomato.exe tomato/test/ThreadCounterDemo`。
+[build.sh](build.sh) 把解释器、原版 Java 8 类库和独立的测试包放进 `bin/`。macOS 也可以在 Finder 中双击 [build.command](build.command)。Windows 用户可在项目根目录运行 [build.bat](build.bat)，然后执行 `bin\tomato.exe tomato/test/ThreadCounterDemo`。
 
 构建完成后，在项目根目录运行以下命令。主类名用 `/` 分隔，虚拟机参数放在主类前面。
 
@@ -64,7 +73,7 @@ cd tomato
 ./bin/tomato app.jar 番茄 "hello world"
 ```
 
-启动器读取清单主段，支持续行。缺少 JAR 路径、无法打开文件或读不到主类声明时，启动器以状态码 2 退出。依赖类和资源要放在同一个应用 JAR 中，暂不解析清单的 `Class-Path` 或 Spring Boot 嵌套 JAR。
+启动器读取清单主段，支持续行。缺少 JAR 路径、无法打开文件或读不到主类声明时，启动器以状态码 2 退出。Tomato 从应用 JAR 加载业务类和依赖类。JDK 8 的资源查找可以使用清单的 `Class-Path`，例如让 Spring 从目录扫描组件。暂不支持直接启动 Spring Boot 嵌套 JAR。
 
 只改 Rust 时，用 `cargo run --locked -- tomato/test/Test` 编译并运行最新代码。修改 Java 源码后需要重新打包 `tomato-tests.jar`，可以重跑 `./build.sh`。
 
@@ -95,6 +104,7 @@ Tomato 直接执行 Java 8 标准库的字节码。以 `Thread.start()` 为例�
 | --- | --- |
 | `rt.jar` | 默认使用仓库自带的 Java 8 标准库。装有配套的 `lib/rt.jar` 时优先使用后者 |
 | `lib/jce.jar`、`lib/jsse.jar`、`lib/resources.jar` 和 `lib/ext/sunjce_provider.jar` | 按安装情况加载加密、TLS 和标准库资源 |
+| `lib/charsets.jar` 和 `lib/ext/bcprov.jar` | 可选的扩展字符集和 Bouncy Castle 加密提供者 |
 | `tomato-tests.jar` | 直接指定主类或省略主类时加载，包含 [Java 测试程序](jre/src/tomato/test) |
 | `-jar app.jar` | 应用类、依赖和资源从 `app.jar` 读取，不需要 `tomato-tests.jar` |
 
@@ -110,13 +120,82 @@ TOMATO_JAVA8_HOME=/path/to/jdk8 ./build.sh
 
 构建工具会复制 JCE、SunJCE、`java.security` 和加密策略文件。若发行版包含 JSSE，还会把配套的 `rt.jar`、`jsse.jar`、`resources.jar`、证书库、时区表和货币表一同装到 `bin/lib/`。JSSE 调用的 JDK 内部 API 会随版本变化，因此同一次运行只使用一份 `rt.jar`。Tomato 仍然自己解释字节码。
 
-已在 macOS 上用 Amazon Corretto 8 的 Linux 版类库验证。可选文件不随仓库分发。后续构建会沿用已安装的文件。若要恢复仓库默认配置，可先将 `bin/lib/` 移到备份目录，取消设置 `TOMATO_JAVA8_HOME`，再运行 `./build.sh`。
+已在 macOS 上用 Amazon Corretto 8 的 Linux 版类库验证。可选文件不随仓库分发。后续构建会沿用已安装的文件。若要恢复仓库默认配置，可先将 `bin/lib/` 移到备份目录，取消设置 `TOMATO_JAVA8_HOME` 和 `TOMATO_BCPROV_JAR`，再运行 `./build.sh`。
 
 如果改了 Java 代码却仍看到旧结果，检查项目根目录是否有旧的 `tomato-tests.jar` 遮住了 `bin/` 下的新文件。Cargo 只负责编译 Rust 部分。
 
+## 运行 Spring Boot Web
+
+[BootChecks.java](tests/frameworks/BootChecks.java) 用 `@SpringBootApplication` 启动内嵌 Tomcat 9.0.83。下面这个方法由 Spring MVC 5.3.39 调用，参数来自 HTTP 请求。
+
+```java
+@GetMapping("/hello")
+public String hello(@RequestParam("name") String name) {
+    return "Hello " + name;
+}
+```
+
+### 自动验证
+
+以下命令在 macOS 上验证过。构建使用本机 JDK 17、Maven 和 Rust，测试还需要 Python 3 和 curl。将第一行的路径换成解压后的 **Linux 版 JDK 8 或 JRE 8** 目录。Tomato 只读取其中的类库和数据文件，详见[运行库说明](#为什么有两个-jar)。已安装这套类库时可以跳过第一行。
+
+```sh
+TOMATO_JAVA8_HOME=/path/to/jdk8 ./build.sh
+cargo build --release --locked --bin tomato
+python3 -B tests/frameworks/boot.py --download
+```
+
+[boot.py](tests/frameworks/boot.py) 从 Maven Central 补齐缺少的依赖，把应用、依赖和合并后的 `META-INF/spring.factories` 打进同一个临时 JAR。脚本先用 OpenJDK 运行，再用 Tomato 运行，两边的堆上限都设为 128 MiB。依赖已缓存时可以省略 `--download`。
+
+Python 客户端分别向两个服务发送三次请求，逐次核对 HTTP 200 和响应正文，再通知容器关闭并检查退出状态。以下是 Tomato 通过时的输出。
+
+```text
+tomato
+tomato/test/BootHttpTomato passed
+tomato/test/BootHttpSpring passed
+tomato/test/BootHttpAgain passed
+tomato/test/BootClose passed
+```
+
+### 用浏览器或 curl 访问
+
+自动测试结束后会删除临时 JAR。想自己发请求，可以在项目根目录运行下面的命令，复用同一套打包逻辑生成 `target/boot-web.jar`。如果本地已有这个文件，直接执行最后一行即可。
+
+```sh
+PYTHONPATH=tests/frameworks python3 -B - <<'PYTHON'
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import boot
+
+jars = [boot.dependency(name, download=True) for name in boot.JARS]
+with TemporaryDirectory(dir="target") as work:
+    boot.build(Path(work), jars).replace("target/boot-web.jar")
+PYTHON
+
+./target/release/tomato -Xmx128m -jar target/boot-web.jar
+```
+
+服务只监听 `127.0.0.1`。假设控制台打印 `PORT=58933`，在另一个终端执行下面的命令，把端口改成你看到的数字。也可以把地址粘贴到浏览器。
+
+```sh
+curl -i 'http://127.0.0.1:58933/hello?name=Tomato'
+```
+
+返回启动服务的终端，按回车关闭 Tomcat。看到 `tomato/test/BootClose passed` 表示应用上下文已关闭。
+
+### 一次请求怎样进入 Controller
+
+1. Tomcat 通过 `ServerSocketChannel` 接收连接。[Tomato 的 NIO 实现](src/native/native_channel.rs) 用宿主系统的 `poll` 等待网络事件。等待时会释放 VM 锁，其他 Java 线程可以继续执行。
+2. Tomcat 解析 HTTP 请求，交给 Spring MVC 的 `DispatcherServlet`。Spring MVC 匹配 `/hello`，把查询参数 `name` 传给上面的 `hello()`。
+3. Tomato 执行方法的字节码，得到字符串。Spring MVC 把它写入响应，Tomcat 再通过网络通道发给客户端。
+
+**已知限制**　测试使用普通 JAR，不能直接运行含 `BOOT-INF/lib` 的嵌套 JAR。复测时有一次启动失败，`SimpleFormatter` 初始化期间与其他线程竞争锁，触发 `Contended monitor during nested class initialization`。随后连续 8 次冷启动均通过，这个[类初始化限制](#当前边界)仍然存在。
+
 ## 若依 RuoYi 支持情况
 
-Tomato 已支持运行[若依（RuoYi）4.8.4](https://github.com/yangzongzhuan/RuoYi/tree/cb0a9123cb9a95ea0dc2755387b111e34b0ad905) 的部分业务代码。我把 `springboot2` 分支编译出的类和依赖合并成普通 JAR，用同一份 Java 8 字节码在 Tomato 和 OpenJDK 17 上做了对照测试。以下三项均通过。
+Tomato 已启动[若依（RuoYi）4.8.4](https://github.com/yangzongzhuan/RuoYi/tree/cb0a9123cb9a95ea0dc2755387b111e34b0ad905) （`springboot2` 分支）的 `RuoYiApplication`。实测 Spring 初始化了 Shiro、MyBatis 和 Druid，连接本机 MySQL，内嵌 Tomcat 在 8089 端口响应 `GET /login`，返回 HTTP 200 和若依登录表单。
+
+另用同一份 Java 8 字节码在 Tomato 和 OpenJDK 17 上做了三项业务逻辑对照测试，以下三项均通过。
 
 | 测试方法 | 验证内容 |
 | --- | --- |
@@ -124,7 +203,25 @@ Tomato 已支持运行[若依（RuoYi）4.8.4](https://github.com/yangzongzhuan/
 | `SysUser.isAdmin()` | 用户 ID 为 1 时返回 `true`，为 2 时返回 `false` |
 | `AjaxResult` | 检查成功、警告和错误三种状态，确认成功响应的 `data` 保留了传入的菜单树 |
 
-**完整后台目前在 OpenJDK 17 上跑通。** Tomato 直接启动若依原版 `ruoyi-admin.jar` 时，Spring Boot 的 `JarLauncher` 报错 `Unable to determine code source archive`，还没进入若依的启动类。
+直接运行原版 `ruoyi-admin.jar` 仍会在 Spring Boot 的 `JarLauncher` 报错 `Unable to determine code source archive`。[打包脚本](tests/frameworks/ruoyi.py) 将应用类与依赖类合到普通 JAR，合并 Spring 配置，展开资源供框架扫描。测试包保留若依原始字节码，单独配置日志目录和 Ehcache 内存缓存，并增加一个验证码图片接口。
+
+先按上面的 Spring Boot 示例准备完整的 Java 8 运行库。以下命令假设若依与 Tomato 目录同级，若依已完成 Maven 打包、建表，并在项目外的私有配置文件中设置了本地数据源。打包目标必须是新目录。
+
+```sh
+python3 tests/frameworks/ruoyi.py ../RuoYi/ruoyi-admin/target/ruoyi-admin.jar target/ruoyi-web
+config="$(cd ../RuoYi/.local && pwd)/local.properties"
+cd target/ruoyi-web
+../../bin/tomato -Xmx512m -jar "$PWD/ruoyi.jar" \
+  --server.address=127.0.0.1 --server.port=8089 \
+  --spring.config.additional-location="file:$config" \
+  --logging.config=classpath:logback.xml --ruoyi.profile="$PWD/upload"
+```
+
+看到 `若依启动成功` 后访问 [登录页](http://localhost:8089/login)。首次创建会话时，浏览器识别库还要加载大量规则，可能需要几分钟。
+
+**验证码适配**　Tomato 尚未实现 Kaptcha 依赖的 AWT 字体和绘图接口。打包时由本机 JDK [生成字形](tests/frameworks/ruoyi/BuildGlyphs.java)。运行时，带 `type` 参数的验证码请求由[测试包的控制器](tests/frameworks/ruoyi/TomatoCaptchaController.java)处理，使用若依配置的 Kaptcha 生成题目，将校验值存入原有会话，交给 Shiro 验证。[图片渲染器](tests/frameworks/ruoyi/CaptchaPng.java)在 Tomato 上生成 160 × 60 的 PNG。此适配仅用于本地演示。
+
+在项目根目录运行 `python3 tests/frameworks/ruoyi/check.py` 可检查算术、换图和字符验证码的图片格式及缓存策略。脚本不会提交登录表单。
 
 ## 跟踪一次异常跳转
 
@@ -294,6 +391,7 @@ cargo run --locked -- -Xmx256k -verbose:gc tomato/test/InvokeDynamicTest
 ```sh
 cargo run --locked -- tomato/test/OddEvenPrinter
 cargo run --locked -- tomato/test/ThreadCounterDemo
+cargo run --locked -- tomato/test/ThreadParkTest
 python3 -B tests/thread_demos.py
 ```
 
@@ -306,16 +404,21 @@ python3 -B tests/thread_demos.py
 | `Thread.sleep(ms)` | 释放运行时锁，保留已持有的 Java 对象锁 |
 | `obj.wait()` | 释放运行时锁和 `obj` 的全部重入层数，返回或抛出中断异常前先恢复持锁状态 |
 | `obj.notify()` / `notifyAll()` | 唤醒一个或全部等待者，调用者继续持有对象锁，等待者需要重新竞争 |
+| `LockSupport.park()` | 有许可时消耗许可并返回，否则等待唤醒或中断。等待期间保留 Java 对象锁，返回时保留中断标志 |
+| `LockSupport.unpark(thread)` | 给目标线程一张许可，可以先于 `park()` 调用，多次发放最多保留一张 |
 | `thread.join()` | Java 层循环检查 `isAlive()` 并调用 `wait()`，目标线程结束时唤醒等待者 |
+
+[ThreadParkTest](jre/src/tomato/test/ThreadParkTest.java) 验证许可、中断、相对与绝对超时、`ReentrantLock` 竞争和定时线程池。普通方法执行 `park` 时会释放运行时锁。嵌套类初始化仍持有运行时锁，如果 `park` 需要阻塞，解释器会抛出 `UnsupportedOperationException`。
 
 `synchronized native` 实例方法锁住接收者，静态方法锁住声明类的 `Class` 对象。等待监视器时线程会先交出运行时锁。正常返回或抛异常时，Tomato 释放本次调用取得的那一层锁。[SynchronizedNativeTest](jre/src/tomato/test/SynchronizedNativeTest.java) 通过两个线程竞争同一把锁，检查实例锁、类锁和重入时的异常释放。
 
 ## 在本机验证 HTTP
 
-[LoopbackHttpTest](jre/src/tomato/test/LoopbackHttpTest.java) 用系统分配的临时端口，在同一个解释器里完成 TCP 连接、请求、响应和关闭。[ThreadSocketTest](jre/src/tomato/test/ThreadSocketTest.java) 在两个 Java 线程间收发数据。[SocketLifecycleTest](jre/src/tomato/test/SocketLifecycleTest.java) 检查读超时后的连接复用，以及关闭输出后仍可接收响应。三项都需要允许本地回环连接。
+[LoopbackHttpTest](jre/src/tomato/test/LoopbackHttpTest.java) 用系统分配的临时端口，在同一个解释器里完成 TCP 连接、请求、响应和关闭。[ThreadSocketTest](jre/src/tomato/test/ThreadSocketTest.java) 在两个 Java 线程间收发数据。[SocketLifecycleTest](jre/src/tomato/test/SocketLifecycleTest.java) 检查读超时后的连接复用，以及关闭输出后仍可接收响应。[NioSocketTest](jre/src/tomato/test/NioSocketTest.java) 验证非阻塞接收、选择器唤醒、读写事件切换、直接缓冲区、半关闭和注销。四项都需要允许本地回环连接，NIO 用例还需要 Linux 版 Java 8 类库和 Unix 宿主。
 
 ```sh
 cargo run --locked -- tomato/test/LoopbackHttpTest
+cargo run --locked -- tomato/test/NioSocketTest
 cargo run --locked -- tomato/test/ThreadSocketTest
 cargo run --locked -- tomato/test/SocketLifecycleTest
 ```
@@ -392,13 +495,13 @@ LC_ALL=C awk '
 ' target/java-tests.log
 ```
 
-当前实测 **1550 条结果，1550 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。[ReflectArrayMatrixTest](jre/src/tomato/test/ReflectArrayMatrixTest.java) 用 16 种元素类型和 25 组维度检查反射创建的数组，包括零长度、负长度和元素本身为数组的情况。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
+当前实测 **1556 条结果，1556 通过，0 失败**。其中 [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。[ReflectArrayMatrixTest](jre/src/tomato/test/ReflectArrayMatrixTest.java) 用 16 种元素类型和 25 组维度检查反射创建的数组，包括零长度、负长度和元素本身为数组的情况。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
 
 [JdkRuntimeTest](jre/src/tomato/test/JdkRuntimeTest.java) 检查子线程继承变量、两个线程同时调用 `ConcurrentHashMap.merge`、`Random.ints`、UTF-16BE 编码、反射数组类型拓宽和构造器异常包装。
 
 [MethodDispatchTest](jre/src/tomato/test/MethodDispatchTest.java) 覆盖跨包重写、多层继承、接口默认方法和访问权限。父类的包级方法不会被其他包的同名方法直接重写。如果同包的中间类将其重写为 `public`，跨包子类就能继续重写它。运行 `./bin/tomato tomato/test/MethodDispatchTest` 可单独查看这组结果。
 
-用 [test_reports.py](tests/test_reports.py) 可以检查控制台输出。脚本使用构建好的 `bin/tomato` 和 `bin/tomato-tests.jar`，先运行 `Test` 和旧入口 `Test0`，再逐个启动带有结果检查的独立测试，核对类名和状态行数。两个总入口出现额外的标准输出时，脚本也会报错。默认检查 205 个独立入口，增加 `--loopback` 后还会检查三个需要本机端口的测试。
+用 [test_reports.py](tests/test_reports.py) 可以检查控制台输出。脚本使用构建好的 `bin/tomato` 和 `bin/tomato-tests.jar`，先运行 `Test` 和旧入口 `Test0`，再逐个启动带有结果检查的独立测试，核对类名和状态行数。两个总入口出现额外的标准输出时，脚本也会报错。默认检查 206 个独立入口，增加 `--loopback` 后还会检查四个需要本机端口的测试。
 
 ```sh
 python3 tests/test_reports.py
@@ -423,7 +526,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-Rust 测试共 **66 条，全部通过**。[指令边界测试](tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查持锁期间纯栈指令仍能执行。[动态调用测试](tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)、[操作数栈的槽位宽度](tests/operand_stack.rs)和[宽指令及长跳转](tests/wide.rs)。
+Rust 测试共 **67 条，全部通过**。[指令边界测试](tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查持锁期间纯栈指令仍能执行。[动态调用测试](tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](tests/field_descriptor.rs)、[常量池索引宽度](tests/ldc.rs)、[操作数栈的槽位宽度](tests/operand_stack.rs)和[宽指令及长跳转](tests/wide.rs)。
 
 ## 与 OpenJDK 做差分测试
 
@@ -442,27 +545,83 @@ python3 tests/differential.py
 | TypeMatrixTest | 强转、instanceof、反射类型检查，覆盖接口和多维数组 | 196 |
 | ReflectArrayMatrixTest | 比较反射创建的数组类名或异常类型，检查每层长度、各行独立性和默认值 | 400 |
 | [ArithmeticProbe](tests/java/ArithmeticProbe.java) | int 和 long 的四则运算、取余、位运算和移位的实际值 | 220 |
-| [RuntimeApiProbe](tests/java/RuntimeApiProbe.java) | 原子整数、引用和数组、锁重入、字符编码、字节序、CRC32、时区和货币、类加载器、资源读取、构造器、文件路径和受检异常 | 22 |
+| [RuntimeApiProbe](tests/java/RuntimeApiProbe.java) | 原子整数、引用和数组、锁重入、字符编码、字节序、CRC32、时区和货币、类加载器、资源读取、构造器、文件与目录、RuntimeMXBean、静态常量和受检异常 | 33 |
 | [NetworkProbe](tests/java/NetworkProbe.java) | IPv4、IPv6、localhost、未解析的地址、库命名、线程组、Socket 选项和非法状态 | 14 |
-| [AnnotationProbe](tests/java/AnnotationProbe.java) | 类、方法和参数注解，默认值、代理、内部类与包对象 | 8 |
+| [AnnotationProbe](tests/java/AnnotationProbe.java) | 类、方法、参数和类型使用注解，默认值、代理、内部类与包对象 | 12 |
 | [NioProbe](tests/java/NioProbe.java) | 400 组路径组合，以及目录权限、文件复制、通道读写、定位和截断等操作 | 414 |
 | [ZipProbe](tests/java/ZipProbe.java) | 分块压缩与解压，覆盖空输入、压缩级别、原始 DEFLATE 流及异常 | 31 |
 | [JarProbe](tests/launcher/JarProbe.java) | 从单独的应用 JAR 启动，检查类加载器、测试包隔离、清单、参数、资源、内部类和 JarFile 读取 | 14 |
 | InvalidBytecode | 构造损坏的类文件、截断指令、错误的局部变量和 Native 调用，比较两边的 `ClassFormatError` 或 `VerifyError` 及退出码 | 30 |
 | [AccessProbe](tests/launcher/access/AccessProbe.java) | 用旧版库编译调用方，再替换为收紧权限的新版库，核对字段、方法、反射分派、异常和类初始化 | 22 |
 | [OperandProbe](tests/launcher/OperandProbe.java) | 对照窄整数截断、字段和方法返回类型、接口参数槽数、接口声明和实现缺失时的错误 | 17 |
-| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 277 |
+| RegressionProbe | 从 Test.java 中提取直接调用的无参静态 int 测试，检查两边的返回码 | 283 |
 | WideProbe | 临时生成超过 255 个局部变量和超过 32 KiB 跳转距离的方法，检查返回值 | 3 |
 | [StandardStreamsProbe](tests/java/StandardStreamsProbe.java) | UTF-8 输入、对象输出、错误流和格式化，检查是否存在多余输出 | 4 |
 | [UncaughtProbe](tests/java/UncaughtProbe.java) | 对比未捕获异常的整段堆栈，包含原因链和 suppressed 异常 | 1 |
 
-这 **2197 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
+这 **2218 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
 
-如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **2202 项**。
+如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **2223 项**。
 
 ```sh
 python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
 ```
+
+## 测过哪些框架和类库
+
+在 macOS 上，Tomato 使用 Linux 版 Amazon Corretto 8 类库运行以下用例，并与 OpenJDK 17 比较结果。表中列出各组通过的检查。Spring Boot Web、Spring IoC 和数据库测试分别运行，其他 5 组共 25 项由同一脚本运行。点击场景名称可查看测试代码。
+
+| 场景 | 实测框架和类库 | 验证了什么 | 通过 |
+| --- | --- | --- | ---: |
+| [Spring Boot Web](tests/frameworks/BootChecks.java) | Spring Boot 2.7.18、Spring MVC 5.3.39、Tomcat 9.0.83 | 内嵌 Tomcat 接收 3 次 HTTP 请求，核对状态码和参数对应的正文，关闭应用。见[复现步骤与启动限制](#运行-spring-boot-web) | 4/4 |
+| [Spring IoC](tests/spring/SpringProbe.java) | Spring Framework 5.3.39 | 构造器注入、`@Autowired`、`@Configuration`、`@Bean`、单例与原型作用域、初始化与销毁 | 13/13 |
+| [MySQL JDBC](tests/frameworks/JdbcChecks.java) | MySQL Connector/J 8.3.0 | TLS、中文、预编译参数、金额、日期、空值、SQL 异常恢复、关闭连接，另在临时表验证批处理和事务 | 13/13 |
+| [MyBatis](tests/frameworks/ItemMapper.xml) | MyBatis 3.5.16 | Mapper 接口代理、注解查询、XML 的 `resultMap` 和 `<choose>` 两个分支 | 3/3 |
+| [JSON](tests/frameworks/JsonChecks.java) | Gson 2.9.0、Jackson 2.17.2、Fastjson2 2.0.53、Hutool 5.8.38 | 含中文、换行和整数数组的对象序列化与反序列化，Jackson 流式解析 | 5/5 |
+| [HTTP](tests/frameworks/NetChecks.java) | Apache HttpClient 4.5.13、HttpCore 4.4.13、OkHttp 3.14.9、Okio 1.17.5、Hutool 5.8.38 | 向本机服务发送 GET 请求，解析响应并核对中文正文 | 5/5 |
+| [文件](tests/frameworks/FileChecks.java) | Apache Commons IO 2.15.0、Okio 1.17.5、Hutool 5.8.38 | UTF-8 文件读写、文件与流复制、路径规范化和扩展名提取 | 5/5 |
+| [加解密与摘要](tests/frameworks/CryptoChecks.java) | Bouncy Castle 1.80、Java 8 JCE、Hutool 5.8.38、Apache Commons Codec 1.16.0 | 核对 AES-128 加密和解密结果、SHA-256 摘要 | 5/5 |
+| [Excel](tests/frameworks/ExcelChecks.java) | Apache POI 5.2.5、JExcelAPI 2.6.12、Hutool 5.8.38 | 读写 XLS、XLSX，核对中文和数值单元格，解析 `AA42` 地址 | 5/5 |
+
+Excel 组还让 OpenJDK 重新打开 Tomato 写出的 4 份工作簿，核对工作表名、中文和数值。HTTP 组只访问 `127.0.0.1`，TLS 握手和证书校验见[本机 HTTPS 测试](#本机-https-测试)。这些结果只覆盖表中操作，测试脚本会合并依赖到临时 JAR，未验证多 JAR 类路径。
+
+### 复测 25 个框架用例
+
+先按[运行库说明](#为什么有两个-jar)配齐 Java 8 类库。JCE 用例需要加密提供者，Apache HttpClient 和 OkHttp 在发送明文请求前也会初始化 TLS 组件。以下命令在项目根目录执行。
+
+```sh
+cargo build --release --locked --bin tomato
+
+# 首次运行时，从 Maven Central 下载本地缺少的依赖
+python3 tests/frameworks/run.py --tomato target/release/tomato --download
+
+# 依赖已缓存后，可离线复测指定组
+python3 tests/frameworks/run.py --tomato target/release/tomato --group Json Excel
+```
+
+每项用例都要求两个进程正常退出，且标准输出逐行一致。日志保存在 `target/framework-results/`。详见[逐项结果与依赖说明](tests/frameworks/README.md)。这 25 项独立于 `Test.java` 和差分测试，Spring IoC 由下面的差分命令单独运行。
+
+### MySQL JDBC 和 MyBatis
+
+[测试脚本](tests/frameworks/jdbc.py) 将 [Java 程序](tests/frameworks/JdbcChecks.java)、[XML 映射](tests/frameworks/ItemMapper.xml) 和依赖打进同一个临时 JAR，分别交给 OpenJDK 和 Tomato 执行。测试会实际连接 MySQL，核对查询结果和异常，再比较两边的通过记录。它独立于上面的 25 项测试。
+
+Connector/J 初始化时会查找 GB18030，构建工具从完整的 Java 8 类库复制 `charsets.jar`。本次 MySQL 的 TLS 握手还需要椭圆曲线算法。构建时指定 Bouncy Castle 1.80 的 `bcprov-jdk18on` JAR，工具会复制到 `bin/lib/ext/`，并在 Tomato 的 `bin/lib/security/java.security` 副本中注册提供者。原 JDK 和应用代码都无需修改。重新指定 Java 8 安装目录时，请同时提供这两个变量。
+
+```sh
+TOMATO_JAVA8_HOME=/path/to/jdk8 \
+TOMATO_BCPROV_JAR=/path/to/bcprov-jdk18on-1.80.jar ./build.sh
+cargo build --release --locked --bin tomato
+
+export DB_URL='jdbc:mysql://127.0.0.1:3306/demo?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&sslMode=REQUIRED'
+export DB_USERNAME=demo
+python3 tests/frameworks/jdbc.py --download
+```
+
+将示例库名和用户名换成自己的。终端会提示输入密码，也可通过环境变量 `DB_PASSWORD` 传入。`--download` 只下载本机缺少的 JDBC、Protobuf 和 MyBatis 依赖。默认只查询常量与连接状态，每个库 13 项，包含 MyBatis 的 3 项。可用 `VIEW_DB_URL` 指定第二个只读测试地址，两者共用账号。
+
+在独立测试库上运行 `python3 tests/frameworks/jdbc.py --transactions`，会给 `DB_URL` 增加批量插入、回滚和提交 3 项，共 16 项。账号需要创建临时表的权限。数据只写入当前连接的 InnoDB 临时表，`VIEW_DB_URL` 始终只跑只读检查。
+
+MyBatis 会通过 `MethodHandles.lookup().findVirtual` 探测 Java 8 没有的 `Class.isRecord()`。Tomato 已能让这类查找抛出 `NoSuchMethodException`，还不能为已存在的方法创建通用的可调用句柄。这次使用已有 JDBC 连接，未测试连接池或 Spring 与 MyBatis 的集成。
 
 ### 运行 Spring IoC
 
@@ -491,34 +650,65 @@ done
 python3 tests/differential.py --spring target/spring-5.3.39
 ```
 
-脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `tomato-tests.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2210 项**，同时传入 `--gson` 时共 **2215 项**。
+脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `tomato-tests.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2231 项**，同时传入 `--gson` 时共 **2236 项**。
 
-JDK 的系统类加载器 和运行时生成的代理类共用现有类表。测试使用默认的 `@Configuration`，由 Spring 通过 CGLIB 增强配置类。直接调用配置对象的 `@Bean` 方法也会返回容器里的单例。当前示例未验证组件扫描、通用 AOP 或 Spring Boot。
+JDK 的系统类加载器和运行时生成的代理类共用现有类表。测试使用默认的 `@Configuration`，由 Spring 通过 CGLIB 增强配置类。直接调用配置对象的 `@Bean` 方法也会返回容器里的单例。这 13 项只覆盖 IoC 场景，未验证通用 AOP。组件扫描和 Web 启动见[运行 Spring Boot Web](#运行-spring-boot-web)。非 Web 应用还单独验证过读取 `application.properties` 和执行 `CommandLineRunner`。
 
 ## 运行性能基准
 
-在项目根目录完成一次构建，确保 `bin/` 中有配套的运行库。然后运行下面的命令。
+从 `4fd3a095` 到 `ea518743`，Tomato 在 10 个单线程任务上的**几何平均加速比为 2.23 倍**。其中数组复制的速度达到原来的 13.33 倍。去掉这一项，其余 9 项的几何平均加速比为 **1.83 倍**。启动时间单独统计。
+
+### 比较 Tomato 和 OpenJDK
+
+以下是 macOS 26.2（arm64）上的一次实测。Tomato 使用 Rust 1.96.0 的 release 构建和 Java 8 类库，OpenJDK 17.0.19 使用自身的类库。各组运行同一份 Java 8 字节码，堆上限均为 `-Xmx64m`，计算结果一致。
+
+表中列出每次完整任务的耗时，单位为**毫秒**，越小越好。优化前的数据来自首次测试，优化后的 Tomato 与两种 OpenJDK 模式在同一轮复测中计时。加速比用旧版耗时除以新版耗时，按未舍入的数据计算。低于 1 表示新版耗时更长。
+
+| 任务 | Tomato 优化前 | Tomato 优化后 | 加速比 | OpenJDK `-Xint` | OpenJDK 默认 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 整数运算 10 万次 | 5.0380 | 4.6752 | 1.08× | 0.4411 | 0.0460 |
+| 静态方法调用 10 万次 | 38.6127 | 12.6814 | 3.04× | 1.2375 | 0.0460 |
+| 递归计算 `fib(20)` | 6.8742 | 2.4062 | 2.86× | 0.2618 | 0.0086 |
+| 65,536 个整数求和 | 4.5203 | 4.6508 | 0.97× | 0.2695 | 0.0151 |
+| 分 64 次复制 65,536 个整数 | 0.3310 | 0.0248 | 13.33× | 0.0144 | 0.0047 |
+| 复制、排序并计算 2,048 个整数的哈希值 | 2.6555 | 2.7059 | 0.98× | 0.2639 | 0.0184 |
+| 创建 1 万个对象并读取字段 | 14.8487 | 5.5806 | 2.66× | 0.3242 | 0.0382 |
+| `HashMap.get` 查询 4,096 次 | 11.8766 | 5.1945 | 2.29× | 0.3519 | 0.0061 |
+| `StringBuilder` 拼接 500 组数据 | 5.4245 | 2.5190 | 2.15× | 0.2416 | 0.0045 |
+| Gson 解析 20 个 JSON 对象 | 4.9950 | 2.5884 | 1.93× | 0.2199 | 0.0073 |
+| 启动空程序并退出 | 48.8105 | 47.9492 | 1.02× | 23.5318 | 23.5964 |
+
+为了检查测量波动，又让新旧版本在同一轮交替运行，得到 **2.26 倍**的几何平均加速比。数组求和仍慢了 2.4%，排序则快了 0.9%。这两项没有显示出稳定的加速。
+
+同样处理 65,536 个整数，为什么复制快了这么多，求和却没变快？[`System.arraycopy`](src/native/native_system.rs) 检查完类型和范围后，可以让堆直接复制整段基本类型数据。求和仍要逐个执行数组读取、加法和循环跳转。静态调用和递归则受益于[方法查找缓存和栈帧内存复用](#每次调用方法都要用方法名查表吗)。
+
+按同样的几何平均口径，新版 Tomato 的耗时是 OpenJDK 纯解释模式（`-Xint`）的 **9.95 倍**，是默认模式的 **184.68 倍**。默认模式下，JIT 可以内联方法或消除部分计算。这些倍数只描述表中的 10 个任务，不能直接推算 Web 服务的吞吐量。
+
+### 在本机复测
+
+先按[快速运行](#快速运行)准备好 `bin/` 里的运行库。在项目根目录运行[对照脚本](tests/benchmark/compare.py)，它会构建当前版本的 Tomato，用 `javac --release 8` 编译一次测试程序，再分别交给 Tomato 和 OpenJDK 的两种模式运行。
+
+```sh
+# 9 个基础任务和启动时间
+python3 tests/benchmark/compare.py
+
+# 本地已有 Gson 2.9.0 时，运行表中全部任务
+python3 tests/benchmark/compare.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
+```
+
+[基础任务](tests/benchmark/Compare.java)和 [Gson 任务](tests/benchmark/GsonBench.java)各预热至少 350 毫秒，再采 7 轮。每轮重复完整任务至少 20 毫秒，用总时间除以完成次数。每种模式启动 3 个进程，先取各进程的中位数，再取三个中位数的中位数。`startup` 从创建进程计到空主程序退出，预跑一次后取 9 次中位数。
+
+脚本输出的 `vs Xint` 和 `vs JIT` 分别是当前 Tomato 耗时除以两种 OpenJDK 模式的耗时。每次运行都会覆盖 `target/benchmark.csv`，比较版本前请另存原始数据。
+
+旧版 `4fd3a095` 尚未包含对照脚本。要复测优化前后的差距，可以在单独的目录检出旧版，复制 `ea518743` 的 `tests/benchmark/` 和同一套 `bin/` 运行库，再从旧版项目根目录执行相同命令。脚本会重新编译该目录下的 Rust 源码。
+
+### 快速测量单次迭代
 
 ```sh
 python3 tests/benchmark/run.py
 ```
 
-[基准脚本](tests/benchmark/run.py) 默认构建 release 版本。可用 `--tomato bin/tomato` 指定已有程序。[Java 程序](tests/benchmark/Benchmark.java) 用 `System.nanoTime()` 分别测量整数运算、静态方法调用、对象分配和字段读取，计时范围只包含循环。后两组也会执行第一组的运算。脚本校验每轮结果，排除一次预热后，报告 5 次测量的中位数，单位为纳秒每次迭代。每次默认循环 20000 次，可用 `--rounds 100000 --samples 7` 增加采样量。比较两个版本时请使用相同的运行库、机器和参数。
-
-### 比较 Tomato 和 OpenJDK
-
-[对照脚本](tests/benchmark/compare.py) 用 `javac --release 8` 编译一次，让 Tomato release、OpenJDK 纯解释模式（`-Xint`）和 OpenJDK 默认模式运行同一个 JAR。三者都设置 `-Xmx64m`。Tomato 使用安装在 `bin/` 下的 Java 8 类库，OpenJDK 使用自身的类库。
-
-```sh
-python3 tests/benchmark/compare.py
-
-# 加测每次解析 20 个 JSON 对象的耗时
-python3 tests/benchmark/compare.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
-```
-
-[测试任务](tests/benchmark/Compare.java) 包括整数运算、静态调用、递归、数组求和、分块复制、排序、对象创建与读取、HashMap 查找和字符串拼接。每项先预热至少 350 毫秒，再采 7 轮。每轮重复完整任务至少 20 毫秒，用总时间除以完成次数。每种模式启动 3 个进程，先取各进程的中位数，再取三个中位数的中位数。脚本校验各模式的计算结果，将原始数据写入 `target/benchmark.csv`。
-
-表格单位是每个完整任务的毫秒数。末两列分别是 Tomato 耗时除以 OpenJDK 纯解释模式和默认模式的耗时。`startup` 单独统计从创建进程到空主程序退出的时间，预跑一次后取 9 次中位数。默认模式可以内联方法或消除部分计算，测试结果只代表这些具体任务。
+[基准脚本](tests/benchmark/run.py) 默认构建 release 版本，也可以用 `--tomato bin/tomato` 指定已有程序。[Java 程序](tests/benchmark/Benchmark.java) 分别测量整数运算、静态调用、对象分配与字段读取。每项预热一次，再测 5 轮，每轮循环 20,000 次，报告中位数，单位为**纳秒／次迭代**。可用 `--rounds 100000 --samples 7` 增加采样量。
 
 ## 当前边界
 
@@ -541,6 +731,7 @@ Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 J
 常用类的支持范围如下。
 
 - [文件 IO](src/native/native_io.rs) 支持普通文件、目录、共享描述符、读写与追加。标准流由 JDK 创建，字符编解码走 JDK 的 `Charset`、`StreamDecoder` 和 `StreamEncoder`。在 Unix 上，`File` 和 NIO 共用系统的 `access` 权限检查。
+- [NIO 网络](src/native/native_channel.rs) 支持 TCP 回环监听和服务端通道读写。Java 8 的 `EPollArrayWrapper` 通过宿主 `poll` 等待事件，等待时释放运行时锁。当前范围不包括客户端 `SocketChannel.connect`、UDP 和多缓冲区读写。
 - [Unix NIO](src/native/native_nio.rs) 支持本地路径、普通文件复制和时间属性。JDK 的 `FileChannel` 与文件流共享描述符，支持读写、定位、追加和截断。暂不支持 Windows NIO、文件锁、内存映射、扩展属性、目录监听和批量缓冲区读写。
 - [ZIP 压缩与解压](src/native/native_zip.rs) 支持常用的 DEFLATE 流。[ZipFile](src/native/native_zipfile.rs) 用于只读访问，测试覆盖 UTF-8 文件名及存储和压缩两种条目。Excel 示例使用 JDK 的 `java.awt.Color`，当前仅支持无图形界面的运行方式。
 - [网络](src/native/native_socket.rs) 支持主机名解析、TCP 连接和读超时、常用套接字选项、端点查询与半关闭。普通 Java 方法中的解析、连接、接收和读写在释放运行时锁后执行。`ServerSocket(int)` 仍只监听 `127.0.0.1`。暂不支持反向 DNS。HTTPS 已验证本机的成功与拒绝路径，未覆盖所有证书类型、协议和密码套件。

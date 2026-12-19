@@ -115,13 +115,13 @@ pub fn decode_java_mutf8(bytes: &[u8]) -> String {
             i += 1;
         }
         // 4. 双字节 UTF-8 (0xC2-0xDF)
-        else if b1 >= 0xC2 && b1 <= 0xDF {
+        else if (0xC2..=0xDF).contains(&b1) {
             if i + 1 >= bytes.len() {
                 units.push(0xfffd);
                 break;
             }
             let b2 = bytes[i + 1];
-            if b2 < 0x80 || b2 > 0xBF {
+            if !(0x80..=0xBF).contains(&b2) {
                 units.push(0xfffd);
                 i += 1;
                 continue;
@@ -131,7 +131,7 @@ pub fn decode_java_mutf8(bytes: &[u8]) -> String {
             i += 2;
         }
         // 5. 三字节 UTF-8 (0xE0-0xEF)
-        else if b1 >= 0xE0 && b1 <= 0xEF {
+        else if (0xE0..=0xEF).contains(&b1) {
             if i + 2 >= bytes.len() {
                 units.push(0xfffd);
                 break;
@@ -140,7 +140,7 @@ pub fn decode_java_mutf8(bytes: &[u8]) -> String {
             let b3 = bytes[i + 2];
             
             // 检查后续字节有效性
-            if b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+            if !(0x80..=0xBF).contains(&b2) || !(0x80..=0xBF).contains(&b3) {
                 units.push(0xfffd);
                 i += 1;
                 continue;
@@ -161,7 +161,7 @@ pub fn decode_java_mutf8(bytes: &[u8]) -> String {
             i += 3;
         }
         // 6. 其他情况（四字节 UTF-8 在 Java MUTF-8 中应该用6字节编码）
-        else if b1 >= 0xF0 && b1 <= 0xF7 {
+        else if (0xF0..=0xF7).contains(&b1) {
             // 标准 UTF-8 四字节序列，但在 Java MUTF-8 中不应该出现
             // 安全处理：跳过4字节
             units.push(0xfffd);

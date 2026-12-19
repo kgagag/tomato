@@ -123,9 +123,9 @@ impl Metaspace {
 
     pub fn get_method_from_pool(
         &self,
-        class_name: &String,
-        method_name: &String,
-        descriptor: &String,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
     ) -> Option<&MethodInfo> {
         self.declared_method(class_name, method_name, descriptor)
             .map(|index| self.method_at(index))
@@ -133,9 +133,9 @@ impl Metaspace {
 
     pub fn get_method_from_root(
         &self,
-        class_name: &String,
-        method_name: &String,
-        descriptor: &String,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
     ) -> (Option<&MethodInfo>, &Class) {
         let id = self.class_map[class_name];
         match self.lookup_method(id, method_name, descriptor) {
@@ -169,14 +169,14 @@ impl Metaspace {
                 break;
             }
         }
-        return Err(Throwable::Error(
+        Err(Throwable::Error(
             crate::common::error::JvmError::NoSuchFieldError {
                 class_name: class_name.clone(),
                 field_name: field_name.clone(),
                 field_descriptor: None,
                 message:"NoSuchFieldError".to_string(),
             },
-        ));
+        ))
     }
 
     pub fn put_field_value_to_root(
@@ -197,14 +197,14 @@ impl Metaspace {
             }
             id = class.super_class_id;
         }
-        return Err(Throwable::Error(
+        Err(Throwable::Error(
             crate::common::error::JvmError::NoSuchFieldError {
                 class_name: class_name.clone(),
                 field_name: field_name.clone(),
                 field_descriptor: None,
                 message:"NoSuchFieldError".to_string(),
             },
-        ));
+        ))
     }
 
 
@@ -212,17 +212,15 @@ impl Metaspace {
      * 判断一个类是否是另一个类的子类，需要考虑多级集成的问题
      */
     pub fn is_subclass(&self,class_name:&str,sub_class_name:&str) ->bool{
-        let class_id = self.class_map.get(class_name);
-        if class_id.is_some(){
-            let mut class_id = class_id.unwrap();
-            while self.classes[*class_id].super_class_name != "" {
+        if let Some(mut class_id) = self.class_map.get(class_name) {
+            while !self.classes[*class_id].super_class_name.is_empty() {
                 if self.classes[*class_id].super_class_name == sub_class_name{
                     return true;
                 }
                 class_id = &self.classes[*class_id].super_class_id;
             }
         }
-        return false;
+        false
     }
     
 }

@@ -270,7 +270,7 @@ impl Allocator<'_> {
         if size < 8 {
             size = 8;
         } else {
-            size = ((size + 7) / 8) * 8;
+            size = size.div_ceil(8) * 8;
         }
         let object_id = self.malloc(size)?;
         let start = self.heap.address_map[object_id] as usize;
@@ -564,8 +564,6 @@ impl Heap {
                 self.memory[start_index + 10],
             ];
             (Some(u32::from_be_bytes(cid)),12,self.memory[start_index + 6])
-         }else if self.memory[start_index] & 0b01000000 != 0 {
-            (None,self.memory[start_index + 7],self.memory[start_index + 6])
          }else{
             (None,self.memory[start_index + 7],self.memory[start_index + 6])
          }
@@ -730,7 +728,7 @@ impl Heap {
     }
 
     pub fn get_class(&self, reference_id: u32) -> u32 {
-        let start_index = (self.address_map[reference_id as usize] + 2 as u32) as usize;
+        let start_index = (self.address_map[reference_id as usize] + 2) as usize;
         let bytes = [
             self.memory[start_index],
             self.memory[start_index + 1],
@@ -785,7 +783,7 @@ impl Heap {
     }
 
     pub fn put_field_reference(&mut self, reference_id: u32, offset: u32, value: u32) {
-        let array = u8c::split_u32_to_u8(value as u32);
+        let array = u8c::split_u32_to_u8(value);
         let start_index = (self.address_map[reference_id as usize] + 6 + offset) as usize;
         self.memory[start_index] = array[0];
         self.memory[start_index + 1] = array[1];

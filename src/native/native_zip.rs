@@ -136,7 +136,7 @@ fn process(
                     )
                     .into());
                 }
-                s.set_level(level(heap.get_field_i32(id, offset("level")).into())?)
+                s.set_level(level(heap.get_field_i32(id, offset("level")))?)
                     .map_err(|_| invalid())?;
                 heap.put_field_i8(id, offset("setParams"), 0);
             }

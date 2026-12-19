@@ -188,8 +188,8 @@ pub(crate) fn resolve_interface_method(
 fn implementations<'a: 'b, 'b>(
     space: &'a Metaspace,
     receiver: &str,
-    name: &'b String,
-    descriptor: &'b String,
+    name: &'b str,
+    descriptor: &'b str,
 ) -> impl Iterator<Item = &'a MethodInfo> + 'b {
     let class = &space.classes[space.class_map[receiver]];
     std::iter::successors(Some(class), |c| {

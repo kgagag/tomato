@@ -107,7 +107,7 @@ pub(crate) fn box_result(
     init_class(&wrapper, stack, heap, space)?;
     let desc = format!("({})L{wrapper};", ty as char);
     let method = space
-        .get_method_from_pool(&wrapper, &"valueOf".into(), &desc)
+        .get_method_from_pool(&wrapper, "valueOf", &desc)
         .ok_or_else(invalid)?;
     push_stack_frame(stack, method)
 }

@@ -217,7 +217,7 @@ pub(super) fn target_name<'a>(
 }
 
 pub fn instanceof(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {

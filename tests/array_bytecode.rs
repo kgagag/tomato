@@ -85,7 +85,7 @@ fn array_instructions_reject_missing_operands_and_non_references() {
 fn array_opcodes_check_element_type_even_for_same_width_values() {
     use tomato::runtime::{heap::Heap, metaspace::Metaspace};
     use StackFrameValue::{Double, Float, Long, Null, Reference};
-    type Instruction = fn(&mut Vec<StackFrame>, &mut Heap, &mut Metaspace) -> Result<(), Throwable>;
+    type Instruction = fn(&mut [StackFrame], &mut Heap, &mut Metaspace) -> Result<(), Throwable>;
     let loads: [Instruction; 8] = [
         iaload, laload, faload, daload, aaload, baload, caload, saload,
     ];

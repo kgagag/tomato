@@ -63,6 +63,12 @@ pub struct Class {
     pub super_class_id:usize,
 }
 
+impl Default for Class {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Class {
     pub fn is_interface(&self) -> bool {
         const ACC_INTERFACE: u16 = 0x0200;

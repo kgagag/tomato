@@ -23,8 +23,8 @@ pub fn do_privileged(
     let owner = metaspace.classes[class_id as usize].class_name.clone();
     let (method, _) = metaspace.get_method_from_root(
         &owner,
-        &"run".to_owned(),
-        &"()Ljava/lang/Object;".to_owned(),
+        "run",
+        "()Ljava/lang/Object;",
     );
     let method = method
         .filter(|m| !MethodAccessFlag::Abstract.is_set(m.access_flag))

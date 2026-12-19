@@ -64,7 +64,7 @@ pub fn capture(
 }
 
 pub fn fill_in_stack_trace(
-    stack: &mut Vec<StackFrame>,
+    stack: &mut [StackFrame],
     heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {

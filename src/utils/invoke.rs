@@ -15,7 +15,7 @@ pub fn invoke(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let method = if method_name == "<clinit>" {
-        metaspace.get_method_from_pool(class_name, &method_name, &"()V".into())
+        metaspace.get_method_from_pool(class_name, &method_name, "()V")
     } else {
         let id = metaspace
             .class_map

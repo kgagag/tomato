@@ -220,7 +220,7 @@ pub fn as_i16(v: &StackFrameValue) -> Result<i16, Throwable> {
         StackFrameValue::Float(_) | StackFrameValue::Double(_) => {
             Err(Throwable::Exception(Exception::IllegalArgumentException("Cannot convert floating point to i16".to_string())))
         },
-        StackFrameValue::Char(data) => Ok(*data as i16),
+        StackFrameValue::Char(data) => Ok(*data),
         _ => Err(Throwable::Exception(Exception::IllegalArgumentException(format!("Cannot convert {:?} to i16", v)))),
     }
 }

@@ -81,7 +81,7 @@ impl Vm {
         )?;
         let mut entry = self
             .metaspace
-            .get_method_from_pool(&owner.into(), &name.into(), &desc.into())
+            .get_method_from_pool(owner, name, desc)
             .and_then(create_stack_frame)
             .ok_or_else(|| JvmError::no_such_method(owner, name, desc))?;
         entry.thread_object = self.metaspace.threads.main_id();
@@ -132,7 +132,7 @@ impl JavaThread {
             .lock()
             .unwrap()
             .metaspace
-            .get_method_from_pool(&"java/lang/Thread".into(), &name.into(), &desc.into())
+            .get_method_from_pool("java/lang/Thread", name, desc)
             .and_then(create_stack_frame)
             .ok_or_else(|| JvmError::no_such_method("java/lang/Thread", name, desc))?;
         entry.store_local(0, Reference(self.object_id))?;

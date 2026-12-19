@@ -5,9 +5,8 @@ pub fn fcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
     let f2 = frame.pop_float()?;
     let f1 = frame.pop_float()?;
 
-    let result = if f1.is_nan() || f2.is_nan() {
-        1 // fcmpg 遇到 NaN 返回 1
-    } else if f1 > f2 {
+    // fcmpg 遇到 NaN 时也返回 1。
+    let result = if f1.is_nan() || f2.is_nan() || f1 > f2 {
         1
     } else if f1 < f2 {
         -1
@@ -58,9 +57,8 @@ pub fn dcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
     let d2 = frame.pop_double()?;
     let d1 = frame.pop_double()?;
 
-    let result = if d1.is_nan() || d2.is_nan() {
-        1 // dcmpg 规则：NaN 时返回 1
-    } else if d1 > d2 {
+    // dcmpg 遇到 NaN 时也返回 1。
+    let result = if d1.is_nan() || d2.is_nan() || d1 > d2 {
         1
     } else if d1 < d2 {
         -1

@@ -33,7 +33,7 @@ fn array_class<'a>(frame: &StackFrame, space: &'a Metaspace) -> Result<&'a str, 
 }
 
 pub fn newarray(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -79,7 +79,7 @@ pub(crate) fn array_type(descriptor: &str) -> Option<(u8, u8, Option<&str>)> {
 }
 
 pub fn anewarray(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -136,7 +136,7 @@ fn allocate_array(
 }
 
 pub fn multianewarray(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -233,7 +233,7 @@ impl Element {
 }
 
 pub fn iastore(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -241,14 +241,14 @@ pub fn iastore(
 }
 
 pub fn lastore(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     xastore(vm_stack, heap, metaspace, Element::Long)
 }
 pub fn fastore(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -256,7 +256,7 @@ pub fn fastore(
 }
 
 pub fn dastore(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -264,7 +264,7 @@ pub fn dastore(
 }
 
 pub fn aastore(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -272,7 +272,7 @@ pub fn aastore(
 }
 
 pub fn bastore(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -280,7 +280,7 @@ pub fn bastore(
 }
 
 pub fn castore(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -288,7 +288,7 @@ pub fn castore(
 }
 
 pub fn sastore(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -318,7 +318,7 @@ fn pop_array(frame: &mut StackFrame, heap: &Heap) -> Result<u32, Throwable> {
 }
 
 fn xastore(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
     element: Element,
@@ -354,7 +354,7 @@ fn xastore(
 }
 
 pub fn iaload(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -362,7 +362,7 @@ pub fn iaload(
 }
 
 pub fn laload(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -370,7 +370,7 @@ pub fn laload(
 }
 
 pub fn faload(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -378,7 +378,7 @@ pub fn faload(
 }
 
 pub fn daload(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -386,7 +386,7 @@ pub fn daload(
 }
 
 pub fn aaload(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -394,7 +394,7 @@ pub fn aaload(
 }
 
 pub fn baload(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -402,7 +402,7 @@ pub fn baload(
 }
 
 pub fn caload(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
@@ -410,14 +410,14 @@ pub fn caload(
 }
 
 pub fn saload(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     xaload(vm_stack, heap, metaspace, Element::Short)
 }
 
-pub fn arraylength(vm_stack: &mut Vec<StackFrame>, heap: &mut Heap) -> Result<(), Throwable> {
+pub fn arraylength(vm_stack: &mut [StackFrame], heap: &mut Heap) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
     let array = pop_array(frame, heap)?;
     frame
@@ -428,7 +428,7 @@ pub fn arraylength(vm_stack: &mut Vec<StackFrame>, heap: &mut Heap) -> Result<()
 }
 
 fn xaload(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     heap: &mut Heap,
     _metaspace: &mut Metaspace,
     element: Element,

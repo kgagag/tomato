@@ -49,7 +49,7 @@ pub(super) fn invoke(
             let owner =
                 &space.classes[heap.get_object_class_id(child as usize)? as usize].class_name;
             let mut entry = space
-                .get_method_from_root(owner, &"run".into(), &"()V".into())
+                .get_method_from_root(owner, "run", "()V")
                 .0
                 .and_then(create_stack_frame)
                 .ok_or_else(|| Exception::IllegalStateException("Missing Thread.run".into()))?;

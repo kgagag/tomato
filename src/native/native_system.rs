@@ -85,15 +85,15 @@ pub fn init_properties(
     let reader = heap.alloc(stack, metaspace).object(class)? as u32;
     let load = metaspace
         .get_method_from_pool(
-            &"java/util/Properties".into(),
-            &"load".into(),
-            &"(Ljava/io/Reader;)V".into(),
+            "java/util/Properties",
+            "load",
+            "(Ljava/io/Reader;)V",
         )
         .ok_or_else(|| {
             JvmError::no_such_method("java/util/Properties", "load", "Missing JDK 8 method")
         })?;
     let ctor = metaspace
-        .get_method_from_pool(&owner, &"<init>".into(), &"(Ljava/lang/String;)V".into())
+        .get_method_from_pool(&owner, "<init>", "(Ljava/lang/String;)V")
         .ok_or_else(|| JvmError::no_such_method(&owner, "<init>", "Missing JDK 8 method"))?;
     // 栈顶先构造 StringReader，再执行 load。原参数留在调用者栈上作返回值。
     let frame = stack.last_mut().unwrap();
@@ -249,7 +249,7 @@ pub fn array_copy(
 }
 
 pub fn current_time_millis(
-    vm_stack: &mut Vec<StackFrame>,
+    vm_stack: &mut [StackFrame],
     _heap: &mut Heap,
     _metaspace: &mut Metaspace,
 ) {
@@ -374,7 +374,7 @@ pub fn perf_counter(
     let owner = "java/nio/ByteBuffer".to_owned();
     crate::classloader::class_loader::init_class(&owner, stack, heap, space)?;
     let wrap = space
-        .get_method_from_pool(&owner, &"wrap".into(), &"([B)Ljava/nio/ByteBuffer;".into())
+        .get_method_from_pool(&owner, "wrap", "([B)Ljava/nio/ByteBuffer;")
         .ok_or_else(|| JvmError::no_such_method(&owner, "wrap", "Missing ByteBuffer.wrap"))?;
     stack
         .last_mut()

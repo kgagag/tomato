@@ -55,9 +55,10 @@ pub fn define_class(
     op: &str,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    if op == "defineClass1" {
-        frame.pop_reference()?; // source
-        frame.pop_reference()?; // protectionDomain
+    if op == "defineClass1" || op == "defineClass" {
+        // ClassLoader 传入 source 和保护域，Unsafe 传入保护域和类加载器。
+        frame.pop_reference()?;
+        frame.pop_reference()?;
     }
     let (id, range) = super::native_io::byte_range(frame, heap)?;
     let bytes = range
@@ -67,6 +68,16 @@ pub fn define_class(
     frame.pop_reference()?; // Tomato 共用一张类表。
     let name = java::convert_to_rust_string(name, stack, heap, space)?.replace('.', "/");
     crate::classloader::class_loader::define_class(&name, bytes, stack, heap, space)?;
+    // 只信任 JDK 自己生成的序列化构造器，普通应用类即使同名也不享有权限。
+    if op == "defineClass"
+        && stack.len() >= 2
+        && stack[stack.len() - 1].class_name == "sun/reflect/ClassDefiner"
+        && stack[stack.len() - 2].class_name == "sun/reflect/MethodAccessorGenerator$1"
+    {
+        let class = &mut space.classes[space.class_map[&name]];
+        class.serialization_accessor =
+            class.super_class_name == "sun/reflect/SerializationConstructorAccessorImpl";
+    }
     let mirror = java::create_class_object(&name, stack, heap, space)?;
     stack.last_mut().unwrap().op_stack.push(Reference(mirror));
     Ok(())
@@ -313,6 +324,11 @@ pub fn query(
     };
     let interface = class.is_some_and(Class::is_interface);
     let value = match op {
+        "hasStaticInitializer" => Int(i32::from(class.is_some_and(|c| {
+            c.method_info
+                .iter()
+                .any(|method| method.method_name == "<clinit>")
+        }))),
         "getClassAccessFlags" => Int(class.map_or(DEFAULT_MODIFIERS, |c| c.access_flags as i32)),
         "getModifiers" => Int(class.map_or(DEFAULT_MODIFIERS, |c| {
             inner(c).map_or(c.access_flags & CLASS_MODIFIERS, |(_, flags)| flags) as i32

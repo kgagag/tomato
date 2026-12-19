@@ -18,18 +18,20 @@ LC_ALL=C awk '
 ' target/java-tests.log
 ```
 
-The recorded run produced **1,556 results, 1,556 passed, 0 failed**. A class name can appear many times because one class can report multiple results. **Check both the total and the failure count.** The process can exit with status 0 even if an individual check failed.
+The recorded run produced **1,561 results, 1,561 passed, 0 failed**. A class name can appear many times because one class can report multiple results. **Check both the total and the failure count.** The process can exit with status 0 even if an individual check failed.
 
 - [ComparisonMatrixTest](../jre/src/tomato/test/ComparisonMatrixTest.java) reports 328 input pairs.
 - [RegexMatrixTest](../jre/src/tomato/test/RegexMatrixTest.java) combines 14 patterns with 14 inputs for 196 results.
 - [TypeMatrixTest](../jre/src/tomato/test/TypeMatrixTest.java) checks 14 values against 14 target types for 196 results.
 - [ReflectArrayMatrixTest](../jre/src/tomato/test/ReflectArrayMatrixTest.java) combines 16 element types with 25 dimension sets, including zero and negative lengths and elements that are themselves arrays.
 
+[ObjectStreamTest](../jre/src/tomato/test/ObjectStreamTest.java) checks Java serialization with an explicit `serialVersionUID`, superclass constructors, transient fields, reference identity, cycles, collections, stream resets, and invalid headers. Run it with `./bin/tomato tomato/test/ObjectStreamTest`. The bundled Windows runtime lacks the SHA provider used to compute default serial version IDs. Use the [full Java 8 libraries](../README.en.md#using-a-full-java-8-runtime) for the array and default ID checks below.
+
 [JdkRuntimeTest](../jre/src/tomato/test/JdkRuntimeTest.java) covers inherited thread-local variables, two threads calling `ConcurrentHashMap.merge`, `Random.ints`, UTF-16BE encoding, widening conversions in reflective array access, and wrapping constructor exceptions.
 
 [MethodDispatchTest](../jre/src/tomato/test/MethodDispatchTest.java) covers cross-package overriding, multilevel inheritance, default interface methods, and access checks. A same-named method in another package cannot directly override a package-private method. If an intermediate class in the original package overrides it as `public`, a subclass in another package can override that method. Run `./bin/tomato tomato/test/MethodDispatchTest` to see this group alone.
 
-[test_reports.py](../tests/test_reports.py) checks console output using the built `bin/tomato` and `bin/tomato-tests.jar`. It runs `Test` and the legacy `Test0` entry point, then launches individual tests and checks class names and status line counts. Unexpected standard output from either suite entry point also fails the check. By default it checks 206 standalone entry points. Add `--loopback` for four more tests requiring local ports.
+[test_reports.py](../tests/test_reports.py) checks console output using the built `bin/tomato` and `bin/tomato-tests.jar`. It runs `Test` and the legacy `Test0` entry point, then launches individual tests and checks class names and status line counts. Unexpected standard output from either suite entry point also fails the check. By default it checks 207 standalone entry points. Add `--loopback` for four more tests requiring local ports.
 
 ```sh
 python3 tests/test_reports.py
@@ -56,7 +58,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-**All 67 Rust tests passed** in the recorded run.
+**All 70 Rust tests passed** in the recorded run.
 
 - [Instruction checks](../tests/invalid_bytecode.rs) cover empty stacks, native arguments, uninitialized locals, overwritten wide slots, and incomplete switch tables.
 - [Class file parsing](../src/classloader/class_loader.rs) covers truncating a minimal class at every byte, invalid constant pool indices, and out-of-range exception tables.
@@ -86,19 +88,20 @@ The script builds Tomato and compiles the Java 8 bytecode once in a temporary di
 | [NetworkProbe](../tests/java/NetworkProbe.java) | IPv4, IPv6, localhost, unresolved addresses, library naming, thread groups, socket options, and invalid states | 14 |
 | [AnnotationProbe](../tests/java/AnnotationProbe.java) | Annotations on classes, methods, parameters, and type uses, plus defaults, proxies, inner classes, and package objects | 12 |
 | [NioProbe](../tests/java/NioProbe.java) | 400 path combinations, directory permissions, file copies, channel reads and writes, seeking, and truncation | 414 |
+| [ObjectStreamProbe](../tests/java/ObjectStreamProbe.java) | Serialized bytes for classes with and without a static initializer, float and double arrays, and rejection of non-serializable objects | 5 |
 | [ZipProbe](../tests/java/ZipProbe.java) | Chunked compression and decompression, empty input, compression levels, raw DEFLATE, and exceptions | 31 |
 | [JarProbe](../tests/launcher/JarProbe.java) | Standalone JAR launch, class loaders, test JAR isolation, manifests, arguments, resources, inner classes, and JarFile reads | 14 |
 | InvalidBytecode | `ClassFormatError` or `VerifyError` and exit codes for malformed classes, truncated instructions, bad locals, and invalid native calls | 30 |
 | [AccessProbe](../tests/launcher/access/AccessProbe.java) | A caller compiled against a library later replaced by a more restrictive version, including field access, calls, reflection, exceptions, and initialization | 22 |
 | [OperandProbe](../tests/launcher/OperandProbe.java) | Narrow integer truncation, field and method return types, interface argument slots, and missing declarations or implementations | 17 |
-| RegressionProbe | Return codes from no-argument static `int` tests called directly in Test.java | 283 |
+| RegressionProbe | Return codes from no-argument static `int` tests called directly in Test.java | 288 |
 | WideProbe | Generated methods with more than 255 locals and jumps beyond 32 KiB | 3 |
 | [StandardStreamsProbe](../tests/java/StandardStreamsProbe.java) | UTF-8 input, object output, standard error, formatting, and unexpected output | 4 |
 | [UncaughtProbe](../tests/java/UncaughtProbe.java) | Complete uncaught exception traces, including causes and suppressed exceptions | 1 |
 
-These **2,218 checks** overlap with the regression suite. Count them separately. Missing or duplicate output, a timeout, an abnormal exit, or a mismatch makes the script exit with a nonzero status. For example, `cmp/float/4/5` identifies a comparison between elements 4 and 5 in the floating-point input array.
+These **2,228 checks** overlap with the regression suite. Count them separately. Missing or duplicate output, a timeout, an abnormal exit, or a mismatch makes the script exit with a nonzero status. For example, `cmp/float/4/5` identifies a comparison between elements 4 and 5 in the floating-point input array.
 
-If you have Gson 2.9.0 locally, enable the optional [Gson checks](../tests/gson). The script adds Gson classes only to the temporary JAR. Five extra checks cover streaming reads and writes, JSON round trips with private fields, arrays and nested objects, and invalid field values. This brings the total to **2,223 checks**.
+If you have Gson 2.9.0 locally, enable the optional [Gson checks](../tests/gson). The script adds Gson classes only to the temporary JAR. Five extra checks cover streaming reads and writes, JSON round trips with private fields, arrays and nested objects, and invalid field values. This brings the total to **2,233 checks**.
 
 ```sh
 python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
@@ -121,6 +124,17 @@ python3 tests/frameworks/run.py --tomato target/release/tomato --group Json Exce
 ```
 
 Both processes must exit normally and produce identical standard output line by line. Logs go to `target/framework-results/`. See the [individual results and dependency notes](../tests/frameworks/README.md). These 25 checks run separately from `Test.java` and the differential suite. Spring IoC uses the differential command below.
+
+### Redis and Jedis
+
+The [runner](../tests/frameworks/redis_check.py) starts a separate Redis process on an ephemeral loopback port, disables persistence, and stops it on exit. Install `redis-server` and build Tomato first. The recorded run used Redis 8.8.0, Jedis 3.9.0, and the full Java 8 libraries.
+
+```sh
+cargo build --release --locked --bin tomato
+python3 -B tests/frameworks/redis_check.py --download
+```
+
+[RedisChecks](../tests/frameworks/RedisChecks.java) covers 16 cases. Eight check ping, strings, expiration, hashes, EXEC, DISCARD, WATCH and serialized objects exchanged between the two VMs. Eight exercise connection reuse, transaction cleanup, JMX registration, waiting, reconnection, close, timeout and recovery. JMX coverage is limited to registration and removal. Reading pool attributes through JMX still fails. TLS and clustering are untested. Omit `--download` with cached dependencies. For the integrated test see [Spring Boot with Redis](../README.en.md#spring-boot-with-redis).
 
 ### MySQL JDBC and MyBatis
 
@@ -171,6 +185,6 @@ done
 python3 tests/differential.py --spring target/spring-5.3.39
 ```
 
-The script adds the Spring classes and `META-INF/spring.factories` to a temporary `tomato-tests.jar`, leaving `bin/` untouched. The message `SpringProbe: 13 matched` means all 13 results matched OpenJDK. The total is **2,231 checks** with the default suite or **2,236** when you also pass `--gson`.
+The script adds the Spring classes and `META-INF/spring.factories` to a temporary `tomato-tests.jar`, leaving `bin/` untouched. The message `SpringProbe: 13 matched` means all 13 results matched OpenJDK. The total is **2,241 checks** with the default suite or **2,246** when you also pass `--gson`.
 
 The JDK system class loader and generated proxies share the existing class table. Spring uses CGLIB to enhance the default `@Configuration` class. Calling an `@Bean` method directly on the configuration object still returns the container's singleton. These 13 tests cover IoC only. General AOP remains untested. See [Spring Boot Web](../README.en.md#spring-boot-web) for component scanning and web startup. A separate non-web application also read `application.properties` and ran a `CommandLineRunner`.

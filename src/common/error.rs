@@ -141,6 +141,7 @@ pub enum Exception {
     /// 反射操作异常
     /// 反射操作的基础异常
     ReflectiveOperationException(String),
+    InstantiationException(String),
 }
 
 /// 虚拟机错误类型
@@ -472,6 +473,7 @@ impl Exception {
             | Exception::SocketTimeoutException(msg)
             | Exception::ConnectException(msg)
             | Exception::TimeoutException(msg)
+            | Exception::InstantiationException(msg)
             | Exception::ReflectiveOperationException(msg) => msg.clone(),
 
             Exception::ArrayIndexOutOfBoundsException {
@@ -579,6 +581,7 @@ impl Exception {
             Exception::DataFormatException(_) => "DataFormatException",
             Exception::ParseException { .. } => "ParseException",
             Exception::SQLException { .. } => "SQLException",
+            Exception::InstantiationException(_) => "InstantiationException",
             Exception::ReflectiveOperationException(_) => "ReflectiveOperationException",
         }
     }

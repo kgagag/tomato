@@ -4,7 +4,9 @@
 
 需要连接 MySQL 的 [JDBC 和 MyBatis 测试](../../docs/testing.md#mysql-jdbc-和-mybatis) 由 [jdbc.py](jdbc.py) 单独运行，不占这 25 项。默认只读，批量写入和事务测试需要显式传入 `--transactions`。
 
-[Spring Boot Web 测试](../../README.md#运行-spring-boot-web) 由 [boot.py](boot.py) 单独运行。独立 HTTP 客户端访问本机内嵌 Tomcat，验证三次请求和应用关闭。
+[Redis 和 Jedis](../../docs/testing.md#redis-和-jedis) 的 16 项测试由 [redis_check.py](redis_check.py) 启动独立的临时 Redis，包含连接池和两个虚拟机互读 Java 序列化对象。
+
+[Spring Boot Web 测试](../../README.md#运行-spring-boot-web) 由 [boot.py](boot.py) 单独运行。默认每个虚拟机各跑 13 项，覆盖 JSON 订单、异常处理、缓存与应用关闭。用 `--nested` 测试 Spring Boot 2 的原始嵌套 JAR 布局。加 `--redis` 后用 Spring Data Redis 验证两端互读订单、缓存命中和失效，共 38 项。
 
 ## 复现
 

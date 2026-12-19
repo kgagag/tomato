@@ -4,7 +4,7 @@
 
 Tomato 是我用 Rust 写的 Java 8 虚拟机。它从 `.class` 文件读取字节码，逐条解释执行，自己管理 Java 堆、线程和垃圾回收。
 
-**Tomato 已经跑通了 [Spring Boot 2.7.18 Web 示例](#运行-spring-boot-web)。** 内嵌 Tomcat 监听本机端口，Spring MVC 把 `GET /hello?name=Tomato` 交给 Controller，客户端收到 HTTP 200 和 `Hello Tomato`。示例使用合并依赖的普通 JAR，暂不支持 Boot 的嵌套 JAR。
+**Tomato 已经跑通了 [Spring Boot 2.7.18 Web 示例](#运行-spring-boot-web)。** Spring MVC 接收 JSON 订单。分别运行在 OpenJDK 和 Tomato 上的两个服务可以互读订单、共享 Redis 缓存，删除订单后另一端也能看到缓存失效。普通 JAR 和 Spring Boot 2 嵌套 JAR 均已实测。
 
 想从小程序看起，可以先[跑两个线程](#快速运行)，或者把堆限制到 256 KiB，[观察一次 Full GC](docs/runtime.md#full-gc)。
 
@@ -76,7 +76,11 @@ cd tomato
 ./bin/tomato app.jar 番茄 "hello world"
 ```
 
-启动器读取清单主段，支持续行。缺少 JAR 路径、无法打开文件或读不到主类声明时，启动器以状态码 2 退出。Tomato 从应用 JAR 加载业务类和依赖类。JDK 8 的资源查找可以使用清单的 `Class-Path`，例如让 Spring 从目录扫描组件。暂不支持直接启动 Spring Boot 嵌套 JAR。
+启动器读取清单主段，支持续行。缺少 JAR 路径、无法打开文件或读不到主类声明时，启动器以状态码 2 退出。Tomato 从应用 JAR 加载业务类和依赖类。JDK 8 的资源查找可以使用清单的 `Class-Path`，例如让 Spring 从目录扫描组件。
+
+**Spring Boot 2 嵌套 JAR**　遇到 `org.springframework.boot.loader.JarLauncher` 时，Tomato 读取 `Start-Class` 并直接调用应用的 `main`。[启动器](src/classloader/boot_jar.rs) 自动在私有临时目录展开 `BOOT-INF/classes` 和各个依赖 JAR，按 `BOOT-INF/classpath.idx` 排序，未指定时沿用包内顺序。依赖保持独立，原包不变。程序正常退出时清理临时目录，强制终止可能留下临时文件。
+
+可选的同名 `<jar>.d/` 目录在类路径最前面，能覆盖类和资源，只使用可信目录。嵌套包启动时设置 `spring.backgroundpreinitializer.ignore=true`，避免后台预热线程在类初始化期间与主线程争抢 JAR 锁。此模式使用 Tomato 的共享类表，未实现 Boot 专用类加载器隔离或嵌套 URL 协议。
 
 只改 Rust 时，用 `cargo run --locked -- tomato/test/Test` 编译并运行最新代码。修改 Java 源码后需要重新打包 `tomato-tests.jar`，可以重跑 `./build.sh`。
 
@@ -146,23 +150,43 @@ public String hello(@RequestParam("name") String name) {
 TOMATO_JAVA8_HOME=/path/to/jdk8 ./build.sh
 cargo build --release --locked --bin tomato
 python3 -B tests/frameworks/boot.py --download
+python3 -B tests/frameworks/boot.py --nested --download
 ```
 
-[boot.py](tests/frameworks/boot.py) 从 Maven Central 补齐缺少的依赖，把应用、依赖和合并后的 `META-INF/spring.factories` 打进同一个临时 JAR。脚本先用 OpenJDK 运行，再用 Tomato 运行，两边的堆上限都设为 128 MiB。依赖已缓存时可以省略 `--download`。
+[boot.py](tests/frameworks/boot.py) 从 Maven Central 补齐缺少的依赖，把应用、依赖和合并后的 `META-INF/spring.factories` 打进同一个临时 JAR。加上 `--nested` 后保留每个依赖 JAR，使用官方 Boot 2.7.18 启动器打包。脚本先用 OpenJDK 运行，再用 Tomato 运行，两边的堆上限都设为 128 MiB。依赖已缓存时可以省略 `--download`。
 
-Python 客户端分别向两个服务发送三次请求，逐次核对 HTTP 200 和响应正文，再通知容器关闭并检查退出状态。以下是 Tomato 通过时的输出。
+默认使用内存存储和本地缓存。Python 客户端向每个服务发送 12 次请求，再检查应用关闭。[订单接口](tests/frameworks/OrderController.java) 覆盖 Jackson 解析 JSON、Service 注入、路径参数和 `@RestControllerAdvice` 异常处理。连续查两次同一订单时，`@Cacheable` 让查询方法只执行一次。删除后，`@CacheEvict` 清除缓存，再查必须返回 404。
 
 ```text
 tomato
 tomato/test/BootHttpTomato passed
 tomato/test/BootHttpSpring passed
 tomato/test/BootHttpAgain passed
+tomato/test/BootBadJson passed
+tomato/test/BootBadQuantity passed
+tomato/test/BootCreate passed
+tomato/test/BootFind passed
+tomato/test/BootFindAgain passed
+tomato/test/BootCacheHit passed
+tomato/test/BootDelete passed
+tomato/test/BootMissing passed
+tomato/test/BootCacheEvict passed
 tomato/test/BootClose passed
 ```
 
+### Spring Boot 接入 Redis
+
+安装 `redis-server` 后运行以下命令。脚本在本机回环地址上启动独立的临时 Redis，关闭持久化。
+
+```sh
+python3 -B tests/frameworks/boot.py --redis --download
+```
+
+脚本同时启动两个启用 `redis` 配置的 Spring Boot 服务。Spring Boot 自动配置 Jedis 和 Spring Data Redis 2.7.18。[RedisOrderStore](tests/frameworks/RedisOrderStore.java) 用 `StringRedisTemplate` 生成订单号，用 `RedisTemplate` 保存可序列化的订单。两个服务各跑 13 项检查，另外 12 项验证双向互读、跨进程缓存命中和删除后失效。结束时脚本关闭两个应用和临时 Redis。
+
 ### 用浏览器或 curl 访问
 
-自动测试结束后会删除临时 JAR。想自己发请求，可以在项目根目录运行下面的命令，复用同一套打包逻辑生成 `target/boot-web.jar`。如果本地已有这个文件，直接执行最后一行即可。
+自动测试结束后会删除临时 JAR。想自己发请求，可以在项目根目录运行下面的命令，复用同一套打包逻辑生成 `target/boot-web.jar`。更新示例后需要重新打包。
 
 ```sh
 PYTHONPATH=tests/frameworks python3 -B - <<'PYTHON'
@@ -182,9 +206,13 @@ PYTHON
 
 ```sh
 curl -i 'http://127.0.0.1:58933/hello?name=Tomato'
+curl -i -H 'Content-Type: application/json' -d '{"product":"Tomato","quantity":3}' 'http://127.0.0.1:58933/orders'
+curl -i 'http://127.0.0.1:58933/orders/1'
+curl -i 'http://127.0.0.1:58933/orders/1'
+curl -i 'http://127.0.0.1:58933/orders/reads'
 ```
 
-返回启动服务的终端，按回车关闭 Tomcat。看到 `tomato/test/BootClose passed` 表示应用上下文已关闭。
+刚启动的服务中，首笔订单的 ID 是 `1`。连续查询两次后，最后一条命令应返回 `{"reads":1}`。返回启动服务的终端，按回车关闭 Tomcat。看到 `tomato/test/BootClose passed` 表示应用上下文已关闭。
 
 ### 一次请求怎样进入 Controller
 
@@ -192,11 +220,11 @@ curl -i 'http://127.0.0.1:58933/hello?name=Tomato'
 2. Tomcat 解析 HTTP 请求，交给 Spring MVC 的 `DispatcherServlet`。Spring MVC 匹配 `/hello`，把查询参数 `name` 传给上面的 `hello()`。
 3. Tomato 执行方法的字节码，得到字符串。Spring MVC 把它写入响应，Tomcat 再通过网络通道发给客户端。
 
-**已知限制**　测试使用普通 JAR，不能直接运行含 `BOOT-INF/lib` 的嵌套 JAR。复测时有一次启动失败，`SimpleFormatter` 初始化期间与其他线程竞争锁，触发 `Contended monitor during nested class initialization`。随后连续 8 次冷启动均通过，这个[类初始化限制](#当前边界)仍然存在。
+**已知限制**　普通 JAR 测试中曾遇到两次偶发启动失败，一次是 `SimpleFormatter` 在[类初始化时竞争锁](#当前边界)，另一次是 `ZoneInfoFile` 初始化失败。后者在随后 8 次冷启动中未复现，原因还未确认。
 
 ## 若依 RuoYi 支持情况
 
-Tomato 已启动[若依（RuoYi）4.8.4](https://github.com/yangzongzhuan/RuoYi/tree/cb0a9123cb9a95ea0dc2755387b111e34b0ad905) （`springboot2` 分支）的 `RuoYiApplication`。实测 Spring 初始化了 Shiro、MyBatis 和 Druid，连接本机 MySQL，内嵌 Tomcat 在 8089 端口响应 `GET /login`，返回 HTTP 200 和若依登录表单。
+Tomato 已启动[若依（RuoYi）4.8.4](https://github.com/yangzongzhuan/RuoYi/tree/cb0a9123cb9a95ea0dc2755387b111e34b0ad905) （`springboot2` 分支）的 `RuoYiApplication`。实测 Spring 初始化了 Shiro、MyBatis 和 Druid，连接本机 MySQL，原版嵌套 JAR 启动的内嵌 Tomcat 在 8090 端口响应 `GET /login`，返回 HTTP 200 和若依登录表单。
 
 另用同一份 Java 8 字节码在 Tomato 和 OpenJDK 17 上做了三项业务逻辑对照测试，以下三项均通过。
 
@@ -206,25 +234,24 @@ Tomato 已启动[若依（RuoYi）4.8.4](https://github.com/yangzongzhuan/RuoYi/
 | `SysUser.isAdmin()` | 用户 ID 为 1 时返回 `true`，为 2 时返回 `false` |
 | `AjaxResult` | 检查成功、警告和错误三种状态，确认成功响应的 `data` 保留了传入的菜单树 |
 
-直接运行原版 `ruoyi-admin.jar` 仍会在 Spring Boot 的 `JarLauncher` 报错 `Unable to determine code source archive`。[打包脚本](tests/frameworks/ruoyi.py) 将应用类与依赖类合到普通 JAR，合并 Spring 配置，展开资源供框架扫描。测试包保留若依原始字节码，单独配置日志目录和 Ehcache 内存缓存，并增加一个验证码图片接口。
+### 直接运行原版若依 JAR
 
-先按上面的 Spring Boot 示例准备完整的 Java 8 运行库。以下命令假设若依与 Tomato 目录同级，若依已完成 Maven 打包、建表，并在项目外的私有配置文件中设置了本地数据源。打包目标必须是新目录。
+先准备完整的 Java 8 类库和发布版 Tomato。以下示例假设同级目录的若依已完成 Maven 打包和建表，数据库配置在项目外的私有文件中。在 Tomato 根目录准备一次本地环境。已经有软链接和 `ruoyi-admin.jar.d/` 的机器可以跳过这一步。
 
 ```sh
-python3 tests/frameworks/ruoyi.py ../RuoYi/ruoyi-admin/target/ruoyi-admin.jar target/ruoyi-web
-config="$(cd ../RuoYi/.local && pwd)/local.properties"
-cd target/ruoyi-web
-../../bin/tomato -Xmx512m -jar "$PWD/ruoyi.jar" \
-  --server.address=127.0.0.1 --server.port=8089 \
-  --spring.config.additional-location="file:$config" \
-  --logging.config=classpath:logback.xml --ruoyi.profile="$PWD/upload"
+ln -s ../RuoYi/ruoyi-admin/target/ruoyi-admin.jar ruoyi-admin.jar
+python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.local/local.properties
 ```
 
-看到 `若依启动成功` 后访问 [登录页](http://localhost:8089/login)。首次创建会话时，浏览器识别库还要加载大量规则，可能需要几分钟。
+之后每次启动只需一条命令。
 
-**验证码适配**　Tomato 尚未实现 Kaptcha 依赖的 AWT 字体和绘图接口。打包时由本机 JDK [生成字形](tests/frameworks/ruoyi/BuildGlyphs.java)。运行时，带 `type` 参数的验证码请求由[测试包的控制器](tests/frameworks/ruoyi/TomatoCaptchaController.java)处理，使用若依配置的 Kaptcha 生成题目，将校验值存入原有会话，交给 Shiro 验证。[图片渲染器](tests/frameworks/ruoyi/CaptchaPng.java)在 Tomato 上生成 160 × 60 的 PNG。此适配仅用于本地演示。
+```sh
+./bin/tomato -Xmx512m -jar ruoyi-admin.jar
+```
 
-在项目根目录运行 `python3 tests/frameworks/ruoyi/check.py` 可检查算术、换图和字符验证码的图片格式及缓存策略。脚本不会提交登录表单。
+看到 `若依启动成功` 后访问[登录页](http://127.0.0.1:8090/login)。[准备脚本](tests/frameworks/ruoyi.py) 不会重打包。它在原包旁边创建本地目录，设置回环端口、日志路径和 Ehcache 内存缓存，并放入[验证码控制器](tests/frameworks/ruoyi/TomatoCaptchaController.java)。首次请求验证码时，浏览器识别库要初始化大量规则，可能需要几分钟。本机 JDK 在准备时生成字形，运行时 Tomato 绘制 PNG，若依和 Shiro 仍负责出题和校验。这个适配器只用于本地演示，Tomato 的原生 AWT 绘图功能仍不完整。
+
+运行 `python3 -B tests/frameworks/ruoyi/check.py --port 8090` 检查验证码图片格式、刷新与缓存策略，不提交登录表单。
 
 ## 如何检查一次构建
 
@@ -239,20 +266,22 @@ python3 tests/test_reports.py
 git status --short
 ```
 
-本次实测通过 67 项 Rust 测试和 1,556 项 Java 检查。脚本还核对了旧入口和 206 个独立程序，结果有重叠，详见[回归测试](docs/testing.md#运行和增加回归测试)。
+本次实测通过 70 项 Rust 测试和 1,561 项 Java 检查。脚本还核对了旧入口和 207 个独立程序，结果有重叠，详见[回归测试](docs/testing.md#运行和增加回归测试)。
 
-[差分测试](docs/testing.md#与-openjdk-做差分测试)默认与 OpenJDK 比较 2,218 项结果，同时启用 Gson 和 Spring IoC 时共 2,236 项。这套测试需要另行准备完整的 Java 8 类库。
+[差分测试](docs/testing.md#与-openjdk-做差分测试)默认与 OpenJDK 比较 2,228 项结果，同时启用 Gson 和 Spring IoC 时共 2,246 项。这套测试需要另行准备完整的 Java 8 类库。
 
 ## 测过哪些框架和类库
 
-在 macOS 上，Tomato 使用 Linux 版 Amazon Corretto 8 类库运行以下用例，并与 OpenJDK 17 比较结果。表中列出各组通过的检查。Spring Boot Web、Spring IoC 和数据库测试分别运行，其他 5 组共 25 项由同一脚本运行。点击场景名称可查看测试代码。
+在 macOS 上，Tomato 使用 Linux 版 Amazon Corretto 8 类库运行以下用例，并与 OpenJDK 17 比较结果。表中列出各组通过的检查。Spring Boot Web、Spring IoC、MySQL 和 Redis 测试分别运行，其他 5 组共 25 项由同一脚本运行。点击场景名称可查看测试代码。
 
 | 场景 | 实测框架和类库 | 验证了什么 | 通过 |
 | --- | --- | --- | ---: |
-| [Spring Boot Web](tests/frameworks/BootChecks.java) | Spring Boot 2.7.18、Spring MVC 5.3.39、Tomcat 9.0.83 | 内嵌 Tomcat 接收 3 次 HTTP 请求，核对状态码和参数对应的正文，关闭应用。见[复现步骤与启动限制](#运行-spring-boot-web) | 4/4 |
+| [Spring Boot Web](tests/frameworks/BootChecks.java) | Spring Boot 2.7.18、Spring MVC 5.3.39、Tomcat 9.0.83、Jackson 2.17.2 | HTTP、JSON 订单、异常处理、缓存与关闭。见[复现步骤](#运行-spring-boot-web) | 每个虚拟机 13/13 |
+| [Spring Boot 接入 Redis](tests/frameworks/RedisOrderStore.java) | Spring Data Redis 2.7.18、Jedis 3.9.0 | 两边分别运行 Web 测试，双向互读序列化订单，验证跨进程缓存命中和失效 | 两端共 38/38 |
 | [Spring IoC](tests/spring/SpringProbe.java) | Spring Framework 5.3.39 | 构造器注入、`@Autowired`、`@Configuration`、`@Bean`、单例与原型作用域、初始化与销毁 | 13/13 |
 | [MySQL JDBC](tests/frameworks/JdbcChecks.java) | MySQL Connector/J 8.3.0 | TLS、中文、预编译参数、金额、日期、空值、SQL 异常恢复、关闭连接，另在临时表验证批处理和事务 | 13/13 |
 | [MyBatis](tests/frameworks/ItemMapper.xml) | MyBatis 3.5.16 | Mapper 接口代理、注解查询、XML 的 `resultMap` 和 `<choose>` 两个分支 | 3/3 |
+| [Redis](docs/testing.md#redis-和-jedis) | Jedis 3.9.0、Redis 8.8.0 | 字符串、自动过期、哈希、事务、WATCH、连接池、断线重连、两个虚拟机互读 Java 对象 | 16/16 |
 | [JSON](tests/frameworks/JsonChecks.java) | Gson 2.9.0、Jackson 2.17.2、Fastjson2 2.0.53、Hutool 5.8.38 | 含中文、换行和整数数组的对象序列化与反序列化，Jackson 流式解析 | 5/5 |
 | [HTTP](tests/frameworks/NetChecks.java) | Apache HttpClient 4.5.13、HttpCore 4.4.13、OkHttp 3.14.9、Okio 1.17.5、Hutool 5.8.38 | 向本机服务发送 GET 请求，解析响应并核对中文正文 | 5/5 |
 | [文件](tests/frameworks/FileChecks.java) | Apache Commons IO 2.15.0、Okio 1.17.5、Hutool 5.8.38 | UTF-8 文件读写、文件与流复制、路径规范化和扩展名提取 | 5/5 |

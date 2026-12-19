@@ -1,4 +1,5 @@
 """Smoke test the local Tomato captcha endpoint without solving or submitting a challenge."""
+import argparse
 from http.client import HTTPConnection
 from http.cookies import SimpleCookie
 import struct
@@ -26,10 +27,13 @@ def check_png(data):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8089)
+    args = parser.parse_args()
     cookies = SimpleCookie()
     seen = set()
     for n, kind in enumerate(("math", "math", "char")):
-        conn = HTTPConnection("127.0.0.1", 8089, timeout=420)
+        conn = HTTPConnection("127.0.0.1", args.port, timeout=420)
         try:
             headers = {"Cookie": "; ".join(c.OutputString(attrs=[]) for c in cookies.values())}
             conn.request("GET", f"/captcha/captchaImage?type={kind}&s={n}", headers=headers)

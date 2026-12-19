@@ -20,7 +20,7 @@ pub fn init_properties(
     use crate::common::{stack_frame::push_stack_frame, value::StackFrameValue::Reference};
     let dir = std::env::current_dir().map_err(super::native_io::io_error)?;
     use crate::classloader::class_loader::{
-        application_path, boot_jars, bootstrap_jar, runtime_jar,
+        application_paths, boot_jars, bootstrap_jar, runtime_jar,
     };
     let rt = runtime_jar(&dir, "rt.jar");
     let home = rt.parent().unwrap_or(&dir);
@@ -41,7 +41,8 @@ pub fn init_properties(
     }
     let boot_path = std::env::join_paths(jars)
         .map_err(|e| Exception::IllegalArgumentException(e.to_string()))?;
-    let app = application_path(&dir);
+    let app = std::env::join_paths(application_paths(&dir))
+        .map_err(|e| Exception::IllegalArgumentException(e.to_string()))?;
     // 让 JDK 自己填充传入的 Properties。使用 Reader 保留路径中的非 ASCII 字符。
     let mut text = String::new();
     for (key, value) in [
@@ -78,6 +79,11 @@ pub fn init_properties(
                 .replace('\n', "\\n"),
         );
         text.push('\n');
+    }
+    if crate::classloader::class_loader::is_boot_application() {
+        // 嵌套执行 <clinit> 时不能等待另一个线程持有的 JarFile 锁。
+        // 关闭 Boot 2 的后台预热，交给应用按需初始化。
+        text.push_str("spring.backgroundpreinitializer.ignore=true\n");
     }
     let data = java::create_string_object(text, stack, heap, metaspace)?;
     let owner = "java/io/StringReader".to_owned();

@@ -28,8 +28,10 @@ pub fn _new(
             .ok_or_else(|| frame.verify_error("Invalid type reference"))?
             .clone();
         let class = class_loader::find_class(&name, vm_stack, heap, metaspace)?;
-        super::access::check_class(&vm_stack[frame_index].class_name, class)?;
         let id = class.id;
+        if !metaspace.classes[caller].serialization_accessor {
+            super::access::check_class(&vm_stack[frame_index].class_name, &metaspace.classes[id])?;
+        }
         metaspace.classes[caller].new_classes.insert(index, id);
         id
     };

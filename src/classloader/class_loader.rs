@@ -1,3 +1,4 @@
+use super::boot_jar;
 use crate::classfile::class::CodeAttribute;
 use crate::classfile::class::ConstantPoolInfo;
 use crate::classfile::class::ExceptionTable;
@@ -23,7 +24,8 @@ use std::io;
 use std::io::BufReader;
 use std::io::Cursor;
 use std::io::Read;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use zip::read::ZipArchive;
 
 // 读一个字段或形参类型，返回尚未消费的描述符。维数在转换为 u8 之前检查。
@@ -111,7 +113,7 @@ fn with_archive<T>(
     })
 }
 
-fn read_jar_entry(jar_path: &str, name: &str) -> Option<Vec<u8>> {
+pub(super) fn read_jar_entry(jar_path: &str, name: &str) -> Option<Vec<u8>> {
     with_archive(jar_path, |archive| {
         let mut entry = archive.by_name(name).ok()?;
         let mut buffer = Vec::new();
@@ -137,9 +139,13 @@ pub(crate) fn runtime_jar(dir: &std::path::Path, name: &str) -> std::path::PathB
 }
 
 // 命令行启动一次只运行一个应用，所有 Java 线程共享相同的入口 JAR。
-static APPLICATION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+enum Application {
+    Jar(PathBuf),
+    Boot(boot_jar::BootJar),
+}
+static APPLICATION: OnceLock<Application> = OnceLock::new();
 
-pub fn open_application(path: String) -> Result<String, String> {
+pub fn open_application(path: String) -> Result<(String, Option<boot_jar::Directory>), String> {
     let manifest = read_jar_entry(&path, "META-INF/MANIFEST.MF")
         .ok_or_else(|| format!("-jar 无法读取 {path} 或缺少 META-INF/MANIFEST.MF"))?;
     // 续行的第一个空格不属于属性值。只查主段，忽略各条目的属性。
@@ -148,23 +154,40 @@ pub fn open_application(path: String) -> Result<String, String> {
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace("\n ", "");
-    let main = text
-        .lines()
-        .take_while(|line| !line.is_empty())
-        .filter_map(|line| line.split_once(':'))
-        .find(|(key, _)| key.eq_ignore_ascii_case("Main-Class"))
-        .map(|(_, value)| value.trim().replace('.', "/"))
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| format!("-jar {path} 的清单缺少 Main-Class"))?;
-    APPLICATION.set(path).map_err(|_| "-jar 重复设置应用路径")?;
-    Ok(main)
+    let attribute = |name: &str| {
+        text.lines()
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim().replace('.', "/"))
+            .filter(|name| !name.is_empty())
+    };
+    let main =
+        attribute("Main-Class").ok_or_else(|| format!("-jar {path} 的清单缺少 Main-Class"))?;
+    let (application, main, dir) = if main == "org/springframework/boot/loader/JarLauncher" {
+        let start = attribute("Start-Class")
+            .ok_or_else(|| format!("-jar {path} 的清单缺少 Start-Class"))?;
+        let (app, dir) = boot_jar::unpack(&path).map_err(|e| format!("-jar {path}: {e}"))?;
+        (Application::Boot(app), start, Some(dir))
+    } else {
+        (Application::Jar(path.into()), main, None)
+    };
+    APPLICATION
+        .set(application)
+        .map_err(|_| "-jar 重复设置应用路径")?;
+    Ok((main, dir))
+}
+
+pub(crate) fn is_boot_application() -> bool {
+    matches!(APPLICATION.get(), Some(Application::Boot(_)))
 }
 
 // -jar 模式只加载指定应用。直接指定类名时，默认用项目的测试包。
-pub(crate) fn application_path(dir: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn application_paths(dir: &Path) -> Vec<PathBuf> {
     match APPLICATION.get() {
-        Some(jar) => dir.join(jar),
-        None => runtime_jar(dir, "tomato-tests.jar"),
+        Some(Application::Boot(app)) => app.paths.clone(),
+        Some(Application::Jar(path)) => vec![dir.join(path)],
+        None => vec![runtime_jar(dir, "tomato-tests.jar")],
     }
 }
 
@@ -202,9 +225,21 @@ pub(crate) fn bootstrap_jar(name: &str) -> Option<std::path::PathBuf> {
 pub(crate) fn package_source(package: &str) -> Option<String> {
     let dir = env::current_dir().ok()?;
     let mut paths = boot_jars(&dir);
-    paths.push(application_path(&dir));
+    paths.extend(application_paths(&dir));
     for path in paths {
         let name = path.to_string_lossy();
+        if path.is_dir() {
+            if boot_jar::valid_path(package)
+                && std::fs::read_dir(path.join(package)).is_ok_and(|mut files| {
+                    files.any(|f| {
+                        f.is_ok_and(|f| f.path().extension().is_some_and(|ext| ext == "class"))
+                    })
+                })
+            {
+                return Some(name.into_owned());
+            }
+            continue;
+        }
         let found = with_archive(&name, |jar| {
             jar.file_names()
                 .find(|entry| {
@@ -222,17 +257,26 @@ pub(crate) fn package_source(package: &str) -> Option<String> {
 }
 
 fn get_class_from_disk(name: &str) -> Result<Vec<u8>, Throwable> {
-    let source = bootstrap_jar(name).or_else(|| {
-        if name.starts_with("java/") {
-            return None;
+    let entry = format!("{name}.class");
+    let bytes = if let Some(path) = bootstrap_jar(name) {
+        read_jar_entry(&path.to_string_lossy(), &entry)
+    } else if name.starts_with("java/") {
+        None
+    } else {
+        match APPLICATION.get() {
+            Some(Application::Boot(app)) => app.read_class(&entry),
+            Some(Application::Jar(path)) => read_jar_entry(&path.to_string_lossy(), &entry),
+            None => env::current_dir().ok().and_then(|dir| {
+                read_jar_entry(
+                    &runtime_jar(&dir, "tomato-tests.jar").to_string_lossy(),
+                    &entry,
+                )
+            }),
         }
-        Some(application_path(&env::current_dir().ok()?))
-    });
-    source
-        .and_then(|path| read_jar_entry(&path.to_string_lossy(), &format!("{name}.class")))
-        .ok_or_else(|| {
-            JvmError::no_class_def_found(name, format!("Class {name} not found"), None).into()
-        })
+    };
+    bytes.ok_or_else(|| {
+        JvmError::no_class_def_found(name, format!("Class {name} not found"), None).into()
+    })
 }
 
 // 只读 class 文件，不注册类或执行静态初始化。

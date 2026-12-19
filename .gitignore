@@ -21,3 +21,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+
+# Local Spring Boot demo and machine-specific Spring profiles
+/ruoyi-admin.jar
+/ruoyi-admin.jar.d/

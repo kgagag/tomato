@@ -29,6 +29,7 @@ pub(crate) struct ParameterLayout {
 pub struct Class {
     pub init_state: InitState,
     pub(crate) lambda_host: Option<usize>,
+    pub(crate) serialization_accessor: bool,
     pub magic: u32,
     pub minor_version: u16,
     pub major_version: u16,
@@ -96,6 +97,7 @@ impl Class {
         Self {
             init_state: InitState::Loaded,
             lambda_host: None,
+            serialization_accessor: false,
             magic: 0,
             minor_version: 0,
             major_version: 0,

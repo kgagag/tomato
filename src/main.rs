@@ -11,7 +11,7 @@ use tomato::{
     runtime::vm::{JavaThread, Vm},
     utils::java_cmd::JavaCommand,
 };
-fn main() {
+fn main() -> std::process::ExitCode {
     env_logger::Builder::from_default_env()
         .format_timestamp(Some(env_logger::TimestampPrecision::Millis))
         .format_module_path(true)
@@ -21,7 +21,7 @@ fn main() {
         eprintln!("{message}");
         std::process::exit(1);
     });
-    let class = match cmd.jar_path {
+    let (class, _boot_dir) = match cmd.jar_path {
         Some(path) => class_loader::open_application(path).unwrap_or_else(|message| {
             eprintln!("{message}");
             std::process::exit(2);
@@ -30,18 +30,21 @@ fn main() {
             eprintln!("-jar 缺少 JAR 文件路径");
             std::process::exit(2);
         }
-        None => cmd
-            .main_class
-            .unwrap_or_else(|| "tomato/test/Test".into())
-            .replace('.', "/"),
+        None => (
+            cmd.main_class
+                .unwrap_or_else(|| "tomato/test/Test".into())
+                .replace('.', "/"),
+            None,
+        ),
     };
     if let Err(error) = run(class, cmd.app_args, limit, cmd.vm_options) {
         if !matches!(error, Throwable::JavaObject(_)) {
             let name = tomato::exception::class_name(&error).replace('/', ".");
             eprintln!("{name}: {}", error.message());
         }
-        std::process::exit(1);
+        return std::process::ExitCode::FAILURE;
     }
+    std::process::ExitCode::SUCCESS
 }
 
 fn run(

@@ -499,6 +499,11 @@ public class Test {
         reportTest("BigDecimal", BigDecimalTest.test());
         reportTest("ByteArrayStream", ByteArrayStreamTest.test());
         reportTest("DataStream", DataStreamTest.test());
+        reportTest("ObjectStream", ObjectStreamTest.testConstructor());
+        reportTest("ObjectStream", ObjectStreamTest.testReferences());
+        reportTest("ObjectStream", ObjectStreamTest.testCollections());
+        reportTest("ObjectStream", ObjectStreamTest.testReset());
+        reportTest("ObjectStream", ObjectStreamTest.testInvalidHeader());
         reportTest("Base64", Base64Test.test());
         reportTest("UUID", UUIDTest.test());
         reportTest("StringTokenizer", StringTokenizerTest.test());

@@ -96,7 +96,31 @@ fn invoke_native(
     );
 
     match key {
-        ("sun/management/VMManagementImpl", "initOptionalSupportFields", "()V") => Ok(()),
+        // Tomato 直接读取类元数据，无需预先缓存 JNI 字段 ID。
+        ("java/io/ObjectStreamClass", "initNative", "()V") => Ok(()),
+        ("java/io/ObjectOutputStream", "floatsToBytes", "([FI[BII)V")
+        | ("java/io/ObjectOutputStream", "doublesToBytes", "([DI[BII)V")
+        | ("java/io/ObjectInputStream", "bytesToFloats", "([BI[FII)V")
+        | ("java/io/ObjectInputStream", "bytesToDoubles", "([BI[DII)V") => {
+            native_io::object_stream_floats(vm_stack.last_mut().unwrap(), heap, key.1)
+        }
+        ("sun/management/MemoryImpl", "getMemoryManagers0", "()[Ljava/lang/management/MemoryManagerMXBean;")
+        | ("sun/management/MemoryImpl", "getMemoryPools0", "()[Ljava/lang/management/MemoryPoolMXBean;") => {
+            super::native_management::memory_beans(vm_stack, heap, metaspace, key.1)
+        }
+        ("sun/management/VMManagementImpl", "isThreadCpuTimeEnabled" | "isThreadAllocatedMemoryEnabled", "()Z") => {
+            let frame = vm_stack.last_mut().unwrap();
+            frame.pop_reference()?;
+            frame.op_stack.push(StackFrameValue::Int(0));
+            Ok(())
+        }
+        ("jdk/internal/platform/CgroupMetrics", "isUseContainerSupport", "()Z") => {
+            // Tomato 不从 Linux cgroup 读取资源限制。
+            vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Int(0));
+            Ok(())
+        }
+        ("sun/management/OperatingSystemImpl", "initialize" | "initialize0", "()V")
+        | ("sun/management/VMManagementImpl", "initOptionalSupportFields", "()V") => Ok(()),
         ("sun/management/VMManagementImpl", "getVersion0", "()Ljava/lang/String;")
         | ("sun/management/VMManagementImpl", "getProcessId", "()I")
         | ("sun/management/VMManagementImpl", "getStartupTime" | "getUptime0", "()J")
@@ -248,6 +272,18 @@ fn invoke_native(
          "(Ljava/lang/invoke/MemberName;Ljava/lang/Class;)Ljava/lang/invoke/MemberName;") => {
             super::native_access::resolve_handle(vm_stack, heap, metaspace)
         }
+        ("sun/misc/VM", "latestUserDefinedLoader" | "latestUserDefinedLoader0", "()Ljava/lang/ClassLoader;") => {
+            // Tomato 目前只有一个应用类加载器。
+            let loader = if vm_stack.iter().rev().any(|frame| {
+                crate::classloader::class_loader::bootstrap_jar(&frame.class_name).is_none()
+            }) {
+                metaspace.classes[metaspace.class_map["java/lang/ClassLoader"]].field_info["scl"].value
+            } else {
+                StackFrameValue::Null
+            };
+            vm_stack.last_mut().unwrap().op_stack.push(loader);
+            Ok(())
+        }
         ("sun/misc/VM", "initialize", "()V") | ("java/lang/System", "registerNatives", "()V") => Ok(()),
         ("sun/misc/Signal", "findSignal", "(Ljava/lang/String;)I") => {
             // 不接管宿主进程的信号，Terminator 会跳过不支持的信号。
@@ -300,13 +336,28 @@ fn invoke_native(
         | ("sun/misc/Unsafe", "putLong", "(JJ)V") => {
             super::native_unsafe::memory(vm_stack.last_mut().unwrap(), heap, key.1)
         }
-        ("sun/misc/Unsafe", "ensureClassInitialized", "(Ljava/lang/Class;)V") => {
+        ("sun/misc/Unsafe", "allocateInstance", "(Ljava/lang/Class;)Ljava/lang/Object;")
+        | ("sun/misc/Unsafe", "ensureClassInitialized", "(Ljava/lang/Class;)V") => {
             let frame = vm_stack.last_mut().unwrap();
             let mirror = native_io::pop_ref(frame)?;
             frame.pop_reference()?;
             let name = super::native_access::class_name(mirror, heap, metaspace)?;
-            if !name.starts_with('[') && !crate::interpreter::instructions::opcode_instanceof::primitive(&name) {
-                crate::classloader::class_loader::init_class(&name, vm_stack, heap, metaspace)?;
+            let allocate = key.1 == "allocateInstance";
+            if name.starts_with('[') || crate::interpreter::instructions::opcode_instanceof::primitive(&name) {
+                if allocate {
+                    return Err(Exception::InstantiationException(name).into());
+                }
+                return Ok(());
+            }
+            let class = crate::classloader::class_loader::init_class(&name, vm_stack, heap, metaspace)?;
+            if allocate {
+                // Unsafe 只分配对象，不调用实例构造器。
+                if class.is_interface() || MethodAccessFlag::Abstract.is_set(class.access_flags) {
+                    return Err(Exception::InstantiationException(name).into());
+                }
+                let class_id = class.id;
+                let id = heap.alloc(vm_stack, metaspace).object(class_id)?;
+                vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id as u32));
             }
             Ok(())
         }
@@ -402,7 +453,8 @@ fn invoke_native(
         ("java/lang/ProcessEnvironment", "environmentBlock", "()Ljava/lang/String;") => {
             native_system::environment_block(vm_stack, heap, metaspace)
         }
-        ("java/lang/reflect/Proxy", "defineClass0", "(Ljava/lang/ClassLoader;Ljava/lang/String;[BII)Ljava/lang/Class;")
+        ("sun/misc/Unsafe", "defineClass", "(Ljava/lang/String;[BIILjava/lang/ClassLoader;Ljava/security/ProtectionDomain;)Ljava/lang/Class;")
+        | ("java/lang/reflect/Proxy", "defineClass0", "(Ljava/lang/ClassLoader;Ljava/lang/String;[BII)Ljava/lang/Class;")
         | ("java/lang/ClassLoader", "defineClass1", "(Ljava/lang/String;[BIILjava/security/ProtectionDomain;Ljava/lang/String;)Ljava/lang/Class;") => {
             super::native_reflect::define_class(vm_stack, heap, metaspace, key.1)
         }
@@ -472,7 +524,8 @@ fn invoke_native(
         | ("java/lang/Class", "isAssignableFrom", "(Ljava/lang/Class;)Z") => {
             super::native_class::test_type(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
         }
-        ("sun/reflect/Reflection", "getClassAccessFlags", "(Ljava/lang/Class;)I")
+        ("java/io/ObjectStreamClass", "hasStaticInitializer", "(Ljava/lang/Class;)Z")
+        | ("sun/reflect/Reflection", "getClassAccessFlags", "(Ljava/lang/Class;)I")
         | ("java/lang/Class", "getEnclosingMethod0", "()[Ljava/lang/Object;")
         | ("java/lang/Class", "getProtectionDomain0", "()Ljava/security/ProtectionDomain;")
         | ("java/lang/Class", "getDeclaredClasses0", "()[Ljava/lang/Class;")

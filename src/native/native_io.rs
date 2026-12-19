@@ -518,3 +518,68 @@ fn millis(time: std::time::SystemTime) -> i64 {
         Err(e) => -(e.duration().as_millis() as i64),
     }
 }
+
+// Java 对象流使用大端序。写入时按 floatToIntBits / doubleToLongBits 规范统一 NaN。
+pub(super) fn object_stream_floats(
+    frame: &mut StackFrame,
+    heap: &mut Heap,
+    op: &str,
+) -> Result<(), Throwable> {
+    let count = frame.pop_int()? as usize;
+    let dst_pos = frame.pop_int()? as usize;
+    let dst = pop_ref(frame)?;
+    let src_pos = frame.pop_int()? as usize;
+    let src = pop_ref(frame)?;
+    let writing = matches!(op, "floatsToBytes" | "doublesToBytes");
+    let (values, start, bytes, offset) = if writing {
+        (src, src_pos, dst, dst_pos)
+    } else {
+        (dst, dst_pos, src, src_pos)
+    };
+    let (atype, width) = if matches!(op, "floatsToBytes" | "bytesToFloats") {
+        (6, 4)
+    } else {
+        (7, 8)
+    };
+    if !heap.is_array(values as usize)
+        || heap.get_array_info(values) != (None, atype, 1)
+        || !heap.is_array(bytes as usize)
+        || heap.get_array_info(bytes) != (None, 8, 1)
+    {
+        return Err(
+            Exception::IllegalArgumentException("Invalid object stream arrays".into()).into(),
+        );
+    }
+    let size = heap.get_array_length(values) as usize;
+    let capacity = heap.get_array_length(bytes) as usize;
+    if start > size
+        || count > size - start
+        || offset > capacity
+        || count > (capacity - offset) / width
+    {
+        return Err(
+            Exception::IndexOutOfBoundsException("Invalid object stream range".into()).into(),
+        );
+    }
+    for i in 0..count {
+        let pos = offset + i * width;
+        if writing {
+            let bits = heap.get_basic_array_element(values, start + i).1.unwrap();
+            let bits = match width {
+                4 if f32::from_bits(bits as u32).is_nan() => 0x7fc00000,
+                8 if f64::from_bits(bits).is_nan() => 0x7ff8000000000000,
+                _ => bits,
+            };
+            for (j, &byte) in bits.to_be_bytes()[8 - width..].iter().enumerate() {
+                heap.put_basic_array_element(bytes, pos + j, byte.into());
+            }
+        } else {
+            let mut bits = 0;
+            for j in 0..width {
+                bits = (bits << 8) | heap.get_basic_array_element(bytes, pos + j).1.unwrap();
+            }
+            heap.put_basic_array_element(values, start + i, bits);
+        }
+    }
+    Ok(())
+}

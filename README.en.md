@@ -4,7 +4,7 @@
 
 Tomato is a Java 8 virtual machine I wrote in Rust. It reads bytecode from `.class` files, interprets one instruction at a time, and manages its own Java heap, threads, and garbage collector.
 
-**Tomato runs a [Spring Boot 2.7.18 web application](#spring-boot-web).** Embedded Tomcat listens on a local port, Spring MVC routes `GET /hello?name=Tomato` to a controller, and the client gets HTTP 200 with the body `Hello Tomato`. The demo bundles the application and its dependencies in a single flat JAR. Boot's nested JAR format is still unsupported.
+**Tomato runs a [Spring Boot 2.7.18 web application](#spring-boot-web).** The example accepts JSON orders through Spring MVC. Two instances running on OpenJDK and Tomato can read each other's orders, share a Redis cache and invalidate cached entries. The demo runs as a flat JAR or a Spring Boot 2 nested JAR.
 
 For a smaller example, [start two threads](#quick-start) or limit the heap to 256 KiB and [watch a Full GC](docs/runtime.en.md#full-gc).
 
@@ -76,7 +76,11 @@ You can also run a Java 8 application JAR with a `Main-Class` entry. Both forms 
 ./bin/tomato app.jar 番茄 "hello world"
 ```
 
-The launcher reads the main section of the manifest, including continuation lines. It exits with status 2 if the JAR path is missing, the file cannot be opened, or the main class declaration cannot be read. Package application classes and dependencies in the same JAR. JDK 8 resource lookup can use the manifest's `Class-Path` to let Spring scan a directory for components. The launcher cannot run nested Spring Boot JARs directly.
+The launcher reads the main section of the manifest, including continuation lines. It exits with status 2 if the JAR path is missing, the file cannot be opened, or the main class declaration cannot be read. Package application classes and dependencies in the same JAR. JDK 8 resource lookup can use the manifest's `Class-Path` to let Spring scan a directory for components.
+
+**Spring Boot 2 nested JARs.** For `org.springframework.boot.loader.JarLauncher`, Tomato reads `Start-Class` and calls the application's `main` directly. The [launcher](src/classloader/boot_jar.rs) extracts `BOOT-INF/classes` and each dependency JAR to a private temporary directory. It follows `BOOT-INF/classpath.idx` when present and archive order otherwise. The original archive and the individual libraries stay intact. A normal exit removes the temporary directory. Forced termination can leave temporary files.
+
+An optional sibling directory named `<jar>.d/` takes precedence on the class path and can override classes and resources. Only use trusted directories. Tomato sets `spring.backgroundpreinitializer.ignore=true` for nested launches to avoid contention on JAR locks during class initialization. This uses Tomato's shared class table without Boot's class loader isolation or nested URL protocol.
 
 After changing Rust code, use `cargo run --locked -- tomato/test/Test` to compile and run the latest version. After changing Java code, run `./build.sh` again to rebuild `tomato-tests.jar`.
 
@@ -148,23 +152,43 @@ The macOS setup uses JDK 17, Maven, Rust, Python 3, and curl. Replace the path o
 TOMATO_JAVA8_HOME=/path/to/jdk8 ./build.sh
 cargo build --release --locked --bin tomato
 python3 -B tests/frameworks/boot.py --download
+python3 -B tests/frameworks/boot.py --nested --download
 ```
 
-[boot.py](tests/frameworks/boot.py) fetches missing dependencies from Maven Central and packages the application, its dependencies, and a merged `META-INF/spring.factories` into one temporary JAR. It runs the same JAR on OpenJDK and then on Tomato, each with a 128 MiB heap limit. Omit `--download` once the dependencies are cached.
+[boot.py](tests/frameworks/boot.py) fetches missing dependencies from Maven Central and packages the application, its dependencies, and a merged `META-INF/spring.factories` into one temporary JAR. With `--nested`, the script keeps each library intact and packages the official Boot 2.7.18 launcher. It runs the same JAR on OpenJDK and then on Tomato, each with a 128 MiB heap limit. Omit `--download` once the dependencies are cached.
 
-A Python client sends three requests to each server, checks HTTP 200 and the response body each time, then requests shutdown and checks the exit status. A successful Tomato run prints the following lines.
+The default run uses an in-memory store and cache. A Python client sends 12 requests to each instance and checks shutdown. The [order controller](tests/frameworks/OrderController.java) exercises Jackson JSON binding, service injection, path variables and `@RestControllerAdvice`. Two reads of one order should enter the service method only once with `@Cacheable`. After deletion, `@CacheEvict` clears the entry and another read must return 404.
 
 ```text
 tomato
 tomato/test/BootHttpTomato passed
 tomato/test/BootHttpSpring passed
 tomato/test/BootHttpAgain passed
+tomato/test/BootBadJson passed
+tomato/test/BootBadQuantity passed
+tomato/test/BootCreate passed
+tomato/test/BootFind passed
+tomato/test/BootFindAgain passed
+tomato/test/BootCacheHit passed
+tomato/test/BootDelete passed
+tomato/test/BootMissing passed
+tomato/test/BootCacheEvict passed
 tomato/test/BootClose passed
 ```
 
+### Spring Boot with Redis
+
+Install `redis-server` and run the following command to start an isolated Redis instance on loopback with persistence disabled.
+
+```sh
+python3 -B tests/frameworks/boot.py --redis --download
+```
+
+The script starts both Spring Boot instances with the `redis` profile. Spring Boot configures Jedis and Spring Data Redis 2.7.18. [RedisOrderStore](tests/frameworks/RedisOrderStore.java) uses `StringRedisTemplate` to allocate IDs and `RedisTemplate` to store serializable orders. Each instance runs 13 checks. Another 12 checks verify bidirectional order exchange, shared cache hits and eviction across the two processes. The script shuts down all three services on exit.
+
 ### Trying it in a browser or with curl
 
-The automated check deletes its temporary JAR. To keep a copy for manual testing, run the same packaging code from the project root. If you already have `target/boot-web.jar`, just run the last command.
+The automated check deletes its temporary JAR. To keep a copy for manual testing, run the same packaging code from the project root. Rebuild the JAR after changing the example.
 
 ```sh
 PYTHONPATH=tests/frameworks python3 -B - <<'PYTHON'
@@ -184,9 +208,13 @@ The server listens only on `127.0.0.1`. If the console prints `PORT=58933`, run 
 
 ```sh
 curl -i 'http://127.0.0.1:58933/hello?name=Tomato'
+curl -i -H 'Content-Type: application/json' -d '{"product":"Tomato","quantity":3}' 'http://127.0.0.1:58933/orders'
+curl -i 'http://127.0.0.1:58933/orders/1'
+curl -i 'http://127.0.0.1:58933/orders/1'
+curl -i 'http://127.0.0.1:58933/orders/reads'
 ```
 
-Press Enter in the server terminal to stop Tomcat. The message `tomato/test/BootClose passed` confirms that the application context closed.
+On a fresh instance, the first order has ID `1`. After two lookups, the last command should return `{"reads":1}`. Press Enter in the server terminal to stop Tomcat. The message `tomato/test/BootClose passed` confirms that the application context closed.
 
 ### How a request reaches the controller
 
@@ -194,11 +222,11 @@ Press Enter in the server terminal to stop Tomcat. The message `tomato/test/Boot
 2. Tomcat parses the request and hands it to Spring MVC's `DispatcherServlet`. Spring MVC matches `/hello` and passes the `name` query parameter to `hello()`.
 3. Tomato executes the method's bytecode and returns a string. Spring MVC writes it to the response, and Tomcat sends it to the client over the network channel.
 
-**Known limitations.** The test uses a flat JAR. Nested dependencies under `BOOT-INF/lib` are unsupported. One cold start failed with `Contended monitor during nested class initialization` when threads competed for a lock during `SimpleFormatter` initialization. The next eight cold starts passed, but the [class initialization limitation](#current-limitations) remains.
+**Known limitations.** Two intermittent startup failures have been observed with flat JARs, one involving [lock contention during class initialization](#current-limitations) in `SimpleFormatter` and one involving `ZoneInfoFile`. The latter did not recur in eight cold starts. Its cause is unconfirmed.
 
 ## RuoYi support
 
-Tomato has started `RuoYiApplication` from [RuoYi 4.8.4](https://github.com/yangzongzhuan/RuoYi/tree/cb0a9123cb9a95ea0dc2755387b111e34b0ad905) on the `springboot2` branch. Spring initialized Shiro, MyBatis, and Druid and connected to a local MySQL instance. Embedded Tomcat served the login form at `GET /login` on port 8089 with HTTP 200.
+Tomato has started `RuoYiApplication` from [RuoYi 4.8.4](https://github.com/yangzongzhuan/RuoYi/tree/cb0a9123cb9a95ea0dc2755387b111e34b0ad905) on the `springboot2` branch. Spring initialized Shiro, MyBatis, and Druid and connected to a local MySQL instance. Embedded Tomcat in the original nested JAR served the login form at `GET /login` on port 8090 with HTTP 200.
 
 Three additional checks passed on both Tomato and OpenJDK 17 using identical Java 8 bytecode.
 
@@ -208,25 +236,24 @@ Three additional checks passed on both Tomato and OpenJDK 17 using identical Jav
 | `SysUser.isAdmin()` | User ID 1 returns `true` and ID 2 returns `false`. |
 | `AjaxResult` | Success, warning, and error statuses are correct. A successful response preserves the menu tree in `data`. |
 
-Running the original `ruoyi-admin.jar` directly still fails in Spring Boot's `JarLauncher` with `Unable to determine code source archive`. The [packaging script](tests/frameworks/ruoyi.py) combines application and dependency classes into a flat JAR, merges Spring configuration, and extracts resources for scanning. It preserves RuoYi's bytecode, sets a separate log directory, configures Ehcache for in-memory storage, and adds a CAPTCHA image endpoint.
+### Run the original executable JAR
 
-Install the [full Java 8 runtime](#using-a-full-java-8-runtime) first. The commands assume that RuoYi is in a sibling directory, you have built it with Maven and created the database tables, and the local data source is configured in a private file outside Tomato. Choose a new output directory.
+Install the [full Java 8 runtime](#using-a-full-java-8-runtime) and build the release binary. For the local demo, build RuoYi with Maven, initialize its database and keep the data source properties in a private file. Run the setup once in the Tomato project root. Skip it if the link and the `ruoyi-admin.jar.d/` directory already exist.
 
 ```sh
-python3 tests/frameworks/ruoyi.py ../RuoYi/ruoyi-admin/target/ruoyi-admin.jar target/ruoyi-web
-config="$(cd ../RuoYi/.local && pwd)/local.properties"
-cd target/ruoyi-web
-../../bin/tomato -Xmx512m -jar "$PWD/ruoyi.jar" \
-  --server.address=127.0.0.1 --server.port=8089 \
-  --spring.config.additional-location="file:$config" \
-  --logging.config=classpath:logback.xml --ruoyi.profile="$PWD/upload"
+ln -s ../RuoYi/ruoyi-admin/target/ruoyi-admin.jar ruoyi-admin.jar
+python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.local/local.properties
 ```
 
-Once you see `若依启动成功` (“RuoYi started successfully”), open the [login page](http://localhost:8089/login). The first session can take several minutes while the user agent library loads its browser detection rules.
+Start the application with one command.
 
-**CAPTCHA rendering for the local demo.** Tomato lacks the AWT font and drawing APIs that Kaptcha needs. At packaging time the host JDK [generates glyphs](tests/frameworks/ruoyi/BuildGlyphs.java). At runtime, a [demo controller](tests/frameworks/ruoyi/TomatoCaptchaController.java) handles CAPTCHA requests with a `type` parameter. It uses RuoYi's Kaptcha configuration to generate the challenge and stores the answer in the existing session for Shiro to verify. The [renderer](tests/frameworks/ruoyi/CaptchaPng.java) generates a 160 × 60 PNG on Tomato.
+```sh
+./bin/tomato -Xmx512m -jar ruoyi-admin.jar
+```
 
-From the project root, run `python3 tests/frameworks/ruoyi/check.py` to check the image format and caching behavior for arithmetic challenges, refreshes, and character challenges. The script never submits the login form.
+Open the [login page](http://127.0.0.1:8090/login) after `若依启动成功`. The [setup script](tests/frameworks/ruoyi.py) leaves the original JAR intact. It creates a local directory for the loopback port, log path, in-memory Ehcache settings and a [CAPTCHA controller](tests/frameworks/ruoyi/TomatoCaptchaController.java). The first CAPTCHA can take several minutes while the user agent library initializes. The host JDK generates glyphs during setup. Tomato renders the PNG and Shiro validates the session as usual. This is a local demo with an external rendering adapter. Native AWT drawing remains incomplete.
+
+Run `python3 -B tests/frameworks/ruoyi/check.py --port 8090` to check image format, refreshes and caching without submitting the login form.
 
 ## Checking a build
 
@@ -241,20 +268,22 @@ python3 tests/test_reports.py
 git status --short
 ```
 
-The reference run passed 67 Rust tests and 1,556 Java checks. The reporting script also checks the legacy entry point and 206 standalone programs. Those results overlap. See [regression tests](docs/testing.en.md#running-and-adding-regression-tests) for details.
+The reference run passed 70 Rust tests and 1,561 Java checks. The reporting script also checks the legacy entry point and 207 standalone programs. Those results overlap. See [regression tests](docs/testing.en.md#running-and-adding-regression-tests) for details.
 
-The [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,218 results with OpenJDK, or 2,236 with Gson and Spring IoC enabled. This separate suite needs the full Java 8 libraries.
+The [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,228 results with OpenJDK, or 2,246 with Gson and Spring IoC enabled. This separate suite needs the full Java 8 libraries.
 
 ## Tested frameworks and libraries
 
-These checks ran on macOS with the Linux Amazon Corretto 8 class libraries on Tomato and OpenJDK 17 as the reference. Spring Boot Web, Spring IoC, and database checks run separately. One script covers the remaining five groups and their 25 checks. Each scenario links to its test code.
+These checks ran on macOS with the Linux Amazon Corretto 8 class libraries on Tomato and OpenJDK 17 as the reference. Spring Boot Web, Spring IoC, MySQL, and Redis checks run separately. One script covers the remaining five groups and their 25 checks. Each scenario links to its test code.
 
 | Scenario | Tested versions | Coverage | Passed |
 | --- | --- | --- | ---: |
-| [Spring Boot Web](tests/frameworks/BootChecks.java) | Spring Boot 2.7.18, Spring MVC 5.3.39, Tomcat 9.0.83 | Three HTTP requests to embedded Tomcat, status codes, response bodies for different parameters, and shutdown. See [packaging and startup limitations](#spring-boot-web). | 4/4 |
+| [Spring Boot Web](tests/frameworks/BootChecks.java) | Spring Boot 2.7.18, Spring MVC 5.3.39, Tomcat 9.0.83, Jackson 2.17.2 | HTTP, JSON orders, error handling, caching and shutdown. See [how to run](#spring-boot-web). | 13/13 per VM |
+| [Spring Boot with Redis](tests/frameworks/RedisOrderStore.java) | Spring Data Redis 2.7.18, Jedis 3.9.0 | Both instances run the web checks and share serialized orders and cached results. | 38/38 combined |
 | [Spring IoC](tests/spring/SpringProbe.java) | Spring Framework 5.3.39 | Constructor injection, `@Autowired`, `@Configuration`, `@Bean`, singleton and prototype scopes, initialization, and destruction | 13/13 |
 | [MySQL JDBC](tests/frameworks/JdbcChecks.java) | MySQL Connector/J 8.3.0 | TLS, Chinese text, prepared statement parameters, monetary values, dates, nulls, SQL error recovery, connection close, batching and transactions in a temporary table | 13/13 |
 | [MyBatis](tests/frameworks/ItemMapper.xml) | MyBatis 3.5.16 | Mapper proxies, annotation queries, XML `resultMap`, and both branches of `<choose>` | 3/3 |
+| [Redis](docs/testing.en.md#redis-and-jedis) | Jedis 3.9.0, Redis 8.8.0 | Strings, expiration, hashes, transactions, WATCH, pooling, reconnection and Java object exchange | 16/16 |
 | [JSON](tests/frameworks/JsonChecks.java) | Gson 2.9.0, Jackson 2.17.2, Fastjson2 2.0.53, Hutool 5.8.38 | Serialization and deserialization of objects containing Chinese text, newlines, and integer arrays, plus Jackson streaming | 5/5 |
 | [HTTP](tests/frameworks/NetChecks.java) | Apache HttpClient 4.5.13, HttpCore 4.4.13, OkHttp 3.14.9, Okio 1.17.5, Hutool 5.8.38 | Local GET requests, response parsing, and Chinese response bodies | 5/5 |
 | [Files](tests/frameworks/FileChecks.java) | Apache Commons IO 2.15.0, Okio 1.17.5, Hutool 5.8.38 | UTF-8 reads and writes, file and stream copies, path normalization, and extension extraction | 5/5 |

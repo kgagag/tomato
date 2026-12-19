@@ -10,6 +10,7 @@ pub mod native_array;
 pub(crate) mod native_channel;
 pub mod native_class;
 pub mod native_io;
+mod native_management;
 pub mod native_math;
 mod native_nio;
 pub mod native_object;

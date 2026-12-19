@@ -316,6 +316,9 @@ fn invoke(
     }
 
     // 命中时直接借用常量池里的类名。只有首次解析可能加载新类，此时先复制符号。
+    // 反序列化时，JDK 生成的访问器会调用第一个非 Serializable 父类的无参构造器。
+    let serialization_init =
+        name == "<init>" && descriptor == "()V" && metaspace.classes[caller].serialization_accessor;
     let cache = &metaspace.classes[caller].resolved_methods;
     let symbols;
     let (owner, name, descriptor, resolved) = if let Some(&Some(index)) = cache.get(cp_index) {
@@ -331,7 +334,9 @@ fn invoke(
             owner
         };
         let class = class_loader::find_class(target, stack, heap, metaspace)?;
-        access::check_class(&stack.last().unwrap().class_name, class)?;
+        if !serialization_init {
+            access::check_class(&stack.last().unwrap().class_name, class)?;
+        }
         if class.is_interface() != interface {
             return Err(JvmError::IncompatibleClassChangeError {
                 class_name: owner.clone(),
@@ -396,7 +401,7 @@ fn invoke(
     let method = if let Some(index) = resolved {
         let method = metaspace.method_at(index);
         // 数组的 clone 对外是 public，实际实现沿用 Object.clone。
-        if !(array && name == "clone") {
+        if !(serialization_init || array && name == "clone") {
             access::check_member(
                 stack.last().unwrap(),
                 metaspace,

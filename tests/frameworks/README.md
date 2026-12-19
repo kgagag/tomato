@@ -2,7 +2,7 @@
 
 以 OpenJDK 17 为对照，编译目标为 Java 8。**在 macOS 上使用 Linux 版 Corretto 8 类库，25 项全部通过。** 结果仅覆盖表中的操作。仓库自带的 Windows 版 `rt.jar` 缺少配套的加密和 TLS 类库，且 Windows NIO 无法处理 Unix 工作目录。
 
-需要连接 MySQL 的 [JDBC 和 MyBatis 测试](../../README.md#mysql-jdbc-和-mybatis) 由 [jdbc.py](jdbc.py) 单独运行，不占这 25 项。默认只读，批量写入和事务测试需要显式传入 `--transactions`。
+需要连接 MySQL 的 [JDBC 和 MyBatis 测试](../../docs/testing.md#mysql-jdbc-和-mybatis) 由 [jdbc.py](jdbc.py) 单独运行，不占这 25 项。默认只读，批量写入和事务测试需要显式传入 `--transactions`。
 
 [Spring Boot Web 测试](../../README.md#运行-spring-boot-web) 由 [boot.py](boot.py) 单独运行。独立 HTTP 客户端访问本机内嵌 Tomcat，验证三次请求和应用关闭。
 
@@ -57,7 +57,7 @@ Excel 组默认每个进程限时 120 秒，其他组为 30 秒。可用 `--time
 | HutoolHttp | Hutool HTTP GET | 通过 |
 | OkioHttp | Okio 1.17.5 通过 Socket 收发 HTTP 报文 | 通过 |
 
-五个用例都向本机 HTTP 服务发请求，检查中文响应。Apache HttpClient 和 OkHttp 默认客户端在发送明文请求前也会初始化 TLS 组件。另有[独立的 HTTPS 测试](../../README.md#本机-https-测试)，用临时证书检查握手成功与信任链验证失败两条路径。
+五个用例都向本机 HTTP 服务发请求，检查中文响应。Apache HttpClient 和 OkHttp 默认客户端在发送明文请求前也会初始化 TLS 组件。另有[独立的 HTTPS 测试](../../docs/runtime.md#本机-https-测试)，用临时证书检查握手成功与信任链验证失败两条路径。
 
 ### [文件](FileChecks.java)
 

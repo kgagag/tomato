@@ -1,0 +1,266 @@
+# Inside the Tomato JVM
+
+[Tomato](../README.en.md) · [简体中文](runtime.md) | English
+
+Run commands from the project root after the [quick start](../README.en.md#quick-start).
+
+## Tracing an exception
+
+Start with the bytecode that `javac` generated for `TryCatchTest01.test()`.
+
+```sh
+javap -classpath bin/tomato-tests.jar -c tomato.test.TryCatchTest01
+```
+
+Here are the relevant instructions and the exception table.
+
+```text
+ 3: iconst_1
+ 4: iconst_0
+ 5: idiv
+ 6: istore_2
+ 7: goto          15
+10: astore_2
+11: sipush        200
+
+Exception table:
+   from    to  target type
+      3     7    10   Class java/lang/Exception
+```
+
+Instruction logging is off by default. You can follow the jump from offset 5 to offset 10 in the source.
+
+1. [`idiv`](../src/interpreter/instructions/opcode_math.rs) pops two integers from the operand stack, detects a zero divisor, and reports an `ArithmeticException`.
+2. The [interpreter](../src/interpreter/instructions/op_code.rs) passes the error to the [exception dispatcher](../src/exception.rs). Offset 5 lies in the protected range `[3, 7)`, and `ArithmeticException` extends `Exception`, so the table entry matches.
+3. The dispatcher clears the frame's operand stack, pushes a reference to the exception, and sets `pc` to 10. The `astore_2` instruction stores the reference in local variable slot 2. Execution continues with the assignment in the `catch` block.
+
+If no handler matches, the dispatcher pops the frame and searches the caller with the same exception object. The caller's `pc` may already point to the next instruction. Each [frame](../src/common/stack_frame.rs) therefore saves `instruction_pc` separately so the dispatcher can check whether the call itself was inside the `try` block.
+
+### Recovering from a stack overflow
+
+How can a `catch` block call another recursive method if the stack is full? [ExceptionFlowTest](../jre/src/tomato/test/ExceptionFlowTest.java) calls `recurse()` until the stack overflows, catches the error, then recursively adds the numbers from 1 to 10.
+
+```java
+private static void recurse() {
+    recurse();
+}
+
+private static int sum(int n) {
+    return n == 0 ? 0 : n + sum(n - 1);
+}
+
+public static int testStackOverflowRecovery() {
+    try {
+        recurse();
+        return Result.FAILED;
+    } catch (StackOverflowError e) {
+        return e.getMessage() == null && sum(10) == 55 ? Result.SUCCESS : Result.FAILED;
+    }
+}
+```
+
+Before pushing a new Java frame, [`push_stack_frame`](../src/common/stack_frame.rs) checks the stack depth. If there are already 1,024 frames, the next call throws `StackOverflowError`. The frames for `main` and the test method count toward the limit, so the exact recursion depth depends on where you start.
+
+The handler lives in `testStackOverflowRecovery()`. By the time the [dispatcher](../src/exception.rs) reaches it, it has popped every `recurse()` frame, leaving room for `sum(10)`. If the recursive method is `synchronized`, each frame popped also releases one level of the reentrant lock.
+
+```sh
+cargo run --locked -- tomato/test/ExceptionFlowTest
+```
+
+A passing run prints `tomato/test/ExceptionFlowTest passed` ten times. The final three checks verify that the sum is 55, that unwinding synchronized recursion fully releases the lock, and that a child thread can catch an exception and continue independently.
+
+## Runtime organization
+
+Each Java thread has its own stack. Threads can compute on local data concurrently. Access to the heap and metaspace requires the same shared runtime lock.
+
+```text
+JavaThread A                       JavaThread B
+  Frames, locals, operand stacks     Frames, locals, operand stacks
+       │                                  │
+       └────────────────┬─────────────────┘
+                        ▼
+                 Arc<Mutex<Vm>>
+                  ├── Metaspace   Classes, methods, static fields
+                  └── Heap        Objects, arrays, object ID → address map
+```
+
+In [vm.rs](../src/runtime/vm.rs), `Arc` lets several threads share the same `Vm`. The `Mutex` gives one thread at a time access to it. Java's `synchronized` uses [object monitors](../src/runtime/threads.rs). A thread can release the runtime lock while keeping a Java monitor, for example when it calls `Thread.sleep()` inside a synchronized method.
+
+For `obj.value = 42`, `putfield` has to find both the object and the field within it.
+
+```text
+Object ID on the operand stack  →  address_map[id]  →  object start
+Fieldref in the constant pool   →  class, name, descriptor  →  field offset
+
+Field address = object start + 6-byte header + field offset
+```
+
+- The [heap](../src/runtime/heap.rs) stores objects and arrays in a `Vec<u8>`. An ordinary object has a 2-byte mark area and a 4-byte class ID. Allocation sizes are rounded up to a multiple of 8 bytes. Reference 0 means `null`.
+- The [class loader](../src/classloader/class_loader.rs) starts subclass field offsets at the superclass's `instance_size`, preserving space for private superclass fields. Static field values live in class metadata.
+- [Metaspace](../src/runtime/metaspace.rs) starts at the class named by `Fieldref` and searches up the hierarchy by field name and descriptor. [FieldHidingTest](../jre/src/tomato/test/FieldHidingTest.java) and [FieldDescriptorTest](../jre/src/tomato/test/FieldDescriptorTest.java) cover fields with the same name, including fields with different types.
+
+| Question | Source |
+| --- | --- |
+| How does Tomato find and run `main(String[])`? | [main.rs](../src/main.rs) |
+| How are constant pools, methods, fields, and exception tables represented? | [class.rs](../src/classfile/class.rs) |
+| How do calls pass arguments, create frames, and return results? | [opcode_invoke.rs](../src/interpreter/instructions/opcode_invoke.rs) · [opcode_return.rs](../src/interpreter/instructions/opcode_return.rs) |
+| How does the VM read and write instance and static fields? | [opcode_field.rs](../src/interpreter/instructions/opcode_field.rs) · [opcode_static.rs](../src/interpreter/instructions/opcode_static.rs) |
+| How do native methods map to Rust functions? | [native.rs](../src/native/native.rs) dispatches by class name, method name, and descriptor. |
+
+### Does every call look up a method by name?
+
+Consider `invokestatic #7`. The index `#7` refers to the caller's constant pool. On first resolution, the [interpreter](../src/interpreter/instructions/opcode_invoke.rs) looks up the declared method by class name, method name, and descriptor. It saves the class and method indices in the caller's `resolved_methods[7]`. The next call can read `classes[class_id].method_info[method_id]` directly. The [cache test](../tests/method_cache.rs) clears the string lookup table after the first call and verifies that the second still finds the method.
+
+For `invokevirtual` and `invokeinterface`, the receiver's actual class determines the implementation. If the same `list.add(x)` call sees two `ArrayList` instances in a row, it can reuse the first selection. Passing a `LinkedList` requires a new lookup. Each method reference in a calling class caches at most one receiver type. The cache stores indices only and keeps no Java objects alive. Argument checks still run. Null receivers, arrays, and `super` calls bypass this cache.
+
+The descriptor `(JD[I)V` takes a `long`, a `double`, and an `int[]`, occupying five local variable slots. On the first call, the interpreter records the argument positions in the descriptor and the total slot count in `parameter_layouts`. Later calls use those positions to check reference arguments.
+
+A hundred recursive calls create a hundred [frames](../src/common/stack_frame.rs). Each has its own `pc`, local variables, and operand stack. The frames share the bytecode, class name, method name, and descriptor through `Arc<MethodBody>`. Pushing a frame copies only the handle to that shared data.
+
+After a normal return, a thread can reuse the cleared local variable and operand stack buffers. Each thread keeps up to 32 pairs and releases any pair with a combined capacity above 256 slots. The next call resets the locals to uninitialized.
+
+For repeated [`ldc`](../src/interpreter/instructions/opcode_ldc.rs) instructions in a loop, the frame remembers the position and value of the last numeric constant load. A hit pushes the value directly without acquiring the runtime lock. Strings and class objects still go through the runtime.
+
+### What do allocation and field instructions cache?
+
+The first time [`new`](../src/interpreter/instructions/opcode_new.rs) executes for `new User()`, it resolves the class, checks access, and saves the class index under the caller's constant pool entry. Every execution still checks initialization and allocates a distinct object.
+
+If `a.age` and `b.age` use the same constant pool entry, the [instance field instructions](../src/interpreter/instructions/opcode_field.rs) resolve the field offset once. Each access uses its own object ID and checks the receiver type, access rights, and restrictions on writing `final` fields.
+
+If `Child.count` is inherited from `Parent`, the [static field instructions](../src/interpreter/instructions/opcode_static.rs) cache the class index of `Parent` and the field name. Each `getstatic` reads the current value, and each `putstatic` checks permission to write a `final` field. A cache hit after failed class initialization still throws `NoClassDefFoundError`.
+
+[Type checks](../src/interpreter/instructions/opcode_instanceof.rs) read the existing class name or the dimensions and element type in the array header. For instance, each element of an `int[][]` is an `int[]` object. An `int[][]` can be cast to `Object[]` but cannot be cast to `Object[][]`.
+
+### Does loading a class run its static initializer?
+
+The [class loader](../src/classloader/class_loader.rs) uses `find_class` to load and cache metadata. The first active use triggers `init_class`, which runs `<clinit>`. Reading `Child.value` inherited from `Parent` initializes only `Parent`. A subsequent `new Child()` initializes `Child`.
+
+[ClassInitializationTest](../jre/src/tomato/test/ClassInitializationTest.java) covers static field reads and writes, static calls, the initialization flag of `Class.forName`, initialization order for superclasses and interfaces with default methods, and access after a static initializer throws. Tomato currently shares a single class cache across all loaders. Custom class loader isolation is unsupported.
+
+## Tracing a lambda call
+
+In [InvokeDynamicTest](../jre/src/tomato/test/InvokeDynamicTest.java), the same lambda expression produces two adders, each with its own value of `n`.
+
+```java
+static IntUnaryOperator adder(int n) {
+    return x -> x + n;
+}
+
+IntUnaryOperator one = adder(1);
+IntUnaryOperator two = adder(2);
+one.applyAsInt(40);  // 41
+two.applyAsInt(40);  // 42
+```
+
+```sh
+javap -classpath bin/tomato-tests.jar -p -v tomato.test.InvokeDynamicTest
+cargo run --locked -- -Xmx256k -verbose:gc tomato/test/InvokeDynamicTest
+```
+
+1. Find `adder` in the `javap` output. Its `invokedynamic` descriptor is `(I)Ljava/util/function/IntUnaryOperator;`. The argument is `n` and the result is an interface instance. The caller supplies `x` later, when it invokes `applyAsInt`.
+2. On first execution, the [interpreter](../src/interpreter/instructions/opcode_invokedynamic.rs) finds the bootstrap method through the constant pool and `BootstrapMethods`. The [lambda linker](../src/classloader/lambda.rs) generates a class implementing `IntUnaryOperator`. The class index, method index, and `pc` identify the call site. Subsequent executions reuse its linkage. Overloaded methods link independently even when their lambdas occur at the same `pc`.
+3. Each call to `adder` stores the current `n` in the new object's `arg$0` field. When `applyAsInt` runs, a generated forwarding method reads `arg$0` and passes it along with `x` to the `lambda$...` method generated by `javac`. The collector traces captured references like ordinary instance fields.
+
+Tomato supports Java 8's `LambdaMetafactory.metafactory` and `altMetafactory`, including method references, boxing and unboxing, primitive widening, marker interfaces, and bridge methods. Custom bootstrap methods, mutable call sites, and lambda serialization are unsupported. An unsupported bootstrap method throws `BootstrapMethodError`.
+
+## Threading examples
+
+Calling `run()` directly executes it on the current thread. With `Thread.start()`, the JDK calls the [native `start0` method](../src/native/native_thread.rs) to prepare the entry frame. [Threads::start](../src/runtime/threads.rs) starts an OS thread to execute the target's `run()`. Tomato forwards uncaught exceptions to the JDK's `dispatchUncaughtException()` and calls `Thread.exit()` to clean up thread groups and thread-local variables. After the main thread returns, the process waits for the remaining non-daemon threads.
+
+```sh
+cargo run --locked -- tomato/test/OddEvenPrinter
+cargo run --locked -- tomato/test/ThreadCounterDemo
+cargo run --locked -- tomato/test/ThreadParkTest
+python3 -B tests/thread_demos.py
+```
+
+[OddEvenPrinter](../jre/src/tomato/test/OddEvenPrinter.java) uses two `Runnable` instances to take turns printing 1 through 100. The [comparison script](../tests/thread_demos.py) runs seven demos on both OpenJDK and Tomato and compares their output. Each process has a 10-second timeout by default. Use `--timeout` to change it.
+
+The [thread and monitor tables](../src/runtime/threads.rs) track state by Java object ID. A synchronized method releases its monitor on normal return and when an exception unwinds its frame. Threads flag contested monitors so the interpreter can skip broadcasting on the shared condition variable when releasing an uncontested monitor.
+
+| Call | Effect in an ordinary Java method |
+| --- | --- |
+| `Thread.sleep(ms)` | Releases the runtime lock and keeps all Java monitors held by the caller. |
+| `obj.wait()` | Releases the runtime lock and all levels of ownership of `obj`. Restores the previous ownership depth before returning or throwing `InterruptedException`. |
+| `obj.notify()` / `notifyAll()` | Wakes one or all waiters. The caller keeps the monitor and the waiters must reacquire it. |
+| `LockSupport.park()` | Consumes an available permit or waits for a wakeup or interrupt. Keeps Java monitors while parked and preserves the interrupt flag on return. |
+| `LockSupport.unpark(thread)` | Grants a permit even if called before `park()`. At most one permit accumulates. |
+| `thread.join()` | The JDK loops over `isAlive()` and `wait()`. Thread termination wakes the waiters. |
+
+[ThreadParkTest](../jre/src/tomato/test/ThreadParkTest.java) checks permits, interrupts, relative and absolute timeouts, `ReentrantLock` contention, and scheduled thread pools. In ordinary methods, `park` releases the runtime lock. Nested class initialization keeps that lock, so a `park` that would block throws `UnsupportedOperationException`.
+
+A `synchronized native` instance method locks its receiver. A static method locks the declaring class's `Class` object. A thread releases the runtime lock before waiting for the monitor. On return or exception, Tomato releases exactly the level acquired by that call. [SynchronizedNativeTest](../jre/src/tomato/test/SynchronizedNativeTest.java) uses two competing threads to check instance monitors, class monitors, and exception handling during reentry.
+
+## Local HTTP server
+
+All four tests require loopback connections. The NIO test also requires a Unix host and the Linux Java 8 class libraries.
+
+- [LoopbackHttpTest](../jre/src/tomato/test/LoopbackHttpTest.java) opens a TCP connection on an ephemeral port, sends a request, receives a response, and closes the connection within one interpreter.
+- [ThreadSocketTest](../jre/src/tomato/test/ThreadSocketTest.java) exchanges data between two Java threads.
+- [SocketLifecycleTest](../jre/src/tomato/test/SocketLifecycleTest.java) reuses a connection after a read timeout and reads a response after shutting down output.
+- [NioSocketTest](../jre/src/tomato/test/NioSocketTest.java) checks nonblocking accept, selector wakeup, switching between read and write events, direct buffers, half-close, and deregistration.
+
+```sh
+cargo run --locked -- tomato/test/LoopbackHttpTest
+cargo run --locked -- tomato/test/NioSocketTest
+cargo run --locked -- tomato/test/ThreadSocketTest
+cargo run --locked -- tomato/test/SocketLifecycleTest
+```
+
+[MyHttpServer2](../jre/src/tomato/test/MyHttpServer2.java) serves requests sequentially on a single thread. It returns a page in Chinese and sets `Content-Length` to the number of UTF-8 bytes. Start it below, run `curl -i http://127.0.0.1:8080/` in another terminal, then press Ctrl+C to stop the server.
+
+```sh
+cargo run --locked -- tomato/test/MyHttpServer2
+```
+
+### Local HTTPS test
+
+The [test script](../tests/https/run.py) uses Python 3, OpenSSL, and JDK tools to generate a temporary certificate and start an HTTPS server bound to `127.0.0.1`. Install the [full Java 8 runtime](../README.en.md#using-a-full-java-8-runtime) first. Use a release build because the TLS handshake is computationally expensive.
+
+```sh
+cargo build --release --locked
+install -m 755 target/release/tomato bin/tomato
+python3 tests/https/run.py
+```
+
+OpenJDK 17 and Tomato each ran the same [Java client](../tests/https/HttpsProbe.java) twice. With a temporary trust store containing the test certificate, both negotiated TLS 1.3 and received HTTP 200 with body `A`. With their default trust stores, both rejected the self-signed certificate. The script leaves the system trust store untouched. This test runs separately from the 25 framework checks.
+
+## Full GC
+
+A dedicated thread performs **stop-the-world mark-and-compact collection** over the entire Java heap. The default heap limit is 4 MiB. Pass a byte count to `-Xmx` or use an integer with a case-insensitive `k`, `m`, or `g` suffix. Heap addresses are 32 bits, so the limit must be below 4 GiB. Rust allocates metaspace, thread stacks, and GC bookkeeping separately.
+
+```sh
+cargo run --locked -- -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
+```
+
+The JDK allocates thread groups, system properties, class loaders, and other objects during startup. With Corretto 8 libraries, heaps of 64 KiB and 128 KiB ran out of space before `main`. This demo uses 256 KiB. Here is the first GC entry written to standard error in one run. Exact numbers depend on the environment and thread scheduling.
+
+```text
+[Full GC #1] 258928 -> 147248 bytes, Xmx=262144, live=2480, thread=tomato-full-gc
+```
+
+There were 3,216 bytes free, too little for the next allocation. The collector reclaimed 111,680 bytes and kept 2,480 objects alive. The `thread` field names the thread that performed the collection.
+
+### How a collection works
+
+1. **Trigger collection.** The [allocator](../src/runtime/heap.rs) checks capacity only on allocation. If an object exactly fills the heap, the allocator writes its header before requesting GC. If it would exceed the limit, the allocator requests GC first and retries. Java code can also call `System.gc()`. The first request starts `tomato-full-gc`, and later requests reuse it.
+2. **Scan the requesting thread and static fields.** While holding the `Vm` lock, the thread [scans](../src/memory/gc.rs) its local variables, operand stacks, and static reference fields of loaded classes. It hands the object IDs and heap to the GC thread. Ordinary `getfield` and `new` instructions need no stack walk, and a static field write updates only the class itself.
+3. **Pause the other threads.** Threads waiting for the runtime lock, a monitor, or blocking I/O temporarily hand over their stacks. Threads doing local computation check for a pause request at a [safepoint](../src/interpreter/instructions/op_code.rs) every 256 bytecodes. Once the GC thread acquires the write lock, it scans those stacks and any outer stacks suspended during `<clinit>`. Handing over a stack moves a Rust `Vec` without copying its frames.
+4. **Mark breadth-first.** The [collector](../src/memory/gc.rs) enqueues root references. For each object it dequeues, it follows references in instance fields and arrays. It marks objects when they first enter the queue, so cycles never cause repeated traversal.
+5. **Compact and resume.** In address order, the collector moves live objects toward the start of the heap, updates `address_map`, keeps object IDs stable, zeroes the freed space, and returns the heap. Execution resumes. An allocation that still cannot fit throws `OutOfMemoryError`. An object larger than the entire heap fails immediately. Tomato reserves an error instance at startup so it can throw even when the heap is full.
+
+### What keeps an object alive?
+
+GC roots include references on thread stacks, static reference fields, live thread objects, monitors, class mirrors, string literals, and temporary references held during native calls and multi-step allocations. A string registered dynamically through `String.intern()` can be collected once it loses its other strong references.
+
+In the first [FullGcThreadTest](../jre/src/tomato/test/FullGcThreadTest.java) case, the only reference to an array is a local variable in a waiting thread. The main thread triggers GC through repeated allocation, then wakes the waiting thread. That thread must read the original value and confirm it owns the monitor again. The second case has two threads allocate arrays concurrently and check their results independently. Running this class prints `tomato/test/FullGcThreadTest passed` twice.
+
+[FullGcTest](../jre/src/tomato/test/FullGcTest.java) requests collection while preparing a second method argument, during nested static initialization, and at the deepest point of a recursive call. Each case checks objects still in use on the caller's stack.
+
+```sh
+# Check inherited fields, cycles, multidimensional arrays, and object identity after compaction
+cargo run --locked -- -Xmx256k tomato/test/FullGcTest
+
+# Fill a small heap with live objects, catch OutOfMemoryError, then allocate again
+cargo run --locked -- -Xmx256k tomato/test/FullGcRecoveryTest
+```

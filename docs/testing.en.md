@@ -1,0 +1,176 @@
+# Testing Tomato
+
+[Tomato](../README.en.md) · [简体中文](testing.md) | English
+
+Run commands from the project root after the [quick start](../README.en.md#quick-start).
+
+## Running and adding regression tests
+
+[Test.java](../jre/src/tomato/test/Test.java) runs the Java cases in sequence. [Result.report](../jre/src/tomato/test/Result.java) calls `System.out.println` to print each status, for example `tomato/test/Test99 passed`. These commands list failures and summarize the run.
+
+```sh
+mkdir -p target
+cargo run --locked -- tomato/test/Test > target/java-tests.log
+LC_ALL=C awk '
+  /^tomato\/test\/[^ ]+ passed$/ { passed++ }
+  /^tomato\/test\/[^ ]+ failed$/ { failed++; print }
+  END { printf "%d passed, %d failed\n", passed, failed }
+' target/java-tests.log
+```
+
+The recorded run produced **1,556 results, 1,556 passed, 0 failed**. A class name can appear many times because one class can report multiple results. **Check both the total and the failure count.** The process can exit with status 0 even if an individual check failed.
+
+- [ComparisonMatrixTest](../jre/src/tomato/test/ComparisonMatrixTest.java) reports 328 input pairs.
+- [RegexMatrixTest](../jre/src/tomato/test/RegexMatrixTest.java) combines 14 patterns with 14 inputs for 196 results.
+- [TypeMatrixTest](../jre/src/tomato/test/TypeMatrixTest.java) checks 14 values against 14 target types for 196 results.
+- [ReflectArrayMatrixTest](../jre/src/tomato/test/ReflectArrayMatrixTest.java) combines 16 element types with 25 dimension sets, including zero and negative lengths and elements that are themselves arrays.
+
+[JdkRuntimeTest](../jre/src/tomato/test/JdkRuntimeTest.java) covers inherited thread-local variables, two threads calling `ConcurrentHashMap.merge`, `Random.ints`, UTF-16BE encoding, widening conversions in reflective array access, and wrapping constructor exceptions.
+
+[MethodDispatchTest](../jre/src/tomato/test/MethodDispatchTest.java) covers cross-package overriding, multilevel inheritance, default interface methods, and access checks. A same-named method in another package cannot directly override a package-private method. If an intermediate class in the original package overrides it as `public`, a subclass in another package can override that method. Run `./bin/tomato tomato/test/MethodDispatchTest` to see this group alone.
+
+[test_reports.py](../tests/test_reports.py) checks console output using the built `bin/tomato` and `bin/tomato-tests.jar`. It runs `Test` and the legacy `Test0` entry point, then launches individual tests and checks class names and status line counts. Unexpected standard output from either suite entry point also fails the check. By default it checks 206 standalone entry points. Add `--loopback` for four more tests requiring local ports.
+
+```sh
+python3 tests/test_reports.py
+```
+
+Run `cargo run --locked -- tomato/test/BigDecimalTest` to check rounding of monetary values and scientific notation. Other standalone tests cover [hash collisions](../jre/src/tomato/test/HashMapTest.java), [in-memory streams and EOF exceptions](../jre/src/tomato/test/DataStreamTest.java), [shallow copies](../jre/src/tomato/test/ObjectCloneTest.java), and [special floating-point values](../jre/src/tomato/test/MathSpecialValuesTest.java).
+
+[FileTest](../jre/src/tomato/test/FileTest.java) requires write access to the system temporary directory. It creates a file exclusively and deletes it when finished. The regular regression suite opens no listening ports.
+
+### Adding a test
+
+Java code reports each result explicitly. The `ireturn` instruction simply passes back an integer. Returning the same integer from an ordinary method produces no test output. The suite uses `Result.report` for each call. Standalone tests can use `Result.check` to print `failed` before throwing `AssertionError`.
+
+1. Create a class under `jre/src/tomato/test/` and have `test()` return [Result.SUCCESS or Result.FAILED](../jre/src/tomato/test/Result.java).
+2. Register the call in [Test.java](../jre/src/tomato/test/Test.java), for example `report(99, new Test99().test());` or `reportTest("NullArrayAccess", NullArrayAccessTest.test());`. For a standalone entry point, see `Result.check("BigDecimalTest", test());` in [BigDecimalTest.main](../jre/src/tomato/test/BigDecimalTest.java).
+3. Rebuild the Java code, run the new case on its own, then run the full suite and compare the existing results.
+
+### Rust tests
+
+Rust tests can construct constant pools and frames directly to exercise bytecode that is difficult to express in Java source.
+
+```sh
+cargo test --locked
+cargo test --locked --release
+```
+
+**All 67 Rust tests passed** in the recorded run.
+
+- [Instruction checks](../tests/invalid_bytecode.rs) cover empty stacks, native arguments, uninitialized locals, overwritten wide slots, and incomplete switch tables.
+- [Class file parsing](../src/classloader/class_loader.rs) covers truncating a minimal class at every byte, invalid constant pool indices, and out-of-range exception tables.
+- [Array instructions](../tests/array_bytecode.rs) cover truncated instructions, bad constant pool indices, insufficient operands, and eight load/store pairs across nine element types.
+- [Shared runtime tests](../tests/shared_runtime.rs) use two Rust threads to verify independent stacks, shared arrays, and execution of stack-only instructions while the runtime lock is held.
+- [Dynamic invocation tests](../tests/invokedynamic.rs) cover reserved bytes, truncated bootstrap arguments, and independent caching of linkage errors at each call site.
+- Other integration tests cover [field descriptors](../tests/field_descriptor.rs), [constant pool index widths](../tests/ldc.rs), [operand stack slot widths](../tests/operand_stack.rs), and [wide instructions and long jumps](../tests/wide.rs).
+
+## Differential testing with OpenJDK
+
+Run [tests/differential.py](../tests/differential.py) from the project root with Python 3, Cargo, and a JDK. The reference runs used OpenJDK 17. Install the [matching Java 8 libraries](../README.en.md#using-a-full-java-8-runtime) first. The script prefers `TOMATO_JAVA8_HOME` and falls back to the Java 8 libraries in `bin/lib/`.
+
+```sh
+python3 tests/differential.py
+```
+
+The script builds Tomato and compiles the Java 8 bytecode once in a temporary directory. OpenJDK uses its own standard library and Tomato uses the project's runtime. Both read test classes from the same JAR. The script compares each output by identifier. Pass `--tomato target/release/tomato` to use an existing binary. Each process has 30 seconds per group by default. Use `--timeout 60` to raise the limit.
+
+| Group | What the script compares | Checks |
+| --- | --- | ---: |
+| ComparisonMatrixTest | Six relational operators per input pair, including integer boundaries, signed zero, infinity, and NaN | 328 |
+| RegexMatrixTest | Full matches after `Matcher.reset` with Unicode, backreferences, line breaks, and empty input | 196 |
+| TypeMatrixTest | Casts, `instanceof`, and reflective type checks for interfaces and multidimensional arrays | 196 |
+| ReflectArrayMatrixTest | Array class names or exception types, lengths at each level, independent rows, and default values | 400 |
+| [ArithmeticProbe](../tests/java/ArithmeticProbe.java) | Arithmetic, remainders, bitwise operations, and shifts on `int` and `long` | 220 |
+| [RuntimeApiProbe](../tests/java/RuntimeApiProbe.java) | Atomic integers, references and arrays, lock reentry, encodings, byte order, CRC32, time zones, currencies, class loaders, resources, constructors, files, directories, RuntimeMXBean, static constants, and checked exceptions | 33 |
+| [NetworkProbe](../tests/java/NetworkProbe.java) | IPv4, IPv6, localhost, unresolved addresses, library naming, thread groups, socket options, and invalid states | 14 |
+| [AnnotationProbe](../tests/java/AnnotationProbe.java) | Annotations on classes, methods, parameters, and type uses, plus defaults, proxies, inner classes, and package objects | 12 |
+| [NioProbe](../tests/java/NioProbe.java) | 400 path combinations, directory permissions, file copies, channel reads and writes, seeking, and truncation | 414 |
+| [ZipProbe](../tests/java/ZipProbe.java) | Chunked compression and decompression, empty input, compression levels, raw DEFLATE, and exceptions | 31 |
+| [JarProbe](../tests/launcher/JarProbe.java) | Standalone JAR launch, class loaders, test JAR isolation, manifests, arguments, resources, inner classes, and JarFile reads | 14 |
+| InvalidBytecode | `ClassFormatError` or `VerifyError` and exit codes for malformed classes, truncated instructions, bad locals, and invalid native calls | 30 |
+| [AccessProbe](../tests/launcher/access/AccessProbe.java) | A caller compiled against a library later replaced by a more restrictive version, including field access, calls, reflection, exceptions, and initialization | 22 |
+| [OperandProbe](../tests/launcher/OperandProbe.java) | Narrow integer truncation, field and method return types, interface argument slots, and missing declarations or implementations | 17 |
+| RegressionProbe | Return codes from no-argument static `int` tests called directly in Test.java | 283 |
+| WideProbe | Generated methods with more than 255 locals and jumps beyond 32 KiB | 3 |
+| [StandardStreamsProbe](../tests/java/StandardStreamsProbe.java) | UTF-8 input, object output, standard error, formatting, and unexpected output | 4 |
+| [UncaughtProbe](../tests/java/UncaughtProbe.java) | Complete uncaught exception traces, including causes and suppressed exceptions | 1 |
+
+These **2,218 checks** overlap with the regression suite. Count them separately. Missing or duplicate output, a timeout, an abnormal exit, or a mismatch makes the script exit with a nonzero status. For example, `cmp/float/4/5` identifies a comparison between elements 4 and 5 in the floating-point input array.
+
+If you have Gson 2.9.0 locally, enable the optional [Gson checks](../tests/gson). The script adds Gson classes only to the temporary JAR. Five extra checks cover streaming reads and writes, JSON round trips with private fields, arrays and nested objects, and invalid field values. This brings the total to **2,223 checks**.
+
+```sh
+python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
+```
+
+## Framework checks
+
+### Rerunning the 25 framework checks
+
+Install the [full Java 8 libraries](../README.en.md#using-a-full-java-8-runtime) first. JCE requires a cryptography provider. Apache HttpClient and OkHttp initialize TLS components even for plain HTTP requests. Run the following commands from the project root.
+
+```sh
+cargo build --release --locked --bin tomato
+
+# Fetch missing dependencies from Maven Central on the first run
+python3 tests/frameworks/run.py --tomato target/release/tomato --download
+
+# Rerun selected groups offline once dependencies are cached
+python3 tests/frameworks/run.py --tomato target/release/tomato --group Json Excel
+```
+
+Both processes must exit normally and produce identical standard output line by line. Logs go to `target/framework-results/`. See the [individual results and dependency notes](../tests/frameworks/README.md). These 25 checks run separately from `Test.java` and the differential suite. Spring IoC uses the differential command below.
+
+### MySQL JDBC and MyBatis
+
+The [database script](../tests/frameworks/jdbc.py) packages the [Java checks](../tests/frameworks/JdbcChecks.java), [XML mapper](../tests/frameworks/ItemMapper.xml), and dependencies into one temporary JAR. It runs the JAR on OpenJDK and Tomato against a real MySQL instance, validates query results and exceptions, and compares the recorded passes.
+
+Connector/J looks up GB18030 at startup, so the build copies `charsets.jar` from the full Java 8 distribution. The MySQL TLS handshake in this test also needed elliptic curve support. Point the build at the Bouncy Castle 1.80 `bcprov-jdk18on` JAR. It copies the provider to `bin/lib/ext/` and registers it in Tomato's copy of `bin/lib/security/java.security`. The original JDK and application code stay unchanged. Supply both variables whenever you specify the Java 8 installation again.
+
+```sh
+TOMATO_JAVA8_HOME=/path/to/jdk8 \
+TOMATO_BCPROV_JAR=/path/to/bcprov-jdk18on-1.80.jar ./build.sh
+cargo build --release --locked --bin tomato
+
+export DB_URL='jdbc:mysql://127.0.0.1:3306/demo?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&sslMode=REQUIRED'
+export DB_USERNAME=demo
+python3 tests/frameworks/jdbc.py --download
+```
+
+Replace the example database and username with your own. The script prompts for a password or reads `DB_PASSWORD`. The `--download` option fetches missing JDBC, Protobuf, and MyBatis dependencies. The default run only queries constants and connection state. It runs 13 checks per database, including three MyBatis checks. Set `VIEW_DB_URL` for a second read-only target using the same credentials.
+
+On a dedicated test database, run `python3 tests/frameworks/jdbc.py --transactions` to add three checks for batch inserts, rollback, and commit on `DB_URL`. This brings the total to 16. The account needs permission to create temporary tables. Writes go only to a connection-local InnoDB temporary table. Checks on `VIEW_DB_URL` are always read-only.
+
+MyBatis probes for `Class.isRecord()`, absent in Java 8, via `MethodHandles.lookup().findVirtual`. Tomato can throw `NoSuchMethodException` for such lookups. Creating general callable handles for existing methods is still unsupported. These checks reuse a JDBC connection and do not cover connection pools or Spring integration with MyBatis.
+
+### Spring IoC
+
+Tomato runs both programmatic and annotation-based IoC examples with Spring Framework 5.3.39. [SpringProbe](../tests/spring/SpringProbe.java) tests constructor injection and bean lifecycle, then explicitly registers a configuration class to check private field injection and singleton behavior after configuration enhancement.
+
+```java
+try (AnnotationConfigApplicationContext context =
+         new AnnotationConfigApplicationContext(AppConfig.class)) {
+    Repository repo = context.getBean(Repository.class);
+    UserService service = context.getBean(UserService.class);
+    check("autowired", service.repository == repo);
+    check("hello", "hello tomato".equals(service.hello()));
+    check("configuration", context.getBean(AppConfig.class).repository() == repo);
+}
+```
+
+Run these commands from the project root. If you already have all six JARs, pass their directory directly to `--spring`.
+
+```sh
+mkdir -p target/spring-5.3.39
+for module in core jcl beans aop expression context; do
+  jar="spring-$module-5.3.39.jar"
+  curl -fsSL "https://repo.maven.apache.org/maven2/org/springframework/spring-$module/5.3.39/$jar" \
+    -o "target/spring-5.3.39/$jar"
+done
+python3 tests/differential.py --spring target/spring-5.3.39
+```
+
+The script adds the Spring classes and `META-INF/spring.factories` to a temporary `tomato-tests.jar`, leaving `bin/` untouched. The message `SpringProbe: 13 matched` means all 13 results matched OpenJDK. The total is **2,231 checks** with the default suite or **2,236** when you also pass `--gson`.
+
+The JDK system class loader and generated proxies share the existing class table. Spring uses CGLIB to enhance the default `@Configuration` class. Calling an `@Bean` method directly on the configuration object still returns the container's singleton. These 13 tests cover IoC only. General AOP remains untested. See [Spring Boot Web](../README.en.md#spring-boot-web) for component scanning and web startup. A separate non-web application also read `application.properties` and ran a `CommandLineRunner`.

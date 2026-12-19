@@ -6,7 +6,7 @@ Tomato is a Java 8 virtual machine I wrote in Rust. It reads bytecode from `.cla
 
 **Tomato runs a [Spring Boot 2.7.18 web application](#spring-boot-web).** Embedded Tomcat listens on a local port, Spring MVC routes `GET /hello?name=Tomato` to a controller, and the client gets HTTP 200 with the body `Hello Tomato`. The demo bundles the application and its dependencies in a single flat JAR. Boot's nested JAR format is still unsupported.
 
-For a smaller example, [start two threads](#quick-start) or limit the heap to 256 KiB and [watch a Full GC](#full-gc).
+For a smaller example, [start two threads](#quick-start) or limit the heap to 256 KiB and [watch a Full GC](docs/runtime.en.md#full-gc).
 
 ## Why write my own JVM?
 
@@ -22,23 +22,26 @@ If an interviewer asks me “What happens when the JVM executes `new`?”, I wan
 
 | Topic | What to try |
 | --- | --- |
-| Bytecode and exceptions | [Follow `1 / 0` into a `catch` block](#tracing-an-exception) |
-| Recursion | [Recover from a stack overflow](#recovering-from-a-stack-overflow) and see when frames and locks are released |
-| Lambdas and method references | [Trace a lambda call](#tracing-a-lambda-call) to see how `invokedynamic` captures a variable |
-| Threads | [Run the threading examples](#threading-examples) to see OS threads execute Java code and compete for monitors |
-| Memory | [Watch the GC thread pause the interpreter, mark objects breadth-first, and compact the heap](#full-gc) |
-| Networking | [Open a page served by Java](#local-http-server) in a browser or with curl |
+| Bytecode and exceptions | [Follow `1 / 0` into a `catch` block](docs/runtime.en.md#tracing-an-exception) |
+| Recursion | [Recover from a stack overflow](docs/runtime.en.md#recovering-from-a-stack-overflow) and see when frames and locks are released |
+| Lambdas and method references | [Trace a lambda call](docs/runtime.en.md#tracing-a-lambda-call) to see how `invokedynamic` captures a variable |
+| Threads | [Run the threading examples](docs/runtime.en.md#threading-examples) to see OS threads execute Java code and compete for monitors |
+| Memory | [Watch the GC thread pause the interpreter, mark objects breadth-first, and compact the heap](docs/runtime.en.md#full-gc) |
+| Networking | [Open a page served by Java](docs/runtime.en.md#local-http-server) in a browser or with curl |
 | Spring Web | [Send a request to embedded Tomcat](#spring-boot-web) from a separate client |
 | RuoYi | [Start the RuoYi admin application](#ruoyi-support) and check the login page |
-| Spring container | [Test constructor injection, `@Configuration`, `@Bean`, and `@Autowired`](#spring-ioc) |
-| Databases | [Exercise TLS, transactions, mapper proxies, XML mappings, and dynamic SQL](#mysql-jdbc-and-mybatis) |
+| Spring container | [Test constructor injection, `@Configuration`, `@Bean`, and `@Autowired`](docs/testing.en.md#spring-ioc) |
+| Databases | [Exercise TLS, transactions, mapper proxies, XML mappings, and dynamic SQL](docs/testing.en.md#mysql-jdbc-and-mybatis) |
 | Libraries | [Check tested versions and features](#tested-frameworks-and-libraries) for Jackson, Fastjson2, OkHttp, Hutool, Apache POI, and more |
-| Compatibility | [Compare results with OpenJDK](#differential-testing-with-openjdk) on identical Java 8 bytecode |
-| Performance | [Compare two Tomato builds with OpenJDK](#benchmarks) in interpreted and default modes |
+| Compatibility | [Compare results with OpenJDK](docs/testing.en.md#differential-testing-with-openjdk) on identical Java 8 bytecode |
+| Performance | [Compare two Tomato builds with OpenJDK](docs/benchmarks.en.md#benchmarks) in interpreted and default modes |
+| Runtime internals | [Follow a field write, method lookup, and class initialization](docs/runtime.en.md#runtime-organization) |
+| Tests | [Run the regression suite or add a case](docs/testing.en.md#running-and-adding-regression-tests) |
+| Future work | [Read the JIT proposal](docs/jit-plan.md) (in Chinese). No JIT is implemented yet. |
 
 ## Quick start
 
-Install stable Rust, a JDK, and Maven. The repository includes a Java 8 [rt.jar](jre/lib/rt.jar), so you can compile the examples to Java 8 bytecode with JDK 17. These commands have been tested on macOS with OpenJDK 17.
+Install rustup, JDK 17, and Maven. [rust-toolchain.toml](rust-toolchain.toml) selects Rust 1.96.0 with rustfmt and Clippy. The repository includes a Java 8 [rt.jar](jre/lib/rt.jar), so you can compile the examples to Java 8 bytecode with JDK 17. These commands have been tested on macOS with OpenJDK 17.
 
 ```sh
 git clone https://gitee.com/dogqin/tomato.git
@@ -225,366 +228,22 @@ Once you see `若依启动成功` (“RuoYi started successfully”), open the [
 
 From the project root, run `python3 tests/frameworks/ruoyi/check.py` to check the image format and caching behavior for arithmetic challenges, refreshes, and character challenges. The script never submits the login form.
 
-## Tracing an exception
+## Checking a build
 
-Start with the bytecode that `javac` generated for `TryCatchTest01.test()`.
-
-```sh
-javap -classpath bin/tomato-tests.jar -c tomato.test.TryCatchTest01
-```
-
-Here are the relevant instructions and the exception table.
-
-```text
- 3: iconst_1
- 4: iconst_0
- 5: idiv
- 6: istore_2
- 7: goto          15
-10: astore_2
-11: sipush        200
-
-Exception table:
-   from    to  target type
-      3     7    10   Class java/lang/Exception
-```
-
-Instruction logging is off by default. You can follow the jump from offset 5 to offset 10 in the source.
-
-1. [`idiv`](src/interpreter/instructions/opcode_math.rs) pops two integers from the operand stack, detects a zero divisor, and reports an `ArithmeticException`.
-2. The [interpreter](src/interpreter/instructions/op_code.rs) passes the error to the [exception dispatcher](src/exception.rs). Offset 5 lies in the protected range `[3, 7)`, and `ArithmeticException` extends `Exception`, so the table entry matches.
-3. The dispatcher clears the frame's operand stack, pushes a reference to the exception, and sets `pc` to 10. The `astore_2` instruction stores the reference in local variable slot 2. Execution continues with the assignment in the `catch` block.
-
-If no handler matches, the dispatcher pops the frame and searches the caller with the same exception object. The caller's `pc` may already point to the next instruction. Each [frame](src/common/stack_frame.rs) therefore saves `instruction_pc` separately so the dispatcher can check whether the call itself was inside the `try` block.
-
-### Recovering from a stack overflow
-
-How can a `catch` block call another recursive method if the stack is full? [ExceptionFlowTest](jre/src/tomato/test/ExceptionFlowTest.java) calls `recurse()` until the stack overflows, catches the error, then recursively adds the numbers from 1 to 10.
-
-```java
-private static void recurse() {
-    recurse();
-}
-
-private static int sum(int n) {
-    return n == 0 ? 0 : n + sum(n - 1);
-}
-
-public static int testStackOverflowRecovery() {
-    try {
-        recurse();
-        return Result.FAILED;
-    } catch (StackOverflowError e) {
-        return e.getMessage() == null && sum(10) == 55 ? Result.SUCCESS : Result.FAILED;
-    }
-}
-```
-
-Before pushing a new Java frame, [`push_stack_frame`](src/common/stack_frame.rs) checks the stack depth. If there are already 1,024 frames, the next call throws `StackOverflowError`. The frames for `main` and the test method count toward the limit, so the exact recursion depth depends on where you start.
-
-The handler lives in `testStackOverflowRecovery()`. By the time the [dispatcher](src/exception.rs) reaches it, it has popped every `recurse()` frame, leaving room for `sum(10)`. If the recursive method is `synchronized`, each frame popped also releases one level of the reentrant lock.
+[Tomato CI](.github/workflows/ci.yml) runs formatting and lint checks, Rust tests, the build, and Java regression checks. It also checks that the working tree stays clean. To reproduce the checks locally, start in a clean checkout with Python 3 and the [build tools](#quick-start) installed.
 
 ```sh
-cargo run --locked -- tomato/test/ExceptionFlowTest
-```
-
-A passing run prints `tomato/test/ExceptionFlowTest passed` ten times. The final three checks verify that the sum is 55, that unwinding synchronized recursion fully releases the lock, and that a child thread can catch an exception and continue independently.
-
-## Runtime organization
-
-Each Java thread has its own stack. Threads can compute on local data concurrently. Access to the heap and metaspace requires the same shared runtime lock.
-
-```text
-JavaThread A                       JavaThread B
-  Frames, locals, operand stacks     Frames, locals, operand stacks
-       │                                  │
-       └────────────────┬─────────────────┘
-                        ▼
-                 Arc<Mutex<Vm>>
-                  ├── Metaspace   Classes, methods, static fields
-                  └── Heap        Objects, arrays, object ID → address map
-```
-
-In [vm.rs](src/runtime/vm.rs), `Arc` lets several threads share the same `Vm`. The `Mutex` gives one thread at a time access to it. Java's `synchronized` uses [object monitors](src/runtime/threads.rs). A thread can release the runtime lock while keeping a Java monitor, for example when it calls `Thread.sleep()` inside a synchronized method.
-
-For `obj.value = 42`, `putfield` has to find both the object and the field within it.
-
-```text
-Object ID on the operand stack  →  address_map[id]  →  object start
-Fieldref in the constant pool   →  class, name, descriptor  →  field offset
-
-Field address = object start + 6-byte header + field offset
-```
-
-- The [heap](src/runtime/heap.rs) stores objects and arrays in a `Vec<u8>`. An ordinary object has a 2-byte mark area and a 4-byte class ID. Allocation sizes are rounded up to a multiple of 8 bytes. Reference 0 means `null`.
-- The [class loader](src/classloader/class_loader.rs) starts subclass field offsets at the superclass's `instance_size`, preserving space for private superclass fields. Static field values live in class metadata.
-- [Metaspace](src/runtime/metaspace.rs) starts at the class named by `Fieldref` and searches up the hierarchy by field name and descriptor. [FieldHidingTest](jre/src/tomato/test/FieldHidingTest.java) and [FieldDescriptorTest](jre/src/tomato/test/FieldDescriptorTest.java) cover fields with the same name, including fields with different types.
-
-| Question | Source |
-| --- | --- |
-| How does Tomato find and run `main(String[])`? | [main.rs](src/main.rs) |
-| How are constant pools, methods, fields, and exception tables represented? | [class.rs](src/classfile/class.rs) |
-| How do calls pass arguments, create frames, and return results? | [opcode_invoke.rs](src/interpreter/instructions/opcode_invoke.rs) · [opcode_return.rs](src/interpreter/instructions/opcode_return.rs) |
-| How does the VM read and write instance and static fields? | [opcode_field.rs](src/interpreter/instructions/opcode_field.rs) · [opcode_static.rs](src/interpreter/instructions/opcode_static.rs) |
-| How do native methods map to Rust functions? | [native.rs](src/native/native.rs) dispatches by class name, method name, and descriptor. |
-
-### Does every call look up a method by name?
-
-Consider `invokestatic #7`. The index `#7` refers to the caller's constant pool. On first resolution, the [interpreter](src/interpreter/instructions/opcode_invoke.rs) looks up the declared method by class name, method name, and descriptor. It saves the class and method indices in the caller's `resolved_methods[7]`. The next call can read `classes[class_id].method_info[method_id]` directly. The [cache test](tests/method_cache.rs) clears the string lookup table after the first call and verifies that the second still finds the method.
-
-For `invokevirtual` and `invokeinterface`, the receiver's actual class determines the implementation. If the same `list.add(x)` call sees two `ArrayList` instances in a row, it can reuse the first selection. Passing a `LinkedList` requires a new lookup. Each method reference in a calling class caches at most one receiver type. The cache stores indices only and keeps no Java objects alive. Argument checks still run. Null receivers, arrays, and `super` calls bypass this cache.
-
-The descriptor `(JD[I)V` takes a `long`, a `double`, and an `int[]`, occupying five local variable slots. On the first call, the interpreter records the argument positions in the descriptor and the total slot count in `parameter_layouts`. Later calls use those positions to check reference arguments.
-
-A hundred recursive calls create a hundred [frames](src/common/stack_frame.rs). Each has its own `pc`, local variables, and operand stack. The frames share the bytecode, class name, method name, and descriptor through `Arc<MethodBody>`. Pushing a frame copies only the handle to that shared data.
-
-After a normal return, a thread can reuse the cleared local variable and operand stack buffers. Each thread keeps up to 32 pairs and releases any pair with a combined capacity above 256 slots. The next call resets the locals to uninitialized.
-
-For repeated [`ldc`](src/interpreter/instructions/opcode_ldc.rs) instructions in a loop, the frame remembers the position and value of the last numeric constant load. A hit pushes the value directly without acquiring the runtime lock. Strings and class objects still go through the runtime.
-
-### What do allocation and field instructions cache?
-
-The first time [`new`](src/interpreter/instructions/opcode_new.rs) executes for `new User()`, it resolves the class, checks access, and saves the class index under the caller's constant pool entry. Every execution still checks initialization and allocates a distinct object.
-
-If `a.age` and `b.age` use the same constant pool entry, the [instance field instructions](src/interpreter/instructions/opcode_field.rs) resolve the field offset once. Each access uses its own object ID and checks the receiver type, access rights, and restrictions on writing `final` fields.
-
-If `Child.count` is inherited from `Parent`, the [static field instructions](src/interpreter/instructions/opcode_static.rs) cache the class index of `Parent` and the field name. Each `getstatic` reads the current value, and each `putstatic` checks permission to write a `final` field. A cache hit after failed class initialization still throws `NoClassDefFoundError`.
-
-[Type checks](src/interpreter/instructions/opcode_instanceof.rs) read the existing class name or the dimensions and element type in the array header. For instance, each element of an `int[][]` is an `int[]` object. An `int[][]` can be cast to `Object[]` but cannot be cast to `Object[][]`.
-
-### Does loading a class run its static initializer?
-
-The [class loader](src/classloader/class_loader.rs) uses `find_class` to load and cache metadata. The first active use triggers `init_class`, which runs `<clinit>`. Reading `Child.value` inherited from `Parent` initializes only `Parent`. A subsequent `new Child()` initializes `Child`.
-
-[ClassInitializationTest](jre/src/tomato/test/ClassInitializationTest.java) covers static field reads and writes, static calls, the initialization flag of `Class.forName`, initialization order for superclasses and interfaces with default methods, and access after a static initializer throws. Tomato currently shares a single class cache across all loaders. Custom class loader isolation is unsupported.
-
-## Tracing a lambda call
-
-In [InvokeDynamicTest](jre/src/tomato/test/InvokeDynamicTest.java), the same lambda expression produces two adders, each with its own value of `n`.
-
-```java
-static IntUnaryOperator adder(int n) {
-    return x -> x + n;
-}
-
-IntUnaryOperator one = adder(1);
-IntUnaryOperator two = adder(2);
-one.applyAsInt(40);  // 41
-two.applyAsInt(40);  // 42
-```
-
-```sh
-javap -classpath bin/tomato-tests.jar -p -v tomato.test.InvokeDynamicTest
-cargo run --locked -- -Xmx256k -verbose:gc tomato/test/InvokeDynamicTest
-```
-
-1. Find `adder` in the `javap` output. Its `invokedynamic` descriptor is `(I)Ljava/util/function/IntUnaryOperator;`. The argument is `n` and the result is an interface instance. The caller supplies `x` later, when it invokes `applyAsInt`.
-2. On first execution, the [interpreter](src/interpreter/instructions/opcode_invokedynamic.rs) finds the bootstrap method through the constant pool and `BootstrapMethods`. The [lambda linker](src/classloader/lambda.rs) generates a class implementing `IntUnaryOperator`. The class index, method index, and `pc` identify the call site. Subsequent executions reuse its linkage. Overloaded methods link independently even when their lambdas occur at the same `pc`.
-3. Each call to `adder` stores the current `n` in the new object's `arg$0` field. When `applyAsInt` runs, a generated forwarding method reads `arg$0` and passes it along with `x` to the `lambda$...` method generated by `javac`. The collector traces captured references like ordinary instance fields.
-
-Tomato supports Java 8's `LambdaMetafactory.metafactory` and `altMetafactory`, including method references, boxing and unboxing, primitive widening, marker interfaces, and bridge methods. Custom bootstrap methods, mutable call sites, and lambda serialization are unsupported. An unsupported bootstrap method throws `BootstrapMethodError`.
-
-## Threading examples
-
-Calling `run()` directly executes it on the current thread. With `Thread.start()`, the JDK calls the [native `start0` method](src/native/native_thread.rs) to prepare the entry frame. [Threads::start](src/runtime/threads.rs) starts an OS thread to execute the target's `run()`. Tomato forwards uncaught exceptions to the JDK's `dispatchUncaughtException()` and calls `Thread.exit()` to clean up thread groups and thread-local variables. After the main thread returns, the process waits for the remaining non-daemon threads.
-
-```sh
-cargo run --locked -- tomato/test/OddEvenPrinter
-cargo run --locked -- tomato/test/ThreadCounterDemo
-cargo run --locked -- tomato/test/ThreadParkTest
-python3 -B tests/thread_demos.py
-```
-
-[OddEvenPrinter](jre/src/tomato/test/OddEvenPrinter.java) uses two `Runnable` instances to take turns printing 1 through 100. The [comparison script](tests/thread_demos.py) runs seven demos on both OpenJDK and Tomato and compares their output. Each process has a 10-second timeout by default. Use `--timeout` to change it.
-
-The [thread and monitor tables](src/runtime/threads.rs) track state by Java object ID. A synchronized method releases its monitor on normal return and when an exception unwinds its frame. Threads flag contested monitors so the interpreter can skip broadcasting on the shared condition variable when releasing an uncontested monitor.
-
-| Call | Effect in an ordinary Java method |
-| --- | --- |
-| `Thread.sleep(ms)` | Releases the runtime lock and keeps all Java monitors held by the caller. |
-| `obj.wait()` | Releases the runtime lock and all levels of ownership of `obj`. Restores the previous ownership depth before returning or throwing `InterruptedException`. |
-| `obj.notify()` / `notifyAll()` | Wakes one or all waiters. The caller keeps the monitor and the waiters must reacquire it. |
-| `LockSupport.park()` | Consumes an available permit or waits for a wakeup or interrupt. Keeps Java monitors while parked and preserves the interrupt flag on return. |
-| `LockSupport.unpark(thread)` | Grants a permit even if called before `park()`. At most one permit accumulates. |
-| `thread.join()` | The JDK loops over `isAlive()` and `wait()`. Thread termination wakes the waiters. |
-
-[ThreadParkTest](jre/src/tomato/test/ThreadParkTest.java) checks permits, interrupts, relative and absolute timeouts, `ReentrantLock` contention, and scheduled thread pools. In ordinary methods, `park` releases the runtime lock. Nested class initialization keeps that lock, so a `park` that would block throws `UnsupportedOperationException`.
-
-A `synchronized native` instance method locks its receiver. A static method locks the declaring class's `Class` object. A thread releases the runtime lock before waiting for the monitor. On return or exception, Tomato releases exactly the level acquired by that call. [SynchronizedNativeTest](jre/src/tomato/test/SynchronizedNativeTest.java) uses two competing threads to check instance monitors, class monitors, and exception handling during reentry.
-
-## Local HTTP server
-
-All four tests require loopback connections. The NIO test also requires a Unix host and the Linux Java 8 class libraries.
-
-- [LoopbackHttpTest](jre/src/tomato/test/LoopbackHttpTest.java) opens a TCP connection on an ephemeral port, sends a request, receives a response, and closes the connection within one interpreter.
-- [ThreadSocketTest](jre/src/tomato/test/ThreadSocketTest.java) exchanges data between two Java threads.
-- [SocketLifecycleTest](jre/src/tomato/test/SocketLifecycleTest.java) reuses a connection after a read timeout and reads a response after shutting down output.
-- [NioSocketTest](jre/src/tomato/test/NioSocketTest.java) checks nonblocking accept, selector wakeup, switching between read and write events, direct buffers, half-close, and deregistration.
-
-```sh
-cargo run --locked -- tomato/test/LoopbackHttpTest
-cargo run --locked -- tomato/test/NioSocketTest
-cargo run --locked -- tomato/test/ThreadSocketTest
-cargo run --locked -- tomato/test/SocketLifecycleTest
-```
-
-[MyHttpServer2](jre/src/tomato/test/MyHttpServer2.java) serves requests sequentially on a single thread. It returns a page in Chinese and sets `Content-Length` to the number of UTF-8 bytes. Start it below, run `curl -i http://127.0.0.1:8080/` in another terminal, then press Ctrl+C to stop the server.
-
-```sh
-cargo run --locked -- tomato/test/MyHttpServer2
-```
-
-### Local HTTPS test
-
-The [test script](tests/https/run.py) uses Python 3, OpenSSL, and JDK tools to generate a temporary certificate and start an HTTPS server bound to `127.0.0.1`. Install the [full Java 8 runtime](#using-a-full-java-8-runtime) first. Use a release build because the TLS handshake is computationally expensive.
-
-```sh
-cargo build --release --locked
-install -m 755 target/release/tomato bin/tomato
-python3 tests/https/run.py
-```
-
-OpenJDK 17 and Tomato each ran the same [Java client](tests/https/HttpsProbe.java) twice. With a temporary trust store containing the test certificate, both negotiated TLS 1.3 and received HTTP 200 with body `A`. With their default trust stores, both rejected the self-signed certificate. The script leaves the system trust store untouched. This test runs separately from the 25 framework checks.
-
-## Full GC
-
-A dedicated thread performs **stop-the-world mark-and-compact collection** over the entire Java heap. The default heap limit is 4 MiB. Pass a byte count to `-Xmx` or use an integer with a case-insensitive `k`, `m`, or `g` suffix. Heap addresses are 32 bits, so the limit must be below 4 GiB. Rust allocates metaspace, thread stacks, and GC bookkeeping separately.
-
-```sh
-cargo run --locked -- -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
-```
-
-The JDK allocates thread groups, system properties, class loaders, and other objects during startup. With Corretto 8 libraries, heaps of 64 KiB and 128 KiB ran out of space before `main`. This demo uses 256 KiB. Here is the first GC entry written to standard error in one run. Exact numbers depend on the environment and thread scheduling.
-
-```text
-[Full GC #1] 258928 -> 147248 bytes, Xmx=262144, live=2480, thread=tomato-full-gc
-```
-
-There were 3,216 bytes free, too little for the next allocation. The collector reclaimed 111,680 bytes and kept 2,480 objects alive. The `thread` field names the thread that performed the collection.
-
-### How a collection works
-
-1. **Trigger collection.** The [allocator](src/runtime/heap.rs) checks capacity only on allocation. If an object exactly fills the heap, the allocator writes its header before requesting GC. If it would exceed the limit, the allocator requests GC first and retries. Java code can also call `System.gc()`. The first request starts `tomato-full-gc`, and later requests reuse it.
-2. **Scan the requesting thread and static fields.** While holding the `Vm` lock, the thread [scans](src/memory/gc.rs) its local variables, operand stacks, and static reference fields of loaded classes. It hands the object IDs and heap to the GC thread. Ordinary `getfield` and `new` instructions need no stack walk, and a static field write updates only the class itself.
-3. **Pause the other threads.** Threads waiting for the runtime lock, a monitor, or blocking I/O temporarily hand over their stacks. Threads doing local computation check for a pause request at a [safepoint](src/interpreter/instructions/op_code.rs) every 256 bytecodes. Once the GC thread acquires the write lock, it scans those stacks and any outer stacks suspended during `<clinit>`. Handing over a stack moves a Rust `Vec` without copying its frames.
-4. **Mark breadth-first.** The [collector](src/memory/gc.rs) enqueues root references. For each object it dequeues, it follows references in instance fields and arrays. It marks objects when they first enter the queue, so cycles never cause repeated traversal.
-5. **Compact and resume.** In address order, the collector moves live objects toward the start of the heap, updates `address_map`, keeps object IDs stable, zeroes the freed space, and returns the heap. Execution resumes. An allocation that still cannot fit throws `OutOfMemoryError`. An object larger than the entire heap fails immediately. Tomato reserves an error instance at startup so it can throw even when the heap is full.
-
-### What keeps an object alive?
-
-GC roots include references on thread stacks, static reference fields, live thread objects, monitors, class mirrors, string literals, and temporary references held during native calls and multi-step allocations. A string registered dynamically through `String.intern()` can be collected once it loses its other strong references.
-
-In the first [FullGcThreadTest](jre/src/tomato/test/FullGcThreadTest.java) case, the only reference to an array is a local variable in a waiting thread. The main thread triggers GC through repeated allocation, then wakes the waiting thread. That thread must read the original value and confirm it owns the monitor again. The second case has two threads allocate arrays concurrently and check their results independently. Running this class prints `tomato/test/FullGcThreadTest passed` twice.
-
-[FullGcTest](jre/src/tomato/test/FullGcTest.java) requests collection while preparing a second method argument, during nested static initialization, and at the deepest point of a recursive call. Each case checks objects still in use on the caller's stack.
-
-```sh
-# Check inherited fields, cycles, multidimensional arrays, and object identity after compaction
-cargo run --locked -- -Xmx256k tomato/test/FullGcTest
-
-# Fill a small heap with live objects, catch OutOfMemoryError, then allocate again
-cargo run --locked -- -Xmx256k tomato/test/FullGcRecoveryTest
-```
-
-## Running and adding regression tests
-
-[Test.java](jre/src/tomato/test/Test.java) runs the Java cases in sequence. [Result.report](jre/src/tomato/test/Result.java) calls `System.out.println` to print each status, for example `tomato/test/Test99 passed`. These commands list failures and summarize the run.
-
-```sh
-mkdir -p target
-cargo run --locked -- tomato/test/Test > target/java-tests.log
-LC_ALL=C awk '
-  /^tomato\/test\/[^ ]+ passed$/ { passed++ }
-  /^tomato\/test\/[^ ]+ failed$/ { failed++; print }
-  END { printf "%d passed, %d failed\n", passed, failed }
-' target/java-tests.log
-```
-
-The recorded run produced **1,556 results, 1,556 passed, 0 failed**. A class name can appear many times because one class can report multiple results. **Check both the total and the failure count.** The process can exit with status 0 even if an individual check failed.
-
-- [ComparisonMatrixTest](jre/src/tomato/test/ComparisonMatrixTest.java) reports 328 input pairs.
-- [RegexMatrixTest](jre/src/tomato/test/RegexMatrixTest.java) combines 14 patterns with 14 inputs for 196 results.
-- [TypeMatrixTest](jre/src/tomato/test/TypeMatrixTest.java) checks 14 values against 14 target types for 196 results.
-- [ReflectArrayMatrixTest](jre/src/tomato/test/ReflectArrayMatrixTest.java) combines 16 element types with 25 dimension sets, including zero and negative lengths and elements that are themselves arrays.
-
-[JdkRuntimeTest](jre/src/tomato/test/JdkRuntimeTest.java) covers inherited thread-local variables, two threads calling `ConcurrentHashMap.merge`, `Random.ints`, UTF-16BE encoding, widening conversions in reflective array access, and wrapping constructor exceptions.
-
-[MethodDispatchTest](jre/src/tomato/test/MethodDispatchTest.java) covers cross-package overriding, multilevel inheritance, default interface methods, and access checks. A same-named method in another package cannot directly override a package-private method. If an intermediate class in the original package overrides it as `public`, a subclass in another package can override that method. Run `./bin/tomato tomato/test/MethodDispatchTest` to see this group alone.
-
-[test_reports.py](tests/test_reports.py) checks console output using the built `bin/tomato` and `bin/tomato-tests.jar`. It runs `Test` and the legacy `Test0` entry point, then launches individual tests and checks class names and status line counts. Unexpected standard output from either suite entry point also fails the check. By default it checks 206 standalone entry points. Add `--loopback` for four more tests requiring local ports.
-
-```sh
-python3 tests/test_reports.py
-```
-
-Run `cargo run --locked -- tomato/test/BigDecimalTest` to check rounding of monetary values and scientific notation. Other standalone tests cover [hash collisions](jre/src/tomato/test/HashMapTest.java), [in-memory streams and EOF exceptions](jre/src/tomato/test/DataStreamTest.java), [shallow copies](jre/src/tomato/test/ObjectCloneTest.java), and [special floating-point values](jre/src/tomato/test/MathSpecialValuesTest.java).
-
-[FileTest](jre/src/tomato/test/FileTest.java) requires write access to the system temporary directory. It creates a file exclusively and deletes it when finished. The regular regression suite opens no listening ports.
-
-### Adding a test
-
-Java code reports each result explicitly. The `ireturn` instruction simply passes back an integer. Returning the same integer from an ordinary method produces no test output. The suite uses `Result.report` for each call. Standalone tests can use `Result.check` to print `failed` before throwing `AssertionError`.
-
-1. Create a class under `jre/src/tomato/test/` and have `test()` return [Result.SUCCESS or Result.FAILED](jre/src/tomato/test/Result.java).
-2. Register the call in [Test.java](jre/src/tomato/test/Test.java), for example `report(99, new Test99().test());` or `reportTest("NullArrayAccess", NullArrayAccessTest.test());`. For a standalone entry point, see `Result.check("BigDecimalTest", test());` in [BigDecimalTest.main](jre/src/tomato/test/BigDecimalTest.java).
-3. Rebuild the Java code, run the new case on its own, then run the full suite and compare the existing results.
-
-### Rust tests
-
-Rust tests can construct constant pools and frames directly to exercise bytecode that is difficult to express in Java source.
-
-```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo test --locked --release
+./build.sh
+python3 tests/test_reports.py
+git status --short
 ```
 
-**All 67 Rust tests passed** in the recorded run.
+The reference run passed 67 Rust tests and 1,556 Java checks. The reporting script also checks the legacy entry point and 206 standalone programs. Those results overlap. See [regression tests](docs/testing.en.md#running-and-adding-regression-tests) for details.
 
-- [Instruction checks](tests/invalid_bytecode.rs) cover empty stacks, native arguments, uninitialized locals, overwritten wide slots, and incomplete switch tables.
-- [Class file parsing](src/classloader/class_loader.rs) covers truncating a minimal class at every byte, invalid constant pool indices, and out-of-range exception tables.
-- [Array instructions](tests/array_bytecode.rs) cover truncated instructions, bad constant pool indices, insufficient operands, and eight load/store pairs across nine element types.
-- [Shared runtime tests](tests/shared_runtime.rs) use two Rust threads to verify independent stacks, shared arrays, and execution of stack-only instructions while the runtime lock is held.
-- [Dynamic invocation tests](tests/invokedynamic.rs) cover reserved bytes, truncated bootstrap arguments, and independent caching of linkage errors at each call site.
-- Other integration tests cover [field descriptors](tests/field_descriptor.rs), [constant pool index widths](tests/ldc.rs), [operand stack slot widths](tests/operand_stack.rs), and [wide instructions and long jumps](tests/wide.rs).
-
-## Differential testing with OpenJDK
-
-Run [tests/differential.py](tests/differential.py) from the project root with Python 3, Cargo, and a JDK. The reference runs used OpenJDK 17. Install the [matching Java 8 libraries](#using-a-full-java-8-runtime) first. The script prefers `TOMATO_JAVA8_HOME` and falls back to the Java 8 libraries in `bin/lib/`.
-
-```sh
-python3 tests/differential.py
-```
-
-The script builds Tomato and compiles the Java 8 bytecode once in a temporary directory. OpenJDK uses its own standard library and Tomato uses the project's runtime. Both read test classes from the same JAR. The script compares each output by identifier. Pass `--tomato target/release/tomato` to use an existing binary. Each process has 30 seconds per group by default. Use `--timeout 60` to raise the limit.
-
-| Group | What the script compares | Checks |
-| --- | --- | ---: |
-| ComparisonMatrixTest | Six relational operators per input pair, including integer boundaries, signed zero, infinity, and NaN | 328 |
-| RegexMatrixTest | Full matches after `Matcher.reset` with Unicode, backreferences, line breaks, and empty input | 196 |
-| TypeMatrixTest | Casts, `instanceof`, and reflective type checks for interfaces and multidimensional arrays | 196 |
-| ReflectArrayMatrixTest | Array class names or exception types, lengths at each level, independent rows, and default values | 400 |
-| [ArithmeticProbe](tests/java/ArithmeticProbe.java) | Arithmetic, remainders, bitwise operations, and shifts on `int` and `long` | 220 |
-| [RuntimeApiProbe](tests/java/RuntimeApiProbe.java) | Atomic integers, references and arrays, lock reentry, encodings, byte order, CRC32, time zones, currencies, class loaders, resources, constructors, files, directories, RuntimeMXBean, static constants, and checked exceptions | 33 |
-| [NetworkProbe](tests/java/NetworkProbe.java) | IPv4, IPv6, localhost, unresolved addresses, library naming, thread groups, socket options, and invalid states | 14 |
-| [AnnotationProbe](tests/java/AnnotationProbe.java) | Annotations on classes, methods, parameters, and type uses, plus defaults, proxies, inner classes, and package objects | 12 |
-| [NioProbe](tests/java/NioProbe.java) | 400 path combinations, directory permissions, file copies, channel reads and writes, seeking, and truncation | 414 |
-| [ZipProbe](tests/java/ZipProbe.java) | Chunked compression and decompression, empty input, compression levels, raw DEFLATE, and exceptions | 31 |
-| [JarProbe](tests/launcher/JarProbe.java) | Standalone JAR launch, class loaders, test JAR isolation, manifests, arguments, resources, inner classes, and JarFile reads | 14 |
-| InvalidBytecode | `ClassFormatError` or `VerifyError` and exit codes for malformed classes, truncated instructions, bad locals, and invalid native calls | 30 |
-| [AccessProbe](tests/launcher/access/AccessProbe.java) | A caller compiled against a library later replaced by a more restrictive version, including field access, calls, reflection, exceptions, and initialization | 22 |
-| [OperandProbe](tests/launcher/OperandProbe.java) | Narrow integer truncation, field and method return types, interface argument slots, and missing declarations or implementations | 17 |
-| RegressionProbe | Return codes from no-argument static `int` tests called directly in Test.java | 283 |
-| WideProbe | Generated methods with more than 255 locals and jumps beyond 32 KiB | 3 |
-| [StandardStreamsProbe](tests/java/StandardStreamsProbe.java) | UTF-8 input, object output, standard error, formatting, and unexpected output | 4 |
-| [UncaughtProbe](tests/java/UncaughtProbe.java) | Complete uncaught exception traces, including causes and suppressed exceptions | 1 |
-
-These **2,218 checks** overlap with the regression suite. Count them separately. Missing or duplicate output, a timeout, an abnormal exit, or a mismatch makes the script exit with a nonzero status. For example, `cmp/float/4/5` identifies a comparison between elements 4 and 5 in the floating-point input array.
-
-If you have Gson 2.9.0 locally, enable the optional [Gson checks](tests/gson). The script adds Gson classes only to the temporary JAR. Five extra checks cover streaming reads and writes, JSON round trips with private fields, arrays and nested objects, and invalid field values. This brings the total to **2,223 checks**.
-
-```sh
-python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
-```
+The [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,218 results with OpenJDK, or 2,236 with Gson and Spring IoC enabled. This separate suite needs the full Java 8 libraries.
 
 ## Tested frameworks and libraries
 
@@ -602,132 +261,15 @@ These checks ran on macOS with the Linux Amazon Corretto 8 class libraries on To
 | [Cryptography and digests](tests/frameworks/CryptoChecks.java) | Bouncy Castle 1.80, Java 8 JCE, Hutool 5.8.38, Apache Commons Codec 1.16.0 | AES-128 encryption and decryption results and SHA-256 digests | 5/5 |
 | [Excel](tests/frameworks/ExcelChecks.java) | Apache POI 5.2.5, JExcelAPI 2.6.12, Hutool 5.8.38 | XLS and XLSX reads and writes, Chinese and numeric cells, and parsing the `AA42` address | 5/5 |
 
-OpenJDK also reopened four workbooks written by Tomato and checked sheet names, Chinese text, and numeric values. The HTTP tests connect only to `127.0.0.1`. See the [local HTTPS test](#local-https-test) for TLS handshakes and certificate validation. These results cover only the listed operations. The scripts combine dependencies into a temporary JAR, so a multi-JAR classpath remains untested.
+OpenJDK also reopened four workbooks written by Tomato and checked sheet names, Chinese text, and numeric values. The HTTP tests connect only to `127.0.0.1`. See the [local HTTPS test](docs/runtime.en.md#local-https-test) for TLS handshakes and certificate validation. These results cover only the listed operations. The scripts combine dependencies into a temporary JAR, so a multi-JAR classpath remains untested.
 
-### Rerunning the 25 framework checks
+[Run the 25 checks](docs/testing.en.md#rerunning-the-25-framework-checks) · [MySQL JDBC and MyBatis](docs/testing.en.md#mysql-jdbc-and-mybatis) · [Spring IoC](docs/testing.en.md#spring-ioc)
 
-Install the [full Java 8 libraries](#using-a-full-java-8-runtime) first. JCE requires a cryptography provider. Apache HttpClient and OkHttp initialize TLS components even for plain HTTP requests. Run the following commands from the project root.
-
-```sh
-cargo build --release --locked --bin tomato
-
-# Fetch missing dependencies from Maven Central on the first run
-python3 tests/frameworks/run.py --tomato target/release/tomato --download
-
-# Rerun selected groups offline once dependencies are cached
-python3 tests/frameworks/run.py --tomato target/release/tomato --group Json Excel
-```
-
-Both processes must exit normally and produce identical standard output line by line. Logs go to `target/framework-results/`. See the [individual results and dependency notes](tests/frameworks/README.md). These 25 checks run separately from `Test.java` and the differential suite. Spring IoC uses the differential command below.
-
-### MySQL JDBC and MyBatis
-
-The [database script](tests/frameworks/jdbc.py) packages the [Java checks](tests/frameworks/JdbcChecks.java), [XML mapper](tests/frameworks/ItemMapper.xml), and dependencies into one temporary JAR. It runs the JAR on OpenJDK and Tomato against a real MySQL instance, validates query results and exceptions, and compares the recorded passes.
-
-Connector/J looks up GB18030 at startup, so the build copies `charsets.jar` from the full Java 8 distribution. The MySQL TLS handshake in this test also needed elliptic curve support. Point the build at the Bouncy Castle 1.80 `bcprov-jdk18on` JAR. It copies the provider to `bin/lib/ext/` and registers it in Tomato's copy of `bin/lib/security/java.security`. The original JDK and application code stay unchanged. Supply both variables whenever you specify the Java 8 installation again.
-
-```sh
-TOMATO_JAVA8_HOME=/path/to/jdk8 \
-TOMATO_BCPROV_JAR=/path/to/bcprov-jdk18on-1.80.jar ./build.sh
-cargo build --release --locked --bin tomato
-
-export DB_URL='jdbc:mysql://127.0.0.1:3306/demo?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&sslMode=REQUIRED'
-export DB_USERNAME=demo
-python3 tests/frameworks/jdbc.py --download
-```
-
-Replace the example database and username with your own. The script prompts for a password or reads `DB_PASSWORD`. The `--download` option fetches missing JDBC, Protobuf, and MyBatis dependencies. The default run only queries constants and connection state. It runs 13 checks per database, including three MyBatis checks. Set `VIEW_DB_URL` for a second read-only target using the same credentials.
-
-On a dedicated test database, run `python3 tests/frameworks/jdbc.py --transactions` to add three checks for batch inserts, rollback, and commit on `DB_URL`. This brings the total to 16. The account needs permission to create temporary tables. Writes go only to a connection-local InnoDB temporary table. Checks on `VIEW_DB_URL` are always read-only.
-
-MyBatis probes for `Class.isRecord()`, absent in Java 8, via `MethodHandles.lookup().findVirtual`. Tomato can throw `NoSuchMethodException` for such lookups. Creating general callable handles for existing methods is still unsupported. These checks reuse a JDBC connection and do not cover connection pools or Spring integration with MyBatis.
-
-### Spring IoC
-
-Tomato runs both programmatic and annotation-based IoC examples with Spring Framework 5.3.39. [SpringProbe](tests/spring/SpringProbe.java) tests constructor injection and bean lifecycle, then explicitly registers a configuration class to check private field injection and singleton behavior after configuration enhancement.
-
-```java
-try (AnnotationConfigApplicationContext context =
-         new AnnotationConfigApplicationContext(AppConfig.class)) {
-    Repository repo = context.getBean(Repository.class);
-    UserService service = context.getBean(UserService.class);
-    check("autowired", service.repository == repo);
-    check("hello", "hello tomato".equals(service.hello()));
-    check("configuration", context.getBean(AppConfig.class).repository() == repo);
-}
-```
-
-Run these commands from the project root. If you already have all six JARs, pass their directory directly to `--spring`.
-
-```sh
-mkdir -p target/spring-5.3.39
-for module in core jcl beans aop expression context; do
-  jar="spring-$module-5.3.39.jar"
-  curl -fsSL "https://repo.maven.apache.org/maven2/org/springframework/spring-$module/5.3.39/$jar" \
-    -o "target/spring-5.3.39/$jar"
-done
-python3 tests/differential.py --spring target/spring-5.3.39
-```
-
-The script adds the Spring classes and `META-INF/spring.factories` to a temporary `tomato-tests.jar`, leaving `bin/` untouched. The message `SpringProbe: 13 matched` means all 13 results matched OpenJDK. The total is **2,231 checks** with the default suite or **2,236** when you also pass `--gson`.
-
-The JDK system class loader and generated proxies share the existing class table. Spring uses CGLIB to enhance the default `@Configuration` class. Calling an `@Bean` method directly on the configuration object still returns the container's singleton. These 13 tests cover IoC only. General AOP remains untested. See [Spring Boot Web](#spring-boot-web) for component scanning and web startup. A separate non-web application also read `application.properties` and ran a `CommandLineRunner`.
-
-## Benchmarks
+## Performance overview
 
 Between `4fd3a095` and `ea518743`, Tomato achieved a **2.23× geometric mean speedup** over ten single-threaded workloads. Array copying improved by 13.33×. Excluding that workload, the geometric mean speedup was **1.83×** over the other nine. Startup is measured separately.
 
-### Tomato and OpenJDK
-
-These results come from one benchmark series on macOS 26.2 (arm64). Tomato used a Rust 1.96.0 release build and Java 8 libraries. OpenJDK 17.0.19 used its own libraries. All modes ran the same Java 8 bytecode with `-Xmx64m` and produced identical results.
-
-Times are **milliseconds per complete workload**. Lower is better. The earlier Tomato numbers come from the initial run. The later Tomato build and both OpenJDK modes were measured together in a follow-up run. Speedup divides the earlier time by the later time using unrounded values. A value below 1 means the newer build took longer.
-
-| Workload | Tomato before | Tomato after | Speedup | OpenJDK `-Xint` | OpenJDK default |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 100,000 integer operations | 5.0380 | 4.6752 | 1.08× | 0.4411 | 0.0460 |
-| 100,000 static method calls | 38.6127 | 12.6814 | 3.04× | 1.2375 | 0.0460 |
-| Recursive `fib(20)` | 6.8742 | 2.4062 | 2.86× | 0.2618 | 0.0086 |
-| Sum 65,536 integers | 4.5203 | 4.6508 | 0.97× | 0.2695 | 0.0151 |
-| Copy 65,536 integers in 64 batches | 0.3310 | 0.0248 | 13.33× | 0.0144 | 0.0047 |
-| Copy, sort, and hash 2,048 integers | 2.6555 | 2.7059 | 0.98× | 0.2639 | 0.0184 |
-| Allocate 10,000 objects and read fields | 14.8487 | 5.5806 | 2.66× | 0.3242 | 0.0382 |
-| 4,096 `HashMap.get` lookups | 11.8766 | 5.1945 | 2.29× | 0.3519 | 0.0061 |
-| Append 500 groups of values with `StringBuilder` | 5.4245 | 2.5190 | 2.15× | 0.2416 | 0.0045 |
-| Parse 20 JSON objects with Gson | 4.9950 | 2.5884 | 1.93× | 0.2199 | 0.0073 |
-| Start an empty program and exit | 48.8105 | 47.9492 | 1.02× | 23.5318 | 23.5964 |
-
-A second run alternated the two Tomato versions to check for measurement noise. The geometric mean speedup was **2.26×**. Summing an array was still 2.4% slower, while sorting was 0.9% faster. Neither workload showed a consistent speedup.
-
-Why did copying 65,536 integers improve so much while summing them barely changed? After checking types and bounds, [`System.arraycopy`](src/native/native_system.rs) can copy a whole block of primitive data. Summing still executes individual array loads, additions, and loop branches. Static calls and recursion benefit from [method resolution caching and frame buffer reuse](#does-every-call-look-up-a-method-by-name).
-
-Across the same ten workloads, the newer Tomato build took **9.95× as long as OpenJDK in interpreter-only mode** (`-Xint`) and **184.68× as long as OpenJDK in default mode**, using geometric means. The JIT can inline methods and eliminate some computations. These ratios describe the ten workloads in the table and cannot predict web service throughput.
-
-### Reproducing the comparison
-
-Follow the [quick start](#quick-start) to prepare the runtime in `bin/`. Run the [comparison script](tests/benchmark/compare.py) from the project root. It builds the current Tomato version, compiles the benchmark once with `javac --release 8`, and runs it on Tomato and both OpenJDK modes.
-
-```sh
-# Measure startup and the nine core workloads
-python3 tests/benchmark/compare.py
-
-# Run every workload in the table with a local copy of Gson 2.9.0
-python3 tests/benchmark/compare.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
-```
-
-The [core workloads](tests/benchmark/Compare.java) and [Gson workload](tests/benchmark/GsonBench.java) each warm up for at least 350 ms before seven measurement rounds. Each round repeats the complete workload for at least 20 ms and divides elapsed time by the number of completions. Each mode runs in three processes. The script takes the median within each process and then the median of those three medians. The `startup` measurement runs from process creation to exit of an empty main program. The script warms up once and reports the median of nine runs.
-
-The `vs Xint` and `vs JIT` columns divide Tomato's elapsed time by the respective OpenJDK time. Each run overwrites `target/benchmark.csv`. Save a copy before comparing versions.
-
-The older commit `4fd3a095` predates the comparison script. To reproduce the earlier measurements, check it out in a separate directory, copy `tests/benchmark/` from `ea518743` and the same `bin/` runtime into it, then run the commands from that checkout. The script recompiles the Rust source in its working directory.
-
-### Quick per-iteration measurements
-
-```sh
-python3 tests/benchmark/run.py
-```
-
-The [benchmark script](tests/benchmark/run.py) builds a release binary by default. Use `--tomato bin/tomato` to select an existing one. The [Java benchmark](tests/benchmark/Benchmark.java) measures integer arithmetic, static calls, and object allocation with field reads. Each workload warms up once, then runs five samples of 20,000 iterations. The result is the median in **nanoseconds per iteration**. For more samples, try `--rounds 100000 --samples 7`.
+[See the workload timings, OpenJDK comparison, and reproduction steps](docs/benchmarks.en.md#benchmarks).
 
 ## Current limitations
 
@@ -738,7 +280,7 @@ Tomato is a learning project for experimenting with Java 8 bytecode. You can lau
 - Unbound native methods throw `UnsatisfiedLinkError`. Legacy `jsr` and `ret` subroutines are unsupported.
 - The class loader reports `ClassFormatError` if a file ends partway through the constant pool, a method body, or an exception table. The interpreter reports `VerifyError` with the method name and bytecode offset for unknown opcodes, arithmetic on an empty stack, and reads of uninitialized locals. It checks selected instructions at execution time. A complete bytecode verifier is still missing.
 - [Stack traces](src/native/native_throwable.rs) include Java frames, source files, and line numbers. Uncaught exceptions go to standard error. Native calls have no separate Java frame.
-- Each [interpreter stack](#recovering-from-a-stack-overflow) has a fixed limit of 1,024 Java frames. Nested stacks for class initialization count separately. The `-Xmx` option controls only the Java heap. There is no `-Xss` option yet.
+- Each [interpreter stack](docs/runtime.en.md#recovering-from-a-stack-overflow) has a fixed limit of 1,024 Java frames. Nested stacks for class initialization count separately. The `-Xmx` option controls only the Java heap. There is no `-Xss` option yet.
 
 ### Threads and class initialization
 
@@ -773,6 +315,6 @@ The same [assignability check](src/interpreter/instructions/opcode_instanceof.rs
 
 ## License and contact
 
-Tomato's source code is licensed under the MIT License. See the respective notices for the Java runtime and third-party code.
+Tomato's source code is licensed under the [MIT License](LICENSE). See the respective notices for the Java runtime and third-party code.
 
 Contact the project at <kgagag@163.com>.

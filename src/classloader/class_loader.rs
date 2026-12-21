@@ -897,6 +897,10 @@ pub(crate) fn register_class(
     class.id = id;
     parse_method_field(&mut class, &mut metaspace.method_area)?;
     heap.register_class(&class);
+    metaspace
+        .unloaded_parents
+        .get_mut()
+        .remove(&class.class_name);
     metaspace.class_map.insert(class.class_name.clone(), id);
     metaspace.classes.push(class);
     Ok(id)

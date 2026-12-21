@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use crate::{
     classloader::class_loader::read_class_file,
@@ -10,7 +10,25 @@ use crate::{
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 
-// 对尚未加载的父接口只读取 class 文件，不能因为类型检查执行 <clinit>。
+// 多个类可以实现同一接口。只读一次继承关系，不注册类或执行 <clinit>。
+fn unloaded_parents(name: &str, space: &Metaspace) -> Result<Arc<[String]>, Throwable> {
+    if let Some(parents) = space.unloaded_parents.borrow().get(name) {
+        return Ok(Arc::clone(parents));
+    }
+    let name = name.to_owned();
+    let class = read_class_file(&name)?;
+    let mut parents = class.interface_names();
+    if let Some(parent) = class.class_name_at(class.super_class) {
+        parents.push(parent.clone());
+    }
+    let parents: Arc<[String]> = parents.into();
+    space
+        .unloaded_parents
+        .borrow_mut()
+        .insert(name, Arc::clone(&parents));
+    Ok(parents)
+}
+
 fn subtype<'a>(
     actual: &str,
     target: &str,
@@ -23,17 +41,17 @@ fn subtype<'a>(
     if actual == "java/lang/Object" || seen.contains(actual) {
         return Ok(false);
     }
-    let parsed;
-    let class = if let Some(&id) = space.class_map.get(actual) {
-        let class = &space.classes[id];
-        seen.insert(Cow::Borrowed(&class.class_name));
-        class
-    } else {
-        let name = actual.to_owned();
-        parsed = read_class_file(&name)?;
-        seen.insert(Cow::Owned(name));
-        &parsed
+    let Some(&id) = space.class_map.get(actual) else {
+        seen.insert(Cow::Owned(actual.to_owned()));
+        for name in unloaded_parents(actual, space)?.iter() {
+            if subtype(name, target, space, seen)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
     };
+    let class = &space.classes[id];
+    seen.insert(Cow::Borrowed(&class.class_name));
     for &index in class
         .interfaces
         .iter()
@@ -87,18 +105,30 @@ pub(crate) fn assignable(actual: &str, target: &str, space: &Metaspace) -> Resul
     let Some(&id) = space.class_map.get(actual) else {
         return subtype(actual, target, space, &mut HashSet::new());
     };
+    assignable_from_class(id, target, space)
+}
+
+fn assignable_from_class(id: usize, target: &str, space: &Metaspace) -> Result<bool, Throwable> {
     if let Some(&answer) = space
         .type_checks
         .borrow()
-        .get(&id)
+        .get(id)
         .and_then(|m| m.get(target))
     {
         return Ok(answer);
     }
     // 读接口失败时直接传播异常，不能把它记成不匹配。
-    let answer = subtype(actual, target, space, &mut HashSet::new())?;
+    let answer = subtype(
+        &space.classes[id].class_name,
+        target,
+        space,
+        &mut HashSet::new(),
+    )?;
     let mut cache = space.type_checks.borrow_mut();
-    let checks = cache.entry(id).or_default();
+    if cache.len() <= id {
+        cache.resize_with(space.classes.len(), Default::default);
+    }
+    let checks = &mut cache[id];
     // 限制反射枚举大量类型时每个类占用的空间。
     if checks.len() >= 32 {
         checks.clear();
@@ -180,11 +210,15 @@ pub(crate) fn matches_reference(
             None => Ok(array_supertype(target)),
         };
     }
-    let actual = &space.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
-    if actual == target || space.is_subclass(actual, target) {
+    let class_id = heap.get_object_class_id(id as usize)? as usize;
+    let actual = &space.classes[class_id].class_name;
+    if actual == target || space.is_subclass_of(class_id, target) {
         return Ok(true);
     }
-    assignable(actual, target, space)
+    if target.starts_with('[') || primitive(target) || primitive(actual) {
+        return Ok(false);
+    }
+    assignable_from_class(class_id, target, space)
 }
 
 pub(super) fn matches_descriptor(
@@ -275,6 +309,24 @@ mod tests {
     use crate::classfile::class::{Class, ConstantPoolInfo as Cp};
 
     #[test]
+    fn registered_class_replaces_read_only_parent_names() {
+        let mut space = Metaspace::create();
+        space
+            .unloaded_parents
+            .get_mut()
+            .insert("Child".into(), Arc::from(["OldInterface".to_owned()]));
+        assert!(assignable("Child", "OldInterface", &space).unwrap());
+        assert!(space.classes.is_empty());
+
+        let mut child = Class::new();
+        child.class_name = "Child".into();
+        let mut heap = Heap::with_limit(4096);
+        crate::classloader::class_loader::register_class(child, &mut heap, &mut space).unwrap();
+        assert!(space.unloaded_parents.borrow().is_empty());
+        assert!(!assignable("Child", "OldInterface", &space).unwrap());
+    }
+
+    #[test]
     fn unresolved_parent_is_not_cached_as_a_negative_answer() {
         let mut space = Metaspace::create();
         let mut child = Class::new();
@@ -285,6 +337,7 @@ mod tests {
         space.classes.push(child);
         assert!(assignable("Child", "Target", &space).is_err());
         assert!(space.type_checks.borrow().is_empty());
+        assert!(space.unloaded_parents.borrow().is_empty());
 
         let mut parent = Class::new();
         parent.class_name = "MissingParent".into();
@@ -294,6 +347,6 @@ mod tests {
         space.class_map.insert(parent.class_name.clone(), 1);
         space.classes.push(parent);
         assert!(assignable("Child", "Target", &space).unwrap());
-        assert!(space.type_checks.borrow()[&0]["Target"]);
+        assert!(space.type_checks.borrow()[0]["Target"]);
     }
 }

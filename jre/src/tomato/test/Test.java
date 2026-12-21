@@ -124,6 +124,8 @@ public class Test {
         reportTest("DefaultMethod", DefaultMethodTest.testExplicitSuper());
         reportTest("InstanceOf", InstanceOfTest.testNull());
         reportTest("InstanceOf", InstanceOfTest.testHierarchy());
+        reportTest("InstanceOf", InstanceOfTest.testSharedInterface());
+        reportTest("InstanceOf", InstanceOfTest.testMixedReceivers());
         reportTest("InstanceOf", InstanceOfTest.testArrays());
 
         //测试数组作为参数

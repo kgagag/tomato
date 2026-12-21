@@ -13,8 +13,10 @@ pub struct Metaspace {
     pub vm_options: Vec<String>,
     pub classes: Vec<Class>,
     pub class_map: HashMap<String, usize>,
-    // 只缓存已加载类的类型判断。和类表一样由 Vm 锁保护。
-    pub(crate) type_checks: RefCell<HashMap<usize, HashMap<String, bool>>>,
+    // 和 classes 使用相同的类编号，按目标类型名缓存判断结果。
+    pub(crate) type_checks: RefCell<Vec<HashMap<String, bool>>>,
+    // 未加载的类只记住直接父接口和父类名，不保留整个 class 文件。
+    pub(crate) unloaded_parents: RefCell<HashMap<String, Arc<[String]>>>,
     // 每条 invokedynamic 指令首次链接后，缓存目标类或链接错误。
     pub(crate) dynamic_sites: HashMap<(usize, u16, usize), Result<usize, Throwable>>,
     // Native 可能在执行期间加载新类，不能跨调用借用 classes 中的 MethodInfo。
@@ -33,6 +35,7 @@ impl Metaspace {
             classes: vec![],
             class_map: HashMap::new(),
             type_checks: RefCell::default(),
+            unloaded_parents: RefCell::default(),
             native_methods: HashMap::new(),
             method_area: HashMap::new(),
             dynamic_sites: HashMap::new(),
@@ -220,17 +223,18 @@ impl Metaspace {
         ))
     }
 
-    /**
-     * 判断一个类是否是另一个类的子类，需要考虑多级集成的问题
-     */
-    pub fn is_subclass(&self, class_name: &str, sub_class_name: &str) -> bool {
-        if let Some(mut class_id) = self.class_map.get(class_name) {
-            while !self.classes[*class_id].super_class_name.is_empty() {
-                if self.classes[*class_id].super_class_name == sub_class_name {
-                    return true;
-                }
-                class_id = &self.classes[*class_id].super_class_id;
+    pub fn is_subclass(&self, class_name: &str, parent: &str) -> bool {
+        self.class_map
+            .get(class_name)
+            .is_some_and(|&id| self.is_subclass_of(id, parent))
+    }
+
+    pub(crate) fn is_subclass_of(&self, mut id: usize, parent: &str) -> bool {
+        while !self.classes[id].super_class_name.is_empty() {
+            if self.classes[id].super_class_name == parent {
+                return true;
             }
+            id = self.classes[id].super_class_id;
         }
         false
     }

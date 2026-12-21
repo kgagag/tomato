@@ -2,7 +2,7 @@
 
 简体中文 | [English](README.en.md)
 
-Tomato 是我用 Rust 写的 Java 8 虚拟机。它从 `.class` 文件读取字节码，逐条解释执行，自己管理 Java 堆、线程和垃圾回收。
+Tomato 是我用 Rust 写的 Java 8 虚拟机。它从 `.class` 文件读取字节码，默认逐条解释执行，也能用 `-Xjit` 把热点方法和循环编译成机器码。Java 堆、线程和垃圾回收由 Tomato 自己管理。
 
 **Tomato 已经跑通了 [Spring Boot 2.7.18 Web 示例](#运行-spring-boot-web)。** Spring MVC 接收 JSON 订单。分别运行在 OpenJDK 和 Tomato 上的两个服务可以互读订单、共享 Redis 缓存，删除订单后另一端也能看到缓存失效。普通 JAR 和 Spring Boot 2 嵌套 JAR 均已实测。
 
@@ -37,7 +37,7 @@ Tomato 是我用 Rust 写的 Java 8 虚拟机。它从 `.class` 文件读取字�
 | 解释器性能 | [运行性能基准](docs/benchmarks.md#运行性能基准)，对比优化前后的 Tomato、OpenJDK 纯解释模式和默认模式 |
 | 运行时实现 | [从字段写入看堆布局、方法查找和类初始化](docs/runtime.md#运行时怎么组织) |
 | 回归测试 | [运行全部测试或增加用例](docs/testing.md#运行和增加回归测试) |
-| 后续计划 | [JIT 设计提案](docs/jit-plan.md)，当前尚未实现 |
+| 即时编译 | [开启 JIT](#开启-jit)，了解热点方法、循环和[性能实测](#性能概览) |
 
 ## 快速运行
 
@@ -52,7 +52,7 @@ cd tomato
 
 [ThreadCounterDemo](jre/src/tomato/test/ThreadCounterDemo.java) 启动两个线程，各调用 1000 次同一个实例的同步方法。主线程用 `join()` 等待它们结束，成功时会看到 `synchronized count=2000`。
 
-[build.sh](build.sh) 把解释器、原版 Java 8 类库和独立的测试包放进 `bin/`。macOS 也可以在 Finder 中双击 [build.command](build.command)。Windows 用户可在项目根目录运行 [build.bat](build.bat)，然后执行 `bin\tomato.exe tomato/test/ThreadCounterDemo`。
+[build.sh](build.sh) 把虚拟机、原版 Java 8 类库和独立的测试包放进 `bin/`。macOS 也可以在 Finder 中双击 [build.command](build.command)。Windows 用户可在项目根目录运行 [build.bat](build.bat)，然后执行 `bin\tomato.exe tomato/test/ThreadCounterDemo`。
 
 需要优化版时，运行 `./build.sh --pgo`。脚本用[独立的 Java 程序](jre/tools/PgoTraining.java)收集运行数据，让 Rust 编译器据此重新编译 release 版。两次编译的程序都要与 OpenJDK 算出相同结果，才会安装到 `bin/tomato`。普通 `./build.sh` 仍安装调试版。
 
@@ -87,6 +87,21 @@ PGO 需要 `llvm-profdata`。脚本会查找 Rust 工具链、PATH 和 macOS 的
 可选的同名 `<jar>.d/` 目录在类路径最前面，能覆盖类和资源，只使用可信目录。嵌套包启动时设置 `spring.backgroundpreinitializer.ignore=true`，避免后台预热线程在类初始化期间与主线程争抢 JAR 锁。此模式使用 Tomato 的共享类表，未实现 Boot 专用类加载器隔离或嵌套 URL 协议。
 
 只改 Rust 时，用 `cargo run --locked -- tomato/test/Test` 编译并运行最新代码。修改 Java 源码后需要重新打包 `tomato-tests.jar`，可以重跑 `./build.sh`。
+
+### 开启 JIT
+
+Tomato 默认从解释器开始执行。加上 `-Xjit` 后，它会统计方法调用次数，采样循环回跳。[编译器](src/jit/compiler.rs)把热点代码中的操作数栈值转换成虚拟寄存器，再由 Cranelift 生成机器码。即使一个方法只调用一次，里面的长循环也可以在运行中途切换到机器码。
+
+```sh
+./bin/tomato -Xjit -verbose:jit -Xmx512m -jar app.jar
+./bin/tomato -Xint -Xmx512m -jar app.jar
+```
+
+虚拟机参数放在主类或 `-jar` 前面。`-verbose:jit` 会在每个编译入口首次执行后向标准错误输出记录。`-Xint` 强制使用解释器，优先于 `-Xjit`。默认热点阈值为 `-Xjit-threshold=1000`。方法和循环默认共用 1024 个缓存位置，满了就替换最久没用的入口。可用 `-Xjit-cache-entries=2048` 调整容量。
+
+JIT 能内联 Java 方法，[直接读写字段和数组](src/jit/compiler/heap.rs)。比如一个方法先更新计数器，再访问数组。如果下标越界，Tomato 会恢复 Java 栈帧，从出错的数组指令继续，由解释器抛异常。之前的计数只会加一次。
+
+JIT 面向 64 位 AArch64 和 x86-64，本地验证平台为 macOS arm64。带异常表的方法和同步方法仍由解释器执行。编译和执行机器码时都持有 VM 锁，可能让其他线程等待。详见[从操作数栈到机器码](docs/jit.md)。
 
 ### 不使用 Maven 构建
 
@@ -129,7 +144,7 @@ Tomato 直接执行 Java 8 标准库的字节码。以 `Thread.start()` 为例�
 TOMATO_JAVA8_HOME=/path/to/jdk8 ./build.sh
 ```
 
-构建工具会复制 JCE、SunJCE、`java.security` 和加密策略文件。若发行版包含 JSSE，还会把配套的 `rt.jar`、`jsse.jar`、`resources.jar`、证书库、时区表和货币表一同装到 `bin/lib/`。JSSE 调用的 JDK 内部 API 会随版本变化，因此同一次运行只使用一份 `rt.jar`。Tomato 仍然自己解释字节码。
+构建工具会复制 JCE、SunJCE、`java.security` 和加密策略文件。若发行版包含 JSSE，还会把配套的 `rt.jar`、`jsse.jar`、`resources.jar`、证书库、时区表和货币表一同装到 `bin/lib/`。JSSE 调用的 JDK 内部 API 会随版本变化，因此同一次运行只使用一份 `rt.jar`。Tomato 仍负责执行 Java 字节码。
 
 已在 macOS 上用 Amazon Corretto 8 的 Linux 版类库验证。可选文件不随仓库分发。后续构建会沿用已安装的文件。若要恢复仓库默认配置，可先将 `bin/lib/` 移到备份目录，取消设置 `TOMATO_JAVA8_HOME` 和 `TOMATO_BCPROV_JAR`，再运行 `./build.sh`。
 
@@ -247,11 +262,14 @@ ln -s ../RuoYi/ruoyi-admin/target/ruoyi-admin.jar ruoyi-admin.jar
 python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.local/local.properties
 ```
 
-之后每次启动只需一条命令。
+之后按需选择一种启动方式。
 
 ```sh
 ./bin/tomato -Xmx512m -jar ruoyi-admin.jar
+./bin/tomato -Xjit -Xmx512m -jar ruoyi-admin.jar
 ```
+
+本地实测两种模式都能返回登录表单。另一次 JIT 测试中，演示账号通过验证码登录后，成功打开了首页、用户管理、角色管理和部门管理页面，并通过了用户、角色、部门和菜单等列表的只读查询检查。测试只覆盖了部分功能。
 
 看到 `若依启动成功` 后访问[登录页](http://127.0.0.1:8090/login)。[准备脚本](tests/frameworks/ruoyi.py) 不会重打包。它在原包旁边创建本地目录，设置回环端口、日志路径和 Ehcache 内存缓存，并放入[验证码控制器](tests/frameworks/ruoyi/TomatoCaptchaController.java)。首次请求验证码时，浏览器识别库要初始化大量规则，可能需要几分钟。本机 JDK 在准备时生成字形，运行时 Tomato 绘制 PNG，若依和 Shiro 仍负责出题和校验。这个适配器只用于本地演示，Tomato 的原生 AWT 绘图功能仍不完整。
 
@@ -259,7 +277,7 @@ python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.lo
 
 ## 如何检查一次构建
 
-[Tomato CI](.github/workflows/ci.yml) 依次检查 Rust 格式和代码规范、运行 Rust 测试、构建项目、核对 Java 测试结果，并确认工作区保持干净。准备好 Python 3 和[构建工具](#快速运行)后，可以在干净的项目目录里执行同样的检查。
+[Tomato CI](.github/workflows/ci.yml) 依次检查 Rust 格式和代码规范、运行 Rust 测试、构建项目、核对 Java 回归和 JIT 专项测试结果，并确认工作区保持干净。准备好 Python 3 和[构建工具](#快速运行)后，可以在干净的项目目录里执行同样的检查。
 
 ```sh
 cargo fmt --all -- --check
@@ -267,12 +285,13 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ./build.sh
 python3 tests/test_reports.py
+python3 tests/jit.py
 git status --short
 ```
 
-本次实测通过 70 项 Rust 测试和 1,561 项 Java 检查。脚本还核对了旧入口和 207 个独立程序，结果有重叠，详见[回归测试](docs/testing.md#运行和增加回归测试)。
+本地实测通过 79 项 Rust 测试和 Java 统一入口 `Test` 的 1,565 项检查。[报告脚本](tests/test_reports.py)还核对了 `Test0` 和 207 个独立程序，结果有重叠。
 
-[差分测试](docs/testing.md#与-openjdk-做差分测试)默认与 OpenJDK 比较 2,228 项结果，同时启用 Gson 和 Spring IoC 时共 2,246 项。这套测试需要另行准备完整的 Java 8 类库。
+[JIT 专项测试](tests/jit.py)在 OpenJDK、Tomato 解释模式和 JIT 模式下得到一致的 227 行输出，还会检查机器码确实执行过，以及被淘汰的方法和循环能否重新编译。另行运行的[差分测试](docs/testing.md#与-openjdk-做差分测试)与 OpenJDK 核对 2,307 项结果，需要完整的 Java 8 类库。
 
 ## 测过哪些框架和类库
 
@@ -298,9 +317,29 @@ Excel 组还让 OpenJDK 重新打开 Tomato 写出的 4 份工作簿，核对工
 
 ## 性能概览
 
-从 `4fd3a095` 到 `ea518743`，Tomato 在 10 个单线程任务上的**几何平均加速比为 2.23 倍**。其中数组复制的速度达到原来的 13.33 倍。去掉这一项，其余 9 项的几何平均加速比为 **1.83 倍**。启动时间单独统计。
+[测试程序](tests/benchmark/Compare.java)在 macOS arm64 上运行同一份 Java 8 字节码，Java 堆为 64 MiB，对照版本为 OpenJDK 17.0.19。两种 Tomato 模式使用同一个 PGO 构建。表中单位为**微秒/任务**。每组预热后采样 7 次取中位数，再取 3 个独立进程的中位数。加速比为 Tomato 解释耗时除以 JIT 耗时。
 
-[查看逐项耗时、OpenJDK 对比和复测步骤](docs/benchmarks.md#运行性能基准)。
+| 任务 | Tomato 解释模式 | Tomato JIT | OpenJDK 默认模式 | Tomato 加速比 |
+|---|---:|---:|---:|---:|
+| 整数运算 | 3,937.65 | 97.08 | 48.04 | 40.56× |
+| 静态调用 | 8,910.97 | 96.14 | 48.29 | 92.69× |
+| 递归计算斐波那契数 | 1,609.73 | 981.55 | 8.93 | 1.64× |
+| 数组求和 | 3,682.29 | 81.25 | 16.27 | 45.32× |
+| 数组复制 | 14.98 | 13.69 | 4.72 | 1.09× |
+| 排序 | 2,006.18 | 236.01 | 18.70 | 8.50× |
+| 对象创建与字段读取 | 3,877.03 | 3,250.06 | 39.01 | 1.19× |
+| HashMap 查询 | 3,073.41 | 149.40 | 6.41 | 20.57× |
+| StringBuilder 拼接与哈希 | 1,295.74 | 132.52 | 4.90 | 9.78× |
+
+例如，HashMap 任务用 1024 个已有字符串键查询 4096 次，字符串任务拼接 500 条记录后计算哈希。这些数据不含启动时间，不能直接推算 Web 请求耗时。
+
+```sh
+./build.sh --pgo
+python3 tests/benchmark/compare.py --tomato bin/tomato --jit
+python3 tests/benchmark/compare.py --tomato bin/tomato --jit --access
+```
+
+第一组结果保存到 `target/benchmark-jit.csv`。第二组单独比较[局部变量、字段、getter 和数组读取](tests/benchmark/AccessCost.java)，结果保存到 `target/benchmark-access-jit.csv`。两个历史版本的对比见[解释器性能基准](docs/benchmarks.md#运行性能基准)。
 
 ## 当前边界
 

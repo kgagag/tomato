@@ -1,0 +1,1075 @@
+//! JVM 栈值在编译时变成 SSA 寄存器。分支把当前局部变量和栈值传给目标块，
+//! Cranelift 负责合并来自不同路径的值、分配物理寄存器和生成机器码。
+mod heap;
+use super::{
+    decode::{decode, Instruction},
+    runtime::Field,
+    slots::{Kind, SLOTS},
+    Compiled, Entry, Exit, Operation, SavedFrame,
+};
+use crate::{
+    classfile::class::{
+        AttributeInfo, Class, ConstantPoolInfo as Cp, InitState, InvocationKind, MethodAccessFlag,
+        MethodIndex,
+    },
+    common::stack_frame::StackFrame,
+    runtime::heap::Heap,
+};
+use cranelift_codegen::ir::{
+    condcodes::{FloatCC, IntCC},
+    types::*,
+    AbiParam, Block, BlockArg, InstBuilder, MemFlagsData, Value,
+};
+use cranelift_codegen::isa::CallConv;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::Module;
+use std::collections::HashMap;
+use Kind::*;
+
+#[derive(Clone, Copy)]
+struct Reg(Kind, Value);
+
+#[derive(Clone)]
+struct Registers {
+    locals: Vec<Reg>,
+    stack: Vec<Reg>,
+    fuel: Value,
+}
+
+impl Registers {
+    fn pop(&mut self, kind: Kind) -> Option<Value> {
+        let Reg(k, v) = self.stack.pop()?;
+        (k == kind).then_some(v)
+    }
+
+    fn get(&self, i: usize, k: Kind) -> Option<Value> {
+        let Reg(kind, v) = *self.locals.get(i)?;
+        if k != kind || k.wide() && self.locals.get(i + 1)?.0 != Tail {
+            return None;
+        }
+        Some(v)
+    }
+
+    fn set(&mut self, i: usize, r: Reg) -> Option<()> {
+        if self.locals.get(i)?.0 == Tail && i > 0 {
+            self.locals[i - 1].0 = Empty;
+        }
+        if self.locals[i].0.wide() {
+            self.locals.get_mut(i + 1)?.0 = Empty;
+        }
+        self.locals[i] = r;
+        if r.0.wide() {
+            *self.locals.get_mut(i + 1)? = Reg(Tail, r.1);
+        }
+        Some(())
+    }
+
+    fn depth(&self) -> usize {
+        self.stack.iter().map(|v| 1 + usize::from(v.0.wide())).sum()
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Reg> {
+        self.locals.iter().chain(&self.stack)
+    }
+}
+
+// 把寄存器中的原始位写回临时槽，浮点数不能做数值转换。
+fn bits(f: &mut FunctionBuilder, Reg(k, v): Reg) -> Value {
+    match k {
+        Float => {
+            let x = f.ins().bitcast(I32, MemFlagsData::new(), v);
+            f.ins().uextend(I64, x)
+        }
+        Double => f.ins().bitcast(I64, MemFlagsData::new(), v),
+        Long => v,
+        _ => f.ins().uextend(I64, v),
+    }
+}
+
+fn read(f: &mut FunctionBuilder, ptr: Value, i: usize, k: Kind) -> Reg {
+    let raw = f.ins().load(I64, MemFlagsData::new(), ptr, (i * 8) as i32);
+    let v = if k.wide() {
+        raw
+    } else {
+        f.ins().ireduce(I32, raw)
+    };
+    Reg(
+        k,
+        if matches!(k, Float | Double) {
+            f.ins().bitcast(k.ty(), MemFlagsData::new(), v)
+        } else {
+            v
+        },
+    )
+}
+
+struct Output {
+    slots: Value,
+    heap: Value,
+    table: Value,
+    operations: Vec<Operation>,
+    parents: Vec<Parent>,
+    remaining: usize,
+    exits: Vec<Exit>,
+    labels: HashMap<usize, (Block, Registers)>,
+}
+
+impl Output {
+    fn edge(
+        &mut self,
+        f: &mut FunctionBuilder,
+        pc: usize,
+        r: &Registers,
+    ) -> Option<(Block, Vec<BlockArg>)> {
+        let (block, params) = self.labels.entry(pc).or_insert_with(|| {
+            let b = f.create_block();
+            let mut params = r.clone();
+            params.fuel = f.append_block_param(b, I32);
+            for Reg(k, v) in params.locals.iter_mut().chain(&mut params.stack) {
+                if !matches!(k, Empty | Tail) {
+                    *v = f.append_block_param(b, k.ty());
+                }
+            }
+            (b, params)
+        });
+        if params.stack.len() != r.stack.len() {
+            return None;
+        }
+        let mut args = vec![BlockArg::Value(r.fuel)];
+        for (expect, actual) in params.all().zip(r.all()) {
+            if expect.0 == Empty {
+                continue;
+            }
+            if expect.0 != actual.0 {
+                return None;
+            }
+            if expect.0 != Tail {
+                args.push(BlockArg::Value(actual.1));
+            }
+        }
+        Some((*block, args))
+    }
+
+    fn finish(&mut self, f: &mut FunctionBuilder, exit: Exit) {
+        let id = f.ins().iconst(I32, self.exits.len() as i64);
+        self.exits.push(exit);
+        f.ins().return_(&[id]);
+    }
+
+    fn spill(&mut self, f: &mut FunctionBuilder, r: &Registers, pc: usize) {
+        let mut frames = Vec::new();
+        let mut slot = 0;
+        // 从最外层调用者到当前帧。父帧已弹出参数，返回后从 invoke 的下一条继续。
+        for (regs, pc, instruction_pc, callee) in self
+            .parents
+            .iter()
+            .map(|p| (&p.regs, p.next, p.pc, Some(p.target)))
+            .chain(std::iter::once((r, pc, pc, None)))
+        {
+            for &reg in regs.all() {
+                if !matches!(reg.0, Empty | Tail) {
+                    let v = bits(f, reg);
+                    f.ins().store(MemFlagsData::new(), v, self.slots, slot * 8);
+                }
+                slot += 1;
+            }
+            frames.push(SavedFrame {
+                pc,
+                instruction_pc,
+                callee,
+                kinds: regs.all().map(|v| v.0).collect(),
+            });
+        }
+        let remaining = f.ins().uextend(I64, r.fuel);
+        f.ins().store(
+            MemFlagsData::new(),
+            remaining,
+            self.slots,
+            (SLOTS * 8) as i32,
+        );
+        self.finish(f, Exit::Resume(frames));
+    }
+
+    // 失败时恢复指令执行前的栈，由原指令精确抛异常，之前的写操作不会重做。
+    fn guard(&mut self, f: &mut FunctionBuilder, ok: Value, r: &Registers, pc: usize) {
+        let fail = f.create_block();
+        self.checked(f, ok, fail, r, pc);
+    }
+
+    fn access(
+        &mut self,
+        f: &mut FunctionBuilder,
+        r: &Registers,
+        pc: usize,
+        op: Operation,
+        id: Value,
+    ) {
+        let index = f.ins().iconst(I32, self.operations.len() as i64);
+        self.operations.push(op);
+        let mut sig = cranelift_codegen::ir::Signature::new(f.func.signature.call_conv);
+        sig.params
+            .extend([I64, I64, I32, I32, I64].map(AbiParam::new));
+        sig.returns.push(AbiParam::new(I32));
+        let sig = f.import_signature(sig);
+        let func = f
+            .ins()
+            .iconst(I64, super::runtime::access as *const () as usize as i64);
+        let call =
+            f.ins()
+                .call_indirect(sig, func, &[self.heap, self.table, index, id, self.slots]);
+        let ok = f.inst_results(call)[0];
+        self.guard(f, ok, r, pc);
+    }
+}
+
+fn condition(f: &mut FunctionBuilder, r: &mut Registers, op: u8) -> Option<Value> {
+    let k = if matches!(op, 0xa5 | 0xa6 | 0xc6 | 0xc7) {
+        Ref
+    } else {
+        Int
+    };
+    let b = if (0x9f..=0xa6).contains(&op) {
+        r.pop(k)?
+    } else {
+        f.ins().iconst(I32, 0)
+    };
+    let a = r.pop(k)?;
+    let cc = match op {
+        0x99 | 0x9f | 0xa5 | 0xc6 => IntCC::Equal,
+        0x9a | 0xa0 | 0xa6 | 0xc7 => IntCC::NotEqual,
+        0x9b | 0xa1 => IntCC::SignedLessThan,
+        0x9c | 0xa2 => IntCC::SignedGreaterThanOrEqual,
+        0x9d | 0xa3 => IntCC::SignedGreaterThan,
+        0x9e | 0xa4 => IntCC::SignedLessThanOrEqual,
+        _ => return None,
+    };
+    Some(f.ins().icmp(cc, a, b))
+}
+
+fn math(
+    f: &mut FunctionBuilder,
+    r: &mut Registers,
+    ins: &Instruction,
+    out: &mut Output,
+) -> Option<()> {
+    let op = ins.op;
+    let k = if op >= 0x78 {
+        if op.is_multiple_of(2) {
+            Int
+        } else {
+            Long
+        }
+    } else {
+        [Int, Long, Float, Double][(op % 4) as usize]
+    };
+    if (0x74..=0x77).contains(&op) {
+        let v = r.pop(k)?;
+        let neg = if matches!(k, Float | Double) {
+            f.ins().fneg(v)
+        } else {
+            f.ins().ineg(v)
+        };
+        r.stack.push(Reg(k, neg));
+        return Some(());
+    }
+    if matches!(op, 0x6c | 0x6d | 0x70 | 0x71) {
+        let b = r.stack.last()?.0;
+        if b != k {
+            return None;
+        }
+        let rhs = r.stack.last()?.1;
+        let nonzero = f.ins().icmp_imm(IntCC::NotEqual, rhs, 0);
+        out.guard(f, nonzero, r, ins.pc);
+    }
+    let b = r.pop(if (0x78..=0x7d).contains(&op) { Int } else { k })?;
+    let a = r.pop(k)?;
+    let v = match op {
+        0x60 | 0x61 => f.ins().iadd(a, b),
+        0x62 | 0x63 => f.ins().fadd(a, b),
+        0x64 | 0x65 => f.ins().isub(a, b),
+        0x66 | 0x67 => f.ins().fsub(a, b),
+        0x68 | 0x69 => f.ins().imul(a, b),
+        0x6a | 0x6b => f.ins().fmul(a, b),
+        0x6e | 0x6f => f.ins().fdiv(a, b),
+        0x6c | 0x6d | 0x70 | 0x71 => {
+            // MIN / -1 在 Java 中按补码溢出，不能让 CPU 陷入除法异常。
+            let minus_one = f.ins().icmp_imm(IntCC::Equal, b, -1);
+            let one = f.ins().iconst(k.ty(), 1);
+            let divisor = f.ins().select(minus_one, one, b);
+            if op >= 0x70 {
+                f.ins().srem(a, divisor)
+            } else {
+                let neg = f.ins().ineg(a);
+                let div = f.ins().sdiv(a, divisor);
+                f.ins().select(minus_one, neg, div)
+            }
+        }
+        0x78 | 0x79 => f.ins().ishl(a, b),
+        0x7a | 0x7b => f.ins().sshr(a, b),
+        0x7c | 0x7d => f.ins().ushr(a, b),
+        0x7e | 0x7f => f.ins().band(a, b),
+        0x80 | 0x81 => f.ins().bor(a, b),
+        0x82 | 0x83 => f.ins().bxor(a, b),
+        _ => return None,
+    };
+    r.stack.push(Reg(k, v));
+    Some(())
+}
+
+fn convert(f: &mut FunctionBuilder, r: &mut Registers, op: u8) -> Option<()> {
+    let (k, v) = match op {
+        0x85 => (Long, f.ins().sextend(I64, r.pop(Int)?)),
+        0x88 => (Int, f.ins().ireduce(I32, r.pop(Long)?)),
+        0x86 | 0x89 => (
+            Float,
+            f.ins()
+                .fcvt_from_sint(F32, r.pop(if op == 0x86 { Int } else { Long })?),
+        ),
+        0x87 | 0x8a => (
+            Double,
+            f.ins()
+                .fcvt_from_sint(F64, r.pop(if op == 0x87 { Int } else { Long })?),
+        ),
+        0x8b | 0x8e => (
+            Int,
+            f.ins()
+                .fcvt_to_sint_sat(I32, r.pop(if op == 0x8b { Float } else { Double })?),
+        ),
+        0x8c | 0x8f => (
+            Long,
+            f.ins()
+                .fcvt_to_sint_sat(I64, r.pop(if op == 0x8c { Float } else { Double })?),
+        ),
+        0x8d => (Double, f.ins().fpromote(F64, r.pop(Float)?)),
+        0x90 => (Float, f.ins().fdemote(F32, r.pop(Double)?)),
+        0x91..=0x93 => {
+            let x = f
+                .ins()
+                .ireduce(if op == 0x91 { I8 } else { I16 }, r.pop(Int)?);
+            (
+                Int,
+                if op == 0x92 {
+                    f.ins().uextend(I32, x)
+                } else {
+                    f.ins().sextend(I32, x)
+                },
+            )
+        }
+        0x94..=0x98 => {
+            let k = match op {
+                0x94 => Long,
+                0x95 | 0x96 => Float,
+                _ => Double,
+            };
+            let b = r.pop(k)?;
+            let a = r.pop(k)?;
+            let (eq, gt) = if k == Long {
+                (
+                    f.ins().icmp(IntCC::Equal, a, b),
+                    f.ins().icmp(IntCC::SignedGreaterThan, a, b),
+                )
+            } else {
+                let gt = if op == 0x96 || op == 0x98 {
+                    FloatCC::UnorderedOrGreaterThan
+                } else {
+                    FloatCC::GreaterThan
+                };
+                (f.ins().fcmp(FloatCC::Equal, a, b), f.ins().fcmp(gt, a, b))
+            };
+            let zero = f.ins().iconst(I32, 0);
+            let one = f.ins().iconst(I32, 1);
+            let neg = f.ins().iconst(I32, -1);
+            let sign = f.ins().select(gt, one, neg);
+            (Int, f.ins().select(eq, zero, sign))
+        }
+        _ => return None,
+    };
+    r.stack.push(Reg(k, v));
+    Some(())
+}
+
+fn constant(f: &mut FunctionBuilder, ins: &Instruction, pool: &[Cp], heap: &Heap) -> Option<Reg> {
+    let op = ins.op;
+    let mut k = Int;
+    let v = match op {
+        0x01 => {
+            k = Ref;
+            f.ins().iconst(I32, 0)
+        }
+        0x02..=0x08 => f.ins().iconst(I32, op as i64 - 3),
+        0x09 | 0x0a => {
+            k = Long;
+            f.ins().iconst(I64, (op - 9) as i64)
+        }
+        0x0b..=0x0d => {
+            k = Float;
+            f.ins().f32const((op - 11) as f32)
+        }
+        0x0e..=0x0f => {
+            k = Double;
+            f.ins().f64const((op - 14) as f64)
+        }
+        0x10 | 0x11 => f.ins().iconst(I32, ins.arg as i64),
+        _ => match (op, pool.get(ins.arg as usize)?) {
+            (0x12 | 0x13, Cp::Integer(x)) => f.ins().iconst(I32, *x as i64),
+            (0x12 | 0x13, Cp::String(index)) => {
+                let Cp::Utf8(text) = pool.get(*index as usize)? else {
+                    return None;
+                };
+                let id = heap.get_constant_string_pool(&text.encode_utf16().collect::<Vec<_>>())?;
+                // 只嵌入已由 ldc 保活的字面量编号。动态 intern 的编号可能被 GC 回收。
+                if !heap.roots.literals.contains(&id) {
+                    return None;
+                }
+                k = Ref;
+                f.ins().iconst(I32, id as i64)
+            }
+            (0x12 | 0x13, Cp::Float(x)) => {
+                k = Float;
+                f.ins().f32const(*x)
+            }
+            (0x14, Cp::Long(x)) => {
+                k = Long;
+                f.ins().iconst(I64, *x)
+            }
+            (0x14, Cp::Double(x)) => {
+                k = Double;
+                f.ins().f64const(*x)
+            }
+            _ => return None,
+        },
+    };
+    Some(Reg(k, v))
+}
+
+const TYPES: [Kind; 5] = [Int, Long, Float, Double, Ref];
+
+fn local(r: &mut Registers, ins: &Instruction) -> Option<()> {
+    let op = ins.op;
+    let store = op >= 0x36;
+    let n = (op - if store { 0x36 } else { 0x15 }) as usize;
+    let (k, i) = if n < 5 {
+        (TYPES[n], ins.arg as usize)
+    } else {
+        (TYPES[(n - 5) / 4], (n - 5) % 4)
+    };
+    if store {
+        let v = r.pop(k)?;
+        r.set(i, Reg(k, v))?;
+    } else {
+        r.stack.push(Reg(k, r.get(i, k)?));
+    }
+
+    Some(())
+}
+
+// 同一个 SSA 值才可复用调用点的类型检查。只传递堆内偏移，不缓存裸指针。
+struct Receiver {
+    id: Value,
+    class: u32,
+    offset: Value,
+}
+
+struct Parent {
+    receiver: Option<Receiver>,
+    regs: Registers,
+    pc: usize,
+    next: usize,
+    target: MethodIndex,
+}
+
+// 每个方法有独立的跳转目标。内联方法的所有返回点都跳到同一个续接块。
+struct Body<'a> {
+    class: &'a Class,
+    code: &'a [u8],
+    max_stack: u16,
+    start: usize,
+    end: usize,
+    osr: bool,
+    join: Option<(Block, &'a str)>,
+}
+
+struct Program<'a> {
+    classes: &'a [Class],
+    heap: &'a Heap,
+}
+
+// 使用解释器已经解析过的目标。虚调用在运行时仍检查接收者的实际类。
+enum Inline {
+    Unavailable,
+    Continue,
+    Exited,
+}
+fn inline(
+    f: &mut FunctionBuilder,
+    r: &mut Registers,
+    out: &mut Output,
+    program: &Program,
+    body: &Body,
+    ins: &Instruction,
+) -> Option<Inline> {
+    let index = ins.arg as usize;
+    let op = ins.op;
+    let pc = ins.pc;
+    let Some(layout) = body
+        .class
+        .parameter_layouts
+        .get(index)
+        .and_then(Option::as_deref)
+    else {
+        return Some(Inline::Unavailable);
+    };
+    let (receiver, target) = if op == 0xb8 {
+        let Some(target) = layout.static_target else {
+            return Some(Inline::Unavailable);
+        };
+        (None, target)
+    } else {
+        let Some((kind, class, target)) = layout.last_call else {
+            return Some(Inline::Unavailable);
+        };
+        if !matches!(
+            (op, kind),
+            (0xb6, InvocationKind::Virtual)
+                | (0xb7, InvocationKind::Special)
+                | (0xb9, InvocationKind::Interface)
+        ) {
+            return Some(Inline::Unavailable);
+        }
+        if op == 0xb9 && body.code[pc + 3] as usize != layout.slots + 1 {
+            return None;
+        }
+        (Some(class), target)
+    };
+    let class = program.classes.get(target.class_id as usize)?;
+    let method = class.method_info.get(target.method_id as usize)?;
+    if (op == 0xb8 && class.init_state != InitState::Initialized)
+        || MethodAccessFlag::Static.is_set(method.access_flag) != receiver.is_none()
+        || MethodAccessFlag::Synchronized.is_set(method.access_flag)
+        || method.method_name.starts_with('<')
+        || out.parents.len() >= super::MAX_INLINE_DEPTH
+        || out.parents.iter().any(|p| p.target == target)
+    {
+        return Some(Inline::Unavailable);
+    }
+    if MethodAccessFlag::Native.is_set(method.access_flag) {
+        let Some(call) = crate::native::native::leaf_native(method) else {
+            return Some(Inline::Unavailable);
+        };
+        if receiver.is_some() || layout.parameters.len() != method.param.len() {
+            return None;
+        }
+        let start = r.stack.len().checked_sub(layout.parameters.len())?;
+        let mut kinds = vec![];
+        for (i, (&reg, range)) in r.stack[start..].iter().zip(&layout.parameters).enumerate() {
+            if reg.0 != Kind::descriptor(method.descriptor.get(range.clone())?)? {
+                return None;
+            }
+            kinds.push(reg.0);
+            let v = bits(f, reg);
+            f.ins()
+                .store(MemFlagsData::new(), v, out.slots, (i * 8) as i32);
+        }
+        let zero = f.ins().iconst(I32, 0);
+        out.access(f, r, pc, Operation::Native(call, kinds), zero);
+        r.stack.truncate(start);
+        let ret = method.descriptor.rsplit_once(')')?.1;
+        if ret != "V" {
+            r.stack.push(read(f, out.slots, 0, Kind::descriptor(ret)?));
+        }
+        return Some(Inline::Continue);
+    }
+    let Some(code) = method.attributes.iter().find_map(|attr| match attr {
+        AttributeInfo::Code(c) => Some(c),
+        _ => None,
+    }) else {
+        return Some(Inline::Unavailable);
+    };
+    let bytes = &code.body.code;
+    if !code.exception_table.is_empty()
+        || bytes.len() > 192
+        || bytes.len() > out.remaining
+        || decode(bytes, 0, bytes.len()).is_none()
+    {
+        return Some(Inline::Unavailable);
+    }
+    let is_instance = usize::from(receiver.is_some());
+    let start = r
+        .stack
+        .len()
+        .checked_sub(method.param.len() + is_instance)?;
+    let occupied: usize = out
+        .parents
+        .iter()
+        .map(|p| p.regs.locals.len() + p.regs.stack.len())
+        .sum();
+    if occupied + r.locals.len() + start + code.max_locals as usize + code.max_stack as usize
+        > SLOTS
+    {
+        return Some(Inline::Unavailable);
+    }
+    let mut child = Registers {
+        locals: vec![Reg(Empty, r.fuel); code.max_locals as usize],
+        stack: vec![],
+        fuel: r.fuel,
+    };
+    let checked = if let Some(class) = receiver {
+        let this = r.stack[start];
+        if this.0 != Ref {
+            return None;
+        }
+        child.set(0, this)?;
+        Some(out.receiver(f, r, pc, this.1, class))
+    } else {
+        None
+    };
+    let mut slot = is_instance;
+    for (arg, range) in r.stack[start + is_instance..]
+        .iter()
+        .zip(&layout.parameters)
+    {
+        let desc = method.descriptor.get(range.clone())?;
+        if Kind::descriptor(desc)? != arg.0 {
+            return None;
+        }
+        if arg.0 == Ref {
+            out.access(f, r, pc, Operation::Descriptor(desc.into()), arg.1);
+        }
+        child.set(slot, *arg)?;
+        slot += 1 + usize::from(arg.0.wide());
+    }
+
+    let ret = method.descriptor.rsplit_once(')')?.1;
+    let join = f.create_block();
+    let fuel = f.append_block_param(join, I32);
+    let value = if ret == "V" {
+        None
+    } else {
+        let k = Kind::descriptor(ret)?;
+        Some(Reg(k, f.append_block_param(join, k.ty())))
+    };
+    r.stack.truncate(start);
+    out.parents.push(Parent {
+        receiver: checked,
+        regs: r.clone(),
+        pc,
+        next: pc + if op == 0xb9 { 5 } else { 3 },
+        target,
+    });
+    out.remaining -= bytes.len();
+    let labels = std::mem::take(&mut out.labels);
+    let callee = Body {
+        class,
+        code: bytes,
+        max_stack: code.max_stack,
+        start: 0,
+        end: bytes.len(),
+        osr: false,
+        join: Some((join, ret)),
+    };
+    let returns = emit_body(f, out, program, &callee, child)?;
+    out.labels = labels;
+    out.parents.pop();
+    if returns {
+        f.switch_to_block(join);
+        r.fuel = fuel;
+        r.stack.extend(value);
+    }
+    // 即使内部所有分支都回退，当前块也已经生成了退出指令。
+    Some(if returns {
+        Inline::Continue
+    } else {
+        Inline::Exited
+    })
+}
+
+fn inline_return(
+    f: &mut FunctionBuilder,
+    out: &mut Output,
+    r: &Registers,
+    ins: &Instruction,
+    join: Block,
+    ret: &str,
+) -> Option<()> {
+    let mut args = vec![BlockArg::Value(r.fuel)];
+    if ret == "V" {
+        if ins.op != 0xb1 || !r.stack.is_empty() {
+            return None;
+        }
+    } else {
+        let k = Kind::descriptor(ret)?;
+        let [Reg(actual, value)] = r.stack.as_slice() else {
+            return None;
+        };
+        if *actual != k || TYPES.get((ins.op - 0xac) as usize)? != &k {
+            return None;
+        }
+        let value = match ret {
+            "B" | "S" | "C" => {
+                let v = f.ins().ireduce(if ret == "B" { I8 } else { I16 }, *value);
+                if ret == "C" {
+                    f.ins().uextend(I32, v)
+                } else {
+                    f.ins().sextend(I32, v)
+                }
+            }
+            "Z" => f.ins().band_imm(*value, 1),
+            _ if k == Ref => {
+                out.access(f, r, ins.pc, Operation::Descriptor(ret.into()), *value);
+                *value
+            }
+            _ => *value,
+        };
+        args.push(BlockArg::Value(value));
+    }
+    f.ins().jump(join, &args);
+    Some(())
+}
+
+fn translate(
+    f: &mut FunctionBuilder,
+    frame: &StackFrame,
+    classes: &[Class],
+    heap: &Heap,
+    end: usize,
+    osr: bool,
+    input: &[Kind],
+) -> Option<(Vec<Exit>, Vec<Operation>)> {
+    let class = classes.get(frame.class)?;
+    let entry = f.create_block();
+    f.append_block_params_for_function_params(entry);
+    f.switch_to_block(entry);
+    let mut out = Output {
+        slots: f.block_params(entry)[0],
+        heap: f.block_params(entry)[1],
+        table: f.block_params(entry)[2],
+        operations: vec![],
+        parents: vec![],
+        remaining: 1536,
+        exits: vec![],
+        labels: HashMap::new(),
+    };
+    let r = Registers {
+        locals: input
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| read(f, out.slots, i, k))
+            .collect(),
+        stack: vec![],
+        fuel: f.ins().iconst(I32, super::LOOP_BUDGET),
+    };
+    let body = Body {
+        class,
+        code: &frame.code,
+        max_stack: frame.max_stack,
+        start: frame.pc,
+        end,
+        osr,
+        join: None,
+    };
+    if !emit_body(f, &mut out, &Program { classes, heap }, &body, r)? {
+        return None;
+    }
+    f.seal_all_blocks();
+    Some((out.exits, out.operations))
+}
+
+fn emit_body(
+    f: &mut FunctionBuilder,
+    out: &mut Output,
+    program: &Program,
+    body: &Body,
+    mut r: Registers,
+) -> Option<bool> {
+    let (class, osr, end) = (body.class, body.osr, body.end);
+    let (instructions, labels) = decode(body.code, body.start, end)?;
+    if labels.len() > 128 {
+        return None;
+    }
+    let mut live = true;
+    let mut returns = false;
+    let mut backedge = false;
+
+    for ins in instructions {
+        let pc = ins.pc;
+        let op = ins.op;
+        if labels.contains(&pc) {
+            if live {
+                let (next, args) = out.edge(f, pc, &r)?;
+                f.ins().jump(next, &args);
+            }
+            let Some((b, params)) = out.labels.get(&pc) else {
+                continue;
+            };
+            f.switch_to_block(*b);
+            r = params.clone();
+            live = true;
+        }
+        if !live {
+            continue;
+        }
+        if ins.dest.is_some_and(|x| x <= pc) || ins.cases.iter().any(|&(_, x)| x <= pc) {
+            backedge |= ins.dest == Some(body.start);
+            r.fuel = f.ins().iadd_imm(r.fuel, -1);
+            let ok = f.ins().icmp_imm(IntCC::NotEqual, r.fuel, 0);
+            out.guard(f, ok, &r, pc);
+        }
+        match op {
+            0 => {}
+            1..=0x14 => {
+                if let Some(reg) = constant(f, &ins, &class.constant_pool, program.heap) {
+                    r.stack.push(reg);
+                } else {
+                    out.spill(f, &r, pc);
+                    live = false;
+                }
+            }
+            0xb6..=0xb9 => match inline(f, &mut r, out, program, body, &ins)? {
+                Inline::Unavailable => {
+                    out.spill(f, &r, pc);
+                    live = false;
+                }
+                Inline::Exited => live = false,
+                Inline::Continue => {}
+            },
+            0xb2 | 0xb4 | 0xb5 => {
+                let Some((field, k)) = Field::resolve(program.classes, class, ins.arg as u16, op)
+                else {
+                    out.spill(f, &r, pc);
+                    live = false;
+                    continue;
+                };
+                out.field(f, &mut r, &ins, field, k)?;
+            }
+            0xc0 | 0xc1 => {
+                let name = class.class_name_at(ins.arg as u16)?;
+                if !program.classes.iter().any(|c| {
+                    c.class_name == *name
+                        && (MethodAccessFlag::Public.is_set(c.access_flags)
+                            || c.class_name.rsplit_once('/').map(|p| p.0)
+                                == class.class_name.rsplit_once('/').map(|p| p.0))
+                }) {
+                    out.spill(f, &r, pc);
+                    live = false;
+                    continue;
+                }
+                let before = r.clone();
+                let id = r.pop(Ref)?;
+                let (operation, k) = if op == 0xc0 {
+                    (Operation::Cast(name.clone()), Ref)
+                } else {
+                    (Operation::InstanceOf(name.clone()), Int)
+                };
+                out.access(f, &before, pc, operation, id);
+                r.stack.push(read(f, out.slots, 0, k));
+            }
+            0xb3 | 0xbb..=0xbd | 0xbf => {
+                out.spill(f, &r, pc);
+                live = false;
+            }
+            0x15..=0x2d | 0x36..=0x4e => local(&mut r, &ins)?,
+
+            0x2e..=0x35 | 0x4f..=0x56 | 0xbe => out.array(f, &mut r, &ins)?,
+            0x57 | 0x59 => {
+                let top = *r.stack.last()?;
+                if top.0.wide() {
+                    return None;
+                }
+                if op == 0x57 {
+                    r.stack.pop();
+                } else {
+                    r.stack.push(top);
+                }
+            }
+            0x5a => {
+                let n = r.stack.len();
+                if n < 2 || r.stack[n - 2..].iter().any(|v| v.0.wide()) {
+                    return None;
+                }
+                r.stack.insert(n - 2, r.stack[n - 1]);
+            }
+            0x58 | 0x5c => {
+                let n = r.stack.len();
+                let count = if r.stack.last()?.0.wide() {
+                    1
+                } else {
+                    if r.stack.get(n.checked_sub(2)?)?.0.wide() {
+                        return None;
+                    }
+                    2
+                };
+                if op == 0x58 {
+                    r.stack.truncate(n - count);
+                } else {
+                    r.stack.extend_from_within(n - count..);
+                }
+            }
+            0x5f => {
+                let n = r.stack.len();
+                if n < 2 || r.stack[n - 2..].iter().any(|x| x.0.wide()) {
+                    return None;
+                }
+                r.stack.swap(n - 1, n - 2);
+            }
+            0x60..=0x83 => math(f, &mut r, &ins, out)?,
+            0x84 => {
+                let i = (ins.arg >> 8) as usize;
+                let v = f.ins().iadd_imm(r.get(i, Int)?, ins.arg as i8 as i64);
+                r.set(i, Reg(Int, v))?;
+            }
+            0x85..=0x98 => convert(f, &mut r, op)?,
+            0x99..=0xa6 | 0xc6 | 0xc7 => {
+                let test = condition(f, &mut r, op)?;
+                let (taken, args) = out.edge(f, ins.dest?, &r)?;
+                let next = f.create_block();
+                f.ins().brif(test, taken, &args, next, &[]);
+                f.switch_to_block(next);
+            }
+            0xa7 | 0xc8 | 0xaa | 0xab => {
+                if matches!(op, 0xaa | 0xab) {
+                    let key = r.pop(Int)?;
+                    for (case, target) in ins.cases {
+                        let eq = f.ins().icmp_imm(IntCC::Equal, key, case as i64);
+                        let (taken, args) = out.edge(f, target, &r)?;
+                        let next = f.create_block();
+                        f.ins().brif(eq, taken, &args, next, &[]);
+                        f.switch_to_block(next);
+                    }
+                }
+                let (dest, args) = out.edge(f, ins.dest?, &r)?;
+                f.ins().jump(dest, &args);
+                live = false;
+            }
+            0xac..=0xb1 if !osr => {
+                returns = true;
+                if let Some((join, ret)) = body.join {
+                    inline_return(f, out, &r, &ins, join, ret)?;
+                    live = false;
+                    continue;
+                }
+                let result = if op == 0xb1 {
+                    None
+                } else {
+                    let k = TYPES[(op - 0xac) as usize];
+                    let v = bits(f, Reg(k, r.pop(k)?));
+                    f.ins().store(MemFlagsData::new(), v, out.slots, 0);
+                    Some(k)
+                };
+                if !r.stack.is_empty() {
+                    return None;
+                }
+                out.finish(f, Exit::Return(pc, op, result));
+                live = false;
+            }
+            _ => return None,
+        }
+        if r.depth() > body.max_stack as usize {
+            return None;
+        }
+    }
+    if live {
+        // do-while 尾部的条件跳转可以直接落到循环之后。
+        if !osr || end >= body.code.len() {
+            return None;
+        }
+        out.spill(f, &r, end);
+    }
+    if let Some((block, regs)) = out.labels.get(&end).cloned() {
+        if !osr || end >= body.code.len() {
+            return None;
+        }
+        f.switch_to_block(block);
+        out.spill(f, &regs, end);
+    }
+    if out
+        .labels
+        .values()
+        .any(|(block, _)| !f.func.layout.is_block_inserted(*block))
+    {
+        return None;
+    }
+    Some(if osr { backedge } else { returns })
+}
+
+// Cranelift 按模块释放可执行内存。每个成功编译的入口独占一个模块。
+pub(super) struct CodeMemory(Option<JITModule>);
+
+impl Drop for CodeMemory {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.take() {
+            // SAFETY: 持有 Vm 锁时才会替换入口。机器码不直接跳转到其他缓存入口，
+            // 不会在执行期间重入编译器，也没有指针离开缓存。
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
+fn new_module() -> Result<JITModule, String> {
+    JITBuilder::with_flags(
+        &[("opt_level", "speed")],
+        cranelift_module::default_libcall_names(),
+    )
+    .map(JITModule::new)
+    .map_err(|e| format!("JIT initialization failed: {e}"))
+}
+
+pub(super) fn host_call_conv() -> Result<CallConv, String> {
+    Ok(new_module()?.isa().default_call_conv())
+}
+
+pub(super) fn compile(
+    call_conv: CallConv,
+    frame: &StackFrame,
+    classes: &[Class],
+    heap: &Heap,
+    end: usize,
+    osr: bool,
+) -> Option<Compiled> {
+    if end.checked_sub(frame.pc)? > 2048 || frame.local.len() + frame.max_stack as usize > SLOTS {
+        return None;
+    }
+    let input = frame
+        .local
+        .iter()
+        .map(|&v| Kind::of(v))
+        .collect::<Option<Vec<_>>>()?;
+    let mut ctx = cranelift_codegen::Context::new();
+    ctx.func.signature.call_conv = call_conv;
+    ctx.func
+        .signature
+        .params
+        .extend([I64, I64, I64].map(AbiParam::new));
+    ctx.func.signature.returns.push(AbiParam::new(I32));
+    let mut builder = FunctionBuilderContext::new();
+    let mut f = FunctionBuilder::new(&mut ctx.func, &mut builder);
+    let (exits, operations) = translate(&mut f, frame, classes, heap, end, osr, &input)?;
+    f.finalize();
+    log::debug!(
+        "{}.{}, pc {}..{}\n{}",
+        frame.class_name,
+        frame.method_name,
+        frame.pc,
+        end,
+        ctx.func.display()
+    );
+    let mut memory = CodeMemory(Some(new_module().ok()?));
+    let module = memory.0.as_mut()?;
+    let id = module
+        .declare_anonymous_function(&ctx.func.signature)
+        .ok()?;
+    module.define_function(id, &mut ctx).ok()?;
+    let size = ctx.compiled_code()?.code_buffer().len();
+    module.finalize_definitions().ok()?;
+    // SAFETY: 上述唯一签名是 (slots 指针, Heap 指针, 调用表指针) -> i32，两种目标平台均为 64 位。
+    let entry =
+        unsafe { std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id)) };
+    Some(Compiled {
+        _memory: memory,
+        entry,
+        operations,
+        input,
+        exits,
+        size,
+    })
+}

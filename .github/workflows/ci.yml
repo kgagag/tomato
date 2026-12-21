@@ -32,6 +32,8 @@ jobs:
         run: ./build.sh
       - name: Check Java test reports
         run: python3 tests/test_reports.py
+      - name: Compare JIT output with OpenJDK and verify machine code ran
+        run: python3 tests/jit.py
       - name: Check for unexpected files or changes
         run: |
           git status --short

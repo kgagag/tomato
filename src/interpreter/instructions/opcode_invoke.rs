@@ -586,7 +586,16 @@ fn call(
             return Ok(());
         }
     }
-    push_stack_frame(stack, method)
+    push_stack_frame(stack, method)?;
+    if metaspace
+        .jit
+        .as_ref()
+        .is_some_and(|jit| !jit.interpreted(target))
+        && method.method_name != "<init>"
+    {
+        crate::jit::run(stack, heap, metaspace, None)?;
+    }
+    Ok(())
 }
 
 pub fn invokevirtual(

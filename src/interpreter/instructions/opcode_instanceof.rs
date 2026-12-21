@@ -221,7 +221,7 @@ pub(crate) fn matches_reference(
     assignable_from_class(class_id, target, space)
 }
 
-pub(super) fn matches_descriptor(
+pub(crate) fn matches_descriptor(
     id: u32,
     descriptor: &str,
     heap: &Heap,

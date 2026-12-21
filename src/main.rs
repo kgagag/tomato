@@ -57,6 +57,12 @@ fn run(
     vm.heap.trace_gc = vm_options.iter().any(|s| s == "-verbose:gc");
     // -jar 是启动器参数，不属于 RuntimeMXBean.getInputArguments()。
     vm_options.retain(|arg| arg != "-jar");
+    vm.metaspace
+        .configure_jit(&vm_options)
+        .unwrap_or_else(|message| {
+            eprintln!("{message}");
+            std::process::exit(2);
+        });
     vm.metaspace.vm_options = vm_options;
     let runtime = vm.into_shared();
     let main_thread = {

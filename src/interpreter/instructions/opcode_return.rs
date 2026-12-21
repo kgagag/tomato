@@ -18,7 +18,7 @@ pub fn _return(stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
 }
 
 // 只有 areturn 需要访问堆，数值返回仍然只操作当前线程的栈。
-pub(super) fn areturn(
+pub(crate) fn areturn(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     space: &mut Metaspace,

@@ -93,12 +93,43 @@ pub(crate) fn run_native_body(
     result
 }
 
+// 这些 Native 不分配 Java 对象、不阻塞、不会回调 Java。解释器和 JIT 共用绑定。
+pub(crate) type LeafNative = fn(&mut StackFrame, &mut Heap, &Metaspace) -> Result<(), Throwable>;
+
+pub(crate) fn leaf_native(method: &MethodInfo) -> Option<LeafNative> {
+    Some(
+        match (
+            method.class_name.as_str(),
+            method.method_name.as_str(),
+            method.descriptor.as_str(),
+        ) {
+            ("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V") => {
+                array_copy
+            }
+            ("java/lang/Float", "floatToRawIntBits", "(F)I") => {
+                |frame, _, _| float_to_raw_int_bits(frame)
+            }
+            ("java/lang/Double", "doubleToRawLongBits", "(D)J") => {
+                |frame, _, _| double_to_raw_long_bits(frame)
+            }
+            ("java/lang/Double", "longBitsToDouble", "(J)D") => {
+                |frame, _, _| long_bits_to_double(frame)
+            }
+            ("java/lang/Float", "intBitsToFloat", "(I)F") => |frame, _, _| int_bits_to_float(frame),
+            _ => return None,
+        },
+    )
+}
+
 fn invoke_native(
     method: &MethodInfo,
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
+    if let Some(call) = leaf_native(method) {
+        return call(vm_stack.last_mut().unwrap(), heap, metaspace);
+    }
     // 构造方法标识符，用于匹配
     let key = (
         method.class_name.as_str(),
@@ -510,9 +541,6 @@ fn invoke_native(
             }
             do_privileged(vm_stack, heap, metaspace)
         }
-        ("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V") => {
-            array_copy(vm_stack.last_mut().unwrap(), heap, metaspace)
-        }
         ("java/lang/System", "currentTimeMillis", "()J") => {
             native_system::current_time_millis(vm_stack, heap, metaspace);
             Ok(())
@@ -629,18 +657,6 @@ fn invoke_native(
         }
         ("java/lang/StrictMath", "IEEEremainder", "(DD)D") => {
             native_math::binary(vm_stack.last_mut().unwrap(), native_math::ieee_remainder)
-        }
-        ("java/lang/Float", "floatToRawIntBits", "(F)I") => {
-            float_to_raw_int_bits(vm_stack.last_mut().unwrap())
-        }
-        ("java/lang/Double", "doubleToRawLongBits", "(D)J") => {
-            double_to_raw_long_bits(vm_stack.last_mut().unwrap())
-        }
-        ("java/lang/Double", "longBitsToDouble", "(J)D") => {
-            long_bits_to_double(vm_stack.last_mut().unwrap())
-        }
-        ("java/lang/Float", "intBitsToFloat", "(I)F") => {
-            int_bits_to_float(vm_stack.last_mut().unwrap())
         }
         ("sun/misc/Unsafe", "park", "(ZJ)V")
         | ("sun/misc/Unsafe", "unpark", "(Ljava/lang/Object;)V")

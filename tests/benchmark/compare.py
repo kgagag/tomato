@@ -13,12 +13,18 @@ ROOT = HERE.parents[1]
 CASES = "arithmetic static_call fib20 array_sum arraycopy sort objects hashmap string".split()
 
 
-def build(work, gson):
+def build(work, gson, generic=False, access=False):
     sources = [HERE / "Benchmark.java", HERE / "Compare.java"]
     main = "Compare"
     if gson:
         sources.append(HERE / "GsonBench.java")
         main = "GsonBench"
+    if generic:
+        sources.extend([HERE / "GenericBench.java", HERE.parent / "jit/GenericProbe.java"])
+        main = "GenericBench"
+    if access:
+        sources.append(HERE / "AccessCost.java")
+        main = "AccessCost"
     classpath = ["-cp", gson] if gson else []
     subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", *classpath,
                     "-d", work, *sources], check=True)
@@ -35,9 +41,10 @@ def build(work, gson):
     return jar
 
 
-def run(jar, cases, tomato):
-    vms = {"Tomato": [tomato], "Xint": ["java", "-Xint"],
-           "OpenJDK": ["java"]}
+def run(jar, cases, tomato, jit, report="benchmark"):
+    vms = {"Tomato": [tomato], "Xint": ["java", "-Xint"], "OpenJDK": ["java"]}
+    if jit:
+        vms["TomatoJIT"] = [tomato, "-Xjit"]
     names = list(vms)
     results = {case: {vm: [] for vm in names} for case in ["startup", *cases]}
     checks = {}
@@ -75,13 +82,20 @@ def run(jar, cases, tomato):
                     results[case][vm].append(median(values))
                 print(f"Run {i + 1}/3 {vm} passed", flush=True)
 
-    path = ROOT / "target/benchmark.csv"
+    path = ROOT / "target" / (report + ("-jit.csv" if jit else ".csv"))
     path.parent.mkdir(exist_ok=True)
     with path.open("w", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(["vm", "case", "process", "sample", "elapsed_ns", "tasks", "checksum"])
         writer.writerows(rows)
     print("Raw samples:", path)
+    if jit:
+        print("Median ms per task. Speedup = Tomato interpreter time / Tomato JIT time")
+        print(f"{'case':14} {'Tomato':>11} {'TomatoJIT':>11} {'speedup':>9} {'JDK -Xint':>11} {'OpenJDK':>11}")
+        for case, timings in results.items():
+            t, x, j, compiled = [median(timings[vm]) / 1e6 for vm in names]
+            print(f"{case:14} {t:11.6f} {compiled:11.6f} {t/compiled:8.2f}x {x:11.6f} {j:11.6f}")
+        return
     print("Median time per task (ms), ratios are Tomato time divided by HotSpot time")
     print(f"{'case':14} {'Tomato':>11} {'Xint':>11} {'OpenJDK':>11} {'vs Xint':>10} {'vs JIT':>10}")
     for case, timings in results.items():
@@ -92,7 +106,11 @@ def run(jar, cases, tomato):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tomato", type=Path, help="use an existing binary without rebuilding")
-    parser.add_argument("--gson", type=Path, help="include JSON parsing using a local Gson 2.9.0 JAR")
+    parser.add_argument("--jit", action="store_true", help="also measure the same Tomato binary with -Xjit")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--gson", type=Path, help="include JSON parsing using a local Gson 2.9.0 JAR")
+    scenario.add_argument("--generic", action="store_true", help="measure only user-defined Java classes")
+    scenario.add_argument("--access", action="store_true", help="compare local, field, getter and array reads")
     args = parser.parse_args()
     if args.tomato is None:
         subprocess.run(["cargo", "build", "--locked", "--release", "--bin", "tomato"],
@@ -102,8 +120,13 @@ def main():
     print("Tomato binary:", tomato, flush=True)
     subprocess.run(["java", "-version"], check=True)
     with tempfile.TemporaryDirectory() as temp:
-        jar = build(Path(temp), args.gson)
-        run(jar, CASES + (["gson"] if args.gson else []), tomato)
+        jar = build(Path(temp), args.gson, args.generic, args.access)
+        if args.access:
+            run(jar, ["local", "field", "getter", "array"], tomato, args.jit, "benchmark-access")
+        elif args.generic:
+            run(jar, ["find4096", "put256", "apply4096"], tomato, args.jit, "benchmark-generic")
+        else:
+            run(jar, CASES + (["gson"] if args.gson else []), tomato, args.jit)
 
 
 if __name__ == "__main__":

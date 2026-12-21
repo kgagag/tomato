@@ -23,14 +23,18 @@ pub fn do_opcode(
     runtime: &Mutex<Vm>,
     _gate: &RwLock<()>,
 ) -> Result<(), Throwable> {
-    let world = runtime.lock().unwrap().heap.roots.world.clone();
-    run_shared(stack, runtime, &world)
+    let vm = runtime.lock().unwrap();
+    let world = vm.heap.roots.world.clone();
+    let jit = vm.metaspace.jit.is_some();
+    drop(vm);
+    run_shared(stack, runtime, &world, jit)
 }
 
 pub(crate) fn run_shared(
     stack: &mut Vec<StackFrame>,
     runtime: &Mutex<Vm>,
     world: &World,
+    jit: bool,
 ) -> Result<(), Throwable> {
     let running = world.gate.read().unwrap();
     if let Some(frame) = stack.last() {
@@ -43,6 +47,7 @@ pub(crate) fn run_shared(
             world,
             running: Some(running),
         },
+        jit,
     )
 }
 
@@ -51,14 +56,16 @@ pub(crate) fn do_nested(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    interpret(stack, RuntimeAccess::Borrowed(heap, metaspace))
+    interpret(stack, RuntimeAccess::Borrowed(heap, metaspace), false)
 }
 
 fn interpret(
     vm_stack: &mut Vec<StackFrame>,
     mut runtime: RuntimeAccess<'_>,
+    jit: bool,
 ) -> Result<(), Throwable> {
     let mut budget = 0u8;
+    let mut loops = crate::jit::LoopProfile::new();
     while !vm_stack.is_empty() {
         if budget == 0 {
             runtime.safepoint(vm_stack);
@@ -248,6 +255,15 @@ fn interpret(
         };
         // 调用可能挂起 native，返回可能回到等待装箱的反射调用者。
         let result = match code {
+            0x99..=0xa7 | 0xc6..=0xc8 if jit && result.is_ok() => {
+                if let Some(site) = loops.sample(&vm_stack[frame_index], code) {
+                    runtime.execute(vm_stack, |stack, heap, space| {
+                        loops.execute(site, stack, heap, space)
+                    })?;
+                    runtime.safepoint(vm_stack);
+                }
+                result
+            }
             0xac..=0xb1 | 0xb6..=0xba => result.and_then(|_| runtime.resume(vm_stack)),
             _ => result,
         };

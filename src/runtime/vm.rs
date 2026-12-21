@@ -108,14 +108,19 @@ pub struct JavaThread {
     stack: Vec<StackFrame>,
     object_id: u32,
     world: Arc<crate::memory::gc::World>,
+    jit: bool,
 }
 
 impl JavaThread {
     pub fn new(runtime: SharedRuntime, object_id: u32) -> Self {
-        let world = runtime.lock().unwrap().heap.roots.world.clone();
+        let vm = runtime.lock().unwrap();
+        let world = vm.heap.roots.world.clone();
+        let jit = vm.metaspace.jit.is_some();
+        drop(vm);
         Self {
             runtime,
             world,
+            jit,
             stack: Vec::new(),
             object_id,
         }
@@ -162,7 +167,7 @@ impl JavaThread {
     pub fn run(&mut self, mut entry: StackFrame) -> Result<(), Throwable> {
         entry.thread_object = self.object_id;
         self.stack.push(entry);
-        let result = run_shared(&mut self.stack, &self.runtime, &self.world);
+        let result = run_shared(&mut self.stack, &self.runtime, &self.world, self.jit);
         // 异常分发本身失败时也不保留旧帧，避免报告异常时恢复已终止的入口。
         self.stack.clear();
         result

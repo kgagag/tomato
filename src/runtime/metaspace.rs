@@ -7,6 +7,7 @@ use crate::{
 
 #[derive(Debug)]
 pub struct Metaspace {
+    pub(crate) jit: Option<Box<crate::jit::Jit>>,
     pub threads: Arc<super::threads::Threads>,
     pub(crate) start_time: std::time::SystemTime,
     pub(crate) uptime: std::time::Instant,
@@ -28,6 +29,7 @@ impl Metaspace {
     //创建元空间
     pub fn create() -> Metaspace {
         Metaspace {
+            jit: None,
             threads: Arc::default(),
             start_time: std::time::SystemTime::now(),
             uptime: std::time::Instant::now(),

@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | English
 
-Tomato is a Java 8 virtual machine I wrote in Rust. It reads bytecode from `.class` files, interprets one instruction at a time, and manages its own Java heap, threads, and garbage collector.
+Tomato is a Java 8 virtual machine I wrote in Rust. It interprets Java bytecode by default and can compile hot methods and loops to machine code with `-Xjit`. It manages its own Java heap, threads, and garbage collector.
 
 **Tomato runs a [Spring Boot 2.7.18 web application](#spring-boot-web).** The example accepts JSON orders through Spring MVC. Two instances running on OpenJDK and Tomato can read each other's orders, share a Redis cache and invalidate cached entries. The demo runs as a flat JAR or a Spring Boot 2 nested JAR.
 
@@ -37,7 +37,7 @@ If an interviewer asks me “What happens when the JVM executes `new`?”, I wan
 | Performance | [Compare two Tomato builds with OpenJDK](docs/benchmarks.en.md#benchmarks) in interpreted and default modes |
 | Runtime internals | [Follow a field write, method lookup, and class initialization](docs/runtime.en.md#runtime-organization) |
 | Tests | [Run the regression suite or add a case](docs/testing.en.md#running-and-adding-regression-tests) |
-| Future work | [Read the JIT proposal](docs/jit-plan.md) (in Chinese). No JIT is implemented yet. |
+| JIT | [Enable the JIT](#running-with-the-jit) and [compare performance](#performance-overview) |
 
 ## Quick start
 
@@ -52,7 +52,7 @@ cd tomato
 
 [ThreadCounterDemo](jre/src/tomato/test/ThreadCounterDemo.java) starts two threads. Each calls a synchronized method 1,000 times on the same instance. The main thread waits for both with `join()`. Look for `synchronized count=2000`.
 
-[build.sh](build.sh) puts the interpreter, the original Java 8 class library, and a separate test JAR in `bin/`. On macOS you can also double-click [build.command](build.command) in Finder. On Windows, run [build.bat](build.bat) from the project root, then run `bin\tomato.exe tomato/test/ThreadCounterDemo`.
+[build.sh](build.sh) puts the VM, the original Java 8 class library, and a separate test JAR in `bin/`. On macOS you can also double-click [build.command](build.command) in Finder. On Windows, run [build.bat](build.bat) from the project root, then run `bin\tomato.exe tomato/test/ThreadCounterDemo`.
 
 Run `./build.sh --pgo` for a release build with profile-guided optimization. The script runs a [separate Java workload](jre/tools/PgoTraining.java) to collect a profile, then rebuilds Tomato using that profile. Both builds must match OpenJDK’s result before the script installs the optimized binary at `bin/tomato`. Plain `./build.sh` still installs a debug build.
 
@@ -88,6 +88,21 @@ An optional sibling directory named `<jar>.d/` takes precedence on the class pat
 
 After changing Rust code, use `cargo run --locked -- tomato/test/Test` to compile and run the latest version. After changing Java code, run `./build.sh` again to rebuild `tomato-tests.jar`.
 
+### Running with the JIT
+
+Tomato starts in the interpreter. With `-Xjit`, it counts method calls and samples loop back edges. Once a method or loop becomes hot, [the compiler](src/jit/compiler.rs) translates operand stack values into virtual registers. Cranelift generates native code. A long loop can switch to native code while it is running.
+
+```sh
+./bin/tomato -Xjit -verbose:jit -Xmx512m -jar app.jar
+./bin/tomato -Xint -Xmx512m -jar app.jar
+```
+
+Place VM options before the main class or `-jar`. `-verbose:jit` logs the first execution of each compiled entry to stderr. `-Xint` takes precedence over `-Xjit`. The default threshold is `-Xjit-threshold=1000`. Methods and loops share a cache of 1,024 entries. Adjust it with `-Xjit-cache-entries=2048`. When full, Tomato replaces the least recently used entry.
+
+The JIT can inline Java calls and [access fields and arrays directly](src/jit/compiler/heap.rs). If an array index is out of bounds, it restores the Java frames at the failing instruction so the interpreter can throw the exception. Earlier writes are preserved.
+
+The JIT targets 64-bit AArch64 and x86-64. Local tests ran on macOS arm64. Methods with exception handlers and synchronized methods stay in the interpreter. Compilation and native code execution hold the VM lock, which can delay other threads. See the [implementation notes](docs/jit.md) in Chinese.
+
 ### Building without Maven
 
 With Cargo and a JDK installed, run these commands from the project root. This workflow starts the interpreter through Cargo. In later examples, replace `./bin/tomato` with `cargo run --locked --`.
@@ -107,7 +122,7 @@ cargo run --locked -- tomato/test/ThreadCounterDemo
 
 ### Why are there two JARs?
 
-Tomato interprets the Java 8 standard library's bytecode directly. For example, the JDK checks for repeated calls to `Thread.start()`, manages thread groups, and implements `join()`. When execution reaches a native method such as `start0()`, the interpreter calls [Rust code](src/native/native_thread.rs) to create the OS thread.
+Tomato executes bytecode from the Java 8 standard library. For example, the JDK checks for repeated calls to `Thread.start()`, manages thread groups, and implements `join()`. When execution reaches a native method such as `start0()`, the interpreter calls [Rust code](src/native/native_thread.rs) to create the OS thread.
 
 The [class loader](src/classloader/class_loader.rs) looks in the working directory, `bin/`, and the directory containing the executable. It searches the standard library first, then selects one application JAR based on how you started Tomato. The old `rt-mod.jar` is no longer loaded.
 
@@ -131,7 +146,7 @@ The bundled `rt.jar` comes from Windows. It runs the entire `tomato/test/Test` s
 TOMATO_JAVA8_HOME=/path/to/jdk8 ./build.sh
 ```
 
-The build copies JCE, SunJCE, `java.security`, and the cryptography policy files. If the distribution includes JSSE, the build also installs its matching `rt.jar`, `jsse.jar`, `resources.jar`, trust store, time zone data, and currency tables under `bin/lib/`. JSSE depends on internal JDK APIs that vary between releases, so each run uses a single `rt.jar`. Tomato still interprets the bytecode itself.
+The build copies JCE, SunJCE, `java.security`, and the cryptography policy files. If the distribution includes JSSE, the build also installs its matching `rt.jar`, `jsse.jar`, `resources.jar`, trust store, time zone data, and currency tables under `bin/lib/`. JSSE depends on internal JDK APIs that vary between releases, so each run uses a single `rt.jar`. Tomato executes the bytecode itself.
 
 This setup has been tested on macOS with the Linux distribution of Amazon Corretto 8. The repository does not ship these optional files. Subsequent builds reuse them. To restore the defaults, move `bin/lib/` to a backup location, unset `TOMATO_JAVA8_HOME` and `TOMATO_BCPROV_JAR`, and rerun `./build.sh`.
 
@@ -249,11 +264,14 @@ ln -s ../RuoYi/ruoyi-admin/target/ruoyi-admin.jar ruoyi-admin.jar
 python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.local/local.properties
 ```
 
-Start the application with one command.
+Choose one of the two launch modes.
 
 ```sh
 ./bin/tomato -Xmx512m -jar ruoyi-admin.jar
+./bin/tomato -Xjit -Xmx512m -jar ruoyi-admin.jar
 ```
+
+Both modes served the login form locally. In a separate JIT run, the demo account signed in with a CAPTCHA and loaded the home page, user, role and department pages. Read-only list queries also passed. These checks cover selected routes.
 
 Open the [login page](http://127.0.0.1:8090/login) after `若依启动成功`. The [setup script](tests/frameworks/ruoyi.py) leaves the original JAR intact. It creates a local directory for the loopback port, log path, in-memory Ehcache settings and a [CAPTCHA controller](tests/frameworks/ruoyi/TomatoCaptchaController.java). The first CAPTCHA can take several minutes while the user agent library initializes. The host JDK generates glyphs during setup. Tomato renders the PNG and Shiro validates the session as usual. This is a local demo with an external rendering adapter. Native AWT drawing remains incomplete.
 
@@ -261,7 +279,7 @@ Run `python3 -B tests/frameworks/ruoyi/check.py --port 8090` to check image form
 
 ## Checking a build
 
-[Tomato CI](.github/workflows/ci.yml) runs formatting and lint checks, Rust tests, the build, and Java regression checks. It also checks that the working tree stays clean. To reproduce the checks locally, start in a clean checkout with Python 3 and the [build tools](#quick-start) installed.
+[Tomato CI](.github/workflows/ci.yml) runs formatting and lint checks, Rust tests, the build, Java regression checks and JIT comparisons with OpenJDK. It also checks that the working tree stays clean. To reproduce the checks locally, start in a clean checkout with Python 3 and the [build tools](#quick-start) installed.
 
 ```sh
 cargo fmt --all -- --check
@@ -269,12 +287,13 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ./build.sh
 python3 tests/test_reports.py
+python3 tests/jit.py
 git status --short
 ```
 
-The reference run passed 70 Rust tests and 1,561 Java checks. The reporting script also checks the legacy entry point and 207 standalone programs. Those results overlap. See [regression tests](docs/testing.en.md#running-and-adding-regression-tests) for details.
+The local run passed 79 Rust tests and 1,565 checks in the Java `Test` runner. The [reporting script](tests/test_reports.py) also checks `Test0` and 207 standalone programs. These results overlap.
 
-The [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,228 results with OpenJDK, or 2,246 with Gson and Spring IoC enabled. This separate suite needs the full Java 8 libraries.
+[The JIT suite](tests/jit.py) matched 227 lines of output across OpenJDK, the Tomato interpreter and Tomato JIT. It also verifies that machine code ran and that evicted methods and loops can be compiled again. The separate [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,307 results with OpenJDK and needs the full Java 8 libraries.
 
 ## Tested frameworks and libraries
 
@@ -300,9 +319,29 @@ OpenJDK also reopened four workbooks written by Tomato and checked sheet names, 
 
 ## Performance overview
 
-Between `4fd3a095` and `ea518743`, Tomato achieved a **2.23× geometric mean speedup** over ten single-threaded workloads. Array copying improved by 13.33×. Excluding that workload, the geometric mean speedup was **1.83×** over the other nine. Startup is measured separately.
+The [benchmark](tests/benchmark/Compare.java) runs the same Java 8 bytecode on macOS arm64 with a 64 MiB Java heap and OpenJDK 17.0.19 as the reference VM. Both Tomato modes use the same PGO build. Times are **microseconds per task** after warm-up. Each value is the median of three process medians, with seven samples per process. Speedup divides Tomato interpreter time by Tomato JIT time.
 
-[See the workload timings, OpenJDK comparison, and reproduction steps](docs/benchmarks.en.md#benchmarks).
+| Workload | Tomato interpreter | Tomato JIT | OpenJDK default | Tomato speedup |
+|---|---:|---:|---:|---:|
+| Integer arithmetic | 3,937.65 | 97.08 | 48.04 | 40.56× |
+| Static calls | 8,910.97 | 96.14 | 48.29 | 92.69× |
+| Recursive Fibonacci | 1,609.73 | 981.55 | 8.93 | 1.64× |
+| Array sum | 3,682.29 | 81.25 | 16.27 | 45.32× |
+| Array copy | 14.98 | 13.69 | 4.72 | 1.09× |
+| Sort | 2,006.18 | 236.01 | 18.70 | 8.50× |
+| Object allocation and field reads | 3,877.03 | 3,250.06 | 39.01 | 1.19× |
+| HashMap lookups | 3,073.41 | 149.40 | 6.41 | 20.57× |
+| StringBuilder appends and hash | 1,295.74 | 132.52 | 4.90 | 9.78× |
+
+For example, the HashMap task performs 4,096 lookups with 1,024 existing string keys. The string task builds 500 records and hashes the result. These timings exclude startup and do not predict web request latency.
+
+```sh
+./build.sh --pgo
+python3 tests/benchmark/compare.py --tomato bin/tomato --jit
+python3 tests/benchmark/compare.py --tomato bin/tomato --jit --access
+```
+
+The first benchmark writes `target/benchmark-jit.csv`. The second isolates [local, field, getter and array reads](tests/benchmark/AccessCost.java) and writes `target/benchmark-access-jit.csv`. See [earlier interpreter benchmarks](docs/benchmarks.en.md#benchmarks) for the comparison between two older revisions.
 
 ## Current limitations
 

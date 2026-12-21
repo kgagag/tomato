@@ -12,6 +12,7 @@ SOURCE = Path(__file__).with_name("Benchmark.java")
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tomato", type=Path, default=ROOT / "target/release/tomato")
+    parser.add_argument("--jit", action="store_true", help="enable Tomato's method and loop JIT")
     parser.add_argument("--rounds", type=int, default=20000)
     parser.add_argument("--samples", type=int, default=5)
     args = parser.parse_args()
@@ -23,12 +24,13 @@ def main():
     expected = 1
     for _ in range(args.rounds):
         expected = (expected * 31 + 7) & 0xffffffff
+    options = ["-Xjit"] if args.jit else []
     with tempfile.TemporaryDirectory() as temp:
         jar = Path(temp) / "bench.jar"
         subprocess.run(["javac", "--release", "8", "-d", temp, SOURCE.resolve()], check=True)
         subprocess.run(["jar", "cfe", jar, "Benchmark", "Benchmark.class", "Benchmark$Box.class"],
                        cwd=temp, check=True)
-        output = subprocess.check_output([args.tomato.resolve(), "-Xmx4m", "-jar", jar,
+        output = subprocess.check_output([args.tomato.resolve(), *options, "-Xmx4m", "-jar", jar,
                                           str(args.rounds), str(args.samples)],
                                          cwd=ROOT, timeout=180, text=True)
 

@@ -14,18 +14,18 @@ use crate::{
 // 常量定义
 pub const DEFAULT_HEAP_SIZE: usize = 4 * 1024 * 1024;
 //对象头（2个字节，第1位 1）+ class_id（4个字节） = 6字节
-const OBJECT_HEADER_SIZE: u32 = 6;
+pub(crate) const OBJECT_HEADER_SIZE: u32 = 6;
 //数组对象头（2个字节，第1位 0,第 2 位 1）+ 数组长度(4字节） +维度(预留1个字节）+ data_type（1个字节) = 8字节
 pub(crate) const ARRAY_HEADER_SIZE_BASIC: u32 = 8;
 //对象头（2个字节，第1位 0,第2位 1 如果atype != 12 第3位为0否则为1）  + 数组长度4个字节 +  维度 1个字节   + class_id 4个字节  = 11字节
 pub(crate) const ARRAY_HEADER_SIZE_REFERENCE: u32 = 11;
 
 // 标记位定义
-const OBJECT_FLAG: u8 = 0b10000000;
+pub(crate) const OBJECT_FLAG: u8 = 0b10000000;
 //引用类型数组
-const REFERENCE_ARRAY_FLAG: u8 = 0b01100000;
+pub(crate) const REFERENCE_ARRAY_FLAG: u8 = 0b01100000;
 //基本类型多维数组
-const REFERENCE_ARRAY_MULTI_FLAG: u8 = 0b01000000;
+pub(crate) const REFERENCE_ARRAY_MULTI_FLAG: u8 = 0b01000000;
 
 fn primitive_width(atype: u8) -> u32 {
     match atype {
@@ -122,6 +122,11 @@ impl Heap {
             #[cfg(unix)]
             channels: Default::default(),
         }
+    }
+
+    // 仅在持有 VM 锁、不会分配或移动 Java 对象的机器码调用期间使用。
+    pub(crate) fn jit_memory(&mut self) -> *mut u8 {
+        self.memory.as_mut_ptr()
     }
 
     pub fn capacity(&self) -> usize {

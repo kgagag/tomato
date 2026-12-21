@@ -1,4 +1,4 @@
-use super::opcode_instanceof::{matches_reference, reference_name, target_name};
+use super::opcode_instanceof::{matches_reference, reference_name, target_index};
 use crate::{
     common::{
         error::{Exception, JvmError, Throwable},
@@ -8,8 +8,13 @@ use crate::{
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 
-pub fn checkcast(frame: &mut StackFrame, heap: &Heap, space: &Metaspace) -> Result<(), Throwable> {
-    let target = target_name(frame, space)?;
+pub fn checkcast(
+    frame: &mut StackFrame,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let index = target_index(frame, heap, space)?;
+    let target = space.classes[frame.class].class_name_at(index).unwrap();
     // 成功时保留原引用，null 也可转换为任意引用类型。
     match frame.op_stack.last() {
         Some(StackFrameValue::Null) => {}

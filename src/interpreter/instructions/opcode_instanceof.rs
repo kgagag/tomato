@@ -81,7 +81,30 @@ pub(crate) fn assignable(actual: &str, target: &str, space: &Metaspace) -> Resul
     if actual.starts_with('[') {
         return Ok(array_supertype(target));
     }
-    subtype(actual, target, space, &mut HashSet::new())
+    if target == "java/lang/Object" {
+        return Ok(true);
+    }
+    let Some(&id) = space.class_map.get(actual) else {
+        return subtype(actual, target, space, &mut HashSet::new());
+    };
+    if let Some(&answer) = space
+        .type_checks
+        .borrow()
+        .get(&id)
+        .and_then(|m| m.get(target))
+    {
+        return Ok(answer);
+    }
+    // 读接口失败时直接传播异常，不能把它记成不匹配。
+    let answer = subtype(actual, target, space, &mut HashSet::new())?;
+    let mut cache = space.type_checks.borrow_mut();
+    let checks = cache.entry(id).or_default();
+    // 限制反射枚举大量类型时每个类占用的空间。
+    if checks.len() >= 32 {
+        checks.clear();
+    }
+    checks.insert(target.to_owned(), answer);
+    Ok(answer)
 }
 
 pub(crate) fn reference_name(id: u32, heap: &Heap, space: &Metaspace) -> Result<String, Throwable> {
@@ -203,17 +226,22 @@ pub(crate) fn check_store(
     Err(Exception::ArrayStoreException(actual.replace('/', ".")).into())
 }
 
-pub(super) fn target_name<'a>(
+pub(super) fn target_index(
     frame: &StackFrame,
-    space: &'a Metaspace,
-) -> Result<&'a str, Throwable> {
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<u16, Throwable> {
     let Some(&[_, hi, lo, ..]) = frame.code.get(frame.pc..) else {
         return Err(frame.verify_error("Truncated type instruction"));
     };
-    space.classes[frame.class]
-        .class_name_at(u16::from_be_bytes([hi, lo]))
-        .map(String::as_str)
-        .ok_or_else(|| frame.verify_error("Invalid type reference"))
+    let index = u16::from_be_bytes([hi, lo]);
+    // null 只校验常量池索引，不需要加载目标类。
+    if matches!(frame.op_stack.last(), Some(StackFrameValue::Reference(_))) {
+        super::access::resolve_type(frame, index, heap, space)?;
+    } else if space.classes[frame.class].class_name_at(index).is_none() {
+        return Err(frame.verify_error("Invalid type reference"));
+    }
+    Ok(index)
 }
 
 pub fn instanceof(
@@ -222,7 +250,8 @@ pub fn instanceof(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
-    let target = target_name(frame, metaspace)?;
+    let index = target_index(frame, heap, metaspace)?;
+    let target = metaspace.classes[frame.class].class_name_at(index).unwrap();
     let result = match frame.op_stack.pop() {
         Some(StackFrameValue::Null) => false,
         Some(StackFrameValue::Reference(id)) => matches_reference(id, target, heap, metaspace)?,
@@ -238,4 +267,33 @@ pub fn instanceof(
     frame.op_stack.push(StackFrameValue::Int(i32::from(result)));
     frame.pc += 3;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classfile::class::{Class, ConstantPoolInfo as Cp};
+
+    #[test]
+    fn unresolved_parent_is_not_cached_as_a_negative_answer() {
+        let mut space = Metaspace::create();
+        let mut child = Class::new();
+        child.class_name = "Child".into();
+        child.constant_pool = vec![Cp::Unusable, Cp::Class(2), Cp::Utf8("MissingParent".into())];
+        child.interfaces.push(1);
+        space.class_map.insert(child.class_name.clone(), 0);
+        space.classes.push(child);
+        assert!(assignable("Child", "Target", &space).is_err());
+        assert!(space.type_checks.borrow().is_empty());
+
+        let mut parent = Class::new();
+        parent.class_name = "MissingParent".into();
+        parent.id = 1;
+        parent.constant_pool = vec![Cp::Unusable, Cp::Class(2), Cp::Utf8("Target".into())];
+        parent.interfaces.push(1);
+        space.class_map.insert(parent.class_name.clone(), 1);
+        space.classes.push(parent);
+        assert!(assignable("Child", "Target", &space).unwrap());
+        assert!(space.type_checks.borrow()[&0]["Target"]);
+    }
 }

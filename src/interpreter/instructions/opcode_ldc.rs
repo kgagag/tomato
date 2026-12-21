@@ -40,16 +40,13 @@ pub fn ldc(
         (true, Some(Cp::Double(n))) => Value::Double(*n),
         (false, Some(Cp::Float(n))) => Value::Float(*n),
         (false, Some(Cp::Integer(n))) => Value::Int(*n),
-        (false, Some(Cp::Class(index))) => {
-            let Some(Cp::Utf8(name)) = pool.get(*index as usize) else {
-                return Err(invalid());
-            };
-            Value::Reference(java::create_class_object(
-                &name.clone(),
-                stack,
-                heap,
-                metaspace,
-            )?)
+        (false, Some(Cp::Class(_))) => {
+            super::access::resolve_type(frame, index, heap, metaspace)?;
+            let name = metaspace.classes[frame.class]
+                .class_name_at(index)
+                .unwrap()
+                .clone();
+            Value::Reference(java::create_class_object(&name, stack, heap, metaspace)?)
         }
         (false, Some(Cp::String(index))) => {
             let Some(Cp::Utf8(text)) = pool.get(*index as usize) else {

@@ -423,14 +423,10 @@ impl Heap {
         self.memory[start] & 0b10000000 == 0
     }
 
+    #[inline]
     pub fn get_object_class_id(&self, object_id: usize) -> Result<u32, Throwable> {
-        let start = self.address_map[object_id] as usize;
-        let mut array = [0u8; 4];
-        array[0] = self.memory[start + 2];
-        array[1] = self.memory[start + 3];
-        array[2] = self.memory[start + 4];
-        array[3] = self.memory[start + 5];
-        Ok(u8c::combine_u8_to_u32(array))
+        let start = self.address_map[object_id] as usize + 2;
+        Ok(u8c::u8s_to_u32(&self.memory[start..start + 4]))
     }
 
     /**
@@ -614,6 +610,16 @@ impl Heap {
                 self.memory[start_index + 6],
             )
         }
+    }
+
+    // char[] 的每个 UTF-16 码元在堆中按大端存储，不需要转成 Rust 字符串。
+    pub(crate) fn char_array(&self, id: u32) -> Option<&[[u8; 2]]> {
+        if !self.is_array(id as usize) || self.get_array_info(id) != (None, 5, 1) {
+            return None;
+        }
+        let start = self.address_map[id as usize] as usize + ARRAY_HEADER_SIZE_BASIC as usize;
+        let len = self.get_array_length(id) as usize;
+        Some(self.memory[start..start + len * 2].as_chunks::<2>().0)
     }
 
     /**

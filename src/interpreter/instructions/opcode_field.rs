@@ -12,7 +12,7 @@ use crate::{
 };
 
 // 四条字段指令都按 Fieldref 里的类名、字段名和描述符解析。
-pub(super) fn field_ref<'a>(
+fn field_ref<'a>(
     frame: &StackFrame,
     class: &'a Class,
 ) -> Result<(&'a String, &'a String, &'a String), Throwable> {
@@ -37,6 +37,50 @@ pub(super) fn field_ref<'a>(
         return Err(frame.verify_error("Invalid field signature"));
     };
     Ok((owner, name, descriptor))
+}
+
+// 四条字段指令共用解析顺序。返回符号引用的类、实际声明字段的类和字段名。
+pub(super) fn lookup_field(
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(usize, usize, String), Throwable> {
+    let frame = vm_stack.last().unwrap();
+    let (owner, name, descriptor) = field_ref(frame, &metaspace.classes[frame.class])?;
+    let (owner, name, descriptor) = (owner.clone(), name.clone(), descriptor.clone());
+
+    // JVMS 5.4.3.2 依次查当前类、直接父接口（递归）、父类。查找时不执行静态初始化。
+    let mut pending = vec![owner.clone()];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(candidate) = pending.pop() {
+        let class = class_loader::find_class(&candidate, vm_stack, heap, metaspace)?;
+        let frame = vm_stack.last().unwrap();
+        if candidate == owner {
+            access::check_class(&frame.class_name, class)?;
+        }
+        if class
+            .field_info
+            .get(&name)
+            .is_some_and(|f| f.descriptor == descriptor)
+        {
+            let declaring = class.id;
+            return Ok((metaspace.class_map[&owner], declaring, name));
+        }
+        if !visited.insert(class.id) {
+            continue;
+        }
+        if !class.super_class_name.is_empty() && !class.is_interface() {
+            pending.push(class.super_class_name.clone());
+        }
+        pending.extend(class.interface_names().into_iter().rev());
+    }
+    Err(JvmError::NoSuchFieldError {
+        class_name: owner,
+        field_name: name,
+        field_descriptor: Some(descriptor),
+        message: "NoSuchFieldError".into(),
+    }
+    .into())
 }
 
 pub(super) fn check_field_kind(
@@ -125,22 +169,13 @@ fn resolve_instance_field(
         return Ok((receiver, index));
     }
 
-    // null 可能是首次引用该类。先加载字段所属的类，不执行 <clinit>。
-    if receiver == StackFrameValue::Null {
-        let (owner, _, _) = field_ref(frame, &space.classes[caller])?;
-        if !space.class_map.contains_key(owner) {
-            class_loader::find_class(&owner.clone(), stack, heap, space)?;
-        }
-    }
-    let frame = stack.last().unwrap();
-    let (owner, name, descriptor) = field_ref(frame, &space.classes[caller])?;
-    let (class, field) = space.resolve_field(owner, name, descriptor)?;
-    access::check_class(&frame.class_name, class)?;
+    let (owner_id, declaring, name) = lookup_field(stack, heap, space)?;
+    let field = &space.classes[declaring].field_info[&name];
     let resolved = Box::new(InstanceField {
-        owner_id: class.id,
+        owner_id,
         declaring: field.class_name.clone(),
-        field_name: name.clone(),
-        descriptor: descriptor.clone(),
+        field_name: name,
+        descriptor: field.descriptor.clone(),
         access_flag: field.access_flag,
         data_type: field.data_type.clone(),
         offset: field.offset,

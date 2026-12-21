@@ -17,7 +17,26 @@ public class Library {
     protected int count() { return 3; }
     private static int run() { return 5; }
 
-    static class Hidden {}
+    public static class FieldParent {
+        public int value = 7, ordinary = 8;
+    }
+    public interface Fields {
+        int value = ++Library.initialized;
+        int only = 9;
+        long ordinary = 10L;
+    }
+    public interface Derived extends Fields {
+        default int stillHere() { return 1; }
+    }
+    public static class FieldChild extends FieldParent implements Derived {}
+
+    static abstract class Hidden {}
+    public static abstract class AbstractTarget {
+        static { initialized++; }
+    }
+    public interface InterfaceTarget {
+        int MARKER = ++Library.initialized;
+    }
     public static class Lazy {
         public int instance;
         static { initialized++; }

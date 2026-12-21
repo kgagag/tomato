@@ -12,14 +12,27 @@ pub enum InitState {
 }
 
 // 类和方法注册后不再移动下标，Vec 扩容也不会使这两个下标失效。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MethodIndex {
     pub class_id: u32,
     pub method_id: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum InvocationKind {
+    Virtual,
+    Interface,
+    Special,
+    Static,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ParameterLayout {
+    // 同一个常量池项可能同时用于 super 调用和虚调用。
+    pub last_call: Option<(InvocationKind, u32, MethodIndex)>,
+    pub static_target: Option<MethodIndex>,
+    // 接口声明只需解析一次，具体实现仍取决于接收者。
+    pub interface_resolved: bool,
     pub slots: usize,
     // 每个参数在原始描述符中的字节范围，避免复制类名。
     pub parameters: Vec<std::ops::Range<usize>>,
@@ -38,8 +51,6 @@ pub struct Class {
     // 按调用方的常量池下标，缓存声明方法的位置。
     pub(crate) resolved_methods: Vec<Option<MethodIndex>>,
     pub(crate) parameter_layouts: Vec<Option<Box<ParameterLayout>>>,
-    // 每个方法引用只记住上一次的接收者类型和实际调用的方法。
-    pub(crate) dispatch_cache: HashMap<usize, (u32, MethodIndex)>,
     // 按调用类的常量池下标缓存 new 的目标类，以及静态字段的声明类和字段名。
     pub(crate) new_classes: HashMap<u16, usize>,
     pub(crate) static_fields: HashMap<u16, (usize, Arc<str>)>,
@@ -105,7 +116,6 @@ impl Class {
             constant_pool: Vec::new(),
             resolved_methods: Vec::new(),
             parameter_layouts: Vec::new(),
-            dispatch_cache: HashMap::new(),
             new_classes: HashMap::new(),
             static_fields: HashMap::new(),
             instance_fields: Vec::new(),

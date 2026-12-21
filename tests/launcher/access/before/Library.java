@@ -11,7 +11,18 @@ public class Library {
     public int removed() { return 4; }
     public static int run() { return 5; }
 
+    public static class FieldParent {
+        public int value = 7, ordinary = 8;
+    }
+    public static class FieldChild extends FieldParent {
+        public int value = 12, only, ordinary;
+        public int stillHere() { return 1; }
+    }
+
     public static class Hidden {}
+    public static class Missing {}
+    public static class AbstractTarget {}
+    public static class InterfaceTarget {}
     public static class Lazy {
         public int instance;
         public static int value;

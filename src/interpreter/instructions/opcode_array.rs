@@ -20,16 +20,22 @@ fn invalid(frame: &StackFrame, message: &str) -> JvmError {
     JvmError::class_format(&frame.class_name, message, Some(frame.pc as u32))
 }
 
-fn array_class<'a>(frame: &StackFrame, space: &'a Metaspace) -> Result<&'a str, Throwable> {
+fn array_class_index(
+    frame: &StackFrame,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<u16, Throwable> {
     let Some([_, hi, lo, ..]) = frame.code.get(frame.pc..) else {
         return Err(invalid(frame, "Truncated array instruction").into());
     };
+    let index = u16::from_be_bytes([*hi, *lo]);
     space
         .classes
         .get(frame.class)
-        .and_then(|class| class.class_name_at(u16::from_be_bytes([*hi, *lo])))
-        .map(String::as_str)
-        .ok_or_else(|| invalid(frame, "Invalid array class constant").into())
+        .and_then(|class| class.class_name_at(index))
+        .ok_or_else(|| invalid(frame, "Invalid array class constant"))?;
+    super::access::resolve_type(frame, index, heap, space)?;
+    Ok(index)
 }
 
 pub fn newarray(
@@ -84,7 +90,8 @@ pub fn anewarray(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
-    let name = array_class(frame, metaspace)?;
+    let index = array_class_index(frame, heap, metaspace)?;
+    let name = metaspace.classes[frame.class].class_name_at(index).unwrap();
     let len = checked_length(frame.pop_int()?)?;
     let reference = new_reference_array(name, &[len], heap, vm_stack, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
@@ -146,7 +153,9 @@ pub fn multianewarray(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
-    let (rank, atype, name) = array_type(array_class(frame, metaspace)?)
+    let index = array_class_index(frame, heap, metaspace)?;
+    let descriptor = metaspace.classes[frame.class].class_name_at(index).unwrap();
+    let (rank, atype, name) = array_type(descriptor)
         .ok_or_else(|| invalid(frame, "Invalid multianewarray descriptor"))?;
     let dimensions = *frame
         .code

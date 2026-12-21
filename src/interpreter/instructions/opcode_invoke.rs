@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     classfile::class::{
-        ConstantPoolInfo as Cp, InitState, MethodAccessFlag, MethodIndex, MethodInfo,
-        ParameterLayout,
+        ConstantPoolInfo as Cp, InitState, InvocationKind as Kind, MethodAccessFlag, MethodIndex,
+        MethodInfo, ParameterLayout,
     },
     classloader::class_loader,
     common::{
@@ -13,17 +13,9 @@ use crate::{
         stack_frame::{push_stack_frame, StackFrame},
         value::StackFrameValue,
     },
-    native::native::run_native,
+    native::native::run_shared_native,
     runtime::{heap::Heap, metaspace::Metaspace},
 };
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Virtual,
-    Interface,
-    Special,
-    Static,
-}
 
 fn method_ref<'a>(
     frame: &StackFrame,
@@ -184,8 +176,8 @@ pub(crate) fn resolve_interface_method(
     .into())
 }
 
-// 从实际类向上查找。private 和 static 方法不能重写父类方法，也不能实现接口方法。
-fn implementations<'a: 'b, 'b>(
+// 从指定类向上查找同名、同描述符的实例方法。
+fn instance_methods<'a: 'b, 'b>(
     space: &'a Metaspace,
     receiver: &str,
     name: &'b str,
@@ -196,10 +188,7 @@ fn implementations<'a: 'b, 'b>(
         (!c.super_class_name.is_empty()).then(|| &space.classes[c.super_class_id])
     })
     .filter_map(move |c| space.get_method_from_pool(&c.class_name, name, descriptor))
-    .filter(|m| {
-        !MethodAccessFlag::Private.is_set(m.access_flag)
-            && !MethodAccessFlag::Static.is_set(m.access_flag)
-    })
+    .filter(|m| !MethodAccessFlag::Static.is_set(m.access_flag))
 }
 
 // 反射调用和 invokevirtual 都从原声明出发。
@@ -215,7 +204,9 @@ pub(crate) fn select_override<'a>(
         MethodAccessFlag::Public.is_set(m.access_flag)
             || MethodAccessFlag::Protected.is_set(m.access_flag)
     };
-    let mut methods = implementations(space, receiver, &resolved.method_name, &resolved.descriptor);
+    let mut methods =
+        instance_methods(space, receiver, &resolved.method_name, &resolved.descriptor)
+            .filter(|m| !MethodAccessFlag::Private.is_set(m.access_flag));
     if visible(resolved) {
         return methods.next().unwrap_or(resolved);
     }
@@ -265,7 +256,6 @@ fn invoke(
     let layout = metaspace.classes[caller].parameter_layouts[cp_index]
         .as_ref()
         .unwrap();
-    let (owner, name, descriptor, interface) = method_ref(frame, metaspace, kind, cp_index)?;
     let is_static = kind == Kind::Static;
     // invokeinterface 的计数还包含 this 和 long、double 占用的第二个槽。
     if kind == Kind::Interface && usize::from(frame.code[frame.pc + 3]) != layout.slots + 1 {
@@ -276,13 +266,6 @@ fn invoke(
         .len()
         .checked_sub(layout.parameters.len())
         .ok_or_else(|| frame.verify_error("Missing invocation arguments"))?;
-    for (arg, range) in frame.op_stack[start..].iter().zip(&layout.parameters) {
-        if let StackFrameValue::Reference(id) = arg {
-            if !matches_descriptor(*id, &descriptor[range.clone()], heap, metaspace)? {
-                return Err(frame.verify_error("Wrong reference argument type"));
-            }
-        }
-    }
     let receiver = if is_static {
         None
     } else {
@@ -292,36 +275,98 @@ fn invoke(
             _ => return Err(frame.verify_error("Invalid receiver")),
         }
     };
+    // null 和数组不走实例缓存。静态调用始终检查声明类的初始化状态。
+    let receiver_class = match receiver {
+        Some(id) if !heap.is_array(id as usize) => Some(heap.get_object_class_id(id as usize)?),
+        _ => None,
+    };
+    let cached = if is_static {
+        layout.static_target.filter(|target| {
+            metaspace.classes[target.class_id as usize].init_state == InitState::Initialized
+        })
+    } else {
+        match layout.last_call {
+            Some((op, id, target)) if op == kind && Some(id) == receiver_class => Some(target),
+            _ => None,
+        }
+    };
+    if let Some(target) = cached {
+        let descriptor = &metaspace.method_at(target).descriptor;
+        check_reference_arguments(frame, layout, descriptor, heap, metaspace)?;
+        return call(kind, target, stack, heap, metaspace);
+    }
+
+    let target = resolve_target(
+        kind,
+        cp_index,
+        receiver,
+        receiver_class,
+        stack,
+        heap,
+        metaspace,
+    )?;
+    let layout = metaspace.classes[caller].parameter_layouts[cp_index]
+        .as_mut()
+        .unwrap();
+    if is_static {
+        layout.static_target = Some(target);
+    } else if let Some(id) = receiver_class {
+        layout.last_call = Some((kind, id, target));
+    }
+    call(kind, target, stack, heap, metaspace)
+}
+
+// 即使同一条指令连续命中缓存，传入的对象也可能不同。
+#[inline]
+fn check_reference_arguments(
+    frame: &StackFrame,
+    layout: &ParameterLayout,
+    descriptor: &str,
+    heap: &Heap,
+    metaspace: &Metaspace,
+) -> Result<(), Throwable> {
+    let start = frame.op_stack.len() - layout.parameters.len();
+    for (arg, range) in frame.op_stack[start..].iter().zip(&layout.parameters) {
+        if let StackFrameValue::Reference(id) = arg {
+            if !matches_descriptor(*id, &descriptor[range.clone()], heap, metaspace)? {
+                return Err(frame.verify_error("Wrong reference argument type"));
+            }
+        }
+    }
+    Ok(())
+}
+
+// 只有缓存未命中时才从常量池取方法名和描述符，并根据接收者选择实现。
+fn resolve_target(
+    kind: Kind,
+    cp_index: usize,
+    receiver: Option<u32>,
+    receiver_class: Option<u32>,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<MethodIndex, Throwable> {
+    let frame = stack.last().unwrap();
+    let caller = frame.class;
+    let layout = metaspace.classes[caller].parameter_layouts[cp_index]
+        .as_ref()
+        .unwrap();
+    let (owner, name, descriptor, interface) = method_ref(frame, metaspace, kind, cp_index)?;
+    check_reference_arguments(frame, layout, descriptor, heap, metaspace)?;
+    let is_static = kind == Kind::Static;
     let array = owner.starts_with('[');
     if array && kind != Kind::Virtual {
         return Err(frame.verify_error("Invalid array method invocation"));
     }
-    // 只有虚调用和接口调用按实际类型分派。null、数组和 super 调用仍走下面的检查。
-    let receiver_class = match receiver {
-        Some(id)
-            if matches!(kind, Kind::Virtual | Kind::Interface) && !heap.is_array(id as usize) =>
-        {
-            let id = heap.get_object_class_id(id as usize)?;
-            // 类型与声明完全相同时，下面的声明缓存已经足够。
-            (interface || &metaspace.classes[id as usize].class_name != owner).then_some(id)
-        }
-        _ => None,
-    };
-    if let Some(id) = receiver_class {
-        if let Some(&(last, target)) = metaspace.classes[caller].dispatch_cache.get(&cp_index) {
-            if last == id {
-                return call(kind, target, stack, heap, metaspace);
-            }
-        }
-    }
-
-    // 命中时直接借用常量池里的类名。只有首次解析可能加载新类，此时先复制符号。
     // 反序列化时，JDK 生成的访问器会调用第一个非 Serializable 父类的无参构造器。
     let serialization_init =
         name == "<init>" && descriptor == "()V" && metaspace.classes[caller].serialization_accessor;
     let cache = &metaspace.classes[caller].resolved_methods;
+    let known_interface = kind == Kind::Interface && layout.interface_resolved;
     let symbols;
-    let (owner, name, descriptor, resolved) = if let Some(&Some(index)) = cache.get(cp_index) {
+    let (owner, name, descriptor, resolved) = if known_interface {
+        (owner, name, descriptor, None)
+    } else if let Some(&Some(index)) = cache.get(cp_index) {
         (owner, name, descriptor, Some(index))
     } else {
         symbols = (owner.clone(), name.clone(), descriptor.clone());
@@ -347,14 +392,23 @@ fn invoke(
         }
         let class_id = class.id;
         let index = if kind == Kind::Interface {
-            resolve_interface_method(target, name, descriptor, stack, heap, metaspace)?;
             None
         } else if name == "<init>" || (is_static && interface) {
             metaspace.declared_method(target, name, descriptor)
         } else {
             metaspace.lookup_method(class_id, name, descriptor)
         };
-        // 只缓存普通 Methodref 的声明。接口调用仍走原来的查找规则。
+        // 类也可能从接口继承方法。先确认声明存在，再判断接收者是否为 null。
+        if index.is_none() && !is_static && name != "<init>" {
+            resolve_interface_method(target, name, descriptor, stack, heap, metaspace)?;
+            if kind == Kind::Interface {
+                metaspace.classes[caller].parameter_layouts[cp_index]
+                    .as_mut()
+                    .unwrap()
+                    .interface_resolved = true;
+            }
+        }
+        // 普通 Methodref 缓存声明位置，重写方法仍按接收者选择。
         if !interface && index.is_some() {
             let class = &mut metaspace.classes[caller];
             if class.resolved_methods.is_empty() {
@@ -381,15 +435,24 @@ fn invoke(
                 .unwrap()
                 .verify_error("Wrong method receiver class"));
         }
-        if heap.is_array(id as usize) {
-            Some("java/lang/Object")
+        if let Some(class_id) = receiver_class {
+            Some(metaspace.classes[class_id as usize].class_name.as_str())
         } else {
-            let id = heap.get_object_class_id(id as usize)?;
-            Some(metaspace.classes[id as usize].class_name.as_str())
+            Some("java/lang/Object")
         }
     } else {
         None
     };
+
+    // Java 8 的 super 调用从调用者的直接父类开始选方法。
+    // 常量池已经指向直接父类时无需重查，构造器和接口调用保留原目标。
+    let current = &metaspace.classes[caller];
+    let super_start = (kind == Kind::Special
+        && name != "<init>"
+        && !interface
+        && &current.super_class_name != owner
+        && metaspace.is_subclass(&current.class_name, owner))
+    .then_some(&current.super_class_name);
 
     let missing = || JvmError::NoSuchMethodError {
         class_name: owner.clone(),
@@ -432,6 +495,10 @@ fn invoke(
             let receiver = actual.ok_or_else(null)?;
             if kind == Kind::Virtual {
                 select_override(metaspace, receiver, method)
+            } else if let Some(parent) = super_start {
+                instance_methods(metaspace, parent, name, descriptor)
+                    .next()
+                    .unwrap_or(method)
             } else {
                 method
             }
@@ -439,34 +506,28 @@ fn invoke(
     } else if is_static || name == "<init>" {
         return Err(missing().into());
     } else {
-        // invokevirtual 也能引用类从接口继承的方法。
         let receiver = actual.ok_or_else(null)?;
-        let target = if array {
-            "java/lang/Object".to_owned()
-        } else {
-            owner.clone()
-        };
         let lookup = if kind == Kind::Special {
-            target.clone()
+            super_start.unwrap_or(owner).as_str()
         } else {
-            receiver.to_owned()
+            receiver
         };
-        let name = name.clone();
-        let descriptor = descriptor.clone();
-        if kind != Kind::Interface {
-            resolve_interface_method(&target, &name, &descriptor, stack, heap, metaspace)?;
-        }
-        let implementation = implementations(metaspace, &lookup, &name, &descriptor).next();
+        let implementation = instance_methods(metaspace, lookup, name, descriptor)
+            .find(|m| kind == Kind::Special || !MethodAccessFlag::Private.is_set(m.access_flag));
         if let Some(method) = implementation {
             method
         } else {
+            // 只有搜索默认方法时才可能加载新接口，需要先复制元空间里的名字。
+            let lookup = lookup.to_owned();
+            let name = name.clone();
+            let descriptor = descriptor.clone();
             let default = default_owner(&lookup, &name, &descriptor, stack, heap, metaspace)?;
             default
                 .and_then(|owner| metaspace.get_method_from_pool(&owner, &name, &descriptor))
-                .ok_or_else(|| JvmError::AbstractMethodError {
+                .ok_or(JvmError::AbstractMethodError {
                     class_name: lookup,
-                    method_name: name.clone(),
-                    message: descriptor.clone(),
+                    method_name: name,
+                    message: descriptor,
                 })?
         }
     };
@@ -487,17 +548,10 @@ fn invoke(
         .into());
     }
 
-    let target = MethodIndex {
+    Ok(MethodIndex {
         class_id: method.class_id,
         method_id: method.method_id,
-    };
-    // 权限、接收者类型和方法检查都通过后，才记录本次分派结果。
-    if let Some(id) = receiver_class {
-        metaspace.classes[caller]
-            .dispatch_cache
-            .insert(cp_index, (id, target));
-    }
-    call(kind, target, stack, heap, metaspace)
+    })
 }
 
 fn call(
@@ -511,7 +565,26 @@ fn call(
     let frame = stack.last_mut().unwrap();
     frame.pc += if kind == Kind::Interface { 5 } else { 3 };
     if MethodAccessFlag::Native.is_set(method.access_flag) {
-        return run_native(&method.clone(), stack, heap, metaspace);
+        let method = metaspace.native_method(target);
+        return run_shared_native(method, stack, heap, metaspace);
+    }
+    if method.class_name == "java/lang/String"
+        && stack.len() < crate::common::stack_frame::MAX_STACK_FRAMES
+        && !MethodAccessFlag::Static.is_set(method.access_flag)
+        && !MethodAccessFlag::Synchronized.is_set(method.access_flag)
+        && !log::log_enabled!(log::Level::Trace)
+    {
+        let frame = stack.last_mut().unwrap();
+        let class = &metaspace.classes[target.class_id as usize];
+        if let Some(value) =
+            super::string_intrinsics::evaluate(method, frame.arguments(method)?, class, heap)
+        {
+            frame
+                .op_stack
+                .truncate(frame.op_stack.len() - method.param.len() - 1);
+            frame.op_stack.push(value);
+            return Ok(());
+        }
     }
     push_stack_frame(stack, method)
 }
@@ -574,7 +647,13 @@ fn parameter_layout(descriptor: &str) -> Option<ParameterLayout> {
     if result != "V" && !next_type(result)?.1.is_empty() {
         return None;
     }
-    Some(ParameterLayout { slots, parameters })
+    Some(ParameterLayout {
+        slots,
+        parameters,
+        last_call: None,
+        static_target: None,
+        interface_resolved: false,
+    })
 }
 
 pub fn get_parameter_count(descriptor: &str) -> usize {

@@ -79,6 +79,7 @@ def compile_tests(work, gson, spring=None):
               "TypeMatrixTest": 196, "ReflectArrayMatrixTest": 400,
               "NetworkProbe": 14, "AnnotationProbe": 12, "NioProbe": 414, "ZipProbe": 31,
               "ObjectStreamProbe": 5, "ArithmeticProbe": 220, "RuntimeApiProbe": 33,
+              "StringProbe": 34, "InvokeProbe": 10,
               "RegressionProbe": regression_probe(work), "WideProbe": wide_probe(work)}
     classes = work / "classes"
     classes.mkdir()
@@ -271,12 +272,13 @@ def compare_access(work, binary, timeout):
     compiler = ["javac", "--release", "8", "-d", classes]
     subprocess.run([*compiler, source / "before/Library.java", source / "AccessProbe.java"], check=True)
     subprocess.run([*compiler, source / "after/Library.java"], check=True)
+    (classes / "api/Library$Missing.class").unlink()
     subprocess.run(["jar", "cfe", work / "access.jar", "client.AccessProbe", "-C", classes, "."],
                    check=True)
     args = ["-jar", "access.jar"]
     expected = observe(work, ["java", *args], timeout)
     actual = observe(work, [binary, *args], timeout)
-    if len(expected) != 22 or expected != actual:
+    if len(expected) != 53 or expected != actual:
         raise RuntimeError(f"AccessProbe: OpenJDK={expected!r}, Tomato={actual!r}")
     print(f"AccessProbe: {len(expected)} matched")
     return len(expected)

@@ -1,12 +1,9 @@
 use super::access;
-use super::opcode_field::{check_field_kind, check_write, field_ref, field_value};
+use super::opcode_field::{check_field_kind, check_write, field_value, lookup_field};
 use crate::{
     classfile::class::InitState,
     classloader::class_loader,
-    common::{
-        error::{JvmError, Throwable},
-        stack_frame::StackFrame,
-    },
+    common::{error::Throwable, stack_frame::StackFrame},
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 use std::sync::Arc;
@@ -27,7 +24,21 @@ fn resolve_static_field(
     let (id, name) = match metaspace.classes[caller].static_fields.get(&index) {
         Some((id, name)) => (*id, Arc::clone(name)),
         None => {
-            let (id, name) = lookup_static_field(vm_stack, heap, metaspace)?;
+            let (_, id, name) = lookup_field(vm_stack, heap, metaspace)?;
+            let frame = vm_stack.last().unwrap();
+            let class = &metaspace.classes[id];
+            let flags = class.field_info[&name].access_flag;
+            access::check_member(
+                frame,
+                metaspace,
+                &class.class_name,
+                &name,
+                flags,
+                "field",
+                None,
+            )?;
+            check_field_kind(&class.class_name, &name, flags, true)?;
+            let name: Arc<str> = name.into();
             metaspace.classes[caller]
                 .static_fields
                 .insert(index, (id, Arc::clone(&name)));
@@ -53,52 +64,6 @@ fn resolve_static_field(
         class_loader::init_class(&declaring, vm_stack, heap, metaspace)?;
     }
     Ok((id, name))
-}
-
-fn lookup_static_field(
-    vm_stack: &mut Vec<StackFrame>,
-    heap: &mut Heap,
-    metaspace: &mut Metaspace,
-) -> Result<(usize, Arc<str>), Throwable> {
-    let frame = vm_stack.last().unwrap();
-    let (owner, name, descriptor) = field_ref(frame, &metaspace.classes[frame.class])?;
-    let (owner, name, descriptor) = (owner.clone(), name.clone(), descriptor.clone());
-
-    // JVMS 5.4.3.2 依次查当前类、直接父接口（递归）、父类。只初始化声明者。
-    let mut pending = vec![owner.clone()];
-    let mut visited = std::collections::HashSet::new();
-    while let Some(candidate) = pending.pop() {
-        let class = class_loader::find_class(&candidate, vm_stack, heap, metaspace)?;
-        let frame = vm_stack.last().unwrap();
-        if candidate == owner {
-            access::check_class(&frame.class_name, class)?;
-        }
-        if let Some(field) = class
-            .field_info
-            .get(&name)
-            .filter(|f| f.descriptor == descriptor)
-        {
-            let id = class.id;
-            let flags = field.access_flag;
-            access::check_member(frame, metaspace, &candidate, &name, flags, "field", None)?;
-            check_field_kind(&candidate, &name, flags, true)?;
-            return Ok((id, name.into()));
-        }
-        if !visited.insert(class.id) {
-            continue;
-        }
-        if !class.super_class_name.is_empty() && !class.is_interface() {
-            pending.push(class.super_class_name.clone());
-        }
-        pending.extend(class.interface_names().into_iter().rev());
-    }
-    Err(JvmError::NoSuchFieldError {
-        class_name: owner,
-        field_name: name,
-        field_descriptor: Some(descriptor),
-        message: "NoSuchFieldError".into(),
-    }
-    .into())
 }
 
 pub fn putstatic(

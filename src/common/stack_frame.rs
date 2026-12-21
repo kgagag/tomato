@@ -67,6 +67,7 @@ impl StackFrame {
         Self::from_body(class, max_stack, max_locals, body)
     }
 
+    #[inline]
     fn from_body(class: usize, max_stack: u16, max_locals: u16, body: Arc<MethodBody>) -> Self {
         let (mut local, op_stack) = FRAME_BUFFERS.with_borrow_mut(Vec::pop).unwrap_or_default();
         local.resize(max_locals as usize, Value::Uninitialized);
@@ -90,6 +91,7 @@ impl StackFrame {
         }
     }
 
+    #[inline]
     pub(crate) fn recycle(mut self) {
         const MAX_SLOTS: usize = 256;
         const MAX_BUFFERS: usize = 32;
@@ -211,7 +213,7 @@ impl StackFrame {
     }
 }
 
-const MAX_STACK_FRAMES: usize = 1024;
+pub(crate) const MAX_STACK_FRAMES: usize = 1024;
 
 // 普通调用和 native 回调 Java 都从这里入栈。栈满时保留调用者，交给异常分发处理。
 pub(crate) fn push_stack_frame(
@@ -245,6 +247,7 @@ pub(crate) fn push_stack_frame(
     Ok(())
 }
 
+#[inline]
 pub fn create_stack_frame(method_info: &MethodInfo) -> Option<StackFrame> {
     for attr in &method_info.attributes {
         match attr {

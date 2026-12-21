@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use crate::{
     classfile::class::{Class, FieldInfo, MethodIndex, MethodInfo},
@@ -13,9 +13,12 @@ pub struct Metaspace {
     pub vm_options: Vec<String>,
     pub classes: Vec<Class>,
     pub class_map: HashMap<String, usize>,
+    // 只缓存已加载类的类型判断。和类表一样由 Vm 锁保护。
+    pub(crate) type_checks: RefCell<HashMap<usize, HashMap<String, bool>>>,
     // 每条 invokedynamic 指令首次链接后，缓存目标类或链接错误。
     pub(crate) dynamic_sites: HashMap<(usize, u16, usize), Result<usize, Throwable>>,
-    // MethodInfo 只存放在声明类的 method_info 中。
+    // Native 可能在执行期间加载新类，不能跨调用借用 classes 中的 MethodInfo。
+    native_methods: HashMap<MethodIndex, Arc<MethodInfo>>,
     pub method_area: HashMap<String, MethodIndex>,
 }
 
@@ -29,6 +32,8 @@ impl Metaspace {
             vm_options: Vec::new(),
             classes: vec![],
             class_map: HashMap::new(),
+            type_checks: RefCell::default(),
+            native_methods: HashMap::new(),
             method_area: HashMap::new(),
             dynamic_sites: HashMap::new(),
         }
@@ -91,6 +96,14 @@ impl Metaspace {
 
     pub(crate) fn method_at(&self, index: MethodIndex) -> &MethodInfo {
         &self.classes[index.class_id as usize].method_info[index.method_id as usize]
+    }
+
+    pub(crate) fn native_method(&mut self, index: MethodIndex) -> Arc<MethodInfo> {
+        let method = self.native_methods.entry(index).or_insert_with(|| {
+            let class = &self.classes[index.class_id as usize];
+            Arc::new(class.method_info[index.method_id as usize].clone())
+        });
+        Arc::clone(method)
     }
 
     pub(crate) fn declared_method(

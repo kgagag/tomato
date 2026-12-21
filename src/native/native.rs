@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::{
     classfile::class::{MethodAccessFlag, MethodInfo},
     common::{
@@ -29,12 +31,24 @@ pub fn run_native(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
+    if !MethodAccessFlag::Synchronized.is_set(method.access_flag) {
+        return run_native_body(method, vm_stack, heap, metaspace);
+    }
+    run_shared_native(Arc::new(method.clone()), vm_stack, heap, metaspace)
+}
+
+pub(crate) fn run_shared_native(
+    method: Arc<MethodInfo>,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
     // Native 没有单独的 Java 栈帧。先保存参数和锁对象，交还 Vm 锁后再竞争监视器。
     if MethodAccessFlag::Synchronized.is_set(method.access_flag) {
         let caller = vm_stack.last().ok_or_else(|| {
             JvmError::class_format(&method.class_name, "Missing native caller", None)
         })?;
-        let args = caller.arguments(method)?;
+        let args = caller.arguments(&method)?;
         let object = if MethodAccessFlag::Static.is_set(method.access_flag) {
             crate::utils::java::create_class_object(&method.class_name, vm_stack, heap, metaspace)?
         } else {
@@ -44,13 +58,10 @@ pub fn run_native(
             }
         };
         vm_stack.last_mut().unwrap().pause =
-            Some(super::native_thread::Pause::SynchronizedNative {
-                method: Box::new(method.clone()),
-                object,
-            });
+            Some(super::native_thread::Pause::SynchronizedNative { method, object });
         return Ok(());
     }
-    run_native_body(method, vm_stack, heap, metaspace)
+    run_native_body(&method, vm_stack, heap, metaspace)
 }
 
 pub(crate) fn run_native_body(

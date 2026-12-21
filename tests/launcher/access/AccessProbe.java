@@ -31,11 +31,63 @@ public class AccessProbe {
             case 12: new Library.Hidden(); break;
             case 13: return Library.Lazy.value;
             case 14: Library.Lazy.call(); break;
+            case 15: new Library.AbstractTarget(); break;
+            case 16: new Library.InterfaceTarget(); break;
         }
         return 0;
     }
 
+    static Object type(int operation, Object obj) {
+        switch (operation) {
+            case 0: return Library.Missing.class;
+            case 1: return Library.Missing[].class;
+            case 2: return new Library.Missing[0];
+            case 3: return new Library.Missing[1][2];
+            case 4: return (Library.Missing) obj;
+            case 5: return obj instanceof Library.Missing;
+            case 6: return new Library.Missing[-1];
+            case 7: return new Library.Missing[-1][0];
+            case 8: return Library.Hidden.class;
+            case 9: return Library.Hidden[][].class;
+            case 10: return new Library.Hidden[1];
+            case 11: return new Library.Hidden[1][1];
+            case 12: return (Library.Hidden) obj;
+            case 13: return obj instanceof Library.Hidden;
+            case 14: return (Library.Hidden[]) obj;
+            case 15: return obj instanceof Library.Missing[][];
+            default: throw new AssertionError();
+        }
+    }
+
+    static void checkResolution() {
+        Library.FieldChild child = new Library.FieldChild();
+        Library.FieldChild empty = null;
+        String[] cases = {"getShadowed", "putShadowed", "getInterfaceOnly", "putInterfaceOnly",
+                "nullShadowed", "nullRemovedMethod", "nullInheritedMethod"};
+        for (int i = 0; i < cases.length; i++) {
+            String result = "allowed";
+            try {
+                switch (i) {
+                    case 0: result = String.valueOf(child.value); break;
+                    case 1: child.value = 42; break;
+                    case 2: result = String.valueOf(child.only); break;
+                    case 3: child.only = 42; break;
+                    case 4: result = String.valueOf(empty.value); break;
+                    case 5: access(11, null); break;
+                    case 6: empty.stillHere(); break;
+                }
+            } catch (LinkageError | NullPointerException e) {
+                result = e.getClass().getName();
+            }
+            System.out.println("@@" + cases[i] + "=" + result);
+        }
+        System.out.println("@@parentAfterWrite=" + ((Library.FieldParent) child).value);
+        System.out.println("@@differentDescriptor=" + child.ordinary);
+        System.out.println("@@inheritedMethod=" + child.stillHere());
+    }
+
     public static void main(String[] args) throws Exception {
+        checkResolution();
         Library.Lazy missing = null;
         try {
             throw new AssertionError(missing.instance);
@@ -56,7 +108,7 @@ public class AccessProbe {
         String[] cases = {"privateField", "packageField", "protectedField", "getstatic",
                 "putstatic", "finalField", "finalStatic", "privateMethod", "packageMethod",
                 "protectedMethod", "staticMethod", "removedMethod", "hiddenClass",
-                "lazyField", "lazyMethod"};
+                "lazyField", "lazyMethod", "newAbstract", "newInterface"};
         for (int i = 0; i < cases.length; i++) {
             try {
                 int result = access(i, obj);
@@ -65,8 +117,25 @@ public class AccessProbe {
                 System.out.println("@@" + cases[i] + "=IllegalAccessError");
             } catch (NoSuchMethodError e) {
                 System.out.println("@@" + cases[i] + "=NoSuchMethodError");
+            } catch (InstantiationError e) {
+                System.out.println("@@" + cases[i] + "=InstantiationError");
             }
         }
+        String[] types = {"missingLiteral", "missingArrayLiteral", "missingArray", "missingMulti",
+                "missingCast", "missingInstanceof", "missingNegative", "missingNegativeMulti",
+                "hiddenLiteral", "hiddenArrayLiteral", "hiddenArray", "hiddenMulti",
+                "hiddenCast", "hiddenInstanceof", "hiddenArrayCast", "missingArrayInstanceof"};
+        for (int i = 0; i < types.length; i++) {
+            try {
+                type(i, obj);
+                throw new AssertionError(types[i]);
+            } catch (NoClassDefFoundError | IllegalAccessError e) {
+                System.out.println("@@" + types[i] + "=" + e.getClass().getName());
+            }
+        }
+        System.out.println("@@nullCast=" + (type(4, null) == null));
+        System.out.println("@@nullInstanceof=" + type(5, null));
+        System.out.println("@@lazyArray=" + (new Library.Lazy[1].getClass() == Library.Lazy[].class));
         java.lang.reflect.Method method = Library.class.getDeclaredMethod("compute");
         method.setAccessible(true);
         System.out.println("@@reflection=" + method.invoke(obj));

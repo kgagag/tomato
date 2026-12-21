@@ -1,11 +1,12 @@
 //! 字段和方法共用 JVM 的 public、private、protected 访问标志。
 use crate::{
     classfile::class::{Class, MethodAccessFlag as Access},
+    classloader::class_loader,
     common::{
         error::{JvmError, Throwable},
         stack_frame::StackFrame,
     },
-    runtime::metaspace::Metaspace,
+    runtime::{heap::Heap, metaspace::Metaspace},
 };
 
 pub(super) fn same_package(a: &str, b: &str) -> bool {
@@ -28,6 +29,39 @@ pub(super) fn check_class(caller: &str, class: &Class) -> Result<(), Throwable> 
         return Err(denied(&class.class_name, "", "class", caller));
     }
     Ok(())
+}
+
+// 类型引用只加载、不初始化。数组的访问权限由最内层元素类决定。
+pub(super) fn resolve_type(
+    frame: &StackFrame,
+    index: u16,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let name = space.classes[frame.class]
+        .class_name_at(index)
+        .ok_or_else(|| frame.verify_error("Invalid type reference"))?;
+    let target = if name.starts_with('[') {
+        let (_, _, component) = super::opcode_array::array_type(name).ok_or_else(|| {
+            JvmError::class_format(
+                &frame.class_name,
+                "Invalid array descriptor",
+                Some(frame.pc as u32),
+            )
+        })?;
+        let Some(component) = component else {
+            return Ok(());
+        };
+        component
+    } else {
+        name.as_str()
+    };
+    let class = if let Some(&id) = space.class_map.get(target) {
+        &space.classes[id]
+    } else {
+        class_loader::find_class(&target.to_owned(), &mut Vec::new(), heap, space)?
+    };
+    check_class(&frame.class_name, class)
 }
 
 pub(super) fn check_member(

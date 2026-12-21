@@ -10,7 +10,7 @@ use tomato::{
         stack_frame::StackFrame,
         value::StackFrameValue::{Int, Long, Reference},
     },
-    interpreter::instructions::opcode_invoke::{invokestatic, invokevirtual},
+    interpreter::instructions::opcode_invoke::{invokespecial, invokestatic, invokevirtual},
     runtime::vm::Vm,
 };
 
@@ -70,10 +70,9 @@ fn repeated_call_uses_cached_location_but_still_checks_initialization() {
     assert_eq!(stack[0].pc, 6);
 }
 
-#[test]
-fn cached_override_shares_code_but_keeps_each_frames_state() {
+fn parent_and_child() -> Vm {
     let mut vm = Vm::create();
-    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    let space = &mut vm.metaspace;
     for name in ["Parent", "Child"] {
         let mut class = Class::new();
         class.id = space.classes.len();
@@ -109,6 +108,71 @@ fn cached_override_shares_code_but_keeps_each_frames_state() {
         space.class_map.insert(name.into(), class.id);
         space.classes.push(class);
     }
+    vm
+}
+
+#[test]
+fn invokespecial_starts_at_the_direct_parent_even_when_the_reference_names_an_ancestor() {
+    let mut vm = parent_and_child();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    // Grandchild extends Child extends Parent，常量池 #1 仍指向 Parent.run()。
+    let mut caller = Class::new();
+    caller.id = 2;
+    caller.class_name = "Grandchild".into();
+    caller.super_class_id = 1;
+    caller.super_class_name = "Child".into();
+    caller.constant_pool = space.classes[1].constant_pool.clone();
+    space.class_map.insert(caller.class_name.clone(), caller.id);
+    space.classes.push(caller);
+
+    let object = Reference(heap.create_object(&space.classes[2]).unwrap() as u32);
+    let mut stack = vec![StackFrame::new(
+        2,
+        1,
+        1,
+        vec![0xb7, 0, 1, 0xb7, 0, 1],
+        "test".into(),
+        "()V".into(),
+        "Grandchild".into(),
+    )];
+    for _ in 0..2 {
+        stack[0].op_stack.push(object);
+        invokespecial(&mut stack, heap, space).unwrap();
+        assert_eq!(stack.pop().unwrap().class_name, "Child");
+    }
+}
+
+#[test]
+fn same_reference_dispatches_super_and_virtual_calls_separately() {
+    let mut vm = parent_and_child();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    let mut stack = vec![StackFrame::new(
+        1,
+        1,
+        0,
+        vec![0xb6, 0, 1, 0xb7, 0, 1, 0xb6, 0, 1],
+        "test".into(),
+        "()V".into(),
+        "Child".into(),
+    )];
+    let child = Reference(heap.create_object(&space.classes[1]).unwrap() as u32);
+    stack[0].op_stack.push(child);
+    invokevirtual(&mut stack, heap, space).unwrap();
+    assert_eq!(stack.pop().unwrap().class_name, "Child");
+
+    stack[0].op_stack.push(child);
+    invokespecial(&mut stack, heap, space).unwrap();
+    assert_eq!(stack.pop().unwrap().class_name, "Parent");
+
+    stack[0].op_stack.push(child);
+    invokevirtual(&mut stack, heap, space).unwrap();
+    assert_eq!(stack.pop().unwrap().class_name, "Child");
+}
+
+#[test]
+fn cached_override_shares_code_but_keeps_each_frames_state() {
+    let mut vm = parent_and_child();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
     let mut stack = vec![StackFrame::new(
         0,
         1,
@@ -137,4 +201,37 @@ fn cached_override_shares_code_but_keeps_each_frames_state() {
     assert_eq!(current.local[0], second);
     assert_eq!(current.pc, 0);
     assert!(current.op_stack.is_empty());
+}
+
+#[test]
+fn cached_static_call_still_checks_reference_arguments() {
+    let mut vm = parent_and_child();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    let parent = &mut space.classes[0];
+    parent.init_state = InitState::Initialized;
+    parent.constant_pool[6] = Cp::Utf8("([I)V".into());
+    parent.method_info[0].access_flag |= MethodAccessFlag::Static as u16;
+    parse_method_field(parent, &mut space.method_area).unwrap();
+    let mut stack = vec![StackFrame::new(
+        0,
+        1,
+        0,
+        vec![0xb8, 0, 1, 0xb8, 0, 1],
+        "test".into(),
+        "()V".into(),
+        "Parent".into(),
+    )];
+    // 同一方法先传入 int[]，再传入类型不匹配的 long[]。
+    let ints = Reference(heap.create_basic_array(10, 1, 1).unwrap() as u32);
+    let longs = Reference(heap.create_basic_array(11, 1, 1).unwrap() as u32);
+    stack[0].op_stack.push(ints);
+    invokestatic(&mut stack, heap, space).unwrap();
+    assert_eq!(stack.pop().unwrap().local[0], ints);
+    stack[0].op_stack.push(longs);
+    assert!(matches!(
+        invokestatic(&mut stack, heap, space),
+        Err(Throwable::Error(JvmError::VerifyError { .. }))
+    ));
+    assert_eq!(stack[0].pc, 3);
+    assert_eq!(stack[0].op_stack, [longs]);
 }

@@ -12,7 +12,7 @@ use crate::{
 #[derive(Debug)]
 pub(crate) enum Pause {
     SynchronizedNative {
-        method: Box<MethodInfo>,
+        method: std::sync::Arc<MethodInfo>,
         object: u32,
     },
     Yield,

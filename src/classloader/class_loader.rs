@@ -380,6 +380,8 @@ pub(crate) fn define_class(
     }
     let class = link_parent(class, stack, heap, space)?;
     register_class(class, heap, space)?;
+    // defineClass 的字节可能与之前从 JAR 只读解析的接口不同。
+    space.type_checks.get_mut().clear();
     Ok(())
 }
 

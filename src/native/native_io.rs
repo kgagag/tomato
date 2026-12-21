@@ -82,6 +82,24 @@ pub fn create_file_exclusively(
     Ok(())
 }
 
+fn file_path(file: u32, heap: &Heap, metaspace: &Metaspace) -> Result<String, Throwable> {
+    let (_, field) = metaspace.resolve_field("java/io/File", "path", "Ljava/lang/String;")?;
+    let id = heap
+        .get_field_ptr(file, field.offset)
+        .ok_or_else(|| Exception::null_pointer("File.path"))?;
+    path(id, heap, metaspace)
+}
+
+pub fn rename(frame: &mut StackFrame, heap: &Heap, metaspace: &Metaspace) -> Result<(), Throwable> {
+    let to = file_path(pop_ref(frame)?, heap, metaspace)?;
+    let from = file_path(pop_ref(frame)?, heap, metaspace)?;
+    frame.pop_reference()?; // FileSystem
+    frame
+        .op_stack
+        .push(Int(fs::rename(from, to).is_ok() as i32));
+    Ok(())
+}
+
 pub fn file_op(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -101,14 +119,7 @@ pub fn file_op(
     };
     let file = pop_ref(frame)?;
     frame.pop_reference()?; // FileSystem
-    let (_, offset, ..) =
-        metaspace.get_field_tuple("java/io/File", "path", "Ljava/lang/String;")?;
-    let name = path(
-        heap.get_field_ptr(file, offset)
-            .ok_or_else(|| Exception::null_pointer("File.path"))?,
-        heap,
-        metaspace,
-    )?;
+    let name = file_path(file, heap, metaspace)?;
     let path = Path::new(&name);
     let result = match op {
         "list" => {

@@ -399,6 +399,8 @@ public class Test {
         // 文件、共享描述符和缓冲流
         reportTest("File", FileTest.test());
         reportTest("File", FileTest.testDirectoryAccess());
+        reportTest("File", FileTest.testRename());
+        reportTest("File", FileTest.testRenameFailure());
         reportTest("FileInput", FileInputTest.test());
         reportTest("FileOutput", FileOutputTest.test());
         reportTest("FileDescriptor", FileDescriptorTest.test());

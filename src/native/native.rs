@@ -170,6 +170,9 @@ fn invoke_native(
         ("java/io/UnixFileSystem" | "java/io/WinNTFileSystem", "createFileExclusively", "(Ljava/lang/String;)Z") => {
             native_io::create_file_exclusively(vm_stack.last_mut().unwrap(), heap, metaspace)
         }
+        ("java/io/UnixFileSystem" | "java/io/WinNTFileSystem", "rename0", "(Ljava/io/File;Ljava/io/File;)Z") => {
+            native_io::rename(vm_stack.last_mut().unwrap(), heap, metaspace)
+        }
         ("java/io/UnixFileSystem" | "java/io/WinNTFileSystem",
             "getBooleanAttributes0" | "getBooleanAttributes" | "getLength" | "getLastModifiedTime"
             | "setLastModifiedTime" | "delete0" | "createDirectory" | "checkAccess", _)

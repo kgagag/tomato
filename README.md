@@ -54,6 +54,10 @@ cd tomato
 
 [build.sh](build.sh) 把解释器、原版 Java 8 类库和独立的测试包放进 `bin/`。macOS 也可以在 Finder 中双击 [build.command](build.command)。Windows 用户可在项目根目录运行 [build.bat](build.bat)，然后执行 `bin\tomato.exe tomato/test/ThreadCounterDemo`。
 
+需要优化版时，运行 `./build.sh --pgo`。脚本用[独立的 Java 程序](jre/tools/PgoTraining.java)收集运行数据，让 Rust 编译器据此重新编译 release 版。两次编译的程序都要与 OpenJDK 算出相同结果，才会安装到 `bin/tomato`。普通 `./build.sh` 仍安装调试版。
+
+PGO 需要 `llvm-profdata`。脚本会查找 Rust 工具链、PATH 和 macOS 的 Xcode 命令行工具。缺少时可运行 `rustup component add llvm-tools`，也可以用 `LLVM_PROFDATA` 指定工具的完整路径。要测试刚安装的版本，运行 `python3 tests/benchmark/compare.py --tomato bin/tomato`。
+
 构建完成后，在项目根目录运行以下命令。主类名用 `/` 分隔，虚拟机参数放在主类前面。
 
 ```sh

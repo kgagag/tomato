@@ -54,6 +54,10 @@ cd tomato
 
 [build.sh](build.sh) puts the interpreter, the original Java 8 class library, and a separate test JAR in `bin/`. On macOS you can also double-click [build.command](build.command) in Finder. On Windows, run [build.bat](build.bat) from the project root, then run `bin\tomato.exe tomato/test/ThreadCounterDemo`.
 
+Run `./build.sh --pgo` for a release build with profile-guided optimization. The script runs a [separate Java workload](jre/tools/PgoTraining.java) to collect a profile, then rebuilds Tomato using that profile. Both builds must match OpenJDK’s result before the script installs the optimized binary at `bin/tomato`. Plain `./build.sh` still installs a debug build.
+
+PGO requires `llvm-profdata`. The script checks the Rust toolchain, PATH, and the Xcode command line tools on macOS. If needed, run `rustup component add llvm-tools` or set `LLVM_PROFDATA` to the full path of the tool. To benchmark the installed binary, run `python3 tests/benchmark/compare.py --tomato bin/tomato`.
+
 Run the examples from the project root. Use slashes in class names and put VM options before the main class.
 
 ```sh

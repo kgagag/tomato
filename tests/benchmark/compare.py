@@ -35,8 +35,8 @@ def build(work, gson):
     return jar
 
 
-def run(jar, cases):
-    vms = {"Tomato": [ROOT / "target/release/tomato"], "Xint": ["java", "-Xint"],
+def run(jar, cases, tomato):
+    vms = {"Tomato": [tomato], "Xint": ["java", "-Xint"],
            "OpenJDK": ["java"]}
     names = list(vms)
     results = {case: {vm: [] for vm in names} for case in ["startup", *cases]}
@@ -76,6 +76,7 @@ def run(jar, cases):
                 print(f"Run {i + 1}/3 {vm} passed", flush=True)
 
     path = ROOT / "target/benchmark.csv"
+    path.parent.mkdir(exist_ok=True)
     with path.open("w", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(["vm", "case", "process", "sample", "elapsed_ns", "tasks", "checksum"])
@@ -90,14 +91,19 @@ def run(jar, cases):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tomato", type=Path, help="use an existing binary without rebuilding")
     parser.add_argument("--gson", type=Path, help="include JSON parsing using a local Gson 2.9.0 JAR")
     args = parser.parse_args()
-    subprocess.run(["cargo", "build", "--locked", "--release", "--bin", "tomato"],
-                   cwd=ROOT, check=True)
+    if args.tomato is None:
+        subprocess.run(["cargo", "build", "--locked", "--release", "--bin", "tomato"],
+                       cwd=ROOT, check=True)
+        args.tomato = ROOT / "target/release/tomato"
+    tomato = args.tomato.resolve(strict=True)
+    print("Tomato binary:", tomato, flush=True)
     subprocess.run(["java", "-version"], check=True)
     with tempfile.TemporaryDirectory() as temp:
         jar = build(Path(temp), args.gson)
-        run(jar, CASES + (["gson"] if args.gson else []))
+        run(jar, CASES + (["gson"] if args.gson else []), tomato)
 
 
 if __name__ == "__main__":

@@ -97,13 +97,13 @@ Tomato starts in the interpreter. With `-Xjit`, it counts method calls and sampl
 ./bin/tomato -Xint -Xmx512m -jar app.jar
 ```
 
-Place VM options before the main class or `-jar`. `-verbose:jit` logs the first execution of each compiled entry to stderr. `-Xint` takes precedence over `-Xjit`. The default threshold is `-Xjit-threshold=1000`. Methods and loops share a cache of 1,024 entries. Adjust it with `-Xjit-cache-entries=2048`. When full, Tomato uses CLOCK to give reused entries a second chance.
+Place VM options before the main class or `-jar`. `-verbose:jit` logs the first execution of each compiled entry to stderr. `-Xint` takes precedence over `-Xjit`. The default threshold is `-Xjit-threshold=1000`. Each thread has 1,024 cache slots for methods and loops. Adjust it with `-Xjit-cache-entries=2048`. When full, Tomato uses CLOCK to give reused entries a second chance.
 
 Add `-Xjit-stats` to report compilation rejections, machine code executions and frequent fallback sites on stderr at shutdown. For a long-running service, use `-Xjit -Xjit-stats=500000` to print a cumulative report every 500,000 entries into compiled code. See [JIT statistics](docs/jit.md#怎样看-jit-统计) (in Chinese).
 
 The JIT can inline calls for up to two receiver types, reuse resolved class literals, allocate objects and arrays, and [access fields and arrays directly](src/jit/compiler/heap.rs). If an array index is out of bounds, it restores the Java frames at the failing instruction so the interpreter can throw the exception. Earlier writes are preserved.
 
-The JIT targets 64-bit AArch64 and x86-64. Local tests ran on macOS arm64. The JIT can compile hot loops during class initialization and inside methods with exception handlers. The interpreter still handles exceptions and executes synchronized methods. Compilation and native code execution hold the VM lock, which can delay other threads. See the [implementation notes](docs/jit.md) in Chinese.
+The JIT targets 64-bit AArch64 and x86-64. Local tests ran on macOS arm64. The JIT can compile hot loops during class initialization and inside methods with exception handlers. The interpreter still handles exceptions and executes synchronized methods. Threads can compile and run machine code concurrently and reuse compiled entries across threads. See the [implementation notes](docs/jit.md) in Chinese.
 
 ### Building without Maven
 
@@ -239,7 +239,7 @@ On a fresh instance, the first order has ID `1`. After two lookups, the last com
 
 ### How a request reaches the controller
 
-1. Tomcat accepts a connection through `ServerSocketChannel`. [Tomato's NIO implementation](src/native/native_channel.rs) waits for network events with the host's `poll`. It releases the VM lock while waiting so other Java threads can run.
+1. Tomcat accepts a connection through `ServerSocketChannel`. [Tomato's NIO implementation](src/native/native_channel.rs) waits for network events with the host's `poll`. Before waiting, the thread publishes its live references for GC. Other Java threads can keep running.
 2. Tomcat parses the request and hands it to Spring MVC's `DispatcherServlet`. Spring MVC matches `/hello` and passes the `name` query parameter to `hello()`.
 3. Tomato executes the method's bytecode and returns a string. Spring MVC writes it to the response, and Tomcat sends it to the client over the network channel.
 
@@ -281,7 +281,7 @@ Run `python3 -B tests/frameworks/ruoyi/check.py --port 8090` to check image form
 
 ## Checking a build
 
-[Tomato CI](.github/workflows/ci.yml) runs formatting and lint checks, Rust tests, the build, Java regression checks and JIT comparisons with OpenJDK. It also checks that the working tree stays clean. To reproduce the checks locally, start in a clean checkout with Python 3 and the [build tools](#quick-start) installed.
+[Tomato CI](.github/workflows/ci.yml) runs formatting and lint checks, Rust tests, the build, Java regression checks, JIT comparisons with OpenJDK, and concurrent heap tests. It also checks that the working tree stays clean. To reproduce the checks locally, start in a clean checkout with Python 3 and the [build tools](#quick-start) installed.
 
 ```sh
 cargo fmt --all -- --check
@@ -290,10 +290,11 @@ cargo test --locked
 ./build.sh
 python3 tests/test_reports.py
 python3 tests/jit.py
+python3 tests/concurrency/run.py --tomato bin/tomato --rounds 0
 git status --short
 ```
 
-The local run passed 79 Rust tests and 1,565 checks in the Java `Test` runner. The [reporting script](tests/test_reports.py) also checks `Test0` and 207 standalone programs. These results overlap.
+The local run passed 88 Rust tests and 1,565 checks in the Java `Test` runner. The [reporting script](tests/test_reports.py) also checks `Test0` and 207 standalone programs. These results overlap.
 
 [The JIT suite](tests/jit.py) compares 227 lines of JitProbe output across OpenJDK, the Tomato interpreter and Tomato JIT. Additional probes check allocations across GC, array store exceptions, dispatch across receiver types and recompilation after eviction. The separate [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,307 results with OpenJDK and needs the full Java 8 libraries.
 
@@ -361,15 +362,15 @@ Tomato is a learning project for experimenting with Java 8 bytecode. You can lau
 
 ### Threads and class initialization
 
-Tomato supports thread startup, state queries, daemon threads, child thread exceptions, sleep, wait, notification, interrupts, timed joins, synchronized blocks, and synchronized instance and static methods. Thread groups support queries, inheritance, and explicit selection. Managing all threads in a group is incomplete. One runtime lock serializes access to the shared heap and metaspace. The Java Memory Model, thread groups, and `java.util.concurrent` are only partially implemented.
+Tomato supports thread startup, state queries, daemon threads, child thread exceptions, sleep, wait, notification, interrupts, timed joins, synchronized blocks, and synchronized instance and static methods. Thread groups support queries, inheritance, and explicit selection. Managing all threads in a group is incomplete. Each thread has its own stack, allocation buffer and resolution caches. Threads can access instance fields and array elements concurrently. Each static field has a separate lock. The Java Memory Model, thread groups, and `java.util.concurrent` are only partially implemented.
 
-Loading and initialization are separate operations. The runtime lock still serializes initialization. During nested `<clinit>` execution the outer call holds the runtime lock throughout. Calling `wait`, including through a `join` that needs to wait, or competing for another thread's monitor throws `UnsupportedOperationException`. Long sleeps and blocking I/O in static initializers can also stall other threads.
+Each class tracks its initialization state. The initializing thread can access the class recursively. Other threads that need the same class initialized wait for the result. Unrelated classes can initialize concurrently. Full GC still pauses all Java workers. See the [runtime guide](docs/runtime.en.md#runtime-organization) and [concurrency tests](tests/concurrency/ConcurrentProbe.java).
 
 The JDK manages `ThreadLocal` and `InheritableThreadLocal`. [AccessController.doPrivileged](src/native/native_access.rs) supports `PrivilegedAction` and `PrivilegedExceptionAction`. The latter wraps checked exceptions in `PrivilegedActionException`. Security contexts and general JNI dynamic library loading are unsupported.
 
 ### Memory, types, and arrays
 
-[Unsafe](src/native/native_unsafe.rs) supports layout queries, reads, writes, and compare-and-swap for `int`, `long`, and reference fields and array elements. The runtime lock provides atomicity. The JDK's `java.nio.Bits` can determine byte order with `allocateMemory`, `putLong`, `getByte`, and `freeMemory`. Off-heap buffers use virtual addresses and have a separate total capacity limit equal to `-Xmx`. They expose no host pointers.
+[Unsafe](src/native/native_unsafe.rs) supports layout queries, reads, writes, and compare-and-swap for `int`, `long`, and reference fields and array elements. CAS operates directly on aligned 32-bit and 64-bit values. The JDK's `java.nio.Bits` can determine byte order with `allocateMemory`, `putLong`, `getByte`, and `freeMemory`. Off-heap buffers use virtual addresses and have a separate total capacity limit equal to `-Xmx`. They expose no host pointers.
 
 Full GC collects only the Java heap. Classes stay loaded. The stack scanner follows references in slots, so an unused local can keep an object alive until the slot is overwritten or the method returns. Weak references still keep their targets alive. Reference queues support explicit operations only. Finalization is unsupported.
 
@@ -380,10 +381,10 @@ The same [assignability check](src/interpreter/instructions/opcode_instanceof.rs
 ### Standard library coverage
 
 - [File I/O](src/native/native_io.rs) supports ordinary files, directories, shared descriptors, reading, writing, and appending. The JDK creates standard streams and handles encoding through `Charset`, `StreamDecoder`, and `StreamEncoder`. On Unix, `File` and NIO both use the host's `access` permission checks.
-- [NIO networking](src/native/native_channel.rs) supports TCP loopback listeners and server-side channel reads and writes. Java 8's `EPollArrayWrapper` uses the host's `poll` and releases the runtime lock while waiting. Client-side `SocketChannel.connect`, UDP, and scatter/gather I/O are unsupported.
+- [NIO networking](src/native/native_channel.rs) supports TCP loopback listeners and server-side channel reads and writes. Java 8's `EPollArrayWrapper` uses the host's `poll` to wait for events. Client-side `SocketChannel.connect`, UDP, and scatter/gather I/O are unsupported.
 - [Unix NIO](src/native/native_nio.rs) supports local paths, regular file copies, and timestamps. The JDK's `FileChannel` shares descriptors with file streams and supports reading, writing, seeking, appending, and truncation. Windows NIO, file locks, memory mapping, extended attributes, directory watching, and scatter/gather I/O remain unsupported.
 - [Compression](src/native/native_zip.rs) covers common DEFLATE streams. [ZipFile](src/native/native_zipfile.rs) supports read-only access. Tests cover UTF-8 names and both stored and compressed entries. The Excel examples use the JDK's `java.awt.Color`. Only headless execution is supported.
-- [Sockets](src/native/native_socket.rs) support hostname resolution, TCP connection and read timeouts, common socket options, endpoint queries, and half-close. In ordinary Java methods, resolution, connect, accept, read, and write operations release the runtime lock first. `ServerSocket(int)` still binds only to `127.0.0.1`. Reverse DNS is unsupported. Local HTTPS tests cover both acceptance and rejection of a certificate. Coverage of certificate types, protocols, and cipher suites is incomplete.
+- [Sockets](src/native/native_socket.rs) support hostname resolution, TCP connection and read timeouts, common socket options, endpoint queries, and half-close. Threads publish live references for GC before blocking on resolution, connect, accept, read or write. `ServerSocket(int)` still binds only to `127.0.0.1`. Reverse DNS is unsupported. Local HTTPS tests cover both acceptance and rejection of a certificate. Coverage of certificate types, protocols, and cipher suites is incomplete.
 - [Reflection](src/native/native_reflect.rs) exposes superclasses, direct interfaces, declared fields, methods, constructors, and declared exceptions. Read-only queries leave the target class uninitialized. [Reflective operations](src/native/native_access.rs) cover field and array access, method calls, constructors, primitive widening, and wrapping target exceptions. Nested class information and signature attributes are available. Annotation parsing and generic reflection are incomplete. [Startup properties](src/native/native_system.rs) set `sun.reflect.inflationThreshold` to `Integer.MAX_VALUE` so the JDK keeps using native reflection entry points without relying on privileged accessors generated by HotSpot.
 - [Twenty native `StrictMath` methods](src/native/native_math.rs) use Rust floating-point operations, with special handling for `pow` edge cases and ties-to-even rounding in `IEEEremainder`. Some functions are checked within a tolerance. Bit-for-bit agreement with JDK 8's fdlibm is not guaranteed.
 - `Random` and `ConcurrentHashMap` use the Java 8 implementations directly. Tests cover sequential random streams and concurrent counting. Coverage of parallel streams and concurrent collection operations is incomplete.

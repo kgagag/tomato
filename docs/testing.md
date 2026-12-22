@@ -51,7 +51,18 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-Rust 测试共 **79 条，全部通过**。[指令边界测试](../tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](../src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](../tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](../tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查持锁期间纯栈指令仍能执行。[动态调用测试](../tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](../tests/field_descriptor.rs)、[常量池索引宽度](../tests/ldc.rs)、[操作数栈的槽位宽度](../tests/operand_stack.rs)和[宽指令及长跳转](../tests/wide.rs)。
+Rust 测试共 **88 条，全部通过**。[指令边界测试](../tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](../src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](../tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](../tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查类注册表写锁被占用时，栈指令和数组访问仍能执行。[动态调用测试](../tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](../tests/field_descriptor.rs)、[常量池索引宽度](../tests/ldc.rs)、[操作数栈的槽位宽度](../tests/operand_stack.rs)和[宽指令及长跳转](../tests/wide.rs)。
+
+## 并发执行与 Full GC
+
+```sh
+cargo build --release --locked
+python3 tests/concurrency/run.py --rounds 11
+```
+
+[测试脚本](../tests/concurrency/run.py) 用 JDK 17 将 [ConcurrentProbe](../tests/concurrency/ConcurrentProbe.java) 编译成 Java 8 字节码，分别用 1、2、4、8 个工作线程对比 OpenJDK、Tomato 解释器和 JIT 的输出。Tomato 使用 512 KiB 堆。每次运行都要触发 Full GC，JIT 模式还要确认工作线程的写入方法执行过机器码。测试覆盖类初始化成功与失败、静态初始化期间等待、volatile 发布、原子更新和相邻数组元素写入。
+
+CI 使用 `--rounds 0` 只检查正确性。用 `--benchmark-only` 和 `--tomato 路径` 可以单独测试其他版本的吞吐量。预热后，每个线程在自己的数据上循环 160 万次，每次递增一个实例字段和一个数组元素。从统一唤醒到全部线程退出计时，用多轮耗时的中位数计算吞吐量。这个结果只反映这组写入操作的速度，不能用来推算启动和 Web 接口耗时。
 
 ## 与 OpenJDK 做差分测试
 

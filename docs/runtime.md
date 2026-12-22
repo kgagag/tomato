@@ -71,20 +71,15 @@ cargo run --locked -- tomato/test/ExceptionFlowTest
 
 ## 运行时怎么组织
 
-每个 Java 线程都有自己的虚拟机栈。线程可以同时执行局部计算，读写堆或元空间时需要取得同一把运行时锁。
+每个 [JavaThread](../src/runtime/vm.rs) 都有自己的栈和一份 `Vm`，其中保存临时引用、分配位置和解析缓存。各线程通过 `Arc<Runtime>` 访问同一个运行时。
 
 ```text
-JavaThread A                  JavaThread B
-  栈帧、局部变量、操作数栈       栈帧、局部变量、操作数栈
-       │                           │
-       └─────────────┬─────────────┘
-                     ▼
-              Arc<Mutex<Vm>>
-               ├── Metaspace   类、方法、静态字段
-               └── Heap        对象、数组、对象 ID 到地址的映射
+JavaThread A → 栈 A、Vm A ─┐
+                           ├─ Runtime → 堆、类定义、监视器、GC
+JavaThread B → 栈 B、Vm B ─┘
 ```
 
-在 [vm.rs](../src/runtime/vm.rs) 里，`Arc` 让多个线程持有同一个 `Vm`，`Mutex` 保证每次只有一个线程能操作它。Java 的 `synchronized` 由[对象监视器](../src/runtime/threads.rs)实现。线程可以在持有 Java 对象锁时交出运行时锁，例如在同步方法中调用 `Thread.sleep()`。
+两个线程可以同时读写不同对象。静态字段各有一把锁。每个[类](../src/runtime/classes.rs)单独记录初始化状态和正在执行初始化的线程。该线程递归访问本类可以继续执行，其他需要初始化该类的线程会等待结果。Java 的 `synchronized` 由[对象监视器](../src/runtime/threads.rs)实现。
 
 以 `obj.value = 42` 为例，`putfield` 需要分别确定写入哪个对象，以及写入对象内的哪一个字段。
 
@@ -92,10 +87,12 @@ JavaThread A                  JavaThread B
 操作数栈中的对象 ID  →  address_map[id]  →  对象在堆中的起始位置
 常量池中的 Fieldref  →  类名、字段名、描述符  →  字段偏移量
 
-字段位置 = 对象起始位置 + 6 字节对象头 + 字段偏移量
+字段位置 = 对象起始位置 + 8 字节对象头 + 字段偏移量
 ```
 
-- [堆](../src/runtime/heap.rs) 用 `Vec<u8>` 存放对象和数组。普通对象的头部包含 2 字节标记区和 4 字节类 ID，分配大小按 8 字节对齐。引用值 0 表示 `null`。
+- [堆](../src/runtime/heap.rs)里的对象按 8 字节对齐。普通对象和基本类型数组的头部为 8 字节，引用数组为 12 字节。引用值 0 表示 `null`。`address_map` 的每个表项记录对象起点和分配大小。地址表和每 8 字节一个的宽度标记会在 `-Xmx` 之外额外预留空间。
+- 每个线程用自己的分配区（TLAB）分配小对象，最大 16 KiB。补充分配区或批量领取对象编号时才锁住共享分配池。分配区预留的空间也算已使用，回收后旧分配区失效。
+- 解释器和 JIT 都按对齐后的宽度进行原子读写。`int` 和引用占 32 位，`long` 和 `double` 占 64 位。更新较窄的值时用 CAS 保留相邻字段。Java 里的 `i++` 仍分成读、加、写三步，多线程共享计数器需要自己同步。
 - [类加载器](../src/classloader/class_loader.rs) 从父类的 `instance_size` 开始为子类分配字段偏移，保留父类私有字段的空间。静态字段的值保存在类元数据中。
 - [元空间](../src/runtime/metaspace.rs) 从 `Fieldref` 指定的类开始，沿继承链匹配字段名和描述符。可以用 [FieldHidingTest](../jre/src/tomato/test/FieldHidingTest.java) 和 [FieldDescriptorTest](../jre/src/tomato/test/FieldDescriptorTest.java) 分别观察同名字段和同名异型字段的行为。
 
@@ -121,7 +118,7 @@ JavaThread A                  JavaThread B
 
 方法正常返回后，线程可以留下清空的局部变量表和操作数栈供下次调用使用。每个线程最多保留 32 组，两块数组的容量合计超过 256 个槽就直接释放。下次调用会把局部变量重新标记为未初始化。
 
-循环反复执行同一条 [`ldc`](../src/interpreter/instructions/opcode_ldc.rs) 时，当前栈帧记住最近一次加载数字常量的指令位置和数值。再次命中这个位置可以直接压栈，省去获取运行时锁的开销。字符串和类对象仍通过运行时读取。
+循环反复执行同一条 [`ldc`](../src/interpreter/instructions/opcode_ldc.rs) 时，当前栈帧记住最近一次加载数字常量的指令位置和数值。再次命中这个位置可以直接压栈。字符串和类对象仍通过运行时读取。
 
 ### 重复执行 new 和字段指令会缓存什么？
 
@@ -182,16 +179,16 @@ python3 -B tests/thread_demos.py
 
 | 调用 | 对锁和线程的影响 |
 | --- | --- |
-| `Thread.sleep(ms)` | 释放运行时锁，保留已持有的 Java 对象锁 |
-| `obj.wait()` | 释放运行时锁和 `obj` 的全部重入层数，返回或抛出中断异常前先恢复持锁状态 |
+| `Thread.sleep(ms)` | 向 GC 登记引用，保留已持有的 Java 对象锁 |
+| `obj.wait()` | 释放 `obj` 的全部重入层数，返回或抛出中断异常前先恢复持锁状态 |
 | `obj.notify()` / `notifyAll()` | 唤醒一个或全部等待者，调用者继续持有对象锁，等待者需要重新竞争 |
 | `LockSupport.park()` | 有许可时消耗许可并返回，否则等待唤醒或中断。等待期间保留 Java 对象锁，返回时保留中断标志 |
 | `LockSupport.unpark(thread)` | 给目标线程一张许可，可以先于 `park()` 调用，多次发放最多保留一张 |
 | `thread.join()` | Java 层循环检查 `isAlive()` 并调用 `wait()`，目标线程结束时唤醒等待者 |
 
-[ThreadParkTest](../jre/src/tomato/test/ThreadParkTest.java) 验证许可、中断、相对与绝对超时、`ReentrantLock` 竞争和定时线程池。普通方法执行 `park` 时会释放运行时锁。嵌套类初始化仍持有运行时锁，如果 `park` 需要阻塞，解释器会抛出 `UnsupportedOperationException`。
+[ThreadParkTest](../jre/src/tomato/test/ThreadParkTest.java) 验证许可、中断、相对与绝对超时、`ReentrantLock` 竞争和定时线程池。阻塞的 `park` 会向 GC 登记引用，在类初始化中还会包含外层调用栈里的对象。
 
-`synchronized native` 实例方法锁住接收者，静态方法锁住声明类的 `Class` 对象。等待监视器时线程会先交出运行时锁。正常返回或抛异常时，Tomato 释放本次调用取得的那一层锁。[SynchronizedNativeTest](../jre/src/tomato/test/SynchronizedNativeTest.java) 通过两个线程竞争同一把锁，检查实例锁、类锁和重入时的异常释放。
+`synchronized native` 实例方法锁住接收者，静态方法锁住声明类的 `Class` 对象。等待监视器前，线程先向 GC 登记引用。正常返回或抛异常时，Tomato 释放本次调用取得的那一层锁。[SynchronizedNativeTest](../jre/src/tomato/test/SynchronizedNativeTest.java) 通过两个线程竞争同一把锁，检查实例锁、类锁和重入时的异常释放。
 
 ## 在本机验证 HTTP
 
@@ -233,18 +230,18 @@ cargo run --locked -- -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
 原版 JDK 的启动过程需要分配线程组、系统属性和类加载器等对象。实测 Corretto 8 在 64 KiB 和 128 KiB 堆上会在进入 `main` 前耗尽内存。这里用 256 KiB 演示回收。下面是一次运行中标准错误流里的第一条 GC 日志，具体数值会随运行环境和线程调度变化。
 
 ```text
-[Full GC #1] 258928 -> 147248 bytes, Xmx=262144, live=2480, thread=tomato-full-gc
+[Full GC #1] 257056 -> 148296 bytes, Xmx=262144, live=2505, thread=tomato-full-gc
 ```
 
-这次回收前堆里还剩 3,216 字节，下一次分配已经放不下了。GC 回收了 111,680 字节，保留了 2,480 个对象。日志中的 `thread` 是实际执行回收的线程名。
+这次回收前堆里还剩 5,088 字节，下一次分配已经放不下了。GC 回收了 108,760 字节，保留了 2,505 个对象。日志中的 `thread` 是实际执行回收的线程名。
 
 ### 一次回收如何完成
 
 1. **触发**。[分配器](../src/runtime/heap.rs)只在分配时检查容量。对象恰好填满堆时，先写好对象头再触发回收。下一次分配将越界时，先回收再重试。Java 代码也可以用 `System.gc()` 主动请求一次回收。第一次请求会创建 `tomato-full-gc` 线程，后续请求复用该线程。
-2. **读取当前栈和静态字段**。发起请求的线程持有 `Vm` 锁，[直接扫描](../src/memory/gc.rs)自己的局部变量表、操作数栈和已加载 Class 的静态引用字段。它把这些对象 ID 和堆交给 GC 线程。平时执行 `getfield`、`new` 等指令时无需遍历栈，写静态字段时也只更新 Class 本身。
-3. **暂停其他线程**。等待运行时锁、监视器或阻塞 I/O 的线程会暂时交出原栈。纯计算线程每隔 256 条字节码在[安全点](../src/interpreter/instructions/op_code.rs)检查一次暂停请求。GC 线程拿到写锁后，直接扫描这些栈和因执行 `<clinit>` 暂停的外层栈。交出栈只移动 Rust 的 `Vec`，无需复制栈帧。
+2. **登记引用**。发起请求的线程[扫描](../src/memory/gc.rs)自己的局部变量表、操作数栈、临时引用和因执行 `<clinit>` 挂起的外层调用栈。其他线程在等待监视器、等待类初始化、睡眠或阻塞网络 I/O 前也会登记这些引用。
+3. **等待安全点**。解释器每隔 256 条字节码在[安全点](../src/interpreter/instructions/op_code.rs)检查暂停请求。JIT 循环定期把控制权交回解释器。运行中的工作线程全部暂停后，GC 线程汇总各线程登记的引用、静态字段和其他根。
 4. **广度优先标记**。[收集器](../src/memory/gc.rs)把 GC Roots 中的引用加入队列，出队时沿实例引用字段和数组中的引用查找下一层对象。每个对象首次入队时就标记，因此循环引用不会导致重复遍历。
-5. **压缩与恢复**。收集器按地址顺序把存活对象移到堆前部，更新 `address_map`，保留对象 ID，清零腾出的空间，然后交还堆并恢复执行。回收后仍放不下的分配会抛出 `OutOfMemoryError`。单个对象超过整个堆容量时直接抛出同一类型的异常。虚拟机启动时会预留一个异常实例，以便堆耗尽时仍能抛出异常。
+5. **压缩与恢复**。收集器按地址顺序把存活对象移到堆前部，更新 `address_map`，保留对象 ID，清零腾出的空间，让旧分配区失效并恢复执行。回收后仍放不下的分配会抛出 `OutOfMemoryError`。单个对象超过整个堆容量时直接抛出同一类型的异常。虚拟机启动时会预留一个异常实例，以便堆耗尽时仍能抛出异常。
 
 ### 哪些引用能让对象存活
 

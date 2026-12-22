@@ -97,13 +97,13 @@ Tomato 默认从解释器开始执行。加上 `-Xjit` 后，它会统计方法�
 ./bin/tomato -Xint -Xmx512m -jar app.jar
 ```
 
-虚拟机参数放在主类或 `-jar` 前面。`-verbose:jit` 会在每个编译入口首次执行后向标准错误输出记录。`-Xint` 强制使用解释器，优先于 `-Xjit`。默认热点阈值为 `-Xjit-threshold=1000`。方法和循环默认共用 1024 个缓存位置，满了使用 CLOCK 算法，复用过的入口可以多留一轮。可用 `-Xjit-cache-entries=2048` 调整容量。
+虚拟机参数放在主类或 `-jar` 前面。`-verbose:jit` 会在每个编译入口首次执行后向标准错误输出记录。`-Xint` 强制使用解释器，优先于 `-Xjit`。默认热点阈值为 `-Xjit-threshold=1000`。每个线程的方法和循环默认共用 1024 个缓存位置，满了使用 CLOCK 算法，复用过的入口可以多留一轮。可用 `-Xjit-cache-entries=2048` 调整容量。
 
 加上 `-Xjit-stats`，程序结束时会向标准错误输出编译失败原因、机器码执行次数和回退最多的指令。若依等常驻服务可以用 `-Xjit -Xjit-stats=500000`，每进入机器码 50 万次输出一份[累计统计](docs/jit.md#怎样看-jit-统计)。
 
 JIT 能为一个调用点内联最多两种接收者类型，复用已解析的类常量，分配对象和数组，并[直接读写字段和数组](src/jit/compiler/heap.rs)。比如一个方法先更新计数器，再访问数组。如果下标越界，Tomato 会恢复 Java 栈帧，从出错的数组指令继续，由解释器抛异常。之前的计数只会加一次。
 
-JIT 面向 64 位 AArch64 和 x86-64，本地验证平台为 macOS arm64。静态初始化和带异常表的方法也可以单独编译热点循环。异常处理和同步方法仍由解释器执行。编译和执行机器码时都持有 VM 锁，可能让其他线程等待。详见[从操作数栈到机器码](docs/jit.md)。
+JIT 面向 64 位 AArch64 和 x86-64，本地验证平台为 macOS arm64。静态初始化和带异常表的方法也可以单独编译热点循环。异常处理和同步方法仍由解释器执行。不同线程可以同时编译和执行机器码，已编译的入口可跨线程复用。详见[从操作数栈到机器码](docs/jit.md)。
 
 ### 不使用 Maven 构建
 
@@ -237,7 +237,7 @@ curl -i 'http://127.0.0.1:58933/orders/reads'
 
 ### 一次请求怎样进入 Controller
 
-1. Tomcat 通过 `ServerSocketChannel` 接收连接。[Tomato 的 NIO 实现](src/native/native_channel.rs) 用宿主系统的 `poll` 等待网络事件。等待时会释放 VM 锁，其他 Java 线程可以继续执行。
+1. Tomcat 通过 `ServerSocketChannel` 接收连接。[Tomato 的 NIO 实现](src/native/native_channel.rs) 用宿主系统的 `poll` 等待网络事件。等待前，线程先把栈里的引用交给 GC，其他线程可以继续执行。
 2. Tomcat 解析 HTTP 请求，交给 Spring MVC 的 `DispatcherServlet`。Spring MVC 匹配 `/hello`，把查询参数 `name` 传给上面的 `hello()`。
 3. Tomato 执行方法的字节码，得到字符串。Spring MVC 把它写入响应，Tomcat 再通过网络通道发给客户端。
 
@@ -279,7 +279,7 @@ python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.lo
 
 ## 如何检查一次构建
 
-[Tomato CI](.github/workflows/ci.yml) 依次检查 Rust 格式和代码规范、运行 Rust 测试、构建项目、核对 Java 回归和 JIT 专项测试结果，并确认工作区保持干净。准备好 Python 3 和[构建工具](#快速运行)后，可以在干净的项目目录里执行同样的检查。
+[Tomato CI](.github/workflows/ci.yml) 依次检查 Rust 格式和代码规范、运行 Rust 测试、构建项目、核对 Java 回归、JIT 和并发专项测试结果，并确认工作区保持干净。准备好 Python 3 和[构建工具](#快速运行)后，可以在干净的项目目录里执行同样的检查。
 
 ```sh
 cargo fmt --all -- --check
@@ -288,10 +288,11 @@ cargo test --locked
 ./build.sh
 python3 tests/test_reports.py
 python3 tests/jit.py
+python3 tests/concurrency/run.py --tomato bin/tomato --rounds 0
 git status --short
 ```
 
-本地实测通过 79 项 Rust 测试和 Java 统一入口 `Test` 的 1,565 项检查。[报告脚本](tests/test_reports.py)还核对了 `Test0` 和 207 个独立程序，结果有重叠。
+本地实测通过 88 项 Rust 测试和 Java 统一入口 `Test` 的 1,565 项检查。[报告脚本](tests/test_reports.py)还核对了 `Test0` 和 207 个独立程序，结果有重叠。
 
 [JIT 专项测试](tests/jit.py)会在 OpenJDK、Tomato 解释模式和 JIT 模式下核对 JitProbe 的 227 行输出。另有分配与多态测试，检查 GC 后的对象、数组类型异常和接收者类型变化。缓存测试检查被淘汰的方法和循环能否重新编译。另行运行的[差分测试](docs/testing.md#与-openjdk-做差分测试)与 OpenJDK 核对 2,307 项结果，需要完整的 Java 8 类库。
 
@@ -348,7 +349,7 @@ python3 tests/benchmark/compare.py --tomato bin/tomato --jit --hashmap
 
 ## 当前边界
 
-[Unsafe](src/native/native_unsafe.rs) 支持查询布局，以及对 int、long 和引用类型的实例字段和数组元素做读写与 CAS。原子性由现有的运行时锁保证。`java.nio.Bits` 可通过 `allocateMemory`、`putLong`、`getByte` 和 `freeMemory` 判断字节序。堆外缓冲区使用虚拟地址，单独设有与 `-Xmx` 等大的总容量限制，不暴露宿主机指针。
+[Unsafe](src/native/native_unsafe.rs) 支持查询布局，以及对 int、long 和引用类型的实例字段和数组元素做读写与 CAS。CAS 直接比较并交换对齐的 32 位或 64 位值。`java.nio.Bits` 可通过 `allocateMemory`、`putLong`、`getByte` 和 `freeMemory` 判断字节序。堆外缓冲区使用虚拟地址，单独设有与 `-Xmx` 等大的总容量限制，不暴露宿主机指针。
 
 Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 JAR 启动。未绑定的 Native 方法会抛出 `UnsatisfiedLinkError`。暂未实现旧式 `jsr` / `ret` 子例程。读取常量池、方法体或异常表时遇到文件截断，类加载器会报告 `ClassFormatError`。遇到未知操作码、算术指令空栈或读取未初始化的局部变量时，解释器会报告 `VerifyError`，附带方法名和字节码偏移。当前只在执行时检查部分指令，尚无完整的字节码验证器。损坏的类文件仍可能触发 Rust `panic`，请用小型、可信的程序进行实验。
 
@@ -356,9 +357,9 @@ Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 J
 
 每个[解释器栈](docs/runtime.md#捕获栈溢出后继续递归)的上限固定为 1024 个 Java 栈帧。类初始化使用的嵌套栈单独计数。`-Xmx` 只控制 Java 堆大小，暂不支持用 `-Xss` 调整栈大小。
 
-线程支持覆盖启动、状态查询、守护线程、子线程异常处理、睡眠、等待、唤醒、中断、限时 join、同步块以及实例和静态同步方法。线程组支持查询、继承和显式指定，尚未实现完整的组内线程管理。共享堆和元空间的访问目前由一把运行时锁串行化。尚未完整实现 Java 内存模型、线程组和 JUC。
+线程支持覆盖启动、状态查询、守护线程、子线程异常处理、睡眠、等待、唤醒、中断、限时 join、同步块以及实例和静态同步方法。线程组支持查询、继承和显式指定，尚未实现完整的组内线程管理。每个线程有自己的栈、分配区和解析缓存。普通字段和数组元素可以并发读写，静态字段各自加锁。尚未完整实现 Java 内存模型、线程组和 JUC。
 
-类加载与初始化已分开，但目前仍通过运行时锁串行执行初始化。嵌套执行 `<clinit>` 时外层会一直持有运行时锁。此时执行 `wait`（含需要等待的 `join`）或竞争其他线程持有的监视器会抛出 `UnsupportedOperationException`。在静态初始化中执行长时间睡眠或阻塞 I/O 也会影响其他线程。
+每个类单独记录初始化状态。执行 `<clinit>` 的线程可以递归访问本类，其他需要初始化该类的线程等待结果。无关的类可以并行初始化。Full GC 仍会暂停全部 Java 工作线程。详见[运行时说明](docs/runtime.md#运行时怎么组织)和[并发测试](tests/concurrency/ConcurrentProbe.java)。
 
 `ThreadLocal` 和 `InheritableThreadLocal` 由 JDK 管理。[AccessController.doPrivileged](src/native/native_access.rs) 支持 `PrivilegedAction` 和 `PrivilegedExceptionAction`，后者将受检异常包装为 `PrivilegedActionException`。Tomato 没有实现安全上下文或通用 JNI 动态库加载。
 
@@ -367,10 +368,10 @@ Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 J
 常用类的支持范围如下。
 
 - [文件 IO](src/native/native_io.rs) 支持普通文件、目录、共享描述符、读写与追加。标准流由 JDK 创建，字符编解码走 JDK 的 `Charset`、`StreamDecoder` 和 `StreamEncoder`。在 Unix 上，`File` 和 NIO 共用系统的 `access` 权限检查。
-- [NIO 网络](src/native/native_channel.rs) 支持 TCP 回环监听和服务端通道读写。Java 8 的 `EPollArrayWrapper` 通过宿主 `poll` 等待事件，等待时释放运行时锁。当前范围不包括客户端 `SocketChannel.connect`、UDP 和多缓冲区读写。
+- [NIO 网络](src/native/native_channel.rs) 支持 TCP 回环监听和服务端通道读写。Java 8 的 `EPollArrayWrapper` 通过宿主 `poll` 等待事件。当前范围不包括客户端 `SocketChannel.connect`、UDP 和多缓冲区读写。
 - [Unix NIO](src/native/native_nio.rs) 支持本地路径、普通文件复制和时间属性。JDK 的 `FileChannel` 与文件流共享描述符，支持读写、定位、追加和截断。暂不支持 Windows NIO、文件锁、内存映射、扩展属性、目录监听和批量缓冲区读写。
 - [ZIP 压缩与解压](src/native/native_zip.rs) 支持常用的 DEFLATE 流。[ZipFile](src/native/native_zipfile.rs) 用于只读访问，测试覆盖 UTF-8 文件名及存储和压缩两种条目。Excel 示例使用 JDK 的 `java.awt.Color`，当前仅支持无图形界面的运行方式。
-- [网络](src/native/native_socket.rs) 支持主机名解析、TCP 连接和读超时、常用套接字选项、端点查询与半关闭。普通 Java 方法中的解析、连接、接收和读写在释放运行时锁后执行。`ServerSocket(int)` 仍只监听 `127.0.0.1`。暂不支持反向 DNS。HTTPS 已验证本机的成功与拒绝路径，未覆盖所有证书类型、协议和密码套件。
+- [网络](src/native/native_socket.rs) 支持主机名解析、TCP 连接和读超时、常用套接字选项、端点查询与半关闭。解析、连接、接收和读写前会向 GC 登记当前线程持有的引用。`ServerSocket(int)` 仍只监听 `127.0.0.1`。暂不支持反向 DNS。HTTPS 已验证本机的成功与拒绝路径，未覆盖所有证书类型、协议和密码套件。
 - [反射](src/native/native_reflect.rs) 可以查询父类、直接接口、声明字段、方法、构造器和声明异常。只读查询不会执行目标类的静态初始化。[反射调用](src/native/native_access.rs) 支持字段和数组读写、方法调用、构造器、基本类型拓宽和目标异常包装。能读取嵌套类信息及签名属性，尚未完整支持注解解析和泛型反射。[启动属性](src/native/native_system.rs) 将 `sun.reflect.inflationThreshold` 设为 `Integer.MAX_VALUE`，让 JDK 持续使用 Native 反射入口，避免依赖 HotSpot 生成的特权访问器。
 - `Random` 和 `ConcurrentHashMap` 直接使用 Java 8 实现。已验证顺序随机数流和并发计数，尚未验证全部并行流和并发集合操作。
 - 日期测试覆盖 `Date`、`Instant`、`Duration`、闰日和时间进位。已验证 `SimpleDateFormat` 按 `Asia/Shanghai` 格式化 Unix 纪元。默认时区取自 `TZ` 或 `/etc/localtime` 的时区链接，无法识别链接时使用 UTC。

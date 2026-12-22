@@ -58,14 +58,25 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-**All 79 Rust tests passed** in the recorded run.
+**All 88 Rust tests passed** in the recorded run.
 
 - [Instruction checks](../tests/invalid_bytecode.rs) cover empty stacks, native arguments, uninitialized locals, overwritten wide slots, and incomplete switch tables.
 - [Class file parsing](../src/classloader/class_loader.rs) covers truncating a minimal class at every byte, invalid constant pool indices, and out-of-range exception tables.
 - [Array instructions](../tests/array_bytecode.rs) cover truncated instructions, bad constant pool indices, insufficient operands, and eight load/store pairs across nine element types.
-- [Shared runtime tests](../tests/shared_runtime.rs) use two Rust threads to verify independent stacks, shared arrays, and execution of stack-only instructions while the runtime lock is held.
+- [Shared runtime tests](../tests/shared_runtime.rs) use two Rust threads to verify independent stacks, shared arrays, and execution of stack and array instructions while another thread holds the class registry write lock.
 - [Dynamic invocation tests](../tests/invokedynamic.rs) cover reserved bytes, truncated bootstrap arguments, and independent caching of linkage errors at each call site.
 - Other integration tests cover [field descriptors](../tests/field_descriptor.rs), [constant pool index widths](../tests/ldc.rs), [operand stack slot widths](../tests/operand_stack.rs), and [wide instructions and long jumps](../tests/wide.rs).
+
+## Concurrent execution and Full GC
+
+```sh
+cargo build --release --locked
+python3 tests/concurrency/run.py --rounds 11
+```
+
+The [runner](../tests/concurrency/run.py) compiles [ConcurrentProbe](../tests/concurrency/ConcurrentProbe.java) once with JDK 17 targeting Java 8. It compares OpenJDK with the interpreter and JIT using 1, 2, 4 and 8 workers. Tomato runs with a 512 KiB heap. The test requires a Full GC in each run and checks that the JIT executed the worker's write method. It covers class initialization success and failure, waiting inside a static initializer, volatile publication, atomic updates, and writes to adjacent array elements.
+
+Use `--rounds 0` for correctness checks only, as in CI. Use `--benchmark-only` and `--tomato PATH` to time a different build. After warmup, each worker performs 1.6 million iterations on its own data. One iteration increments a field and an array element. Throughput uses the median elapsed time from releasing the workers through joining them. This workload does not measure startup or web latency.
 
 ## Differential testing with OpenJDK
 

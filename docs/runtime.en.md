@@ -71,20 +71,15 @@ A passing run prints `tomato/test/ExceptionFlowTest passed` ten times. The final
 
 ## Runtime organization
 
-Each Java thread has its own stack. Threads can compute on local data concurrently. Access to the heap and metaspace requires the same shared runtime lock.
+[JavaThread](../src/runtime/vm.rs) owns a stack and a local `Vm` with temporary references, allocation state, and resolution caches. The threads share an `Arc<Runtime>`.
 
 ```text
-JavaThread A                       JavaThread B
-  Frames, locals, operand stacks     Frames, locals, operand stacks
-       │                                  │
-       └────────────────┬─────────────────┘
-                        ▼
-                 Arc<Mutex<Vm>>
-                  ├── Metaspace   Classes, methods, static fields
-                  └── Heap        Objects, arrays, object ID → address map
+JavaThread A → stack A, Vm A ─┐
+                              ├─ Runtime → heap, classes, monitors, GC
+JavaThread B → stack B, Vm B ─┘
 ```
 
-In [vm.rs](../src/runtime/vm.rs), `Arc` lets several threads share the same `Vm`. The `Mutex` gives one thread at a time access to it. Java's `synchronized` uses [object monitors](../src/runtime/threads.rs). A thread can release the runtime lock while keeping a Java monitor, for example when it calls `Thread.sleep()` inside a synchronized method.
+Two Java threads can access different objects at the same time. Each static field has its own lock. Each [class](../src/runtime/classes.rs) tracks its initialization state and owner. Recursive access by the owner can proceed. Other threads that need the class initialized wait for the result. Java `synchronized` uses [object monitors](../src/runtime/threads.rs).
 
 For `obj.value = 42`, `putfield` has to find both the object and the field within it.
 
@@ -92,10 +87,12 @@ For `obj.value = 42`, `putfield` has to find both the object and the field withi
 Object ID on the operand stack  →  address_map[id]  →  object start
 Fieldref in the constant pool   →  class, name, descriptor  →  field offset
 
-Field address = object start + 6-byte header + field offset
+Field address = object start + 8-byte header + field offset
 ```
 
-- The [heap](../src/runtime/heap.rs) stores objects and arrays in a `Vec<u8>`. An ordinary object has a 2-byte mark area and a 4-byte class ID. Allocation sizes are rounded up to a multiple of 8 bytes. Reference 0 means `null`.
+- The [heap](../src/runtime/heap.rs) stores aligned objects. Ordinary objects and primitive arrays have 8-byte headers. Reference arrays use 12 bytes. Reference 0 means `null`. Every `address_map` entry holds the byte offset and allocation size. The VM reserves additional space outside `-Xmx` for this table and a width flag per 8 bytes.
+- Each thread allocates small objects in a local buffer (TLAB) of up to 16 KiB. It refills the buffer and reserves batches of IDs under a short lock. Reserved space counts as used until GC. A collection invalidates all buffers.
+- The interpreter and JIT use aligned atomic accesses. A 32-bit word holds an `int` or a reference. A 64-bit word holds a `long` or `double`. Narrow writes use compare-and-swap to preserve adjacent fields. A Java expression such as `i++` still takes multiple operations.
 - The [class loader](../src/classloader/class_loader.rs) starts subclass field offsets at the superclass's `instance_size`, preserving space for private superclass fields. Static field values live in class metadata.
 - [Metaspace](../src/runtime/metaspace.rs) starts at the class named by `Fieldref` and searches up the hierarchy by field name and descriptor. [FieldHidingTest](../jre/src/tomato/test/FieldHidingTest.java) and [FieldDescriptorTest](../jre/src/tomato/test/FieldDescriptorTest.java) cover fields with the same name, including fields with different types.
 
@@ -119,7 +116,7 @@ A hundred recursive calls create a hundred [frames](../src/common/stack_frame.rs
 
 After a normal return, a thread can reuse the cleared local variable and operand stack buffers. Each thread keeps up to 32 pairs and releases any pair with a combined capacity above 256 slots. The next call resets the locals to uninitialized.
 
-For repeated [`ldc`](../src/interpreter/instructions/opcode_ldc.rs) instructions in a loop, the frame remembers the position and value of the last numeric constant load. A hit pushes the value directly without acquiring the runtime lock. Strings and class objects still go through the runtime.
+For repeated [`ldc`](../src/interpreter/instructions/opcode_ldc.rs) instructions in a loop, the frame remembers the position and value of the last numeric constant load. A hit pushes the value directly. Strings and class objects still go through the runtime.
 
 ### What do allocation and field instructions cache?
 
@@ -180,16 +177,16 @@ The [thread and monitor tables](../src/runtime/threads.rs) track state by Java o
 
 | Call | Effect in an ordinary Java method |
 | --- | --- |
-| `Thread.sleep(ms)` | Releases the runtime lock and keeps all Java monitors held by the caller. |
-| `obj.wait()` | Releases the runtime lock and all levels of ownership of `obj`. Restores the previous ownership depth before returning or throwing `InterruptedException`. |
+| `Thread.sleep(ms)` | Publishes live references for GC and keeps all Java monitors held by the caller. |
+| `obj.wait()` | Releases all levels of ownership of `obj`. Restores the previous ownership depth before returning or throwing `InterruptedException`. |
 | `obj.notify()` / `notifyAll()` | Wakes one or all waiters. The caller keeps the monitor and the waiters must reacquire it. |
 | `LockSupport.park()` | Consumes an available permit or waits for a wakeup or interrupt. Keeps Java monitors while parked and preserves the interrupt flag on return. |
 | `LockSupport.unpark(thread)` | Grants a permit even if called before `park()`. At most one permit accumulates. |
 | `thread.join()` | The JDK loops over `isAlive()` and `wait()`. Thread termination wakes the waiters. |
 
-[ThreadParkTest](../jre/src/tomato/test/ThreadParkTest.java) checks permits, interrupts, relative and absolute timeouts, `ReentrantLock` contention, and scheduled thread pools. In ordinary methods, `park` releases the runtime lock. Nested class initialization keeps that lock, so a `park` that would block throws `UnsupportedOperationException`.
+[ThreadParkTest](../jre/src/tomato/test/ThreadParkTest.java) checks permits, interrupts, relative and absolute timeouts, `ReentrantLock` contention, and scheduled thread pools. A blocking `park` publishes live references, including the outer stack during class initialization.
 
-A `synchronized native` instance method locks its receiver. A static method locks the declaring class's `Class` object. A thread releases the runtime lock before waiting for the monitor. On return or exception, Tomato releases exactly the level acquired by that call. [SynchronizedNativeTest](../jre/src/tomato/test/SynchronizedNativeTest.java) uses two competing threads to check instance monitors, class monitors, and exception handling during reentry.
+A `synchronized native` instance method locks its receiver. A static method locks the declaring class's `Class` object. A thread publishes live references before blocking on the monitor. On return or exception, Tomato releases exactly the level acquired by that call. [SynchronizedNativeTest](../jre/src/tomato/test/SynchronizedNativeTest.java) uses two competing threads to check instance monitors, class monitors, and exception handling during reentry.
 
 ## Local HTTP server
 
@@ -236,18 +233,18 @@ cargo run --locked -- -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
 The JDK allocates thread groups, system properties, class loaders, and other objects during startup. With Corretto 8 libraries, heaps of 64 KiB and 128 KiB ran out of space before `main`. This demo uses 256 KiB. Here is the first GC entry written to standard error in one run. Exact numbers depend on the environment and thread scheduling.
 
 ```text
-[Full GC #1] 258928 -> 147248 bytes, Xmx=262144, live=2480, thread=tomato-full-gc
+[Full GC #1] 257056 -> 148296 bytes, Xmx=262144, live=2505, thread=tomato-full-gc
 ```
 
-There were 3,216 bytes free, too little for the next allocation. The collector reclaimed 111,680 bytes and kept 2,480 objects alive. The `thread` field names the thread that performed the collection.
+There were 5,088 bytes free, too little for the next allocation. The collector reclaimed 108,760 bytes and kept 2,505 objects alive. The `thread` field names the thread that performed the collection.
 
 ### How a collection works
 
 1. **Trigger collection.** The [allocator](../src/runtime/heap.rs) checks capacity only on allocation. If an object exactly fills the heap, the allocator writes its header before requesting GC. If it would exceed the limit, the allocator requests GC first and retries. Java code can also call `System.gc()`. The first request starts `tomato-full-gc`, and later requests reuse it.
-2. **Scan the requesting thread and static fields.** While holding the `Vm` lock, the thread [scans](../src/memory/gc.rs) its local variables, operand stacks, and static reference fields of loaded classes. It hands the object IDs and heap to the GC thread. Ordinary `getfield` and `new` instructions need no stack walk, and a static field write updates only the class itself.
-3. **Pause the other threads.** Threads waiting for the runtime lock, a monitor, or blocking I/O temporarily hand over their stacks. Threads doing local computation check for a pause request at a [safepoint](../src/interpreter/instructions/op_code.rs) every 256 bytecodes. Once the GC thread acquires the write lock, it scans those stacks and any outer stacks suspended during `<clinit>`. Handing over a stack moves a Rust `Vec` without copying its frames.
+2. **Publish roots.** The requesting thread [scans](../src/memory/gc.rs) its local variables, operand stacks, temporary references and outer callers of class initializers. Threads publish the same information before blocking on monitors, class initialization, sleep or network I/O.
+3. **Wait for safepoints.** The interpreter checks for a pause request every 256 bytecodes. Compiled loops periodically return control to the interpreter. Once all workers have stopped, the collector combines their references with static fields and other roots.
 4. **Mark breadth-first.** The [collector](../src/memory/gc.rs) enqueues root references. For each object it dequeues, it follows references in instance fields and arrays. It marks objects when they first enter the queue, so cycles never cause repeated traversal.
-5. **Compact and resume.** In address order, the collector moves live objects toward the start of the heap, updates `address_map`, keeps object IDs stable, zeroes the freed space, and returns the heap. Execution resumes. An allocation that still cannot fit throws `OutOfMemoryError`. An object larger than the entire heap fails immediately. Tomato reserves an error instance at startup so it can throw even when the heap is full.
+5. **Compact and resume.** In address order, the collector moves live objects toward the start of the heap, updates `address_map`, keeps object IDs stable, zeroes the freed space, and invalidates all allocation buffers. Execution resumes. An allocation that still cannot fit throws `OutOfMemoryError`. An object larger than the entire heap fails immediately. Tomato reserves an error instance at startup so it can throw even when the heap is full.
 
 ### What keeps an object alive?
 

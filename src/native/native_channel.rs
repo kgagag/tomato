@@ -94,7 +94,7 @@ impl Channels {
 }
 
 fn fd_offset(space: &Metaspace) -> u32 {
-    space.classes[space.class_map["java/io/FileDescriptor"]].field_info["fd"].offset
+    space.classes[space.class_id("java/io/FileDescriptor")].field_info["fd"].offset
 }
 
 fn channel(
@@ -105,6 +105,8 @@ fn channel(
     let id = pop_ref(frame)?;
     let fd = heap.get_field_i32(id, fd_offset(space));
     heap.channels
+        .lock()
+        .unwrap()
         .sockets
         .get(&fd)
         .filter(|c| c.owner == Some(id))
@@ -112,7 +114,7 @@ fn channel(
         .ok_or_else(closed)
 }
 
-// 等待连接在 Vm 锁外完成。拿回锁后再给 JDK 填充 FileDescriptor 和对端地址。
+// 等待连接时线程已暂停。恢复执行后再给 JDK 填充 FileDescriptor 和对端地址。
 pub(super) fn accepted(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -146,7 +148,7 @@ pub(super) fn accepted(
         holder,
     );
     heap.put_reference_array_element(addresses, 0, addr.into());
-    let fd = heap.channels.insert(socket, Some(id))?;
+    let fd = heap.channels.lock().unwrap().insert(socket, Some(id))?;
     heap.put_field_i32(id, fd_offset(space), fd);
     stack.last_mut().unwrap().op_stack.push(Int(1));
     Ok(())
@@ -163,9 +165,12 @@ pub(super) fn transfer(
     if !matches!(op, "read0" | "write0") {
         return Err(closed());
     }
-    let socket = heap.channels.sockets[&fd].socket.clone();
+    let socket = heap.channels.lock().unwrap().sockets[&fd].socket.clone();
     let read = op == "read0";
-    let data = buffer(heap, offset)?.get(..len).ok_or_else(closed)?;
+    let mut buffers = heap.buffers.lock().unwrap();
+    let data = buffer(&mut buffers, offset)?
+        .get(..len)
+        .ok_or_else(closed)?;
     let mut bytes = if read { vec![0; len] } else { data.to_vec() };
     BlockingIo::defer_socket(frame, move || {
         let mut stream = socket.as_ref();
@@ -254,12 +259,12 @@ pub(super) fn invoke(
             if server {
                 socket.set_reuse_address(true).map_err(io_error)?;
             }
-            Int(heap.channels.insert(socket, None)?)
+            Int(heap.channels.lock().unwrap().insert(socket, None)?)
         }
         "setfdVal" => {
             let fd = frame.pop_int()?;
             let id = pop_ref(frame)?;
-            if let Some(c) = heap.channels.sockets.get_mut(&fd) {
+            if let Some(c) = heap.channels.lock().unwrap().sockets.get_mut(&fd) {
                 if c.owner.is_some() {
                     return Err(closed());
                 }
@@ -374,7 +379,7 @@ pub(super) fn invoke(
 
 // 用宿主 poll 实现 Java 8 EPollArrayWrapper 的就绪通知，唤醒通道也参与同一次等待。
 fn selector(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Result<(), Throwable> {
-    let channels = &mut heap.channels;
+    let mut channels = heap.channels.lock().unwrap();
     let result = match op {
         "fdLimit" => Int(FD_LIMIT),
         "sizeofEPollEvent" => Int(EVENT_SIZE as i32),

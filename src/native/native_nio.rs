@@ -19,7 +19,8 @@ use std::{
 };
 
 fn path(heap: &mut Heap, addr: i64) -> Result<String, Throwable> {
-    let bytes = buffer(heap, addr)?;
+    let mut buffers = heap.buffers.lock().unwrap();
+    let bytes = buffer(&mut buffers, addr)?;
     let len = bytes
         .iter()
         .position(|b| *b == 0)
@@ -28,7 +29,7 @@ fn path(heap: &mut Heap, addr: i64) -> Result<String, Throwable> {
 }
 
 fn attributes(id: u32, m: fs::Metadata, heap: &mut Heap, space: &Metaspace) {
-    let fields = &space.classes[space.class_map["sun/nio/fs/UnixFileAttributes"]].field_info;
+    let fields = &space.classes[space.class_id("sun/nio/fs/UnixFileAttributes")].field_info;
     heap.put_field_i64(id, fields["st_size"].offset, m.len() as i64);
     #[cfg(unix)]
     {
@@ -120,6 +121,8 @@ pub(super) fn unix(
             let meta = match op {
                 "fstat" => heap
                     .nio_files
+                    .lock()
+                    .unwrap()
                     .get(&frame.pop_int()?)
                     .ok_or_else(invalid)?
                     .metadata(),
@@ -155,28 +158,31 @@ pub(super) fn unix(
             }
             options.open(name).map(|f| {
                 let mut fd = 3;
-                while heap.nio_files.contains_key(&fd) {
+                let mut files = heap.nio_files.lock().unwrap();
+                while files.contains_key(&fd) {
                     fd += 1;
                 }
-                heap.nio_files.insert(fd, f);
+                files.insert(fd, f);
                 frame.op_stack.push(Int(fd));
             })
         }
         "close" => {
-            heap.nio_files.remove(&frame.pop_int()?);
+            heap.nio_files.lock().unwrap().remove(&frame.pop_int()?);
             Ok(())
         }
         "transfer" => {
             frame.pop_long()?;
             let src = frame.pop_int()?;
             let dst = frame.pop_int()?;
-            let mut input = heap.nio_files.get(&src).ok_or_else(invalid)?;
-            let mut output = heap.nio_files.get(&dst).ok_or_else(invalid)?;
+            let files = heap.nio_files.lock().unwrap();
+            let mut input = files.get(&src).ok_or_else(invalid)?;
+            let mut output = files.get(&dst).ok_or_else(invalid)?;
             io::copy(&mut input, &mut output).map(|_| ())
         }
         "fchmod" => {
             let mode = frame.pop_int()?;
-            let f = heap.nio_files.get(&frame.pop_int()?).ok_or_else(invalid)?;
+            let files = heap.nio_files.lock().unwrap();
+            let f = files.get(&frame.pop_int()?).ok_or_else(invalid)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -190,7 +196,8 @@ pub(super) fn unix(
         "fchown" => {
             let gid = frame.pop_int()?;
             let uid = frame.pop_int()?;
-            let f = heap.nio_files.get(&frame.pop_int()?).ok_or_else(invalid)?;
+            let files = heap.nio_files.lock().unwrap();
+            let f = files.get(&frame.pop_int()?).ok_or_else(invalid)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -277,28 +284,29 @@ pub(super) fn file(
     let id = pop_ref(frame)?;
     let fd = heap.get_field_i32(
         id,
-        space.classes[space.class_map["java/io/FileDescriptor"]].field_info["fd"].offset,
+        space.classes[space.class_id("java/io/FileDescriptor")].field_info["fd"].offset,
     );
     #[cfg(unix)]
-    if heap.channels.owns(fd, id) {
+    if heap.channels.lock().unwrap().owns(fd, id) {
         if op == "close0" {
-            heap.channels.close(fd);
+            heap.channels.lock().unwrap().close(fd);
             set_fd(heap, space, id, false);
             return Ok(());
         }
         return super::native_channel::transfer(frame, heap, fd, op, offset, len);
     }
     if op == "close0" {
-        if heap.files.remove(&id).is_none() {
-            heap.nio_files.remove(&fd);
+        if heap.files.lock().unwrap().remove(&id).is_none() {
+            heap.nio_files.lock().unwrap().remove(&fd);
         }
         set_fd(heap, space, id, false);
         return Ok(());
     }
-    let file = heap
-        .files
+    let files = heap.files.lock().unwrap();
+    let nio = heap.nio_files.lock().unwrap();
+    let file = files
         .get(&id)
-        .or_else(|| heap.nio_files.get(&fd))
+        .or_else(|| nio.get(&fd))
         .ok_or_else(invalid)?;
     let value = match op {
         "size0" => Long(file.metadata().map_err(io_error)?.len() as i64),
@@ -324,11 +332,14 @@ pub(super) fn file(
         }
         "read0" | "write0" | "pread0" | "pwrite0" => {
             let mut f = file.try_clone().map_err(io_error)?;
-            let bytes = buffer(heap, offset)?.get(..len).ok_or_else(invalid)?;
+            let mut buffers = heap.buffers.lock().unwrap();
+            let bytes = buffer(&mut buffers, offset)?
+                .get(..len)
+                .ok_or_else(invalid)?;
             let read = op.ends_with("read0");
             let positioned = op.starts_with('p');
             let mut bytes = if read { vec![0; len] } else { bytes.to_vec() };
-            // 宿主机读写可能阻塞。只带走文件句柄和缓冲区副本，释放 Vm 锁。
+            // 宿主机读写可能阻塞。只带走文件句柄和缓冲区副本。
             BlockingIo::defer(frame, move || {
                 #[cfg(unix)]
                 use std::os::unix::fs::FileExt;

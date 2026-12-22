@@ -1,4 +1,4 @@
-//! 方法级 JIT。调用时已经持有 Vm 锁，方法计数和机器码都归当前虚拟机所有。
+//! 方法级 JIT。执行上下文和计数属于当前线程，已发布的机器码可由多个线程复用。
 mod calls;
 mod compiler;
 mod decode;
@@ -9,7 +9,11 @@ use runtime::{Operation, Runtime};
 use slots::{Kind, SLOTS};
 use stats::Stats;
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, Mutex, Weak},
+};
 
 use crate::{
     classfile::class::{AttributeInfo, MethodAccessFlag, MethodIndex},
@@ -33,7 +37,7 @@ struct SavedFrame {
     callee: Option<MethodIndex>,
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 enum ResumeKind {
     Guard,
     Unsupported,
@@ -46,6 +50,7 @@ enum Exit {
 }
 
 struct Compiled {
+    reported: std::sync::atomic::AtomicBool,
     _memory: compiler::CodeMemory,
     entry: Entry,
     operations: Vec<Operation>,
@@ -55,14 +60,14 @@ struct Compiled {
     size: usize,
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub(crate) struct LoopSite {
     method: MethodIndex,
     start: usize,
     end: usize,
 }
 
-// 每个解释器单独采样。只记住确定不能编译的循环，不把机器码指针带出 Vm 锁。
+// 每个解释器单独采样。只记住确定不能编译的循环。
 pub(crate) struct LoopProfile {
     counts: [u8; 256],
     rejected: std::collections::HashSet<LoopSite>,
@@ -136,7 +141,7 @@ enum State {
     Interpreted,
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 enum Site {
     Method(MethodIndex),
     Loop(LoopSite),
@@ -145,7 +150,14 @@ enum Site {
 struct Cached {
     site: Site,
     reused: bool,
-    code: Box<Compiled>,
+    code: Arc<Compiled>,
+}
+
+// 线程的 CLOCK 缓存持有强引用。共享表只用于查找，最后一个线程淘汰入口后才释放机器码。
+#[derive(Default, Debug)]
+pub(crate) struct CodeCache {
+    entries: Mutex<HashMap<Site, Weak<Compiled>>>,
+    stats: std::sync::OnceLock<Arc<Mutex<Stats>>>,
 }
 
 pub(crate) struct Jit {
@@ -154,11 +166,11 @@ pub(crate) struct Jit {
     hand: usize,
     cache: Vec<Cached>,
     verbose: bool,
-    stats: Option<Box<Stats>>,
+    stats: Option<Arc<Mutex<Stats>>>,
     methods: Vec<Vec<State>>,
     loops: HashMap<LoopSite, State>,
     call_conv: CallConv,
-    // 机器码在 Vm 锁内同步执行，每次都覆盖输入和有效输出。
+    // 调用槽仅供当前线程的机器码和回退路径使用。
     slots: [u64; SLOTS + 1],
 }
 
@@ -172,6 +184,7 @@ impl fmt::Debug for Jit {
 
 impl Metaspace {
     pub fn configure_jit(&mut self, options: &[String]) -> Result<(), String> {
+        self.vm_options = options.to_vec();
         self.jit = None;
         if !options.iter().any(|s| s == "-Xjit") || options.iter().any(|s| s == "-Xint") {
             return Ok(());
@@ -203,7 +216,13 @@ impl Metaspace {
         self.jit = Some(Box::new(Jit {
             threshold,
             capacity,
-            stats: Stats::parse(options)?,
+            stats: Stats::parse(options)?.map(|stats| {
+                self.shared
+                    .code
+                    .stats
+                    .get_or_init(|| Arc::new(Mutex::new(*stats)))
+                    .clone()
+            }),
             hand: 0,
             cache: Vec::new(),
             verbose: options.iter().any(|s| s == "-verbose:jit"),
@@ -225,11 +244,11 @@ impl Jit {
     }
 
     // CLOCK：只执行过一次的入口优先淘汰。复用过的入口多留一轮，无需每次遍历整个缓存。
-    fn install(&mut self, site: Site, code: Compiled) -> usize {
+    fn install(&mut self, site: Site, code: Arc<Compiled>) -> usize {
         let entry = Cached {
             site,
             reused: false,
-            code: Box::new(code),
+            code,
         };
         let slot = if self.cache.len() < self.capacity {
             self.cache.push(entry);
@@ -244,7 +263,7 @@ impl Jit {
             };
             let old = &mut self.cache[slot];
             if let Some(stats) = &mut self.stats {
-                stats.evicted += 1;
+                stats.lock().unwrap().evicted += 1;
             }
             let evicted = old.site;
             *old = entry;
@@ -346,32 +365,50 @@ fn execute(
                 method_id: frame.method_id,
             }),
         };
-        let start = jit.stats.as_ref().map(|_| std::time::Instant::now());
-        let result = if MethodAccessFlag::Synchronized.is_set(method.access_flag) {
-            Err("synchronized")
+        let shared = space
+            .shared
+            .code
+            .entries
+            .lock()
+            .unwrap()
+            .get(&site)
+            .and_then(Weak::upgrade);
+        if let Some(code) = shared {
+            jit.install(site, code)
         } else {
-            compiler::compile(
-                jit.call_conv,
-                frame,
-                &space.classes,
-                heap,
-                end,
-                loop_end.is_some(),
-            )
-        };
-        if let (Some(stats), Some(start)) = (&mut jit.stats, start) {
-            stats.compilation(
-                site,
-                result.as_ref().err().copied(),
-                start.elapsed(),
-                space,
-                jit.verbose,
-            );
+            let start = jit.stats.as_ref().map(|_| std::time::Instant::now());
+            let result = if MethodAccessFlag::Synchronized.is_set(method.access_flag) {
+                Err("synchronized")
+            } else {
+                compiler::compile(
+                    jit.call_conv,
+                    frame,
+                    &space.classes,
+                    heap,
+                    end,
+                    loop_end.is_some(),
+                )
+            };
+            if let (Some(stats), Some(start)) = (&mut jit.stats, start) {
+                stats.lock().unwrap().compilation(
+                    site,
+                    result.as_ref().err().copied(),
+                    start.elapsed(),
+                    space,
+                    jit.verbose,
+                );
+            }
+            let Ok(c) = result else {
+                return Ok(());
+            };
+            let mut cache = space.shared.code.entries.lock().unwrap();
+            let code = cache.get(&site).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let code = Arc::new(c);
+                cache.insert(site, Arc::downgrade(&code));
+                code
+            });
+            jit.install(site, code)
         }
-        let Ok(c) = result else {
-            return Ok(());
-        };
-        jit.install(site, c)
     } else if let State::Compiled(slot) = *state {
         slot
     } else {
@@ -382,7 +419,7 @@ fn execute(
     let slots = &mut jit.slots;
     if compiled.input.len() != frame.local.len() {
         if let Some(stats) = &mut jit.stats {
-            stats.skipped += 1;
+            stats.lock().unwrap().skipped += 1;
         }
         return Ok(());
     }
@@ -392,13 +429,13 @@ fn execute(
         }
         if Kind::of(v) != Some(compiled.input[i]) {
             if let Some(stats) = &mut jit.stats {
-                stats.skipped += 1;
+                stats.lock().unwrap().skipped += 1;
             }
             return Ok(());
         }
         slots[i] = slots::pack(v);
     }
-    // SAFETY: 编译时限制局部变量和栈深之和，入口按上述签名生成。VM 锁保护模块和堆。
+    // SAFETY: 编译时限制局部变量和栈深之和，入口按上述签名生成。当前线程持有模块的 Arc，退出机器码并恢复栈帧后才可暂停。
     let mut context = Runtime::new(heap, space, &compiled.operations);
     // 入口和每次直接调用都可能额外内联一层，留足恢复 Java 栈帧的空间。
     let room = crate::common::stack_frame::MAX_STACK_FRAMES - stack_depth;
@@ -409,7 +446,7 @@ fn execute(
     context.links_left = ((room + 1) / (MAX_INLINE_DEPTH + 1) - 1).min(4);
     let exit = unsafe { (compiled.entry)(slots.as_mut_ptr(), heap, &mut context) };
     if let Some(stats) = &mut jit.stats {
-        stats.executed(
+        stats.lock().unwrap().executed(
             cached.site,
             &compiled.exits[exit as usize],
             slots[SLOTS],
@@ -421,7 +458,12 @@ fn execute(
     let reused = !first
         && !matches!(&compiled.exits[exit as usize], Exit::Resume(frames, _)
         if frames.len() == 1 && frames[0].pc == frame.pc);
-    if first && jit.verbose {
+    if first
+        && jit.verbose
+        && !compiled
+            .reported
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         eprintln!(
             "[jit] executed {} {}.{}{} pc={}..{} bytes={} exit={}",
             if loop_end.is_some() { "loop" } else { "method" },
@@ -512,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_loop_skips_vm_lock_without_disabling_other_loops() {
+    fn rejected_loop_skips_resampling_without_disabling_other_loops() {
         use crate::classfile::class::{CodeAttribute, MethodInfo};
         use crate::common::stack_frame::create_stack_frame;
         let mut space = Metaspace::create();
@@ -564,7 +606,7 @@ mod tests {
         profile
             .execute(site, &mut stack, &mut heap, &mut space)
             .unwrap();
-        // 后续采样不再要求解释器调用 runtime.execute 获取 Vm 锁。
+        // 后续采样跳过已经拒绝的位置。
         for _ in 0..SAMPLE_INTERVAL * 2 {
             assert!(profile.sample(&stack[0], 0x9a).is_none());
         }
@@ -602,7 +644,11 @@ mod tests {
         let code = compiler::compile(
             space.jit.as_ref().unwrap().call_conv,
             &frame,
-            &[Class::new()],
+            &{
+                let mut c = crate::runtime::classes::Classes::default();
+                c.push(Class::new());
+                c
+            },
             &heap,
             frame.code.len(),
             false,
@@ -625,11 +671,11 @@ mod tests {
             }
         };
         assert_eq!(run(&mut heap, live), Some(123));
-        let old = heap.address_map[live];
+        let old = heap.address(live);
         let mut marked = vec![false; heap.address_map.len()];
         marked[live] = true;
         heap.compact(&marked);
-        assert_ne!(heap.address_map[live], old);
+        assert_ne!(heap.address(live), old);
         heap.put_basic_array_element(live as u32, 0, 456);
         assert_eq!(run(&mut heap, live), Some(456));
         for id in [0, dead, u32::MAX as usize] {
@@ -645,7 +691,8 @@ mod tests {
         let mut space = Metaspace::create();
         space.configure_jit(&["-Xjit".into()]).unwrap();
         let call_conv = space.jit.as_ref().unwrap().call_conv;
-        let classes = [Class::new()];
+        let mut classes = crate::runtime::classes::Classes::default();
+        classes.push(Class::new());
         let mut heap = Heap::with_limit(64);
         for code in [
             vec![0x10],                         // truncated bipush

@@ -64,7 +64,7 @@ pub(super) fn lookup_field(
             .is_some_and(|f| f.descriptor == descriptor)
         {
             let declaring = class.id;
-            return Ok((metaspace.class_map[&owner], declaring, name));
+            return Ok((metaspace.class_id(&owner), declaring, name));
         }
         if !visited.insert(class.id) {
             continue;
@@ -165,7 +165,7 @@ fn resolve_instance_field(
         return Err(frame.verify_error("Truncated field instruction"));
     };
     let index = u16::from_be_bytes([hi, lo]) as usize;
-    if let Some(Some(_)) = space.classes[caller].instance_fields.get(index) {
+    if let Some(Some(_)) = space.classes.cache(caller).instance_fields.get(index) {
         return Ok((receiver, index));
     }
 
@@ -180,11 +180,10 @@ fn resolve_instance_field(
         data_type: field.data_type.clone(),
         offset: field.offset,
     });
-    let class = &mut space.classes[caller];
+    let pool_len = space.classes[caller].constant_pool.len();
+    let class = space.classes.cache_mut(caller);
     if class.instance_fields.is_empty() {
-        class
-            .instance_fields
-            .resize_with(class.constant_pool.len(), || None);
+        class.instance_fields.resize_with(pool_len, || None);
     }
     class.instance_fields[index] = Some(resolved);
     Ok((receiver, index))
@@ -198,7 +197,7 @@ fn instance_field<'a>(
     (receiver, index): (StackFrameValue, usize),
     write: bool,
 ) -> Result<(u32, &'a InstanceField), Throwable> {
-    let field = metaspace.classes[frame.class].instance_fields[index]
+    let field = metaspace.classes.cache(frame.class).instance_fields[index]
         .as_deref()
         .expect("resolve_instance_field has populated this entry");
     let owner = &metaspace.classes[field.owner_id].class_name;
@@ -251,7 +250,7 @@ pub fn getfield(
     let resolved = resolve_instance_field(vm_stack, heap, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
     let (id, field) = instance_field(frame, heap, metaspace, resolved, false)?;
-    // 等待和唤醒在 Vm 锁外发生，读取时以线程表中的实时状态为准。
+    // 读取时以线程表中的实时状态为准。
     let value = if field.field_name == "threadStatus" && field.declaring == "java/lang/Thread" {
         let state = metaspace.threads.state(id);
         StackFrameValue::Int(if state == 0 {

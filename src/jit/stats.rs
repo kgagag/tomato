@@ -3,7 +3,7 @@ use super::{AttributeInfo, Exit, Metaspace, MethodIndex, ResumeKind, Site};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Stats {
     interval: u64,
     compiled: u64,
@@ -46,7 +46,7 @@ impl Metaspace {
         let Some(jit) = &self.jit else { return };
         if let Some(stats) = &jit.stats {
             let limit = if jit.verbose { usize::MAX } else { 10 };
-            stats.report(self, "final", limit);
+            stats.lock().unwrap().report(self, "final", limit);
         }
     }
 }

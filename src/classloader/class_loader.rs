@@ -366,11 +366,12 @@ pub fn load_class(
 pub(crate) fn define_class(
     name: &String,
     bytes: Vec<u8>,
+    serialization: bool,
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    if space.class_map.contains_key(name) {
+    if space.class_map.read().unwrap().contains_key(name) {
         return Err(JvmError::class_format(name, "Invalid or duplicate class", None).into());
     }
     let class = parse_class(name, bytes)?;
@@ -378,10 +379,10 @@ pub(crate) fn define_class(
     {
         return Err(JvmError::class_format(name, "Invalid class name or superclass", None).into());
     }
-    let class = link_parent(class, stack, heap, space)?;
-    register_class(class, heap, space)?;
-    // defineClass 的字节可能与之前从 JAR 只读解析的接口不同。
-    space.type_checks.get_mut().clear();
+    let mut class = link_parent(class, stack, heap, space)?;
+    class.serialization_accessor = serialization
+        && class.super_class_name == "sun/reflect/SerializationConstructorAccessorImpl";
+    publish_class(class, heap, space, true)?;
     Ok(())
 }
 
@@ -401,6 +402,7 @@ fn link_parent(
         class.super_class_id = super_class.id;
         // 子类必须为父类的实例字段预留空间，包括 Throwable 的私有字段。
         class.instance_size = super_class.instance_size;
+        class.wide_offsets.clone_from(&super_class.wide_offsets);
         class.super_class_name = parent;
     }
     Ok(class)
@@ -460,7 +462,7 @@ pub fn parse_method_field(
     let mut field_offset = class.instance_size;
     for (index, (_, field)) in class.field_info.iter_mut().enumerate() {
         field.field_index = index as u16;
-        field.offset = field_offset;
+
         let (value, width) = match &field.data_type {
             DataType::Array { .. } | DataType::Reference(_) => (StackFrameValue::Null, 4),
             DataType::Byte => (StackFrameValue::Byte(0), 1),
@@ -477,8 +479,13 @@ pub fn parse_method_field(
                 );
             }
         };
-        field.value = value;
+        *field.value.lock().unwrap() = value;
         if !FieldAccessFlag::Static.is_set(field.access_flag) {
+            field_offset = field_offset.next_multiple_of(width);
+            field.offset = field_offset;
+            if width == 8 {
+                class.wide_offsets.push(field_offset);
+            }
             field_offset += width;
         }
     }
@@ -534,7 +541,7 @@ pub fn get_field(
             descriptor_index,
             attribute_count,
             attributes: get_attribute(pool, attribute_count, cursor)?,
-            value: StackFrameValue::Null,
+            value: std::sync::Arc::new(std::sync::Mutex::new(StackFrameValue::Null)),
             field_name: name.to_owned(),
             data_type: parse_field_descriptor(descriptor)?,
             descriptor: descriptor.to_owned(),
@@ -877,32 +884,55 @@ pub fn find_class<'a>(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &'a mut Metaspace,
-) -> Result<&'a mut Class, Throwable> {
-    if let Some(&id) = metaspace.class_map.get(class_name) {
-        return Ok(&mut metaspace.classes[id]);
+) -> Result<&'a Class, Throwable> {
+    if let Some(&id) = metaspace.class_map.read().unwrap().get(class_name) {
+        return Ok(&metaspace.classes[id]);
     }
 
     let class = load_class(class_name, vm_stack, heap, metaspace)?;
     let id = register_class(class, heap, metaspace)?;
-    Ok(&mut metaspace.classes[id])
+    Ok(&metaspace.classes[id])
 }
 
 // 普通 class 文件和 invokedynamic 生成的类共用字段布局、方法表和 GC 注册。
 pub(crate) fn register_class(
-    mut class: Class,
+    class: Class,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<usize, Throwable> {
+    publish_class(class, heap, metaspace, false)
+}
+
+fn publish_class(
+    mut class: Class,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+    explicit: bool,
+) -> Result<usize, Throwable> {
+    let registry = &metaspace.shared;
+    let mut names = registry.class_map.write().unwrap();
+    if let Some(&id) = names.get(&class.class_name) {
+        if explicit {
+            return Err(JvmError::class_format(&class.class_name, "Duplicate class", None).into());
+        }
+        return Ok(id);
+    }
     let id = metaspace.classes.len();
     class.id = id;
-    parse_method_field(&mut class, &mut metaspace.method_area)?;
+    let mut methods = registry.method_area.write().unwrap();
+    parse_method_field(&mut class, &mut methods)?;
     heap.register_class(&class);
     metaspace
         .unloaded_parents
         .get_mut()
         .remove(&class.class_name);
-    metaspace.class_map.insert(class.class_name.clone(), id);
+    names.insert(class.class_name.clone(), id);
     metaspace.classes.push(class);
+    if explicit {
+        registry
+            .definitions
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     Ok(id)
 }
 
@@ -912,31 +942,54 @@ pub fn init_class<'a>(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &'a mut Metaspace,
-) -> Result<&'a mut Class, Throwable> {
+) -> Result<&'a Class, Throwable> {
     let class = find_class(class_name, vm_stack, heap, metaspace)?;
     let id = class.id;
-    match class.init_state {
-        // 当前执行 <clinit> 时仍持有 Vm 锁，只有本线程能递归进入。
-        InitState::Initialized | InitState::Initializing => return Ok(&mut metaspace.classes[id]),
-        InitState::Failed => {
-            return Err(JvmError::no_class_def_found(
-                class_name,
-                "Could not initialize class",
-                None,
-            )
-            .into());
+    if class.init.initialized() {
+        return Ok(&metaspace.classes[id]);
+    }
+    let init = class.init.clone();
+    let owner = std::thread::current().id();
+    loop {
+        let mut state = init.state.lock().unwrap();
+        match *state {
+            InitState::Initialized => return Ok(&metaspace.classes[id]),
+            InitState::Initializing(thread) if thread == owner => return Ok(&metaspace.classes[id]),
+            InitState::Failed => {
+                return Err(JvmError::no_class_def_found(
+                    class_name,
+                    "Could not initialize class",
+                    None,
+                )
+                .into())
+            }
+            InitState::Loaded => {
+                *state = InitState::Initializing(owner);
+                break;
+            }
+            InitState::Initializing(_) => {
+                // 进入安全点前释放类锁，等待期间 GC 可以扫描当前线程的栈。
+                drop(state);
+                heap.roots.pause(vm_stack, || {
+                    let state = init.state.lock().unwrap();
+                    drop(
+                        init.changed
+                            .wait_while(state, |s| matches!(s, InitState::Initializing(_)))
+                            .unwrap(),
+                    );
+                });
+            }
         }
-        InitState::Loaded => class.init_state = InitState::Initializing,
     }
 
     // 先标记再初始化父类，父类的静态代码也可能访问当前类。
     let result = run_clinit(class_name, vm_stack, heap, metaspace);
     if let Err(error) = result {
-        metaspace.classes[id].init_state = InitState::Failed;
+        metaspace.classes[id].init.finish(InitState::Failed);
         return Err(error);
     }
-    metaspace.classes[id].init_state = InitState::Initialized;
-    Ok(&mut metaspace.classes[id])
+    metaspace.classes[id].init.finish(InitState::Initialized);
+    Ok(&metaspace.classes[id])
 }
 
 fn run_clinit(
@@ -945,7 +998,7 @@ fn run_clinit(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let id = metaspace.class_map[class_name];
+    let id = metaspace.class_id(class_name);
     init_constants(id, vm_stack, heap, metaspace)?;
     let class = &metaspace.classes[id];
     if !class.is_interface() && !class.super_class_name.is_empty() {
@@ -1016,7 +1069,7 @@ fn init_constants(
             }
             _ => return Err(invalid().into()),
         };
-        space.classes[id].field_info.get_mut(&name).unwrap().value = value;
+        *space.classes[id].field_info[&name].value.lock().unwrap() = value;
     }
     Ok(())
 }
@@ -1082,6 +1135,34 @@ mod descriptor_tests {
 #[cfg(test)]
 mod class_file_tests {
     use super::*;
+
+    #[test]
+    fn defining_an_interface_invalidates_other_threads_type_checks() {
+        use crate::interpreter::instructions::opcode_instanceof::assignable;
+        use ConstantPoolInfo as Cp;
+        let mut heap = Heap::with_limit(4096);
+        let mut loader = Metaspace::create();
+        let mut child = Class::new();
+        child.class_name = "Child".into();
+        child.constant_pool = vec![Cp::Unusable, Cp::Class(2), Cp::Utf8("Parent".into())];
+        child.interfaces.push(1);
+        register_class(child, &mut heap, &mut loader).unwrap();
+
+        let mut reader = Metaspace {
+            shared: loader.shared.clone(),
+            classes: loader.classes.share(),
+            ..Metaspace::create()
+        };
+        reader.unloaded_parents.get_mut().insert(
+            "Parent".into(),
+            std::sync::Arc::from(["OldInterface".to_string()]),
+        );
+        assert!(assignable("Child", "OldInterface", &reader).unwrap());
+        let mut parent = Class::new();
+        parent.class_name = "Parent".into();
+        publish_class(parent, &mut heap, &mut loader, true).unwrap();
+        assert!(!assignable("Child", "OldInterface", &reader).unwrap());
+    }
 
     #[test]
     fn every_truncated_prefix_of_a_class_is_a_format_error() {

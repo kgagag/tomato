@@ -56,7 +56,8 @@ pub(super) fn resolve_type(
     } else {
         name.as_str()
     };
-    let class = if let Some(&id) = space.class_map.get(target) {
+    let loaded = space.class_map.read().unwrap().get(target).copied();
+    let class = if let Some(id) = loaded {
         &space.classes[id]
     } else {
         class_loader::find_class(&target.to_owned(), &mut Vec::new(), heap, space)?

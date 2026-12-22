@@ -9,18 +9,31 @@ use crate::runtime::heap::{
 use cranelift_codegen::ir::Type;
 use std::mem::offset_of;
 
-// 堆中的多字节数值为大端序，字段和引用数组元素可能不对齐。
-fn swap(f: &mut FunctionBuilder, value: Value, ty: Type) -> Value {
-    if cfg!(target_endian = "little") && ty != I8 {
-        f.ins().bswap(value)
-    } else {
-        value
-    }
+// 与 Heap::read/write 一样按字段宽度访问，窄字段更新保留同一字中的其它字段。
+fn word(f: &mut FunctionBuilder, ptr: Value, offset: i32) -> (Value, Value) {
+    let addr = f.ins().iadd_imm(ptr, i64::from(offset));
+    let base = f.ins().band_imm(addr, -4);
+    let byte = f.ins().band_imm(addr, 3);
+    let shift = f.ins().ishl_imm(byte, 3);
+    (base, f.ins().ireduce(I32, shift))
+}
+
+// 标记、维度、类型和长度都在同一个不可变的对象头里，只需读一次。
+fn header(f: &mut FunctionBuilder, ptr: Value) -> (Value, Value) {
+    let raw = f.ins().atomic_load(I64, MemFlagsData::new(), ptr);
+    let high = f.ins().ushr_imm(raw, 32);
+    (f.ins().ireduce(I32, raw), f.ins().ireduce(I32, high))
 }
 
 fn load(f: &mut FunctionBuilder, ptr: Value, offset: i32, ty: Type) -> Value {
-    let raw = f.ins().load(ty, MemFlagsData::new(), ptr, offset);
-    swap(f, raw, ty)
+    if ty == I32 || ty == I64 {
+        let addr = f.ins().iadd_imm(ptr, i64::from(offset));
+        return f.ins().atomic_load(ty, MemFlagsData::new(), addr);
+    }
+    let (base, shift) = word(f, ptr, offset);
+    let bits = f.ins().atomic_load(I32, MemFlagsData::new(), base);
+    let value = f.ins().ushr(bits, shift);
+    f.ins().ireduce(ty, value)
 }
 
 fn store(f: &mut FunctionBuilder, ptr: Value, offset: i32, ty: Type, Reg(k, v): Reg) {
@@ -29,8 +42,28 @@ fn store(f: &mut FunctionBuilder, ptr: Value, offset: i32, ty: Type, Reg(k, v): 
         Int if ty != I32 => f.ins().ireduce(ty, v),
         _ => v,
     };
-    let raw = swap(f, raw, ty);
-    f.ins().store(MemFlagsData::new(), raw, ptr, offset);
+    let flags = MemFlagsData::new();
+    if ty == I32 || ty == I64 {
+        let base = f.ins().iadd_imm(ptr, i64::from(offset));
+        f.ins().atomic_store(flags, raw, base);
+        return;
+    }
+    let (base, shift) = word(f, ptr, offset);
+    let raw = f.ins().uextend(I32, raw);
+    let value = f.ins().ishl(raw, shift);
+    let mask = f.ins().iconst(I32, (1i64 << ty.bits()) - 1);
+    let mask = f.ins().ishl(mask, shift);
+    let retry = f.create_block();
+    let done = f.create_block();
+    f.ins().jump(retry, &[]);
+    f.switch_to_block(retry);
+    let old = f.ins().atomic_load(I32, flags, base);
+    let keep = f.ins().band_not(old, mask);
+    let new = f.ins().bor(keep, value);
+    let seen = f.ins().atomic_cas(flags, base, old, new);
+    let success = f.ins().icmp(IntCC::Equal, seen, old);
+    f.ins().brif(success, done, &[], retry, &[]);
+    f.switch_to_block(done);
 }
 
 fn widen(f: &mut FunctionBuilder, raw: Value, k: Kind, ty: Type, signed: bool) -> Reg {
@@ -63,13 +96,10 @@ pub(super) struct ArrayCheck {
     boolean: Option<Value>,
 }
 
-fn primitive_type(f: &mut FunctionBuilder, ptr: Value, flag: Value, fail: Block) -> (Value, Value) {
-    let basic = f.ins().icmp_imm(IntCC::Equal, flag, 0);
-    // 普通对象的头只有 6 字节，确认是基本类型数组后才可读第 7、8 字节。
-    check(f, basic, fail);
-    let rank = load(f, ptr, 6, I8);
-    let one = f.ins().icmp_imm(IntCC::Equal, rank, 1);
-    (one, load(f, ptr, 7, I8))
+fn primitive_array(f: &mut FunctionBuilder, tag: Value, atype: u8) -> Value {
+    // 低 32 位依次为标记 0、维度 1、元素类型、保留位 0。
+    f.ins()
+        .icmp_imm(IntCC::Equal, tag, (i64::from(atype) << 16) | (1 << 8))
 }
 
 impl Output<'_> {
@@ -89,39 +119,27 @@ impl Output<'_> {
         f.switch_to_block(non_null);
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
-        let flag = load(f, ptr, 0, I8);
-        let (one, actual) = primitive_type(f, ptr, flag, fail);
-        let same = f.ins().icmp_imm(IntCC::Equal, actual, i64::from(atype));
-        let ok = f.ins().band(one, same);
+        let (tag, _) = header(f, ptr);
+        let ok = primitive_array(f, tag, atype);
         self.checked(f, ok, fail, r, pc);
         f.ins().jump(done, &[]);
         f.switch_to_block(done);
     }
 
-    // 机器码执行期间持有 Vm 锁，putstatic 会退出机器码，volatile 不会进入这里。
-    // 把读取放到循环外，每次进入机器码重新读一次，不跨调用缓存值或字段地址。
+    // 每次 getstatic 都读取共享值，不能把可变字段提前到循环入口。
     fn static_field(&mut self, f: &mut FunctionBuilder, class: usize, name: String) -> Value {
-        use cranelift_codegen::cursor::{Cursor, FuncCursor};
-        let key = (class, name);
-        if let Some(&reg) = self.statics.get(&key) {
-            return reg;
-        }
         let mut sig = cranelift_codegen::ir::Signature::new(f.func.signature.call_conv);
         sig.params.extend([I64, I32].map(AbiParam::new));
         sig.returns.push(AbiParam::new(I64));
         let sig = f.import_signature(sig);
-        let mut entry = FuncCursor::new(f.func).at_inst(self.entry_jump);
-        let index = entry.ins().iconst(I32, self.operations.len() as i64);
-        self.operations
-            .push(Operation::Static(class, key.1.clone()));
-        let func = entry.ins().iconst(
+        let index = f.ins().iconst(I32, self.operations.len() as i64);
+        self.operations.push(Operation::Static(class, name));
+        let func = f.ins().iconst(
             I64,
             crate::jit::runtime::read_static as *const () as usize as i64,
         );
-        let call = entry.ins().call_indirect(sig, func, &[self.table, index]);
-        let raw = entry.func.dfg.inst_results(call)[0];
-        self.statics.insert(key, raw);
-        raw
+        let call = f.ins().call_indirect(sig, func, &[self.table, index]);
+        f.inst_results(call)[0]
     }
 
     pub(super) fn checked(
@@ -151,18 +169,15 @@ impl Output<'_> {
         let ok = f.ins().band(non_null, valid);
         check(f, ok, fail);
 
-        // 分配后运行时会更新表指针，机器码内不会压缩。表项是有效对象的起始偏移，已释放项为 u32::MAX。
+        // 地址表固定。高 32 位为分配长度，回收后整个表项清零。
         let map = f
             .ins()
             .load(I64, flags, self.table, offset_of!(Runtime, map) as i32);
-        let index = f.ins().ishl_imm(id, 2);
+        let index = f.ins().ishl_imm(id, 3);
         let entry = f.ins().iadd(map, index);
-        let offset = f.ins().load(I32, flags, entry, 0);
-        let offset = f.ins().uextend(I64, offset);
-        let used = f
-            .ins()
-            .load(I64, flags, self.table, offset_of!(Runtime, used) as i32);
-        let live = f.ins().icmp(IntCC::UnsignedLessThan, offset, used);
+        let bits = f.ins().atomic_load(I64, flags, entry);
+        let offset = f.ins().band_imm(bits, u32::MAX as i64);
+        let live = f.ins().icmp_imm(IntCC::NotEqual, bits, 0);
         check(f, live, fail);
         offset
     }
@@ -194,9 +209,8 @@ impl Output<'_> {
         let fail = alternate.unwrap_or_else(|| f.create_block());
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
-        let flag = load(f, ptr, 0, I8);
+        let (flag, actual) = header(f, ptr);
         let object = f.ins().icmp_imm(IntCC::Equal, flag, OBJECT_FLAG as i64);
-        let actual = load(f, ptr, 2, I32);
         let same = f.ins().icmp_imm(IntCC::Equal, actual, class as i64);
         let ok = f.ins().band(object, same);
         if alternate.is_some() {
@@ -227,10 +241,9 @@ impl Output<'_> {
         let fail = f.create_block();
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
-        let flag = load(f, ptr, 0, I8);
+        let (flag, actual) = header(f, ptr);
         let object = f.ins().icmp_imm(IntCC::Equal, flag, OBJECT_FLAG as i64);
         self.checked(f, object, fail, before, pc);
-        let actual = load(f, ptr, 2, I32);
         let same = f.ins().icmp_imm(IntCC::Equal, actual, owner as i64);
         // 同类直接访问。子类沿用元空间的继承关系检查，保留父类字段的偏移。
         let ready = f.create_block();
@@ -286,7 +299,9 @@ impl Output<'_> {
             }
             DataType::Unknown => return None,
         };
-        if offset.checked_add(width.bytes())? > instance_size {
+        if !offset.is_multiple_of(width.bytes())
+            || offset.checked_add(width.bytes())? > instance_size
+        {
             return None;
         }
         let offset = i32::try_from(OBJECT_HEADER_SIZE.checked_add(offset)?).ok()?;
@@ -343,9 +358,8 @@ impl Output<'_> {
             let fail = f.create_block();
             let start = self.offset(f, id, fail);
             let ptr = self.address(f, start);
-            let flag = load(f, ptr, 0, I8);
-            let len = load(f, ptr, 2, I32);
-            let array = f.ins().icmp_imm(IntCC::NotEqual, flag, OBJECT_FLAG as i64);
+            let (tag, len) = header(f, ptr);
+            let array = f.ins().icmp_imm(IntCC::NotEqual, tag, OBJECT_FLAG as i64);
             self.checked(f, array, fail, &before, ins.pc);
             r.stack.push(Reg(Int, len));
             return Some(());
@@ -360,12 +374,12 @@ impl Output<'_> {
             let fail = f.create_block();
             let start = self.offset(f, id, fail);
             let ptr = self.address(f, start);
-            let flag = load(f, ptr, 0, I8);
-            let len = load(f, ptr, 2, I32);
+            let (tag, len) = header(f, ptr);
             // 无符号比较同时拦住负下标。类型和宽度匹配后才计算元素地址。
             let inside = f.ins().icmp(IntCC::UnsignedLessThan, index, len);
             let mut boolean = None;
             let valid = if k == Ref {
+                let flag = f.ins().ireduce(I8, tag);
                 let refs = f
                     .ins()
                     .icmp_imm(IntCC::Equal, flag, REFERENCE_ARRAY_FLAG as i64);
@@ -374,14 +388,13 @@ impl Output<'_> {
                     .icmp_imm(IntCC::Equal, flag, REFERENCE_ARRAY_MULTI_FLAG as i64);
                 f.ins().bor(refs, multi)
             } else {
-                let (one, actual) = primitive_type(f, ptr, flag, fail);
-                let mut same = f.ins().icmp_imm(IntCC::Equal, actual, atype);
+                let mut same = primitive_array(f, tag, atype);
                 if op == 0x33 {
-                    let b = f.ins().icmp_imm(IntCC::Equal, actual, 4);
+                    let b = primitive_array(f, tag, 4);
                     same = f.ins().bor(same, b);
                     boolean = Some(b);
                 }
-                f.ins().band(one, same)
+                same
             };
             let ok = f.ins().band(inside, valid);
             self.checked(f, ok, fail, &before, ins.pc);

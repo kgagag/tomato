@@ -11,7 +11,7 @@ use crate::{
 };
 
 fn offset(space: &Metaspace) -> u32 {
-    space.classes[space.class_map["java/lang/Throwable"]].field_info["backtrace"].offset
+    space.classes[space.class_id("java/lang/Throwable")].field_info["backtrace"].offset
 }
 
 // 类与方法表在 VM 生命周期内稳定。每帧只存 class ID、方法表下标和调用点 pc，
@@ -25,12 +25,12 @@ pub fn capture(
 ) -> Result<(), Throwable> {
     // VM 直接创建的异常（包括反射包装异常）没有执行 Throwable 构造器。
     if !explicit {
-        let fields = &space.classes[space.class_map["java/lang/Throwable"]].field_info;
+        let fields = &space.classes[space.class_id("java/lang/Throwable")].field_info;
         for (field, sentinel) in [
             ("stackTrace", "UNASSIGNED_STACK"),
             ("suppressedExceptions", "SUPPRESSED_SENTINEL"),
         ] {
-            if let Reference(value) = fields[sentinel].value {
+            if let Reference(value) = *fields[sentinel].value.lock().unwrap() {
                 heap.put_field_u32(id, fields[field].offset, value);
             }
         }

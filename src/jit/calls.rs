@@ -46,7 +46,7 @@ impl Runtime<'_> {
         let depth = std::mem::take(&mut self.recursion_left);
         self.links_left -= 1;
         self.calls_left -= 1;
-        // SAFETY: Vm 锁保护所有缓存入口。已核对参数槽，机器码不会触发 GC 或淘汰代码。
+        // SAFETY: 当前线程的缓存持有所有在用入口的 Arc。已核对参数槽，机器码不会触发 GC 或淘汰代码。
         let id = unsafe { (code.entry)(slots.as_mut_ptr(), heap, self) } as usize;
         self.links_left += 1;
         self.recursion_left = depth;

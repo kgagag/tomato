@@ -34,19 +34,21 @@ fn two_stacks_store_their_own_locals_into_one_java_array() {
             });
         }
     });
-    let vm = runtime.lock().unwrap();
-    assert_eq!(vm.heap.get_array_element(array, 0).1, Some(40));
-    assert_eq!(vm.heap.get_array_element(array, 1).1, Some(41));
+    let mut reader = JavaThread::new(runtime, 3);
+    reader.inspect_heap(|heap| {
+        assert_eq!(heap.get_array_element(array, 0).1, Some(40));
+        assert_eq!(heap.get_array_element(array, 1).1, Some(41));
+    });
 }
 
 #[test]
-fn stack_only_bytecode_can_finish_while_another_thread_holds_the_runtime() {
+fn stack_only_bytecode_can_finish_while_another_thread_holds_the_class_registry() {
     // iconst_1, iconst_2, iadd, istore_0, return
     run_while_locked(Vm::create(), entry(vec![0x04, 0x05, 0x60, 0x3b, 0xb1]));
 }
 
 #[test]
-fn repeated_numeric_ldc_w_can_finish_while_another_thread_holds_the_runtime() {
+fn repeated_numeric_ldc_w_can_finish_while_another_thread_holds_the_class_registry() {
     use tomato::classfile::class::{Class, ConstantPoolInfo};
     use tomato::interpreter::instructions::opcode_ldc::ldc;
 
@@ -68,7 +70,8 @@ fn run_while_locked(vm: Vm, frame: StackFrame) {
     let runtime = vm.into_shared();
     let mut worker = JavaThread::new(Arc::clone(&runtime), 1);
     let (done, result) = mpsc::channel();
-    let guard = runtime.lock().unwrap();
+    let loader = JavaThread::new(runtime, 2);
+    let guard = loader.metaspace().class_map.write().unwrap();
     let handle = thread::spawn(move || {
         worker.run(frame).unwrap();
         done.send(()).unwrap();
@@ -76,5 +79,15 @@ fn run_while_locked(vm: Vm, frame: StackFrame) {
     let finished = result.recv_timeout(Duration::from_secs(3));
     drop(guard);
     handle.join().unwrap();
-    finished.expect("stack-only instructions waited for the runtime lock");
+    finished.expect("stack-only instructions waited for the class registry");
+}
+
+#[test]
+fn array_access_can_finish_while_another_thread_registers_a_class() {
+    let mut vm = Vm::create();
+    let array = vm.heap.create_basic_array(10, 1, 1).unwrap() as u32;
+    // aload_0, iconst_0, iconst_1, iastore, aload_0, iconst_0, iaload, pop, return
+    let mut frame = entry(vec![0x2a, 0x03, 0x04, 0x4f, 0x2a, 0x03, 0x2e, 0x57, 0xb1]);
+    frame.local[0] = Reference(array);
+    run_while_locked(vm, frame);
 }

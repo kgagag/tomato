@@ -1,5 +1,4 @@
 use crate::{
-    classfile::class::InitState,
     classloader::class_loader,
     common::{
         error::{JvmError, Throwable},
@@ -24,7 +23,7 @@ pub fn _new(
         return Err(frame.verify_error("Truncated type instruction"));
     };
     let index = u16::from_be_bytes([hi, lo]);
-    let target = if let Some(&id) = metaspace.classes[caller].new_classes.get(&index) {
+    let target = if let Some(&id) = metaspace.classes.cache(caller).new_classes.get(&index) {
         id
     } else {
         let name = metaspace.classes[caller]
@@ -46,11 +45,15 @@ pub fn _new(
             }
             .into());
         }
-        metaspace.classes[caller].new_classes.insert(index, id);
+        metaspace
+            .classes
+            .cache_mut(caller)
+            .new_classes
+            .insert(index, id);
         id
     };
     // 解析成功不代表初始化成功，尤其是 <clinit> 递归执行 new 时。
-    if metaspace.classes[target].init_state != InitState::Initialized {
+    if !metaspace.classes[target].init.initialized() {
         let name = metaspace.classes[target].class_name.clone();
         class_loader::init_class(&name, vm_stack, heap, metaspace)?;
     }

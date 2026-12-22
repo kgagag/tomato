@@ -1,4 +1,8 @@
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    sync::{atomic::AtomicUsize, Arc, Mutex, RwLock},
+};
 
 use crate::{
     classfile::class::{Class, FieldInfo, MethodIndex, MethodInfo},
@@ -8,21 +12,38 @@ use crate::{
 #[derive(Debug)]
 pub struct Metaspace {
     pub(crate) jit: Option<Box<crate::jit::Jit>>,
+    pub(crate) shared: Arc<SharedMetadata>,
     pub threads: Arc<super::threads::Threads>,
     pub(crate) start_time: std::time::SystemTime,
     pub(crate) uptime: std::time::Instant,
     pub vm_options: Vec<String>,
-    pub classes: Vec<Class>,
-    pub class_map: HashMap<String, usize>,
+    pub classes: super::classes::Classes,
     // 和 classes 使用相同的类编号，按目标类型名缓存判断结果。
+    pub(crate) type_version: Cell<usize>,
     pub(crate) type_checks: RefCell<Vec<HashMap<String, bool>>>,
     // 未加载的类只记住直接父接口和父类名，不保留整个 class 文件。
     pub(crate) unloaded_parents: RefCell<HashMap<String, Arc<[String]>>>,
-    // 每条 invokedynamic 指令首次链接后，缓存目标类或链接错误。
-    pub(crate) dynamic_sites: HashMap<(usize, u16, usize), Result<usize, Throwable>>,
     // Native 可能在执行期间加载新类，不能跨调用借用 classes 中的 MethodInfo。
-    native_methods: HashMap<MethodIndex, Arc<MethodInfo>>,
-    pub method_area: HashMap<String, MethodIndex>,
+    pub(crate) native_methods: HashMap<MethodIndex, Arc<MethodInfo>>,
+}
+
+impl std::ops::Deref for Metaspace {
+    type Target = SharedMetadata;
+    fn deref(&self) -> &SharedMetadata {
+        &self.shared
+    }
+}
+
+type DynamicSites = HashMap<(usize, u16, usize), Result<usize, Throwable>>;
+
+#[derive(Debug, Default)]
+pub struct SharedMetadata {
+    pub(crate) definitions: AtomicUsize,
+    pub(crate) code: crate::jit::CodeCache,
+    pub class_map: RwLock<HashMap<String, usize>>,
+    // 每条 invokedynamic 指令首次链接后，缓存目标类或链接错误。
+    pub(crate) dynamic_sites: Arc<Mutex<DynamicSites>>,
+    pub method_area: RwLock<HashMap<String, MethodIndex>>,
 }
 
 impl Metaspace {
@@ -34,14 +55,17 @@ impl Metaspace {
             start_time: std::time::SystemTime::now(),
             uptime: std::time::Instant::now(),
             vm_options: Vec::new(),
-            classes: vec![],
-            class_map: HashMap::new(),
+            classes: Default::default(),
+            shared: Default::default(),
+            type_version: Cell::default(),
             type_checks: RefCell::default(),
             unloaded_parents: RefCell::default(),
             native_methods: HashMap::new(),
-            method_area: HashMap::new(),
-            dynamic_sites: HashMap::new(),
         }
+    }
+
+    pub fn class_id(&self, name: &str) -> usize {
+        self.class_map.read().unwrap()[name]
     }
 
     pub fn get_field_tuple(
@@ -67,14 +91,20 @@ impl Metaspace {
         field_name: &str,
         descriptor: &str,
     ) -> Result<(&Class, &FieldInfo), Throwable> {
-        let id = self.class_map.get(class_name).ok_or_else(|| {
-            crate::common::error::JvmError::no_class_def_found(
-                class_name,
-                "Field owner not loaded",
-                None,
-            )
-        })?;
-        let owner = &self.classes[*id];
+        let id = self
+            .class_map
+            .read()
+            .unwrap()
+            .get(class_name)
+            .copied()
+            .ok_or_else(|| {
+                crate::common::error::JvmError::no_class_def_found(
+                    class_name,
+                    "Field owner not loaded",
+                    None,
+                )
+            })?;
+        let owner = &self.classes[id];
         let mut class = owner;
         loop {
             if let Some(field) = class
@@ -118,7 +148,7 @@ impl Metaspace {
         descriptor: &str,
     ) -> Option<MethodIndex> {
         let key = format!("{class_name}.{method_name}.{descriptor}");
-        self.method_area.get(&key).copied()
+        self.method_area.read().unwrap().get(&key).copied()
     }
 
     pub(crate) fn lookup_method(
@@ -155,7 +185,7 @@ impl Metaspace {
         method_name: &str,
         descriptor: &str,
     ) -> (Option<&MethodInfo>, &Class) {
-        let id = self.class_map[class_name];
+        let id = self.class_id(class_name);
         match self.lookup_method(id, method_name, descriptor) {
             Some(index) => (
                 Some(self.method_at(index)),
@@ -170,18 +200,30 @@ impl Metaspace {
      */
     pub fn get_field_value_from_root(
         &mut self,
-        class_name: &String,
+        class_name: &str,
         field_name: &String,
     ) -> Result<StackFrameValue, Throwable> {
-        let class_id = self.class_map.get(class_name).unwrap();
-        let mut class = &self.classes[*class_id];
+        let class_id = self.class_id(class_name);
+        let mut class = &self.classes[class_id];
         if class.field_info.contains_key(field_name) {
-            return Ok(class.field_info.get(field_name).unwrap().value);
+            return Ok(*class
+                .field_info
+                .get(field_name)
+                .unwrap()
+                .value
+                .lock()
+                .unwrap());
         }
         while !class.field_info.contains_key(field_name) {
             class = &self.classes[class.super_class_id];
             if class.field_info.contains_key(field_name) {
-                return Ok(class.field_info.get(field_name).unwrap().value);
+                return Ok(*class
+                    .field_info
+                    .get(field_name)
+                    .unwrap()
+                    .value
+                    .lock()
+                    .unwrap());
             }
             if class.super_class_name.is_empty() {
                 break;
@@ -189,7 +231,7 @@ impl Metaspace {
         }
         Err(Throwable::Error(
             crate::common::error::JvmError::NoSuchFieldError {
-                class_name: class_name.clone(),
+                class_name: class_name.to_owned(),
                 field_name: field_name.clone(),
                 field_descriptor: None,
                 message: "NoSuchFieldError".to_string(),
@@ -199,15 +241,15 @@ impl Metaspace {
 
     pub fn put_field_value_to_root(
         &mut self,
-        class_name: &String,
+        class_name: &str,
         field_name: &String,
         value: StackFrameValue,
     ) -> Result<(), Throwable> {
-        let mut id = self.class_map[class_name];
+        let mut id = self.class_id(class_name);
         loop {
-            let class = &mut self.classes[id];
-            if let Some(field) = class.field_info.get_mut(field_name) {
-                field.value = value;
+            let class = &self.classes[id];
+            if let Some(field) = class.field_info.get(field_name) {
+                *field.value.lock().unwrap() = value;
                 return Ok(());
             }
             if class.super_class_name.is_empty() {
@@ -217,7 +259,7 @@ impl Metaspace {
         }
         Err(Throwable::Error(
             crate::common::error::JvmError::NoSuchFieldError {
-                class_name: class_name.clone(),
+                class_name: class_name.to_owned(),
                 field_name: field_name.clone(),
                 field_descriptor: None,
                 message: "NoSuchFieldError".to_string(),
@@ -227,6 +269,8 @@ impl Metaspace {
 
     pub fn is_subclass(&self, class_name: &str, parent: &str) -> bool {
         self.class_map
+            .read()
+            .unwrap()
             .get(class_name)
             .is_some_and(|&id| self.is_subclass_of(id, parent))
     }

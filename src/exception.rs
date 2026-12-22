@@ -54,9 +54,9 @@ pub fn reserve_oom(heap: &mut Heap, metaspace: &mut Metaspace) -> Result<(), Thr
     let name = "java/lang/OutOfMemoryError".into();
     let class_id = init_class(&name, &mut Vec::new(), heap, metaspace)?.id;
     let id = heap.alloc(&[], metaspace).object(class_id)? as u32;
-    let fields = &metaspace.classes[metaspace.class_map["java/lang/Throwable"]].field_info;
+    let fields = &metaspace.classes[metaspace.class_id("java/lang/Throwable")].field_info;
     heap.put_field_u32(id, fields["cause"].offset, id);
-    heap.roots.emergency = Some(id);
+    heap.roots.world.emergency.set(id).unwrap();
     Ok(())
 }
 
@@ -112,7 +112,7 @@ fn materialize(
         Throwable::Error(JvmError::StackOverflowError { .. }) => 0,
         _ => java::create_string_object(error.message(), stack, heap, metaspace)?,
     };
-    let fields = &metaspace.classes[metaspace.class_map["java/lang/Throwable"]].field_info;
+    let fields = &metaspace.classes[metaspace.class_id("java/lang/Throwable")].field_info;
     heap.put_field_u32(id, fields["detailMessage"].offset, message);
     heap.put_field_u32(id, fields["cause"].offset, id);
     crate::native::native_throwable::capture(id, stack, heap, metaspace, false)?;
@@ -154,9 +154,9 @@ pub fn dispatch(
 ) -> Result<(), Throwable> {
     let mut id = match materialize(error, stack, heap, metaspace) {
         Err(Throwable::Error(JvmError::OutOfMemoryError { .. }))
-            if heap.roots.emergency.is_some() =>
+            if heap.roots.world.emergency.get().is_some() =>
         {
-            heap.roots.emergency.unwrap()
+            *heap.roots.world.emergency.get().unwrap()
         }
         result => result?,
     };

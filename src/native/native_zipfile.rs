@@ -68,11 +68,17 @@ pub(super) fn run(
             let file = File::open(path).map_err(io_error)?;
             let raw = file.try_clone().map_err(io_error)?;
             let zip = ZipArchive::new(file).map_err(|e| io_error(e.into()))?;
-            heap.archives.insert(id, Archive { zip, raw });
+            heap.archives
+                .lock()
+                .unwrap()
+                .insert(id, Archive { zip, raw });
             Long(id.into())
         }
         "close" => {
-            heap.archives.remove(&(frame.pop_long()? as u32));
+            heap.archives
+                .lock()
+                .unwrap()
+                .remove(&(frame.pop_long()? as u32));
             return Ok(());
         }
         "freeEntry" => {
@@ -83,7 +89,8 @@ pub(super) fn run(
         }
         "getTotal" | "getManifestNum" | "startsWithLOC" | "getCommentBytes" => {
             let id = frame.pop_long()? as u32;
-            let zip = &heap.archives.get(&id).ok_or_else(invalid)?.zip;
+            let archives = heap.archives.lock().unwrap();
+            let zip = &archives.get(&id).ok_or_else(invalid)?.zip;
             match op {
                 "getTotal" => Int(zip.len() as i32),
                 "getManifestNum" => Int(zip
@@ -93,13 +100,15 @@ pub(super) fn run(
                 "startsWithLOC" => Int((!zip.is_empty() && zip.offset() == 0) as i32),
                 _ => {
                     let bytes = zip.comment().to_vec();
+                    drop(archives);
                     array(stack, heap, space, &bytes)?
                 }
             }
         }
         "getMetaInfEntryNames" => {
             let id = pop_ref(frame)?;
-            let zip = &heap.archives.get(&id).ok_or_else(invalid)?.zip;
+            let archives = heap.archives.lock().unwrap();
+            let zip = &archives.get(&id).ok_or_else(invalid)?.zip;
             let names: Vec<_> = zip
                 .file_names()
                 .filter(|name| {
@@ -108,7 +117,8 @@ pub(super) fn run(
                 })
                 .map(str::to_owned)
                 .collect();
-            let class = space.class_map["java/lang/String"];
+            drop(archives);
+            let class = space.class_id("java/lang/String");
             let dest =
                 heap.alloc(stack, space)
                     .reference_array(class as u32, names.len() as u32, 1, 12)?
@@ -122,7 +132,8 @@ pub(super) fn run(
         "getNextEntry" => {
             let index = frame.pop_int()? as usize;
             let id = frame.pop_long()? as u32;
-            let zip = &heap.archives.get(&id).ok_or_else(invalid)?.zip;
+            let archives = heap.archives.lock().unwrap();
+            let zip = &archives.get(&id).ok_or_else(invalid)?.zip;
             Long(if index < zip.len() {
                 (id as i64) << 32 | index as i64
             } else {
@@ -137,7 +148,8 @@ pub(super) fn run(
                 .map(|i| heap.get_basic_array_element(bytes, i).1.unwrap() as u8)
                 .collect();
             let name = String::from_utf8(name).map_err(|_| invalid())?;
-            let zip = &heap.archives.get(&id).ok_or_else(invalid)?.zip;
+            let archives = heap.archives.lock().unwrap();
+            let zip = &archives.get(&id).ok_or_else(invalid)?.zip;
             let mut index = zip.index_for_name(&name);
             if index.is_none() && slash {
                 index = zip.index_for_name(&(name + "/"));
@@ -152,7 +164,8 @@ pub(super) fn run(
             if (handle >> 32) as u32 != id {
                 return Err(invalid());
             }
-            let Archive { zip, raw } = heap.archives.get_mut(&id).ok_or_else(invalid)?;
+            let mut archives = heap.archives.lock().unwrap();
+            let Archive { zip, raw } = archives.get_mut(&id).ok_or_else(invalid)?;
             let entry = zip
                 .by_index_raw(handle as u32 as usize)
                 .map_err(|e| io_error(e.into()))?;
@@ -181,7 +194,8 @@ pub(super) fn run(
             };
             let handle = frame.pop_long()?;
             let id = (handle >> 32) as u32;
-            let Archive { zip, raw } = heap.archives.get_mut(&id).ok_or_else(invalid)?;
+            let mut archives = heap.archives.lock().unwrap();
+            let Archive { zip, raw } = archives.get_mut(&id).ok_or_else(invalid)?;
             let entry = zip
                 .by_index_raw(handle as u32 as usize)
                 .map_err(|e| io_error(e.into()))?;
@@ -215,6 +229,7 @@ pub(super) fn run(
                     }
                     .to_vec();
                     drop(entry);
+                    drop(archives);
                     array(stack, heap, space, &bytes)?
                 }
                 _ => unreachable!(),

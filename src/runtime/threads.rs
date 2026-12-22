@@ -1,12 +1,12 @@
 //! Java 监视器和线程状态共用一把短时锁。等待条件时释放它，
-//! 唤醒后重新检查各自的条件。这里绝不在持锁期间获取 Vm 锁。
+//! 唤醒后重新检查各自的条件。
 use std::{
     collections::HashMap,
     sync::{Arc, Condvar, Mutex, OnceLock, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use super::vm::{JavaThread, SharedRuntime, Vm};
+use super::vm::{JavaThread, Runtime, SharedRuntime};
 use crate::common::{
     error::{Exception, JvmError, Throwable},
     stack_frame::StackFrame,
@@ -14,7 +14,7 @@ use crate::common::{
 
 #[derive(Default, Debug)]
 pub struct Threads {
-    runtime: OnceLock<Weak<Mutex<Vm>>>,
+    runtime: OnceLock<Weak<Runtime>>,
     main: OnceLock<u32>,
     table: Mutex<Table>,
     changed: Condvar,
@@ -54,6 +54,25 @@ struct Monitor {
 }
 
 impl Table {
+    fn try_enter(&mut self, id: u32, object: u32) -> bool {
+        if let Some(lock) = self.monitors.get_mut(&object) {
+            if lock.owner != id {
+                return false;
+            }
+            lock.depth += 1;
+        } else {
+            self.monitors.insert(
+                object,
+                Monitor {
+                    owner: id,
+                    depth: 1,
+                    contended: false,
+                },
+            );
+        }
+        true
+    }
+
     fn set_state(&mut self, id: u32, state: State) {
         if let Some(thread) = self.live.get_mut(&id) {
             thread.state = state;
@@ -224,33 +243,19 @@ impl Threads {
         self.table.lock().unwrap().check_owner(id, object).is_ok()
     }
 
-    pub(crate) fn enter(&self, id: u32, object: u32, nested: bool) -> Result<(), Throwable> {
+    // 无竞争和同线程重入时直接返回。确实需要等待才交出 GC 根。
+    pub(crate) fn try_enter(&self, id: u32, object: u32) -> bool {
+        self.table.lock().unwrap().try_enter(id, object)
+    }
+
+    pub(crate) fn wait_enter(&self, id: u32, object: u32) {
         let mut table = self.table.lock().unwrap();
-        while let Some(lock) = table.monitors.get_mut(&object) {
-            if lock.owner == id {
-                lock.depth += 1;
-                return Ok(());
-            }
-            if nested {
-                return Err(Exception::UnsupportedOperationException(
-                    "Contended monitor during nested class initialization".into(),
-                )
-                .into());
-            }
-            lock.contended = true;
+        while !table.try_enter(id, object) {
+            table.monitors.get_mut(&object).unwrap().contended = true;
             table.set_state(id, State::Blocked);
             table = self.changed.wait(table).unwrap();
         }
         table.set_state(id, State::Runnable);
-        table.monitors.insert(
-            object,
-            Monitor {
-                owner: id,
-                depth: 1,
-                contended: false,
-            },
-        );
-        Ok(())
     }
 
     pub(crate) fn exit(&self, id: u32, object: u32) -> Result<(), Throwable> {
@@ -287,13 +292,7 @@ impl Threads {
         }
     }
 
-    pub(crate) fn park(
-        &self,
-        id: u32,
-        absolute: bool,
-        time: i64,
-        nested: bool,
-    ) -> Result<(), Throwable> {
+    pub(crate) fn park(&self, id: u32, absolute: bool, time: i64) -> Result<(), Throwable> {
         let start = Instant::now();
         let mut table = self.table.lock().unwrap();
         loop {
@@ -317,12 +316,6 @@ impl Threads {
             let timed = absolute || time != 0;
             if timed && left.is_zero() {
                 break;
-            }
-            if nested {
-                return Err(Exception::UnsupportedOperationException(
-                    "Blocking park during nested class initialization".into(),
-                )
-                .into());
             }
             thread.state = State::Parked { timed };
             table = if timed {
@@ -422,8 +415,8 @@ mod tests {
     fn thread_exit_waits_for_last_unlock_of_thread_object() {
         let threads = Arc::new(Threads::default());
         threads.register(2, false);
-        threads.enter(1, 2, false).unwrap();
-        threads.enter(1, 2, false).unwrap();
+        assert!(threads.try_enter(1, 2));
+        assert!(threads.try_enter(1, 2));
         let worker = threads.clone();
         let (done, finished) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {

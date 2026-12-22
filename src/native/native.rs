@@ -43,7 +43,7 @@ pub(crate) fn run_shared_native(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    // Native 没有单独的 Java 栈帧。先保存参数和锁对象，交还 Vm 锁后再竞争监视器。
+    // Native 没有单独的 Java 栈帧。先保存参数和锁对象，在安全点竞争监视器。
     if MethodAccessFlag::Synchronized.is_set(method.access_flag) {
         let caller = vm_stack.last().ok_or_else(|| {
             JvmError::class_format(&method.class_name, "Missing native caller", None)
@@ -324,7 +324,7 @@ fn invoke_native(
             let loader = if vm_stack.iter().rev().any(|frame| {
                 crate::classloader::class_loader::bootstrap_jar(&frame.class_name).is_none()
             }) {
-                metaspace.classes[metaspace.class_map["java/lang/ClassLoader"]].field_info["scl"].value
+                *metaspace.classes[metaspace.class_id("java/lang/ClassLoader")].field_info["scl"].value.lock().unwrap()
             } else {
                 StackFrameValue::Null
             };
@@ -362,7 +362,7 @@ fn invoke_native(
             Ok(())
         }
         ("java/util/concurrent/atomic/AtomicLong", "VMSupportsCS8", "()Z") => {
-            // 比较和写入在同一次持有 VM 锁期间完成，支持 64 位 CAS。
+            // CAS 与普通读写使用相同宽度的原子单元。
             vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Int(1));
             Ok(())
         }

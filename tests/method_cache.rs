@@ -20,7 +20,7 @@ fn repeated_call_uses_cached_location_but_still_checks_initialization() {
     let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
     let mut class = Class::new();
     class.class_name = "java/lang/System".into();
-    class.init_state = InitState::Initialized;
+    class.init.finish(InitState::Initialized);
     class.constant_pool = vec![
         Cp::Integer(0),
         Cp::Methodref(2, 4),
@@ -43,8 +43,12 @@ fn repeated_call_uses_cached_location_but_still_checks_initialization() {
         method_name: String::new(),
         descriptor: String::new(),
     });
-    parse_method_field(&mut class, &mut space.method_area).unwrap();
-    space.class_map.insert(class.class_name.clone(), 0);
+    parse_method_field(&mut class, &mut space.method_area.write().unwrap()).unwrap();
+    space
+        .class_map
+        .write()
+        .unwrap()
+        .insert(class.class_name.clone(), 0);
     let mut stack = vec![StackFrame::new(
         0,
         4,
@@ -58,11 +62,11 @@ fn repeated_call_uses_cached_location_but_still_checks_initialization() {
 
     invokestatic(&mut stack, heap, space).unwrap();
     // 移除字符串索引后，另一条引用同一常量池项的指令仍能找到这个方法。
-    space.method_area.clear();
+    space.method_area.write().unwrap().clear();
     invokestatic(&mut stack, heap, space).unwrap();
     assert!(matches!(stack[0].op_stack.as_slice(), [Long(_), Long(_)]));
 
-    space.classes[0].init_state = InitState::Failed;
+    space.classes[0].init.finish(InitState::Failed);
     assert!(matches!(
         invokestatic(&mut stack, heap, space),
         Err(Throwable::Error(JvmError::NoClassDefFoundError { .. }))
@@ -104,8 +108,12 @@ fn parent_and_child() -> Vm {
             method_name: String::new(),
             descriptor: String::new(),
         });
-        parse_method_field(&mut class, &mut space.method_area).unwrap();
-        space.class_map.insert(name.into(), class.id);
+        parse_method_field(&mut class, &mut space.method_area.write().unwrap()).unwrap();
+        space
+            .class_map
+            .write()
+            .unwrap()
+            .insert(name.into(), class.id);
         space.classes.push(class);
     }
     vm
@@ -122,7 +130,11 @@ fn invokespecial_starts_at_the_direct_parent_even_when_the_reference_names_an_an
     caller.super_class_id = 1;
     caller.super_class_name = "Child".into();
     caller.constant_pool = space.classes[1].constant_pool.clone();
-    space.class_map.insert(caller.class_name.clone(), caller.id);
+    space
+        .class_map
+        .write()
+        .unwrap()
+        .insert(caller.class_name.clone(), caller.id);
     space.classes.push(caller);
 
     let object = Reference(heap.create_object(&space.classes[2]).unwrap() as u32);
@@ -191,7 +203,7 @@ fn cached_override_shares_code_but_keeps_each_frames_state() {
     previous.pc = 1;
 
     // 如果只缓存 Parent.run 的声明，这次会找不到 Child.run 的实现。
-    space.method_area.clear();
+    space.method_area.write().unwrap().clear();
     stack[0].op_stack.push(second);
     invokevirtual(&mut stack, heap, space).unwrap();
     let current = &stack[1];
@@ -208,10 +220,12 @@ fn cached_static_call_still_checks_reference_arguments() {
     let mut vm = parent_and_child();
     let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
     let parent = &mut space.classes[0];
-    parent.init_state = InitState::Initialized;
+    parent.init.finish(InitState::Initialized);
     parent.constant_pool[6] = Cp::Utf8("([I)V".into());
     parent.method_info[0].access_flag |= MethodAccessFlag::Static as u16;
-    parse_method_field(parent, &mut space.method_area).unwrap();
+    let mut methods = std::collections::HashMap::new();
+    parse_method_field(parent, &mut methods).unwrap();
+    space.method_area.write().unwrap().extend(methods);
     let mut stack = vec![StackFrame::new(
         0,
         1,

@@ -67,17 +67,19 @@ pub fn define_class(
     let name = frame.pop_reference()?;
     frame.pop_reference()?; // Tomato 共用一张类表。
     let name = java::convert_to_rust_string(name, stack, heap, space)?.replace('.', "/");
-    crate::classloader::class_loader::define_class(&name, bytes, stack, heap, space)?;
     // 只信任 JDK 自己生成的序列化构造器，普通应用类即使同名也不享有权限。
-    if op == "defineClass"
+    let serialization = op == "defineClass"
         && stack.len() >= 2
         && stack[stack.len() - 1].class_name == "sun/reflect/ClassDefiner"
-        && stack[stack.len() - 2].class_name == "sun/reflect/MethodAccessorGenerator$1"
-    {
-        let class = &mut space.classes[space.class_map[&name]];
-        class.serialization_accessor =
-            class.super_class_name == "sun/reflect/SerializationConstructorAccessorImpl";
-    }
+        && stack[stack.len() - 2].class_name == "sun/reflect/MethodAccessorGenerator$1";
+    crate::classloader::class_loader::define_class(
+        &name,
+        bytes,
+        serialization,
+        stack,
+        heap,
+        space,
+    )?;
     let mirror = java::create_class_object(&name, stack, heap, space)?;
     stack.last_mut().unwrap().op_stack.push(Reference(mirror));
     Ok(())
@@ -278,7 +280,7 @@ fn mirrors(
     heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<u32, Throwable> {
-    let class = space.class_map["java/lang/Class"];
+    let class = space.class_id("java/lang/Class");
     let array = heap
         .alloc(stack, space)
         .reference_array(class as u32, names.len() as u32, 1, 12)? as u32;
@@ -306,7 +308,7 @@ pub fn query(
     let Reference(owner) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Class").into());
     };
-    let offset = space.classes[space.class_map["java/lang/Class"]].field_info["name"].offset;
+    let offset = space.classes[space.class_id("java/lang/Class")].field_info["name"].offset;
     let id = heap
         .get_field_ptr(owner, offset)
         .ok_or_else(|| Exception::null_pointer("Class.name"))?;
@@ -385,7 +387,7 @@ pub fn query(
             None => Null,
             Some((owner, method)) => {
                 let a = heap.alloc(stack, space).reference_array(
-                    space.class_map["java/lang/Object"] as u32,
+                    space.class_id("java/lang/Object") as u32,
                     3,
                     1,
                     12,
@@ -475,7 +477,7 @@ pub fn query(
                     // 未声明运行时注解时，直接缓存空结果，避免为解析空字节调用 SharedSecrets。
                     let collections = "java/util/Collections".to_owned();
                     let c = init_class(&collections, stack, heap, space)?;
-                    if let Reference(empty) = c.field_info["EMPTY_MAP"].value {
+                    if let Reference(empty) = *c.field_info["EMPTY_MAP"].value.lock().unwrap() {
                         refs.push(("declaredAnnotations", empty));
                     }
                 }
@@ -551,7 +553,7 @@ pub(super) fn type_annotations(
         return Err(Exception::null_pointer("Missing member").into());
     };
     let (owner, slot) = super::native_access::member(id, heap, space)?;
-    let class = &space.classes[space.class_map[&owner]];
+    let class = &space.classes[space.class_id(&owner)];
     let attrs = if field {
         class.field_info.values().nth(slot).map(|f| &f.attributes)
     } else {
@@ -578,7 +580,7 @@ pub fn parameters(
     };
     let (owner, slot) = super::native_access::member(executable, heap, space)?;
     let invalid = || Exception::IllegalArgumentException("Invalid MethodParameters".into());
-    let class = &space.classes[space.class_map[&owner]];
+    let class = &space.classes[space.class_id(&owner)];
     let method = class.method_info.get(slot).ok_or_else(invalid)?;
     let Some(data) = attribute(&method.attributes, "MethodParameters") else {
         frame.op_stack.push(Null);

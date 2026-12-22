@@ -23,7 +23,7 @@ fn reference(value: StackFrameValue) -> Result<u32, Throwable> {
 }
 
 pub(super) fn class_name(mirror: u32, heap: &Heap, space: &Metaspace) -> Result<String, Throwable> {
-    let class = &space.classes[space.class_map["java/lang/Class"]];
+    let class = &space.classes[space.class_id("java/lang/Class")];
     let name = heap
         .get_field_ptr(mirror, class.field_info["name"].offset)
         .ok_or_else(invalid)?;

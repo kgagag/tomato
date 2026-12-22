@@ -181,19 +181,21 @@ pub fn file_op(
 
 // 关闭标准流只影响当前虚拟机，不接管宿主机的原始文件描述符。
 fn standard(id: u32, heap: &Heap, space: &Metaspace) -> Option<&'static str> {
-    let fields = &space.classes[space.class_map["java/io/FileDescriptor"]].field_info;
+    let fields = &space.classes[space.class_id("java/io/FileDescriptor")].field_info;
     if heap.get_field_i8(id, fields["closed"].offset) != 0 {
         return None;
     }
     ["in", "out", "err"]
         .into_iter()
-        .find(|key| matches!(fields[*key].value, Reference(fd) if fd == id))
+        .find(|key| matches!(*fields[*key].value.lock().unwrap(), Reference(fd) if fd == id))
 }
 
 pub fn sync(frame: &mut StackFrame, heap: &Heap) -> Result<(), Throwable> {
     let id = pop_ref(frame)?;
     if heap
         .files
+        .lock()
+        .unwrap()
         .get(&id)
         .is_none_or(|file| file.sync_all().is_err())
     {
@@ -204,7 +206,7 @@ pub fn sync(frame: &mut StackFrame, heap: &Heap) -> Result<(), Throwable> {
 
 // valid() 由 JDK 自己判断。仅写入 VM 的描述符编号，绝不暴露宿主机句柄。
 pub(super) fn set_fd(heap: &mut Heap, space: &Metaspace, id: u32, open: bool) {
-    let fields = &space.classes[space.class_map["java/io/FileDescriptor"]].field_info;
+    let fields = &space.classes[space.class_id("java/io/FileDescriptor")].field_info;
     let value = if open { id as i32 } else { -1 };
     heap.put_field_i32(id, fields["fd"].offset, value);
     if let Some(field) = fields.get("handle") {
@@ -259,7 +261,7 @@ pub fn open(
             path: name,
             message: e.to_string(),
         })?;
-    heap.files.insert(fd, file);
+    heap.files.lock().unwrap().insert(fd, file);
     set_fd(heap, metaspace, fd, true);
     Ok(())
 }
@@ -295,13 +297,17 @@ pub fn crc32(frame: &mut StackFrame, heap: &Heap, op: &str) -> Result<(), Throwa
     Ok(())
 }
 
-fn opened(heap: &mut Heap, id: u32) -> Result<&mut File, Throwable> {
+fn opened(heap: &Heap, id: u32) -> Result<File, Throwable> {
     heap.files
-        .get_mut(&id)
-        .ok_or_else(|| Exception::io_error(IOErrorKind::Other, "Stream Closed", None).into())
+        .lock()
+        .unwrap()
+        .get(&id)
+        .ok_or_else(|| Exception::io_error(IOErrorKind::Other, "Stream Closed", None))?
+        .try_clone()
+        .map_err(io_error)
 }
 
-// 在锁内复制句柄及 Java 参数，锁外执行系统调用，再把结果写回栈和堆。
+// 复制句柄及 Java 参数，进入安全点后执行系统调用，再把结果写回栈和堆。
 pub(crate) struct BlockingIo(Box<dyn FnOnce() -> Result<IoResult, Throwable> + Send>);
 
 impl std::fmt::Debug for BlockingIo {
@@ -395,7 +401,8 @@ impl IoResult {
                 }));
             }
             Self::DirectBuffer(offset, bytes, count) => {
-                let dst = super::native_unsafe::buffer(heap, offset)?
+                let mut buffers = heap.buffers.lock().unwrap();
+                let dst = super::native_unsafe::buffer(&mut buffers, offset)?
                     .get_mut(..bytes.len())
                     .ok_or_else(|| {
                         Exception::IllegalArgumentException("Invalid NIO buffer".into())
@@ -419,7 +426,7 @@ pub fn stream_op(
     match op {
         "close0" => {
             let fd = descriptor(frame, heap, metaspace)?;
-            heap.files.remove(&fd);
+            heap.files.lock().unwrap().remove(&fd);
             set_fd(heap, metaspace, fd, false);
         }
         "available" | "available0" => {
@@ -428,7 +435,7 @@ pub fn stream_op(
                 frame.op_stack.push(Int(0));
                 return Ok(());
             }
-            let file = opened(heap, fd)?;
+            let mut file = opened(heap, fd)?;
             let len = file.metadata().map_err(io_error)?.len();
             let left = len.saturating_sub(file.stream_position().map_err(io_error)?);
             frame.op_stack.push(Int(left.min(i32::MAX as u64) as i32));
@@ -458,7 +465,7 @@ pub fn stream_op(
             let mut input: Box<dyn Read + Send> = if standard(fd, heap, metaspace) == Some("in") {
                 Box::new(io::stdin())
             } else {
-                Box::new(opened(heap, fd)?.try_clone().map_err(io_error)?)
+                Box::new(opened(heap, fd)?)
             };
             BlockingIo::defer(frame, move || {
                 if let Some((dst, range)) = destination {
@@ -485,7 +492,7 @@ pub fn stream_op(
                 let mut out: Box<dyn Write + Send> = match standard(fd, heap, metaspace) {
                     Some("out") => Box::new(io::stdout()),
                     Some("err") => Box::new(io::stderr()),
-                    _ => Box::new(opened(heap, fd)?.try_clone().map_err(io_error)?),
+                    _ => Box::new(opened(heap, fd)?),
                 };
                 BlockingIo::defer(frame, move || {
                     out.write_all(&buf)?;

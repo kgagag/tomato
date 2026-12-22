@@ -9,12 +9,12 @@ use crate::{
 };
 
 pub fn create_class_object(
-    class_name: &String,
+    class_name: &str,
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<u32, Throwable> {
-    if let Some(&id) = heap.get_constant_pool_class(class_name) {
+    if let Some(id) = heap.get_constant_pool_class(class_name) {
         return Ok(id);
     }
     // Class.getName 和字节码中的同名字符串常量共享驻留对象。
@@ -46,9 +46,17 @@ pub fn create_class_object(
         let primitive = (class_name.starts_with('[') && element.len() == 1)
             || crate::interpreter::instructions::opcode_instanceof::primitive(element);
         if !primitive && class_loader::bootstrap_jar(element).is_none() {
-            if let Some(&loader) = metaspace.class_map.get("java/lang/ClassLoader") {
-                if let StackFrameValue::Reference(scl) =
-                    metaspace.classes[loader].field_info["scl"].value
+            if let Some(&loader) = metaspace
+                .class_map
+                .read()
+                .unwrap()
+                .get("java/lang/ClassLoader")
+            {
+                if let StackFrameValue::Reference(scl) = *metaspace.classes[loader].field_info
+                    ["scl"]
+                    .value
+                    .lock()
+                    .unwrap()
                 {
                     heap.put_field_reference(
                         obj_id,
@@ -58,8 +66,7 @@ pub fn create_class_object(
                 }
             }
         }
-        heap.put_into_class_constant_pool(class_name.clone(), obj_id);
-        Ok(obj_id)
+        Ok(heap.put_into_class_constant_pool(class_name.to_owned(), obj_id))
     })();
     heap.roots.leave(base);
     result
@@ -134,7 +141,7 @@ pub(crate) fn string_literal(
             heap.intern_string(units, id)
         }
     };
-    heap.roots.literals.insert(id);
+    heap.roots.world.literals.lock().unwrap().insert(id);
     Ok(id)
 }
 

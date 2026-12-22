@@ -18,7 +18,7 @@ pub(super) struct DirectCall {
 impl DirectCall {
     pub fn detect(
         frame: &StackFrame,
-        classes: &[Class],
+        classes: &crate::runtime::classes::Classes,
         input: &[Kind],
         entry: impl FnOnce() -> FuncRef,
     ) -> Option<Self> {
@@ -31,7 +31,7 @@ impl DirectCall {
         }
         let class = classes.get(frame.class)?;
         let method = class.method_info.get(frame.method_id as usize)?;
-        if class.init_state != InitState::Initialized
+        if !class.init.initialized()
             || !MethodAccessFlag::Static.is_set(method.access_flag)
             || method.method_name.starts_with('<')
         {

@@ -36,8 +36,12 @@ fn classes() -> (Vm, u32) {
         // field_info: flags=0, name_index=1, descriptor_index=2, attributes_count=0
         let mut bytes = Cursor::new(vec![0, 0, 0, 1, 0, 2, 0, 0]);
         class.field_info = get_field(&pool, 1, &mut bytes, &class.class_name).unwrap();
-        parse_method_field(&mut class, &mut metaspace.method_area).unwrap();
-        metaspace.class_map.insert(name.into(), class.id);
+        parse_method_field(&mut class, &mut metaspace.method_area.write().unwrap()).unwrap();
+        metaspace
+            .class_map
+            .write()
+            .unwrap()
+            .insert(name.into(), class.id);
         metaspace.classes.push(class);
     }
 
@@ -121,14 +125,17 @@ fn field_opcodes_require_the_matching_static_flag() {
 
     let field = space.classes[0].field_info.get_mut("value").unwrap();
     field.access_flag |= FieldAccessFlag::Static as u16;
-    field.value = Int(7);
+    *field.value.lock().unwrap() = Int(7);
     frames[0].pc = 6;
     frames[0].op_stack = vec![Reference(id)];
     mismatch(getfield(&mut frames, heap, space));
     frames[0].pc = 9;
     frames[0].op_stack = vec![Reference(id), Int(42)];
     mismatch(putfield(&mut frames, heap, space));
-    assert_eq!(space.classes[0].field_info["value"].value, Int(7));
+    assert_eq!(
+        *space.classes[0].field_info["value"].value.lock().unwrap(),
+        Int(7)
+    );
 }
 
 #[test]
@@ -215,7 +222,7 @@ fn cached_instance_field_still_checks_receiver_and_final_write() {
     assert_eq!(frames[0].op_stack.pop(), Some(Int(7)));
 
     // 再查类名会失败。缓存命中仍然要读当前值、检查 null 和 final。
-    space.class_map.clear();
+    space.class_map.write().unwrap().clear();
     heap.put_field_i32(id, offset, 8);
     frames[0].op_stack.push(Reference(id));
     getfield(&mut frames, heap, space).unwrap();
@@ -238,10 +245,10 @@ fn cached_static_read_does_not_authorize_a_final_write() {
     let (mut vm, _) = classes();
     let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
     let parent = &mut space.classes[0];
-    parent.init_state = InitState::Initialized;
+    parent.init.finish(InitState::Initialized);
     let field = parent.field_info.get_mut("value").unwrap();
     field.access_flag = FieldAccessFlag::Static as u16 | FieldAccessFlag::Final as u16;
-    field.value = Int(7);
+    *field.value.lock().unwrap() = Int(7);
 
     // 两条指令共用 Child.value:I，实际字段在 Parent 中。
     let mut frames = vec![StackFrame::new(
@@ -255,21 +262,27 @@ fn cached_static_read_does_not_authorize_a_final_write() {
     )];
     getstatic(&mut frames, heap, space).unwrap();
     assert_eq!(frames[0].op_stack.pop(), Some(Int(7)));
-    space.class_map.clear();
+    space.class_map.write().unwrap().clear();
     frames[0].op_stack.push(Int(42));
     assert!(matches!(
         putstatic(&mut frames, heap, space),
         Err(Throwable::Error(JvmError::IllegalAccessError { .. }))
     ));
-    assert_eq!(space.classes[0].field_info["value"].value, Int(7));
-    assert_eq!(space.classes[1].init_state, InitState::Loaded);
+    assert_eq!(
+        *space.classes[0].field_info["value"].value.lock().unwrap(),
+        Int(7)
+    );
+    assert_eq!(
+        *space.classes[1].init.state.lock().unwrap(),
+        InitState::Loaded
+    );
 }
 
 #[test]
 fn cached_new_reuses_the_class_but_allocates_a_fresh_object() {
     let (mut vm, _) = classes();
     let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
-    space.classes[1].init_state = InitState::Initialized;
+    space.classes[1].init.finish(InitState::Initialized);
     let mut frames = vec![StackFrame::new(
         1,
         2,
@@ -280,7 +293,7 @@ fn cached_new_reuses_the_class_but_allocates_a_fresh_object() {
         "Child".into(),
     )];
     _new(&mut frames, heap, space).unwrap();
-    space.class_map.clear();
+    space.class_map.write().unwrap().clear();
     _new(&mut frames, heap, space).unwrap();
     let [Reference(first), Reference(second)] = frames[0].op_stack[..] else {
         panic!("expected two objects");

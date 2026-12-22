@@ -21,18 +21,18 @@ fn closed() -> Exception {
 }
 
 fn fd(heap: &Heap, space: &Metaspace, owner: u32) -> Result<u32, Throwable> {
-    let fields = &space.classes[space.class_map["java/net/SocketImpl"]].field_info;
+    let fields = &space.classes[space.class_id("java/net/SocketImpl")].field_info;
     heap.get_field_ptr(owner, fields["fd"].offset)
         .ok_or_else(|| closed().into())
 }
 
 pub(super) fn ip_address(heap: &Heap, space: &Metaspace, addr: u32) -> Result<IpAddr, Throwable> {
-    let fields = &space.classes[space.class_map["java/net/InetAddress"]].field_info;
+    let fields = &space.classes[space.class_id("java/net/InetAddress")].field_info;
     let holder = heap
         .get_field_ptr(addr, fields["holder"].offset)
         .ok_or_else(closed)?;
     let fields =
-        &space.classes[space.class_map["java/net/InetAddress$InetAddressHolder"]].field_info;
+        &space.classes[space.class_id("java/net/InetAddress$InetAddressHolder")].field_info;
     if heap.get_field_i32(holder, fields["family"].offset) == 1 {
         return Ok(IpAddr::V4(Ipv4Addr::from(
             heap.get_field_i32(holder, fields["address"].offset) as u32,
@@ -47,7 +47,7 @@ pub(super) fn ip_address(heap: &Heap, space: &Metaspace, addr: u32) -> Result<Ip
         .get_field_ptr(addr, fields["holder6"].offset)
         .ok_or_else(closed)?;
     let fields =
-        &space.classes[space.class_map["java/net/Inet6Address$Inet6AddressHolder"]].field_info;
+        &space.classes[space.class_id("java/net/Inet6Address$Inet6AddressHolder")].field_info;
     let bytes = heap
         .get_field_ptr(holder, fields["ipaddress"].offset)
         .ok_or_else(closed)?;
@@ -81,7 +81,7 @@ pub(super) fn address(
     let holder = heap.alloc(stack, space).object(class)? as u32;
     heap.put_field_reference(
         id,
-        space.classes[space.class_map["java/net/InetAddress"]].field_info["holder"].offset,
+        space.classes[space.class_id("java/net/InetAddress")].field_info["holder"].offset,
         holder,
     );
     let fields = &space.classes[class].field_info;
@@ -118,7 +118,7 @@ pub(super) fn address(
             );
             heap.put_field_reference(
                 id,
-                space.classes[space.class_map[owner]].field_info["holder6"].offset,
+                space.classes[space.class_id(owner)].field_info["holder6"].offset,
                 h6,
             );
         }
@@ -139,7 +139,7 @@ pub(super) fn addresses(
         ))
         .into());
     }
-    let class = space.class_map["java/net/InetAddress"] as u32;
+    let class = space.class_id("java/net/InetAddress") as u32;
     let array = heap
         .alloc(stack, space)
         .reference_array(class, ips.len() as u32, 1, 12)? as u32;
@@ -169,16 +169,18 @@ pub(super) fn connected(
         .as_socket()
         .ok_or_else(closed)?;
     let id = fd(heap, space, owner)?;
-    let fields = &space.classes[space.class_map["java/net/SocketImpl"]].field_info;
+    let fields = &space.classes[space.class_id("java/net/SocketImpl")].field_info;
     heap.put_field_i32(owner, fields["localport"].offset, local.port().into());
     heap.put_field_i32(owner, fields["port"].offset, peer.port().into());
     let offset = fields["address"].offset;
-    if !heap.sockets.contains_key(&id) || heap.get_field_ptr(owner, offset).is_none() {
+    if !heap.sockets.lock().unwrap().contains_key(&id)
+        || heap.get_field_ptr(owner, offset).is_none()
+    {
         let addr = address(stack, heap, space, None, peer.ip())?;
         heap.put_field_reference(owner, offset, addr);
     }
     set_fd(heap, space, id, true);
-    heap.sockets.insert(id, stream);
+    heap.sockets.lock().unwrap().insert(id, stream);
     Ok(())
 }
 
@@ -224,7 +226,7 @@ pub fn socket(
             let s = Socket::new(Domain::IPV6, Type::STREAM, None).map_err(io_error)?;
             s.set_only_v6(false).map_err(io_error)?;
             set_fd(heap, space, id, true);
-            heap.sockets.insert(id, s);
+            heap.sockets.lock().unwrap().insert(id, s);
         }
         "socketBind" | "socketConnect" => {
             if desc.ends_with("IZ)V") {
@@ -241,7 +243,8 @@ pub fn socket(
             let owner = pop_ref(frame)?;
             let mut ip = ip_address(heap, space, addr)?;
             let id = fd(heap, space, owner)?;
-            let socket = heap.sockets.get(&id).ok_or_else(closed)?;
+            let sockets = heap.sockets.lock().unwrap();
+            let socket = sockets.get(&id).ok_or_else(closed)?;
             // 延续 Tomato 的本地监听范围。
             if op == "socketBind" && ip.is_unspecified() {
                 ip = Ipv4Addr::LOCALHOST.into();
@@ -264,7 +267,7 @@ pub fn socket(
                     .map_err(io_error)?
                     .as_socket()
                     .ok_or_else(closed)?;
-                let fields = &space.classes[space.class_map["java/net/SocketImpl"]].field_info;
+                let fields = &space.classes[space.class_id("java/net/SocketImpl")].field_info;
                 heap.put_field_i32(owner, fields["localport"].offset, local.port().into());
             } else {
                 let stream = socket.try_clone().map_err(io_error)?;
@@ -280,7 +283,8 @@ pub fn socket(
         }
         "socketAvailable" => {
             let id = fd(heap, space, pop_ref(frame)?)?;
-            let socket = heap.sockets.get(&id).ok_or_else(closed)?;
+            let sockets = heap.sockets.lock().unwrap();
+            let socket = sockets.get(&id).ok_or_else(closed)?;
             #[cfg(unix)]
             let bytes = rustix::io::ioctl_fionread(socket)
                 .map_err(|e| io_error(e.into()))?
@@ -293,6 +297,8 @@ pub fn socket(
             let backlog = frame.pop_int()?;
             let id = fd(heap, space, pop_ref(frame)?)?;
             heap.sockets
+                .lock()
+                .unwrap()
                 .get(&id)
                 .ok_or_else(closed)?
                 .listen(backlog)
@@ -303,6 +309,8 @@ pub fn socket(
             let id = fd(heap, space, pop_ref(frame)?)?;
             let listener = heap
                 .sockets
+                .lock()
+                .unwrap()
                 .get(&id)
                 .ok_or_else(closed)?
                 .try_clone()
@@ -322,6 +330,8 @@ pub fn socket(
             pop_ref(frame)?;
             let mut stream = heap
                 .sockets
+                .lock()
+                .unwrap()
                 .get(&id)
                 .ok_or_else(closed)?
                 .try_clone()
@@ -345,7 +355,7 @@ pub fn socket(
             let how = frame.pop_int()?;
             let id = fd(heap, space, pop_ref(frame)?)?;
             if op == "socketClose0" {
-                if let Some(s) = heap.sockets.remove(&id) {
+                if let Some(s) = heap.sockets.lock().unwrap().remove(&id) {
                     let _ = s.shutdown(std::net::Shutdown::Both);
                 }
                 set_fd(heap, space, id, false);
@@ -356,6 +366,8 @@ pub fn socket(
                     std::net::Shutdown::Write
                 };
                 heap.sockets
+                    .lock()
+                    .unwrap()
                     .get(&id)
                     .ok_or_else(closed)?
                     .shutdown(side)
@@ -368,12 +380,19 @@ pub fn socket(
             let on = set && frame.pop_int()? != 0;
             let option = frame.pop_int()?;
             let id = fd(heap, space, pop_ref(frame)?)?;
-            let s = heap.sockets.get(&id).ok_or_else(closed)?;
+            let s = heap
+                .sockets
+                .lock()
+                .unwrap()
+                .get(&id)
+                .ok_or_else(closed)?
+                .try_clone()
+                .map_err(io_error)?;
             if set {
                 let n = match arg {
                     Reference(o) if matches!(option, 128 | 4097 | 4098) => heap.get_field_i32(
                         o,
-                        space.classes[space.class_map["java/lang/Integer"]].field_info["value"]
+                        space.classes[space.class_id("java/lang/Integer")].field_info["value"]
                             .offset,
                     ),
                     _ => 0,
@@ -418,7 +437,7 @@ pub fn socket(
                         let addr = address(stack, heap, space, None, local.ip())?;
                         heap.put_field_reference(
                             container,
-                            space.classes[space.class_map["java/net/InetAddressContainer"]]
+                            space.classes[space.class_id("java/net/InetAddressContainer")]
                                 .field_info["addr"]
                                 .offset,
                             addr,

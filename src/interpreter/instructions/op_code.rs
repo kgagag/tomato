@@ -11,54 +11,19 @@ use crate::{
         stack_frame::StackFrame,
         value::StackFrameValue::Reference,
     },
-    memory::gc::World,
     native::native_thread::Pause,
-    runtime::{heap::Heap, metaspace::Metaspace, threads::Threads, vm::Vm},
+    runtime::{heap::Heap, metaspace::Metaspace, threads::Threads},
 };
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::sync::Arc;
 
-// 保留旧入口的签名，所有线程都使用所属 Vm 的 GC 安全点。
-pub fn do_opcode(
-    stack: &mut Vec<StackFrame>,
-    runtime: &Mutex<Vm>,
-    _gate: &RwLock<()>,
-) -> Result<(), Throwable> {
-    let vm = runtime.lock().unwrap();
-    let world = vm.heap.roots.world.clone();
-    let jit = vm.metaspace.jit.is_some();
-    drop(vm);
-    run_shared(stack, runtime, &world, jit)
-}
-
-pub(crate) fn run_shared(
-    stack: &mut Vec<StackFrame>,
-    runtime: &Mutex<Vm>,
-    world: &World,
-    jit: bool,
-) -> Result<(), Throwable> {
-    let running = world.gate.read().unwrap();
-    if let Some(frame) = stack.last() {
-        world.threads.set_pending(frame.thread_object, None);
-    }
-    interpret(
-        stack,
-        RuntimeAccess::Shared {
-            runtime,
-            world,
-            running: Some(running),
-        },
-        jit,
-    )
-}
-
-pub(crate) fn do_nested(
+pub(crate) fn do_opcode(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     // 静态初始化通常只执行一次，长循环仍需要按回跳次数触发 JIT。
     let jit = metaspace.jit.is_some();
-    interpret(stack, RuntimeAccess::Borrowed(heap, metaspace), jit)
+    interpret(stack, RuntimeAccess(heap, metaspace), jit)
 }
 
 fn interpret(
@@ -276,30 +241,22 @@ fn interpret(
     Ok(())
 }
 
-// init_class 会同步执行 <clinit>。嵌套解释器借用调用者已有的访问权，
-// 不能在同一线程上再次获取同一把 Mutex。
-enum RuntimeAccess<'a> {
-    Shared {
-        runtime: &'a Mutex<Vm>,
-        world: &'a World,
-        running: Option<RwLockReadGuard<'a, ()>>,
-    },
-    Borrowed(&'a mut Heap, &'a mut Metaspace),
-}
+struct RuntimeAccess<'a>(&'a mut Heap, &'a mut Metaspace);
 
-impl<'a> RuntimeAccess<'a> {
-    fn pause<T>(&mut self, stack: &mut Vec<StackFrame>, wait: impl FnOnce() -> T) -> T {
-        match self {
-            Self::Shared { world, running, .. } => world.pause(running, stack, wait),
-            Self::Borrowed(..) => wait(),
-        }
+impl RuntimeAccess<'_> {
+    fn pause<T>(&self, stack: &[StackFrame], wait: impl FnOnce() -> T) -> T {
+        self.0.roots.pause(stack, wait)
     }
 
-    fn safepoint(&mut self, stack: &mut Vec<StackFrame>) {
-        if let Self::Shared { world, .. } = self {
-            if world.requested.load(std::sync::atomic::Ordering::Acquire) {
-                self.pause(stack, std::thread::yield_now);
-            }
+    fn safepoint(&self, stack: &[StackFrame]) {
+        if self
+            .0
+            .roots
+            .world
+            .requested
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.pause(stack, || ());
         }
     }
 
@@ -312,76 +269,32 @@ impl<'a> RuntimeAccess<'a> {
             &mut Metaspace,
         ) -> Result<T, Throwable>,
     ) -> Result<T, Throwable> {
-        let run = |stack: &mut Vec<StackFrame>, heap: &mut Heap, space: &mut Metaspace| {
-            // 只保护指令尚未放入 Java 栈的对象。完整的栈扫描在 GC 时进行。
-            let base = heap.roots.enter();
-            let result = instruction(stack, heap, space);
-            heap.roots.leave(base);
-            result
-        };
-        match self {
-            Self::Borrowed(heap, space) => run(stack, heap, space),
-            Self::Shared {
-                runtime,
-                world,
-                running,
-            } => {
-                // 等待 Vm 锁时先交出栈，否则持锁的分配线程可能正等我们暂停。
-                let mut guard = match runtime.try_lock() {
-                    Ok(guard) => guard,
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        world.pause(running, stack, || runtime.lock().unwrap())
-                    }
-                    Err(std::sync::TryLockError::Poisoned(_)) => panic!("runtime lock poisoned"),
-                };
-                // 现在由 Vm 锁保护，分配器能直接读取当前栈。
-                running.take();
-                let Vm { heap, metaspace } = &mut *guard;
-                let result = run(stack, heap, metaspace);
-                *running = Some(world.gate.read().unwrap());
-                result
-            }
-        }
-    }
-
-    fn dispatch(&mut self, error: Throwable, stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
-        // athrow 已弹出异常对象。等待 Vm 锁时，GC 仍能从栈帧中找到它。
-        if let (Throwable::JavaObject(id), Some(frame)) = (&error, stack.last_mut()) {
-            frame.throwable_id = *id;
-        }
-        let owner = stack.last().map(|frame| frame.thread_object);
-        let result = self.execute(stack, |stack, heap, space| {
-            if let Throwable::JavaObject(id) = &error {
-                heap.roots.temporary.push(*id);
-                if let Some(frame) = stack.last_mut() {
-                    frame.throwable_id = 0;
-                }
-            }
-            crate::exception::dispatch(error, stack, heap, space)
-        });
-        if let (Self::Shared { world, .. }, Some(owner), Err(Throwable::JavaObject(id))) =
-            (self, owner, &result)
-        {
-            world.threads.set_pending(owner, Some(*id));
-        }
+        let base = self.0.roots.enter();
+        let result = instruction(stack, self.0, self.1);
+        self.0.roots.leave(base);
         result
     }
 
-    fn threads(&self) -> Arc<Threads> {
-        match self {
-            Self::Shared { world, .. } => world.threads.clone(),
-            Self::Borrowed(_, space) => space.threads.clone(),
-        }
+    fn dispatch(&mut self, error: Throwable, stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
+        self.execute(stack, |stack, heap, space| {
+            if let Throwable::JavaObject(id) = &error {
+                heap.roots.temporary.push(*id);
+            }
+            crate::exception::dispatch(error, stack, heap, space)
+        })
     }
 
-    fn monitor(&mut self, stack: &mut Vec<StackFrame>, enter: bool) -> Result<(), Throwable> {
+    fn threads(&self) -> Arc<Threads> {
+        self.1.threads.clone()
+    }
+
+    fn monitor(&mut self, stack: &mut [StackFrame], enter: bool) -> Result<(), Throwable> {
         let frame = stack.last().unwrap();
         let owner = frame.thread_object;
         let object = monitor_object(frame)?;
         let threads = self.threads();
         if enter {
-            let nested = matches!(self, Self::Borrowed(..));
-            self.pause(stack, || threads.enter(owner, object, nested))?;
+            self.acquire(stack, &threads, owner, object);
         } else {
             threads.exit(owner, object)?;
         }
@@ -391,17 +304,17 @@ impl<'a> RuntimeAccess<'a> {
         Ok(())
     }
 
-    fn method_guard(
-        &mut self,
-        stack: &mut Vec<StackFrame>,
-        object: u32,
-    ) -> Result<MethodGuard, Throwable> {
+    fn acquire(&self, stack: &[StackFrame], threads: &Threads, owner: u32, object: u32) {
+        if !threads.try_enter(owner, object) {
+            self.pause(stack, || threads.wait_enter(owner, object));
+        }
+    }
+
+    fn method_guard(&self, stack: &[StackFrame], object: u32) -> MethodGuard {
         let threads = self.threads();
         let owner = stack.last().unwrap().thread_object;
-        let nested = matches!(self, Self::Borrowed(..));
-        self.pause(stack, || {
-            MethodGuard::acquire(threads, owner, object, nested)
-        })
+        self.acquire(stack, &threads, owner, object);
+        MethodGuard::held(threads, owner, object)
     }
 
     fn enter_method(&mut self, stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
@@ -419,7 +332,7 @@ impl<'a> RuntimeAccess<'a> {
             }
             _ => return Ok(()),
         };
-        let guard = self.method_guard(stack, object)?;
+        let guard = self.method_guard(stack, object);
         stack.last_mut().unwrap().method_lock = MethodLock::Held { _guard: guard };
         Ok(())
     }
@@ -452,7 +365,7 @@ impl<'a> RuntimeAccess<'a> {
     fn resume_pause(&mut self, stack: &mut Vec<StackFrame>, pause: Pause) -> Result<(), Throwable> {
         match pause {
             Pause::SynchronizedNative { method, object } => {
-                let _guard = self.method_guard(stack, object)?;
+                let _guard = self.method_guard(stack, object);
                 self.execute(stack, |stack, heap, space| {
                     crate::native::native::run_native_body(&method, stack, heap, space)
                 })?;
@@ -469,16 +382,9 @@ impl<'a> RuntimeAccess<'a> {
             Pause::Park { absolute, time } => {
                 let threads = self.threads();
                 let owner = stack.last().unwrap().thread_object;
-                let nested = matches!(self, Self::Borrowed(..));
-                self.pause(stack, || threads.park(owner, absolute, time, nested))?;
+                self.pause(stack, || threads.park(owner, absolute, time))?;
             }
             Pause::WaitOrSleep { object, millis } => {
-                if matches!(self, Self::Borrowed(..)) && object.is_some() {
-                    return Err(Exception::UnsupportedOperationException(
-                        "wait during nested class initialization".into(),
-                    )
-                    .into());
-                }
                 let threads = self.threads();
                 let owner = stack.last().unwrap().thread_object;
                 self.pause(stack, || threads.wait_or_sleep(owner, object, millis))?;
@@ -488,20 +394,12 @@ impl<'a> RuntimeAccess<'a> {
     }
 }
 
-#[doc(hidden)]
-#[expect(
-    clippy::module_inception,
-    reason = "兼容旧的 op_code::op_code::do_opcode 调用路径"
-)]
-pub mod op_code {
-    pub use super::do_opcode;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::classfile::class::{MethodAccessFlag, MethodInfo};
     use crate::common::{param::DataType, value::StackFrameValue::Int};
+    use crate::runtime::vm::Vm;
 
     // 给已绑定的方法加上 ACC_SYNCHRONIZED，验证执行函数体时确实持有锁。
     fn synchronized_native(owner: &str, name: &str, desc: &str, is_static: bool) -> MethodInfo {
@@ -548,7 +446,7 @@ mod tests {
         frame.local[0] = Reference(object);
         frame.method_lock = MethodLock::Instance;
         let mut stack = vec![frame];
-        let mut runtime = RuntimeAccess::Borrowed(&mut vm.heap, &mut vm.metaspace);
+        let mut runtime = RuntimeAccess(&mut vm.heap, &mut vm.metaspace);
 
         runtime.enter_method(&mut stack).unwrap();
         assert!(threads.holds(7, object));
@@ -567,7 +465,7 @@ mod tests {
             StackFrame::new(0, 2, 0, vec![], "test".into(), "()V".into(), "Test".into());
         frame.thread_object = 7;
         let mut stack = vec![frame];
-        let mut runtime = RuntimeAccess::Borrowed(&mut vm.heap, &mut vm.metaspace);
+        let mut runtime = RuntimeAccess(&mut vm.heap, &mut vm.metaspace);
         for method in [
             synchronized_native(
                 "java/lang/Thread",

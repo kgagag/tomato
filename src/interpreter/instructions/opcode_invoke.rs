@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     classfile::class::{
-        ConstantPoolInfo as Cp, InitState, InvocationKind as Kind, MethodAccessFlag, MethodIndex,
-        MethodInfo, ParameterLayout,
+        ConstantPoolInfo as Cp, InvocationKind as Kind, MethodAccessFlag, MethodIndex, MethodInfo,
+        ParameterLayout,
     },
     classloader::class_loader,
     common::{
@@ -67,7 +67,7 @@ fn default_owner(
     metaspace: &mut Metaspace,
 ) -> Result<Option<String>, Throwable> {
     let mut pending = Vec::new();
-    let mut class = &metaspace.classes[metaspace.class_map[receiver]];
+    let mut class = &metaspace.classes[metaspace.class_id(receiver)];
     loop {
         pending.extend(class.interface_names());
         if class.super_class_name.is_empty() {
@@ -183,7 +183,7 @@ fn instance_methods<'a: 'b, 'b>(
     name: &'b str,
     descriptor: &'b str,
 ) -> impl Iterator<Item = &'a MethodInfo> + 'b {
-    let class = &space.classes[space.class_map[receiver]];
+    let class = &space.classes[space.class_id(receiver)];
     std::iter::successors(Some(class), |c| {
         (!c.super_class_name.is_empty()).then(|| &space.classes[c.super_class_id])
     })
@@ -241,19 +241,22 @@ fn invoke(
     let cp_index = u16::from_be_bytes([hi, lo]) as usize;
     // 同一常量池项的参数布局固定，接收者和实际传入的引用仍需逐次检查。
     if !matches!(
-        metaspace.classes[caller].parameter_layouts.get(cp_index),
+        metaspace
+            .classes
+            .cache(caller)
+            .parameter_layouts
+            .get(cp_index),
         Some(Some(_))
     ) {
         let (_, _, descriptor, _) = method_ref(frame, metaspace, kind, cp_index)?;
         let layout = parameter_layout(descriptor)
             .ok_or_else(|| frame.verify_error("Invalid invocation descriptor"))?;
-        let class = &mut metaspace.classes[caller];
-        class
-            .parameter_layouts
-            .resize_with(class.constant_pool.len(), || None);
+        let pool_len = metaspace.classes[caller].constant_pool.len();
+        let class = metaspace.classes.cache_mut(caller);
+        class.parameter_layouts.resize_with(pool_len, || None);
         class.parameter_layouts[cp_index] = Some(Box::new(layout));
     }
-    let layout = metaspace.classes[caller].parameter_layouts[cp_index]
+    let layout = metaspace.classes.cache(caller).parameter_layouts[cp_index]
         .as_ref()
         .unwrap();
     let is_static = kind == Kind::Static;
@@ -282,7 +285,9 @@ fn invoke(
     };
     let cached = if is_static {
         layout.static_target.filter(|target| {
-            metaspace.classes[target.class_id as usize].init_state == InitState::Initialized
+            metaspace.classes[target.class_id as usize]
+                .init
+                .initialized()
         })
     } else {
         match layout.last_call {
@@ -305,7 +310,7 @@ fn invoke(
         heap,
         metaspace,
     )?;
-    let layout = metaspace.classes[caller].parameter_layouts[cp_index]
+    let layout = metaspace.classes.cache_mut(caller).parameter_layouts[cp_index]
         .as_mut()
         .unwrap();
     if is_static {
@@ -349,7 +354,7 @@ fn resolve_target(
 ) -> Result<MethodIndex, Throwable> {
     let frame = stack.last().unwrap();
     let caller = frame.class;
-    let layout = metaspace.classes[caller].parameter_layouts[cp_index]
+    let layout = metaspace.classes.cache(caller).parameter_layouts[cp_index]
         .as_ref()
         .unwrap();
     let (owner, name, descriptor, interface) = method_ref(frame, metaspace, kind, cp_index)?;
@@ -362,7 +367,7 @@ fn resolve_target(
     // 反序列化时，JDK 生成的访问器会调用第一个非 Serializable 父类的无参构造器。
     let serialization_init =
         name == "<init>" && descriptor == "()V" && metaspace.classes[caller].serialization_accessor;
-    let cache = &metaspace.classes[caller].resolved_methods;
+    let cache = &metaspace.classes.cache(caller).resolved_methods;
     let known_interface = kind == Kind::Interface && layout.interface_resolved;
     let symbols;
     let (owner, name, descriptor, resolved) = if known_interface {
@@ -403,7 +408,7 @@ fn resolve_target(
         if index.is_none() && !is_static && name != "<init>" {
             resolve_interface_method(target, name, descriptor, stack, heap, metaspace)?;
             if kind == Kind::Interface {
-                metaspace.classes[caller].parameter_layouts[cp_index]
+                metaspace.classes.cache_mut(caller).parameter_layouts[cp_index]
                     .as_mut()
                     .unwrap()
                     .interface_resolved = true;
@@ -411,11 +416,10 @@ fn resolve_target(
         }
         // 普通 Methodref 缓存声明位置，重写方法仍按接收者选择。
         if !interface && index.is_some() {
-            let class = &mut metaspace.classes[caller];
+            let pool_len = metaspace.classes[caller].constant_pool.len();
+            let class = metaspace.classes.cache_mut(caller);
             if class.resolved_methods.is_empty() {
-                class
-                    .resolved_methods
-                    .resize(class.constant_pool.len(), None);
+                class.resolved_methods.resize(pool_len, None);
             }
             class.resolved_methods[cp_index] = index;
         }
@@ -485,7 +489,10 @@ fn resolve_target(
             .into());
         }
         if is_static {
-            if metaspace.classes[method.class_id as usize].init_state == InitState::Initialized {
+            if metaspace.classes[method.class_id as usize]
+                .init
+                .initialized()
+            {
                 method
             } else {
                 let declaring = method.class_name.clone();

@@ -41,7 +41,8 @@ fn subtype<'a>(
     if actual == "java/lang/Object" || seen.contains(actual) {
         return Ok(false);
     }
-    let Some(&id) = space.class_map.get(actual) else {
+    let loaded = space.class_map.read().unwrap().get(actual).copied();
+    let Some(id) = loaded else {
         seen.insert(Cow::Owned(actual.to_owned()));
         for name in unloaded_parents(actual, space)?.iter() {
             if subtype(name, target, space, seen)? {
@@ -102,13 +103,20 @@ pub(crate) fn assignable(actual: &str, target: &str, space: &Metaspace) -> Resul
     if target == "java/lang/Object" {
         return Ok(true);
     }
-    let Some(&id) = space.class_map.get(actual) else {
+    let loaded = space.class_map.read().unwrap().get(actual).copied();
+    let Some(id) = loaded else {
         return subtype(actual, target, space, &mut HashSet::new());
     };
     assignable_from_class(id, target, space)
 }
 
 fn assignable_from_class(id: usize, target: &str, space: &Metaspace) -> Result<bool, Throwable> {
+    // 其他线程的 defineClass 可能覆盖之前从 JAR 只读解析的继承关系。
+    let version = space.definitions.load(std::sync::atomic::Ordering::Acquire);
+    if version != space.type_version.get() {
+        space.type_checks.borrow_mut().clear();
+        space.type_version.set(version);
+    }
     if let Some(&answer) = space
         .type_checks
         .borrow()
@@ -150,7 +158,7 @@ pub(crate) fn reference_name(id: u32, heap: &Heap, space: &Metaspace) -> Result<
     if let Some(cid) = cid {
         let base = array_base(id, cid, heap, space);
         name.push('L');
-        name.push_str(base);
+        name.push_str(&base);
         name.push(';');
     } else {
         let letter = b"ZCFDBSIJ"
@@ -169,10 +177,13 @@ fn array_supertype(name: &str) -> bool {
 }
 
 // 数组可能比元素类先创建，这时数组头里的类 ID 只是占位符。
-fn array_base<'a>(id: u32, cid: u32, heap: &'a Heap, space: &'a Metaspace) -> &'a str {
-    heap.unresolved_components
-        .get(&id)
-        .unwrap_or_else(|| &space.classes[cid as usize].class_name)
+fn array_base<'a>(id: u32, cid: u32, heap: &Heap, space: &'a Metaspace) -> Cow<'a, str> {
+    if cid == 0 {
+        if let Some(name) = heap.unresolved_components.lock().unwrap().get(&id) {
+            return Cow::Owned(name.clone());
+        }
+    }
+    Cow::Borrowed(&space.classes[cid as usize].class_name)
 }
 
 // 直接比较数组头中的维数和元素类型，不为每次类型检查拼接数组描述符。
@@ -188,7 +199,7 @@ fn matches_array(
         return Ok(actual_rank > rank && base.is_some_and(array_supertype));
     }
     match (cid, base) {
-        (Some(cid), Some(name)) => assignable(array_base(id, cid, heap, space), name, space),
+        (Some(cid), Some(name)) => assignable(&array_base(id, cid, heap, space), name, space),
         (None, None) => Ok(actual_type == atype),
         _ => Ok(false),
     }
@@ -246,10 +257,10 @@ pub(crate) fn check_store(
 ) -> Result<(), Throwable> {
     let (cid, atype, rank) = heap.get_array_info(array);
     let base = cid.map(|cid| array_base(array, cid, heap, space));
-    let valid = match (rank, base) {
+    let valid = match (rank, base.as_deref()) {
         (1, Some(name)) => matches_reference(value, name, heap, space)?,
         (2.., _) if heap.is_array(value as usize) => {
-            matches_array(value, (rank - 1, atype, base), heap, space)?
+            matches_array(value, (rank - 1, atype, base.as_deref()), heap, space)?
         }
         _ => false,
     };
@@ -333,7 +344,11 @@ mod tests {
         child.class_name = "Child".into();
         child.constant_pool = vec![Cp::Unusable, Cp::Class(2), Cp::Utf8("MissingParent".into())];
         child.interfaces.push(1);
-        space.class_map.insert(child.class_name.clone(), 0);
+        space
+            .class_map
+            .write()
+            .unwrap()
+            .insert(child.class_name.clone(), 0);
         space.classes.push(child);
         assert!(assignable("Child", "Target", &space).is_err());
         assert!(space.type_checks.borrow().is_empty());
@@ -344,7 +359,11 @@ mod tests {
         parent.id = 1;
         parent.constant_pool = vec![Cp::Unusable, Cp::Class(2), Cp::Utf8("Target".into())];
         parent.interfaces.push(1);
-        space.class_map.insert(parent.class_name.clone(), 1);
+        space
+            .class_map
+            .write()
+            .unwrap()
+            .insert(parent.class_name.clone(), 1);
         space.classes.push(parent);
         assert!(assignable("Child", "Target", &space).unwrap());
         assert!(space.type_checks.borrow()[0]["Target"]);

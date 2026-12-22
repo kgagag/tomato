@@ -133,7 +133,7 @@ fn allocate_array(
     if depth == 1 && atype != 12 {
         return heap.alloc(stack, space).basic_array(atype, len, depth);
     }
-    let class_id = name.and_then(|n| space.class_map.get(n)).copied();
+    let class_id = name.and_then(|n| space.class_map.read().unwrap().get(n).copied());
     let array = heap.alloc(stack, space).reference_array(
         class_id.unwrap_or(0) as u32,
         len,
@@ -142,6 +142,8 @@ fn allocate_array(
     )?;
     if let (Some(name), None) = (name, class_id) {
         heap.unresolved_components
+            .lock()
+            .unwrap()
             .insert(array as u32, name.to_owned());
     }
     Ok(array)

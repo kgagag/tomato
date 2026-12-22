@@ -26,18 +26,12 @@ pub(crate) struct MethodGuard {
 }
 
 impl MethodGuard {
-    pub(crate) fn acquire(
-        threads: Arc<Threads>,
-        owner: u32,
-        object: u32,
-        nested: bool,
-    ) -> Result<Self, Throwable> {
-        threads.enter(owner, object, nested)?;
-        Ok(Self {
+    pub(crate) fn held(threads: Arc<Threads>, owner: u32, object: u32) -> Self {
+        Self {
             threads,
             owner,
             object,
-        })
+        }
     }
 }
 

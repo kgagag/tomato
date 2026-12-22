@@ -8,7 +8,7 @@ use crate::{
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 
-// 先在运行时锁内取出参数，再由解释器在锁外等待。
+// 先取出参数，再由解释器公布 GC 根并进入等待。
 #[derive(Debug)]
 pub(crate) enum Pause {
     SynchronizedNative {
@@ -44,7 +44,7 @@ pub(super) fn invoke(
     match op {
         "start0" => {
             let child = receiver(frame)?;
-            let fields = &space.classes[space.class_map["java/lang/Thread"]].field_info;
+            let fields = &space.classes[space.class_id("java/lang/Thread")].field_info;
             let daemon = heap.get_field_i8(child, fields["daemon"].offset) != 0;
             let owner =
                 &space.classes[heap.get_object_class_id(child as usize)? as usize].class_name;
@@ -54,8 +54,12 @@ pub(super) fn invoke(
                 .and_then(create_stack_frame)
                 .ok_or_else(|| Exception::IllegalStateException("Missing Thread.run".into()))?;
             entry.store_local(0, Reference(child))?;
-            space.threads.start(child, daemon, entry)?;
-            heap.put_field_i32(child, fields["threadStatus"].offset, 0x0005);
+            let status = fields["threadStatus"].offset;
+            heap.put_field_i32(child, status, 0x0005);
+            if let Err(error) = space.threads.start(child, daemon, entry) {
+                heap.put_field_i32(child, status, 0);
+                return Err(error);
+            }
         }
         "isAlive" => {
             let target = receiver(frame)?;

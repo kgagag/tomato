@@ -206,13 +206,20 @@ pub(crate) fn link(caller: &Class, index: u16, space: &Metaspace) -> Result<Clas
 
     let object = &space.classes[*space
         .class_map
+        .read()
+        .unwrap()
         .get("java/lang/Object")
         .ok_or_else(invalid)?];
     let mut class = Class::new();
     let mut suffix = space.classes.len();
     loop {
         class.class_name = format!("{}$$Lambda${suffix}", caller.class_name);
-        if !space.class_map.contains_key(&class.class_name) {
+        if !space
+            .class_map
+            .read()
+            .unwrap()
+            .contains_key(&class.class_name)
+        {
             break;
         }
         suffix += 1;
@@ -224,6 +231,7 @@ pub(crate) fn link(caller: &Class, index: u16, space: &Metaspace) -> Result<Clas
     class.super_class_name = object.class_name.clone();
     class.super_class_id = object.id;
     class.instance_size = object.instance_size;
+    class.wide_offsets.clone_from(&object.wide_offsets);
     class.constant_pool.push(Cp::Utf8(String::new())); // 常量池从 1 开始
     let mut builder = Builder {
         class,
@@ -284,7 +292,7 @@ impl Builder {
             attributes: Vec::new(),
             field_name: name.clone(),
             class_name: self.class.class_name.clone(),
-            value: StackFrameValue::Null,
+            value: std::sync::Arc::new(std::sync::Mutex::new(StackFrameValue::Null)),
             descriptor: desc.into(),
             data_type: parse_field_descriptor(desc)?,
             field_index: 0,

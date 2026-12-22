@@ -3,7 +3,7 @@ use crate::{
         error::{JvmError, Throwable},
         stack_frame::create_stack_frame,
     },
-    interpreter::instructions::op_code::do_nested,
+    interpreter::instructions::op_code::do_opcode,
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 
@@ -19,9 +19,12 @@ pub fn invoke(
     } else {
         let id = metaspace
             .class_map
+            .read()
+            .unwrap()
             .get(class_name)
+            .copied()
             .ok_or_else(|| JvmError::no_class_def_found(class_name, "Class not loaded", None))?;
-        metaspace.classes[*id]
+        metaspace.classes[id]
             .method_info
             .iter()
             .find(|m| m.method_name == method_name)
@@ -33,5 +36,5 @@ pub fn invoke(
         JvmError::class_format(class_name, format!("Missing Code for {method_name}"), None)
     })?;
     frame.thread_object = thread_object;
-    do_nested(&mut vec![frame], heap, metaspace)
+    do_opcode(&mut vec![frame], heap, metaspace)
 }

@@ -1,7 +1,6 @@
 //! Java 8 的 invokedynamic。链接发生在第一次执行时，每次调用只传入本次捕获的值。
 use super::opcode_field::write_value;
 use crate::{
-    classfile::class::InitState,
     classloader::{class_loader, lambda},
     common::{
         error::{JvmError, Throwable},
@@ -30,7 +29,9 @@ pub fn invokedynamic(
     let index = u16::from_be_bytes([*hi, *lo]);
     // 同一个常量池项可以被多个不同的调用点引用。
     let site = (frame.class, frame.method_id, frame.pc);
-    let id = if let Some(result) = space.dynamic_sites.get(&site) {
+    let sites = space.dynamic_sites.clone();
+    let mut sites = sites.lock().unwrap();
+    let id = if let Some(result) = sites.get(&site) {
         result.clone()?
     } else {
         let result = lambda::link(&space.classes[frame.class], index, space).and_then(|class| {
@@ -47,11 +48,12 @@ pub fn invokedynamic(
             }
             class_loader::register_class(class, heap, space)
         });
-        space.dynamic_sites.insert(site, result.clone());
+        sites.insert(site, result.clone());
         result?
     };
 
-    if space.classes[id].init_state != InitState::Initialized {
+    drop(sites);
+    if !space.classes[id].init.initialized() {
         let name = space.classes[id].class_name.clone();
         class_loader::init_class(&name, stack, heap, space)?;
     }

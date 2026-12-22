@@ -6,7 +6,7 @@ use crate::common::{param::DataType, value::StackFrameValue};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InitState {
     Loaded,
-    Initializing,
+    Initializing(std::thread::ThreadId),
     Initialized,
     Failed,
 }
@@ -39,16 +39,8 @@ pub(crate) struct ParameterLayout {
     pub parameters: Vec<std::ops::Range<usize>>,
 }
 
-#[derive(Debug, Clone)]
-pub struct Class {
-    pub init_state: InitState,
-    pub(crate) lambda_host: Option<usize>,
-    pub(crate) serialization_accessor: bool,
-    pub magic: u32,
-    pub minor_version: u16,
-    pub major_version: u16,
-    pub constant_pool_count: u16,
-    pub constant_pool: Vec<ConstantPoolInfo>,
+#[derive(Debug, Default)]
+pub(crate) struct Resolution {
     // 按调用方的常量池下标，缓存声明方法的位置。
     pub(crate) resolved_methods: Vec<Option<MethodIndex>>,
     pub(crate) parameter_layouts: Vec<Option<Box<ParameterLayout>>>,
@@ -57,6 +49,18 @@ pub struct Class {
     pub(crate) static_fields: HashMap<u16, (usize, Arc<str>)>,
     // Fieldref 下标 -> 引用的类和解析到的实例字段（可能声明在父类）。
     pub(crate) instance_fields: Vec<Option<Box<InstanceField>>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Class {
+    pub init: Arc<Initialization>,
+    pub(crate) lambda_host: Option<usize>,
+    pub(crate) serialization_accessor: bool,
+    pub magic: u32,
+    pub minor_version: u16,
+    pub major_version: u16,
+    pub constant_pool_count: u16,
+    pub constant_pool: Vec<ConstantPoolInfo>,
     pub access_flags: u16,
     pub this_class: u16,
     pub super_class: u16,
@@ -65,6 +69,7 @@ pub struct Class {
     pub fields_count: u16,
     /// Bytes occupied by inherited and declared instance fields.
     pub instance_size: u32,
+    pub(crate) wide_offsets: Vec<u32>,
     pub field_info: LinkedHashMap<String, FieldInfo>,
     pub methods_count: u16,
     pub method_info: Vec<MethodInfo>,
@@ -74,6 +79,39 @@ pub struct Class {
     pub class_name: String,
     pub super_class_name: String,
     pub super_class_id: usize,
+}
+
+#[derive(Debug)]
+pub struct Initialization {
+    pub state: std::sync::Mutex<InitState>,
+    pub changed: std::sync::Condvar,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl Default for Initialization {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(InitState::Loaded),
+            changed: Default::default(),
+            done: false.into(),
+        }
+    }
+}
+
+impl Initialization {
+    pub fn initialized(&self) -> bool {
+        self.done.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn finish(&self, state: InitState) {
+        let mut guard = self.state.lock().unwrap();
+        *guard = state;
+        self.done.store(
+            state == InitState::Initialized,
+            std::sync::atomic::Ordering::Release,
+        );
+        self.changed.notify_all();
+    }
 }
 
 impl Default for Class {
@@ -107,7 +145,7 @@ impl Class {
 
     pub fn new() -> Self {
         Self {
-            init_state: InitState::Loaded,
+            init: Arc::default(),
             lambda_host: None,
             serialization_accessor: false,
             magic: 0,
@@ -115,11 +153,6 @@ impl Class {
             major_version: 0,
             constant_pool_count: 0,
             constant_pool: Vec::new(),
-            resolved_methods: Vec::new(),
-            parameter_layouts: Vec::new(),
-            new_classes: HashMap::new(),
-            static_fields: HashMap::new(),
-            instance_fields: Vec::new(),
             access_flags: 0,
             this_class: 0,
             super_class: 0,
@@ -127,6 +160,7 @@ impl Class {
             interfaces: Vec::new(),
             fields_count: 0,
             instance_size: 0,
+            wide_offsets: Vec::new(),
             field_info: LinkedHashMap::new(),
             methods_count: 0,
             method_info: Vec::new(),
@@ -219,7 +253,7 @@ pub struct FieldInfo {
     pub attribute_count: u16,
     pub attributes: Vec<AttributeInfo>,
     pub field_name: String,
-    pub value: StackFrameValue,
+    pub value: Arc<std::sync::Mutex<StackFrameValue>>,
     pub data_type: DataType,
     pub descriptor: String,
     pub field_index: u16,

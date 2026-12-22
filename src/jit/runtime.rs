@@ -5,7 +5,7 @@ use super::{
     Cached, MethodIndex, State,
 };
 use crate::{
-    classfile::class::{Class, ConstantPoolInfo as Cp, FieldAccessFlag as Flag, InitState},
+    classfile::class::{Class, ConstantPoolInfo as Cp, FieldAccessFlag as Flag},
     common::param::DataType,
     interpreter::instructions::opcode_instanceof,
     runtime::{heap::Heap, metaspace::Metaspace},
@@ -14,10 +14,10 @@ use crate::{
 // 机器码只在本次调用内使用这些指针，GC 压缩后会从堆重新取得。
 #[repr(C)]
 pub(super) struct Runtime<'a> {
-    pub memory: *mut u8,
-    pub map: *const u32,
+    pub memory: *const std::sync::atomic::AtomicU64,
+    pub map: *const std::sync::atomic::AtomicU64,
     pub count: usize,
-    pub used: usize,
+
     pub recursion_left: u32,
     pub calls_left: u32,
     pub cache: &'a [Cached],
@@ -34,7 +34,7 @@ impl<'a> Runtime<'a> {
             memory: heap.jit_memory(),
             map: heap.address_map.as_ptr(),
             count: heap.address_map.len(),
-            used: heap.used,
+
             recursion_left: 0,
             calls_left: 32_768,
             cache: &[],
@@ -87,19 +87,17 @@ impl Kind {
 
 impl Field {
     pub fn resolve(
-        classes: &[Class],
+        classes: &crate::runtime::classes::Classes,
         caller: &Class,
         index: u16,
         op: u8,
         constructor: bool,
     ) -> Option<(Self, Kind)> {
         if op == 0xb2 {
-            let (id, name) = caller.static_fields.get(&index)?;
+            let (id, name) = classes.cache(caller.id).static_fields.get(&index)?;
             let owner = classes.get(*id)?;
             let field = owner.field_info.get(name.as_ref())?;
-            if owner.init_state != InitState::Initialized
-                || Flag::Volatile.is_set(field.access_flag)
-            {
+            if !owner.init.initialized() || Flag::Volatile.is_set(field.access_flag) {
                 return None;
             }
             return Some((
@@ -124,7 +122,9 @@ impl Field {
         let (owner_id, declaring) =
             if owner == &caller.class_name && caller.field_info.contains_key(name) {
                 (caller.id, caller)
-            } else if let Some(Some(resolved)) = caller.instance_fields.get(index as usize) {
+            } else if let Some(Some(resolved)) =
+                classes.cache(caller.id).instance_fields.get(index as usize)
+            {
                 let declaring = classes
                     .iter()
                     .find(|c| c.class_name == resolved.declaring)?;
@@ -240,7 +240,12 @@ pub(super) extern "C" fn read_static(runtime: &Runtime<'_>, index: u32) -> u64 {
     let Operation::Static(class, name) = &runtime.operations[index as usize] else {
         unreachable!()
     };
-    pack(runtime.space.classes[*class].field_info[name].value)
+    pack(
+        *runtime.space.classes[*class].field_info[name]
+            .value
+            .lock()
+            .unwrap(),
+    )
 }
 
 pub(super) unsafe extern "C" fn access(
@@ -250,7 +255,7 @@ pub(super) unsafe extern "C" fn access(
     id: u32,
     out: *mut u64,
 ) -> i32 {
-    // SAFETY: run 持有 Vm 锁，表、堆和临时槽的生命周期覆盖本次调用。
+    // SAFETY: 运行线程尚未交出栈，GC 不能移动对象。表和临时槽归该线程独占。
     let (heap, runtime) = unsafe { (&mut *heap, &mut *runtime) };
     // SAFETY: out 是本次 JIT 入口持有的完整参数区，最后一槽保存循环预算。
     let slots = unsafe { &mut *out.cast::<[u64; SLOTS + 1]>() };
@@ -263,13 +268,6 @@ pub(super) unsafe extern "C" fn access(
     let Some(result) = op.apply(heap, runtime.space, id, &slots[..SLOTS]) else {
         return 0;
     };
-    // 分配可能使地址表扩容，后续指令必须看见新对象和新表。
-    runtime.memory = heap.jit_memory();
-    if runtime.used != heap.used {
-        runtime.map = heap.address_map.as_ptr();
-        runtime.count = heap.address_map.len();
-        runtime.used = heap.used;
-    }
     slots[0] = result;
     1
 }

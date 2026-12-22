@@ -31,8 +31,12 @@ pub fn clone_object(
                 rank,
                 atype,
             )?;
-            if let Some(name) = heap.unresolved_components.get(&id).cloned() {
-                heap.unresolved_components.insert(copy as u32, name);
+            let name = heap.unresolved_components.lock().unwrap().get(&id).cloned();
+            if let Some(name) = name {
+                heap.unresolved_components
+                    .lock()
+                    .unwrap()
+                    .insert(copy as u32, name);
             }
             for i in 0..len as usize {
                 let (_, value) = heap.get_array_element(id, i);

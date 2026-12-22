@@ -47,7 +47,7 @@ pub fn run(
         } else {
             Stream::Inflate(Decompress::new(header), header)
         };
-        heap.zip_streams.insert(id, stream);
+        heap.zip_streams.lock().unwrap().insert(id, stream);
         frame.op_stack.push(Long(id.into()));
         return Ok(());
     }
@@ -55,9 +55,15 @@ pub fn run(
     if op == "reset" || op == "end" {
         let id = frame.pop_long()? as u32;
         if op == "end" {
-            heap.zip_streams.remove(&id);
+            heap.zip_streams.lock().unwrap().remove(&id);
         } else {
-            match heap.zip_streams.get_mut(&id).ok_or_else(invalid)? {
+            match heap
+                .zip_streams
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .ok_or_else(invalid)?
+            {
                 Stream::Deflate(s) => s.reset(),
                 Stream::Inflate(s, header) => s.reset(*header),
             }
@@ -76,7 +82,7 @@ pub fn run(
     if handle != i64::from(id) {
         return Err(invalid().into());
     }
-    let fields = &space.classes[space.class_map[class]].field_info;
+    let fields = &space.classes[space.class_id(class)].field_info;
     let off = heap.get_field_i32(id, fields["off"].offset);
     let len = heap.get_field_i32(id, fields["len"].offset);
     let buf = heap
@@ -93,7 +99,12 @@ pub fn run(
         .map(|i| heap.get_basic_array_element(buf, i as usize).1.unwrap() as u8)
         .collect();
     let mut output = vec![0; range.len()];
-    let mut stream = heap.zip_streams.remove(&id).ok_or_else(invalid)?;
+    let mut stream = heap
+        .zip_streams
+        .lock()
+        .unwrap()
+        .remove(&id)
+        .ok_or_else(invalid)?;
     let result = process(
         &mut stream,
         heap,
@@ -103,7 +114,7 @@ pub fn run(
         &mut output,
         flush,
     );
-    heap.zip_streams.insert(id, stream);
+    heap.zip_streams.lock().unwrap().insert(id, stream);
     let (status, read, written) = result?;
     // 计数器由 JDK 根据剩余输入和本次返回值更新。
     heap.put_field_i32(id, fields["off"].offset, off + read as i32);

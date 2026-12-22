@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     classfile::class::{
-        AttributeInfo, Class, ConstantPoolInfo as Cp, InitState, InvocationKind, MethodAccessFlag,
+        AttributeInfo, Class, ConstantPoolInfo as Cp, InvocationKind, MethodAccessFlag,
         MethodIndex, ParameterLayout,
     },
     common::stack_frame::StackFrame,
@@ -111,11 +111,10 @@ fn from_bits(f: &mut FunctionBuilder, raw: Value, k: Kind) -> Reg {
 }
 
 struct Output<'a> {
-    classes: &'a [Class],
+    classes: &'a crate::runtime::classes::Classes,
     last_array: Option<heap::ArrayCheck>,
     known_types: HashMap<Value, String>,
-    entry_jump: cranelift_codegen::ir::Inst,
-    statics: HashMap<(usize, String), Value>,
+
     recursive: Option<recursion::DirectCall>,
     slots: Value,
     heap: Value,
@@ -492,7 +491,7 @@ fn constant(
             (0x12 | 0x13, Cp::Class(_)) => {
                 let name = caller.class_name_at(ins.arg as u16)?;
                 // class_pool 是 GC 根。未解析、未授权、还没有镜像的常量交回 ldc。
-                let id = *heap.get_constant_pool_class(name)?;
+                let id = heap.get_constant_pool_class(name)?;
                 program.component(caller, name)?;
                 k = Ref;
                 f.ins().iconst(I32, id as i64)
@@ -503,7 +502,7 @@ fn constant(
                 };
                 let id = heap.get_constant_string_pool(&text.encode_utf16().collect::<Vec<_>>())?;
                 // 只嵌入已由 ldc 保活的字面量编号。动态 intern 的编号可能被 GC 回收。
-                if !heap.roots.literals.contains(&id) {
+                if !heap.roots.world.literals.lock().unwrap().contains(&id) {
                     return None;
                 }
                 k = Ref;
@@ -582,7 +581,7 @@ struct Body<'a> {
 
 struct Program<'a> {
     preserve_locals: bool,
-    classes: &'a [Class],
+    classes: &'a crate::runtime::classes::Classes,
     heap: &'a Heap,
 }
 
@@ -610,9 +609,8 @@ impl Program<'_> {
         match ins.op {
             0xbb => {
                 // 复用解释器做过访问检查和可实例化检查的结果。初始化失败或仍在进行时不可使用。
-                let id = *caller.new_classes.get(&index)?;
-                (self.classes.get(id)?.init_state == InitState::Initialized)
-                    .then_some(Operation::Object(id))
+                let id = *self.classes.cache(caller.id).new_classes.get(&index)?;
+                (self.classes.get(id)?.init.initialized()).then_some(Operation::Object(id))
             }
             0xbc if (4..=11).contains(&index) => Some(Operation::BasicArray(index as u8)),
             0xbd => {
@@ -694,8 +692,9 @@ fn inline(
     let index = ins.arg as usize;
     let op = ins.op;
     let pc = ins.pc;
-    let cached = body
-        .class
+    let cached = program
+        .classes
+        .cache(body.class.id)
         .parameter_layouts
         .get(index)
         .and_then(Option::as_deref);
@@ -737,7 +736,7 @@ fn inline(
     };
     let class = program.classes.get(target.class_id as usize)?;
     let method = class.method_info.get(target.method_id as usize)?;
-    if (op == 0xb8 && class.init_state != InitState::Initialized)
+    if (op == 0xb8 && !class.init.initialized())
         || (method.method_name.starts_with('<') && !(op == 0xb7 && method.method_name == "<init>"))
         || out.parents.len() >= super::MAX_INLINE_DEPTH
     {
@@ -1063,14 +1062,13 @@ fn translate(
     f.append_block_params_for_function_params(entry);
     f.switch_to_block(entry);
     let start = f.create_block();
-    let entry_jump = f.ins().jump(start, &[]);
+    f.ins().jump(start, &[]);
     f.switch_to_block(start);
     let mut out = Output {
         classes: program.classes,
         last_array: None,
         known_types: HashMap::new(),
-        entry_jump,
-        statics: HashMap::new(),
+
         recursive,
         slots: f.block_params(entry)[0],
         heap: f.block_params(entry)[1],
@@ -1392,12 +1390,12 @@ fn emit_body(
 }
 
 // Cranelift 按模块释放可执行内存。每个成功编译的入口独占一个模块。
-pub(super) struct CodeMemory(Option<JITModule>);
+pub(super) struct CodeMemory(std::sync::Mutex<Option<JITModule>>);
 
 impl Drop for CodeMemory {
     fn drop(&mut self) {
-        if let Some(module) = self.0.take() {
-            // SAFETY: 只有持有 Vm 锁且机器码已经退出时才会替换入口。
+        if let Some(module) = self.0.get_mut().unwrap().take() {
+            // SAFETY: 最后一个 Arc 释放时已没有线程执行这段代码。
             // 调用方只保留方法编号，不持有其他模块的机器码指针。
             unsafe { module.free_memory() };
         }
@@ -1420,7 +1418,7 @@ pub(super) fn host_call_conv() -> Result<CallConv, String> {
 pub(super) fn compile(
     call_conv: CallConv,
     frame: &StackFrame,
-    classes: &[Class],
+    classes: &crate::runtime::classes::Classes,
     heap: &Heap,
     end: usize,
     osr: bool,
@@ -1456,8 +1454,10 @@ pub(super) fn compile(
         .params
         .extend([I64, I64, I64].map(AbiParam::new));
     ctx.func.signature.returns.push(AbiParam::new(I32));
-    let mut memory = CodeMemory(Some(new_module().map_err(|_| "backend")?));
-    let module = memory.0.as_mut().ok_or("backend")?;
+    let mut memory = CodeMemory(std::sync::Mutex::new(Some(
+        new_module().map_err(|_| "backend")?,
+    )));
+    let module = memory.0.get_mut().unwrap().as_mut().ok_or("backend")?;
     let id = module
         .declare_anonymous_function(&ctx.func.signature)
         .map_err(|_| "backend")?;
@@ -1501,6 +1501,7 @@ pub(super) fn compile(
     let entry =
         unsafe { std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id)) };
     Ok(Compiled {
+        reported: false.into(),
         _memory: memory,
         entry,
         operations,

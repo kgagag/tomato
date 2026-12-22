@@ -42,7 +42,7 @@ pub(super) fn layout(
     if op == "objectFieldOffset" || op == "staticFieldOffset" {
         let is_static = op == "staticFieldOffset";
         let (owner, slot) = member(arg, heap, space)?;
-        let field = space.classes[space.class_map[&owner]]
+        let field = space.classes[space.class_id(&owner)]
             .field_info
             .values()
             .nth(slot)
@@ -185,7 +185,7 @@ fn bytes<const N: usize>(heap: &Heap, id: u32, offset: u32) -> Result<[u8; N], T
     }))
 }
 
-// 整个 Native 调用持有运行时锁，比较和写入之间不会切换到另一个堆访问者。
+// 实例和数组的 CAS 必须与解释器和 JIT 使用同一个原子字。
 pub(super) fn atomic(
     frame: &mut StackFrame,
     heap: &mut Heap,
@@ -232,27 +232,33 @@ pub(super) fn atomic(
             return Err(invalid().into());
         }
         let name = class_name(id, heap, space)?;
-        let index = *space.class_map.get(&name).ok_or_else(invalid)?;
+        let index = *space
+            .class_map
+            .read()
+            .unwrap()
+            .get(&name)
+            .ok_or_else(invalid)?;
         let field = space.classes[index]
             .field_info
-            .iter_mut()
+            .iter()
             .nth((offset ^ STATIC) as usize)
             .map(|(_, f)| f)
             .filter(|f| FieldAccessFlag::Static.is_set(f.access_flag))
             .ok_or_else(invalid)?;
         check_kind(&field.data_type, op)?;
+        let mut current = field.value.lock().unwrap();
         if let Some(value) = update {
             if let Some(old) = expected {
-                frame.op_stack.push(Int((field.value == old) as i32));
-                if field.value != old {
+                frame.op_stack.push(Int((*current == old) as i32));
+                if *current != old {
                     return Ok(());
                 }
             }
-            field.value = value
+            *current = value
                 .narrow_int(field.descriptor.as_bytes()[0])
                 .unwrap_or(value);
         } else {
-            frame.op_stack.push(field.value);
+            frame.op_stack.push(*current);
         }
         return Ok(());
     }
@@ -282,6 +288,26 @@ pub(super) fn atomic(
         check_kind(ty, op)?;
         Slot::Field(ty)
     };
+    if let (Some(expected), Some(new)) = (expected, update) {
+        let bits = |value| match value {
+            Int(v) => Ok(v as u32 as u64),
+            Long(v) => Ok(v as u64),
+            Reference(id) => Ok(id as u64),
+            Null => Ok(0),
+            _ => Err(invalid()),
+        };
+        if let (Slot::Object(_), Reference(value)) = (&slot, new) {
+            check_store(id, value, heap, space)?;
+        }
+        let width = if op.contains("Long") { 8 } else { 4 };
+        let pos = match slot {
+            Slot::Field(_) => crate::runtime::heap::OBJECT_HEADER_SIZE as usize + offset as usize,
+            _ => offset as usize,
+        };
+        let success = heap.compare_exchange(id, pos, width, bits(expected)?, bits(new)?);
+        frame.op_stack.push(Int(success as i32));
+        return Ok(());
+    }
     let old = match slot {
         Slot::Field(ty) => read_value(heap, id, offset, ty),
         Slot::Object(i) => heap
@@ -301,12 +327,6 @@ pub(super) fn atomic(
         frame.op_stack.push(old);
         return Ok(());
     };
-    if let Some(expected) = expected {
-        frame.op_stack.push(Int((old == expected) as i32));
-        if old != expected {
-            return Ok(());
-        }
-    }
     match (slot, new) {
         (Slot::Field(ty), _) => write_value(heap, id, offset, ty, new)?,
         (Slot::Primitive(i), Int(v)) => heap.put_basic_array_element(id, i, v as u64),
@@ -324,6 +344,7 @@ pub(super) fn atomic(
 // java.nio.Bits 通过写入 long 再读取第一个字节判断本机字节序。
 // 地址是 32 位的虚拟偏移，0 表示空指针，堆外缓冲区总量单独限制为 Xmx。
 pub(super) fn memory(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Result<(), Throwable> {
+    let mut buffers = heap.buffers.lock().unwrap();
     if matches!(op, "getInt" | "putInt") {
         let value = if op == "putInt" {
             Some(frame.pop_int()?)
@@ -332,7 +353,7 @@ pub(super) fn memory(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Resul
         };
         let address = frame.pop_long()?;
         frame.pop_reference()?;
-        let (bytes, _) = buffer(heap, address)?
+        let (bytes, _) = buffer(&mut buffers, address)?
             .split_first_chunk_mut::<4>()
             .ok_or_else(invalid)?;
         if let Some(value) = value {
@@ -360,11 +381,11 @@ pub(super) fn memory(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Resul
                     "Native buffer",
                 )
             };
-            let used: usize = heap.buffers.values().map(Vec::len).sum();
+            let used: usize = buffers.values().map(Vec::len).sum();
             if arg as usize > limit - used {
                 return Err(oom().into());
             }
-            let base = match heap.buffers.last_key_value() {
+            let base = match buffers.last_key_value() {
                 None => 8,
                 Some((&start, bytes)) => (start + bytes.len() as u32)
                     .checked_next_multiple_of(8)
@@ -374,20 +395,16 @@ pub(super) fn memory(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Resul
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(arg as usize).map_err(|_| oom())?;
             bytes.resize(arg as usize, 0);
-            heap.buffers.insert(base, bytes);
+            buffers.insert(base, bytes);
             frame.op_stack.push(Long(base.into()));
         }
         "freeMemory" => {
-            if arg != 0 && heap.buffers.remove(&arg).is_none() {
+            if arg != 0 && buffers.remove(&arg).is_none() {
                 return Err(invalid().into());
             }
         }
         _ => {
-            let (&base, bytes) = heap
-                .buffers
-                .range_mut(..=arg)
-                .next_back()
-                .ok_or_else(invalid)?;
+            let (&base, bytes) = buffers.range_mut(..=arg).next_back().ok_or_else(invalid)?;
             let offset = (arg - base) as usize;
             if let Some(data) = value {
                 bytes
@@ -406,13 +423,12 @@ pub(super) fn memory(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Resul
 }
 
 // 所有堆外地址都指向 Tomato 分配的缓冲区，不能用作宿主机指针。
-pub(super) fn buffer(heap: &mut Heap, address: i64) -> Result<&mut [u8], Throwable> {
+pub(super) fn buffer(
+    buffers: &mut std::collections::BTreeMap<u32, Vec<u8>>,
+    address: i64,
+) -> Result<&mut [u8], Throwable> {
     let addr = u32::try_from(address).map_err(|_| invalid())?;
-    let (&base, data) = heap
-        .buffers
-        .range_mut(..=addr)
-        .next_back()
-        .ok_or_else(invalid)?;
+    let (&base, data) = buffers.range_mut(..=addr).next_back().ok_or_else(invalid)?;
     data.get_mut((addr - base) as usize..)
         .ok_or_else(|| invalid().into())
 }
@@ -455,14 +471,17 @@ pub(super) fn copy_memory(
                 .map(|i| heap.get_basic_array_element(a, i).1.unwrap() as u8)
                 .collect()
         } else {
-            buffer(heap, src)?.get(..len).ok_or_else(invalid)?.to_vec()
+            buffer(&mut heap.buffers.lock().unwrap(), src)?
+                .get(..len)
+                .ok_or_else(invalid)?
+                .to_vec()
         }
     };
     frame.pop_reference()?;
     if let Reference(a) = dest {
         put_bytes(heap, a, u32::try_from(dst).map_err(|_| invalid())?, &data)
     } else {
-        buffer(heap, dst)?
+        buffer(&mut heap.buffers.lock().unwrap(), dst)?
             .get_mut(..len)
             .ok_or_else(invalid)?
             .copy_from_slice(&data);
@@ -522,7 +541,7 @@ mod tests {
     #[test]
     fn selector_int_access_stays_in_the_allocated_buffer() {
         let mut heap = Heap::with_limit(16);
-        heap.buffers.insert(8, vec![0; 12]);
+        heap.buffers.lock().unwrap().insert(8, vec![0; 12]);
         let mut frame =
             StackFrame::new(0, 4, 0, vec![], String::new(), String::new(), String::new());
         frame.op_stack = vec![Reference(1), Long(16), Int(-42)];

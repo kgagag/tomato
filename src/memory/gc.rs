@@ -1,60 +1,79 @@
-//! 分配空间不足或调用 System.gc() 时发起 Full GC。回收期间 GC 线程独占堆，
-//! 无需再申请分配线程已经持有的 Vm 锁。
+//! 只有进入、退出解释器或阻塞时才更新运行线程数。GC 线程等所有运行线程
+//! 公布自己的引用后再读取静态字段、标记并移动对象。
+use crate::{
+    classfile::class::FieldAccessFlag,
+    common::{stack_frame::StackFrame, value::StackFrameValue},
+    runtime::{classes::Classes, heap::Heap, threads::Threads},
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, RwLock, RwLockReadGuard,
+        mpsc, Arc, Condvar, Mutex,
     },
     thread,
 };
 
-use crate::{
-    classfile::class::{Class, FieldAccessFlag},
-    common::{stack_frame::StackFrame, value::StackFrameValue},
-    runtime::{heap::Heap, threads::Threads},
-};
+#[derive(Default, Debug)]
+struct State {
+    running: usize,
+    parked: HashMap<thread::ThreadId, Vec<u32>>,
+}
 
 #[derive(Default, Debug)]
 pub(crate) struct World {
-    pub gate: RwLock<()>,
+    state: Mutex<State>,
+    changed: Condvar,
     pub requested: AtomicBool,
-    // 只有等待锁、I/O 或 GC 的线程把原栈移到这里，不复制栈帧。
-    parked: Mutex<HashMap<thread::ThreadId, Vec<StackFrame>>>,
     pub threads: Arc<Threads>,
+    pub literals: Mutex<HashSet<u32>>,
+    pub emergency: std::sync::OnceLock<u32>,
 }
 
 impl World {
-    // 阻塞前移动整个 Vec，恢复执行前取回。整个过程不遍历栈帧。
-    pub fn pause<'a, T>(
-        &'a self,
-        running: &mut Option<RwLockReadGuard<'a, ()>>,
-        stack: &mut Vec<StackFrame>,
-        wait: impl FnOnce() -> T,
-    ) -> T {
-        let id = thread::current().id();
-        self.parked
-            .lock()
-            .unwrap()
-            .insert(id, std::mem::take(stack));
-        running.take();
-        let result = wait();
-        *running = Some(self.gate.read().unwrap());
-        *stack = self.parked.lock().unwrap().remove(&id).unwrap();
-        result
+    fn resume(&self, active: bool) {
+        let mut state = self.state.lock().unwrap();
+        while self.requested.load(Ordering::Acquire) {
+            state = self.changed.wait(state).unwrap();
+        }
+        state.parked.remove(&thread::current().id());
+        state.running += usize::from(active);
+    }
+
+    fn stop(&self, heap: &Heap, classes: Option<&Classes>) {
+        let mut state = self.state.lock().unwrap();
+        self.requested.store(true, Ordering::Release);
+        while state.running != 0 {
+            state = self.changed.wait(state).unwrap();
+        }
+        let mut refs = Vec::new();
+        for roots in state.parked.values() {
+            refs.extend_from_slice(roots);
+        }
+        if let Some(classes) = classes {
+            for class in classes.iter() {
+                for field in class.field_info.values() {
+                    if FieldAccessFlag::Static.is_set(field.access_flag) {
+                        if let StackFrameValue::Reference(id) = *field.value.lock().unwrap() {
+                            refs.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        full_gc(heap, refs);
+        self.requested.store(false, Ordering::Release);
+        self.changed.notify_all();
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Roots {
     pub world: Arc<World>,
-    // 只记录实例引用字段的偏移量，包含继承的字段。
-    pub fields: HashMap<u32, Vec<u32>>,
     pub callers: Vec<Vec<StackFrame>>,
     pub temporary: Vec<u32>,
     pub depth: usize,
-    pub literals: HashSet<u32>,
-    pub emergency: Option<u32>,
+    active: bool,
 }
 
 fn scan(stack: &[StackFrame], refs: &mut Vec<u32>) {
@@ -72,6 +91,53 @@ fn scan(stack: &[StackFrame], refs: &mut Vec<u32>) {
 }
 
 impl Roots {
+    pub fn fork(&self) -> Self {
+        Self {
+            world: self.world.clone(),
+            callers: Vec::new(),
+            temporary: Vec::new(),
+            depth: 0,
+            active: false,
+        }
+    }
+
+    pub fn start(&mut self) {
+        assert!(!self.active);
+        self.world.resume(true);
+        self.active = true;
+    }
+
+    pub fn finish(&mut self) {
+        if self.active {
+            let mut state = self.world.state.lock().unwrap();
+            state.running -= 1;
+            self.active = false;
+            self.world.changed.notify_all();
+        }
+    }
+
+    pub fn pause<T>(&self, stack: &[StackFrame], wait: impl FnOnce() -> T) -> T {
+        let mut refs = self.temporary.clone();
+        scan(stack, &mut refs);
+        for caller in &self.callers {
+            scan(caller, &mut refs);
+        }
+        {
+            let mut state = self.world.state.lock().unwrap();
+            state.parked.insert(thread::current().id(), refs);
+            state.running -= usize::from(self.active);
+            self.world.changed.notify_all();
+        }
+        // 即使宿主 I/O 发生 panic，也要先恢复计数，避免 Roots::drop 重复扣减。
+        struct Resume<'a>(&'a Roots);
+        impl Drop for Resume<'_> {
+            fn drop(&mut self) {
+                self.0.world.resume(self.0.active);
+            }
+        }
+        let _resume = Resume(self);
+        wait()
+    }
     pub fn enter(&mut self) -> usize {
         let base = self.temporary.len();
         self.depth += 1;
@@ -83,45 +149,29 @@ impl Roots {
         self.depth -= 1;
     }
 }
-
-// 仅在触发 GC 时调用。分配线程独占 Vm，可以直接读取当前栈和所有 Class。
-pub(crate) fn scan_current(stack: &[StackFrame], classes: &[Class]) -> Vec<u32> {
-    let mut refs = Vec::new();
-    scan(stack, &mut refs);
-    for class in classes {
-        for field in class.field_info.values() {
-            if FieldAccessFlag::Static.is_set(field.access_flag) {
-                if let StackFrameValue::Reference(id) = field.value {
-                    refs.push(id);
-                }
-            }
-        }
+impl Drop for Roots {
+    fn drop(&mut self) {
+        self.finish();
     }
-    refs
 }
 
-type Job = (Box<Heap>, Vec<u32>, mpsc::SyncSender<Box<Heap>>);
+type Job = (Box<Heap>, Option<Classes>, mpsc::SyncSender<()>);
 
 pub(crate) struct Collector {
     sender: Option<mpsc::SyncSender<Job>>,
     worker: Option<thread::JoinHandle<()>>,
 }
-
 impl Collector {
     pub fn start() -> std::io::Result<Self> {
         let (sender, jobs) = mpsc::sync_channel::<Job>(0);
         let worker = thread::Builder::new()
             .name("tomato-full-gc".into())
             .spawn(move || {
-                while let Ok((mut heap, roots, reply)) = jobs.recv() {
-                    let world = Arc::clone(&heap.roots.world);
-                    {
-                        world.requested.store(true, Ordering::Release);
-                        let _stop = world.gate.write().expect("GC safepoint poisoned");
-                        full_gc(&mut heap, roots);
-                        world.requested.store(false, Ordering::Release);
-                    }
-                    if reply.send(heap).is_err() {
+                while let Ok((heap, classes, reply)) = jobs.recv() {
+                    heap.roots.world.stop(&heap, classes.as_ref());
+                    drop(classes);
+                    drop(heap);
+                    if reply.send(()).is_err() {
                         break;
                     }
                 }
@@ -131,18 +181,16 @@ impl Collector {
             worker: Some(worker),
         })
     }
-
-    pub fn collect(&self, heap: Heap, roots: Vec<u32>) -> Heap {
+    pub fn collect(&self, heap: Heap, classes: Option<Classes>) {
         let (reply, done) = mpsc::sync_channel(0);
         self.sender
             .as_ref()
             .unwrap()
-            .send((Box::new(heap), roots, reply))
+            .send((Box::new(heap), classes, reply))
             .expect("GC thread exited");
-        *done.recv().expect("GC thread failed")
+        done.recv().expect("GC thread failed");
     }
 }
-
 impl Drop for Collector {
     fn drop(&mut self) {
         self.sender.take();
@@ -152,28 +200,21 @@ impl Drop for Collector {
     }
 }
 
-fn full_gc(heap: &mut Heap, mut roots: Vec<u32>) {
-    let before = heap.used;
+fn full_gc(heap: &Heap, mut roots: Vec<u32>) {
+    let before = heap.capacity() - heap.free_bytes();
     let mut queue = VecDeque::new();
-    let mut marked = vec![false; heap.address_map.len()];
+    let mut marked = vec![false; heap.id_limit()];
     let enqueue = |id: u32, queue: &mut VecDeque<u32>, marked: &mut [bool]| {
         if id != 0 && !marked[id as usize] {
             marked[id as usize] = true;
             queue.push_back(id);
         }
     };
-
     heap.roots.world.threads.gc_roots(&mut roots);
-    for stack in heap.roots.world.parked.lock().unwrap().values() {
-        scan(stack, &mut roots);
-    }
-    for stack in &heap.roots.callers {
-        scan(stack, &mut roots);
-    }
-    roots.extend(heap.roots.temporary.iter().copied());
-    roots.extend(heap.roots.emergency);
-    roots.extend(heap.class_pool.values().copied());
-    roots.extend(heap.roots.literals.iter().copied());
+    roots.extend(heap.roots.world.emergency.get().copied());
+    roots.extend(heap.class_pool.lock().unwrap().values().copied());
+    roots.extend(heap.roots.world.literals.lock().unwrap().iter().copied());
+    let fields = heap.fields.lock().unwrap();
     for root in roots {
         enqueue(root, &mut queue, &mut marked);
     }
@@ -189,7 +230,7 @@ fn full_gc(heap: &mut Heap, mut roots: Vec<u32>) {
                 }
             }
         } else {
-            for &offset in &heap.roots.fields[&heap.get_class(id)] {
+            for &offset in &fields[&heap.get_class(id)] {
                 if let Some(child) = heap.get_field_ptr(id, offset) {
                     enqueue(child, &mut queue, &mut marked);
                 }
@@ -197,15 +238,14 @@ fn full_gc(heap: &mut Heap, mut roots: Vec<u32>) {
         }
     }
     heap.compact(&marked);
-    heap.collections += 1;
     if heap.trace_gc {
         eprintln!(
             "[Full GC #{}] {} -> {} bytes, Xmx={}, live={}, thread={}",
-            heap.collections,
+            heap.collection_count(),
             before,
-            heap.used,
+            heap.capacity() - heap.free_bytes(),
             heap.capacity(),
-            heap.order.len(),
+            marked.iter().filter(|&&v| v).count(),
             thread::current().name().unwrap_or("unknown")
         );
     }
@@ -215,14 +255,28 @@ fn full_gc(heap: &mut Heap, mut roots: Vec<u32>) {
 mod tests {
     use super::*;
     use crate::{
-        classfile::class::ConstantPoolInfo as Cp,
+        classfile::class::{Class, ConstantPoolInfo as Cp},
         common::value::StackFrameValue::{Null, Reference},
-        runtime::vm::{JavaThread, Vm},
+        runtime::vm::Vm,
     };
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn frame() -> StackFrame {
         StackFrame::new(0, 2, 1, vec![], "run".into(), "()V".into(), "Worker".into())
+    }
+
+    #[test]
+    fn unwinding_a_parked_thread_restores_the_running_count() {
+        let mut roots = Roots::default();
+        let world = roots.world.clone();
+        let worker = thread::spawn(move || {
+            roots.start();
+            roots.pause(&[], || panic!("I/O failed"));
+        });
+        assert!(worker.join().is_err());
+        let state = world.state.lock().unwrap();
+        assert!(state.parked.is_empty());
+        assert_eq!(state.running, 0);
     }
 
     #[test]
@@ -246,51 +300,50 @@ mod tests {
         class.field_info =
             crate::classloader::class_loader::get_field(&cp, 1, &mut field, "Test").unwrap();
         // 直接写 Class，不通过 setter，也没有任何快照更新。
-        class.field_info.get_mut("root").unwrap().value = Reference(c);
+        *class.field_info.get("root").unwrap().value.lock().unwrap() = Reference(c);
         vm.metaspace.classes.push(class);
         heap.alloc(&stack, &vm.metaspace).collect().unwrap();
-        assert_eq!(heap.order, [a, b, c]);
+        assert_eq!(heap.live_ids(), [a, b, c]);
 
         stack[0].local[0] = Null;
         stack[1].op_stack.clear();
-        vm.metaspace.classes[0]
+        *vm.metaspace.classes[0]
             .field_info
-            .get_mut("root")
+            .get("root")
             .unwrap()
-            .value = Null;
+            .value
+            .lock()
+            .unwrap() = Null;
         heap.alloc(&stack, &vm.metaspace).collect().unwrap();
-        assert!(heap.order.is_empty());
+        assert!(heap.live_ids().is_empty());
     }
 
     #[test]
-    fn vm_lock_waiter_keeps_its_operand_stack_until_it_resumes() {
-        let mut vm = Vm::with_limit(64);
-        let id = vm.heap.create_basic_array(10, 1, 1).unwrap() as u32;
-        let world = vm.heap.roots.world.clone();
-        let runtime = vm.into_shared();
-        let mut worker = JavaThread::new(runtime.clone(), 1);
-        let mut vm = runtime.lock().unwrap();
+    fn parked_thread_keeps_its_operands_and_temporary_references() {
+        let mut vm = Vm::with_limit(128);
+        let a = vm.heap.create_basic_array(10, 1, 1).unwrap() as u32;
+        let b = vm.heap.create_basic_array(10, 1, 1).unwrap() as u32;
+        let mut worker = vm.heap.fork();
+        let (tx, rx) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
         let join = thread::spawn(move || {
-            let mut entry = frame();
-            std::sync::Arc::make_mut(&mut entry.body).code = vec![0xbe, 0x57, 0xb1]; // arraylength, pop, return
-            entry.op_stack.push(Reference(id));
-            worker.run(entry).unwrap();
+            worker.roots.start();
+            let mut stack = vec![frame()];
+            stack[0].op_stack.push(Reference(a));
+            worker.roots.temporary.push(b);
+            worker.roots.pause(&stack, || {
+                tx.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            worker.roots.finish();
         });
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while world.parked.lock().unwrap().is_empty() {
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
-        let Vm { heap, metaspace } = &mut *vm;
-        heap.alloc(&[], metaspace).collect().unwrap();
-        assert_eq!(heap.order, [id]);
-        drop(vm);
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        vm.heap.alloc(&[], &vm.metaspace).collect().unwrap();
+        assert_eq!(vm.heap.live_ids(), [a, b]);
+        resume.send(()).unwrap();
         join.join().unwrap();
-        assert!(world.parked.lock().unwrap().is_empty());
-        let mut vm = runtime.lock().unwrap();
-        let Vm { heap, metaspace } = &mut *vm;
-        heap.alloc(&[], metaspace).collect().unwrap();
-        assert!(heap.order.is_empty());
+        vm.heap.alloc(&[], &vm.metaspace).collect().unwrap();
+        assert!(vm.heap.live_ids().is_empty());
     }
 
     #[test]
@@ -323,7 +376,7 @@ mod tests {
         assert_ne!(copy, id);
         assert_eq!(vm.heap.get_array_element(copy, 0).1, Some(123));
         vm.heap.alloc(&stack, &vm.metaspace).collect().unwrap();
-        assert_eq!(vm.heap.order, [copy]);
+        assert_eq!(vm.heap.live_ids(), [copy]);
     }
 
     #[test]
@@ -336,7 +389,7 @@ mod tests {
         assert_eq!(heap.collection_count(), 0);
         let last = heap.create_basic_array(10, 2, 1).unwrap() as u32;
         assert_eq!(heap.collection_count(), 1);
-        assert_eq!(heap.address_map[live as usize], 0);
+        assert_eq!(heap.address(live as usize), 0);
         assert_eq!(heap.get_array_element(live, 0).1, Some(42));
         assert_eq!(heap.get_array_length(last), 2);
         assert_eq!(heap.free_bytes(), 16);
@@ -363,7 +416,7 @@ mod tests {
         heap.roots.temporary.clear();
         heap.create_basic_array(8, 24, 1).unwrap();
         assert_eq!(heap.collection_count(), 2);
-        assert_eq!(heap.order.len(), 1);
+        assert_eq!(heap.live_ids().len(), 1);
         assert_eq!(heap.free_bytes(), 24);
     }
 
@@ -373,7 +426,7 @@ mod tests {
         let literal = heap.create_basic_array(5, 1, 1).unwrap() as u32;
         let dynamic = heap.create_basic_array(5, 1, 1).unwrap() as u32;
         heap.intern_string(vec![65], literal);
-        heap.roots.literals.insert(literal);
+        heap.roots.world.literals.lock().unwrap().insert(literal);
         heap.intern_string(vec![66], dynamic);
         heap.create_basic_array(5, 1, 1).unwrap();
         assert_eq!(heap.get_constant_string_pool(&[65]), Some(literal));
@@ -383,8 +436,8 @@ mod tests {
     #[test]
     fn collector_waits_for_running_threads() {
         let mut heap = Heap::with_limit(16);
-        let world = heap.roots.world.clone();
-        let running = world.gate.read().unwrap();
+        let mut other = heap.fork();
+        other.roots.start();
         let (tx, rx) = mpsc::channel();
         let task = thread::spawn(move || {
             tx.send(()).unwrap();
@@ -394,7 +447,7 @@ mod tests {
         });
         rx.recv().unwrap();
         let blocked = rx.recv_timeout(Duration::from_millis(100));
-        drop(running);
+        other.roots.finish();
         assert_eq!(blocked, Err(mpsc::RecvTimeoutError::Timeout));
         rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(task.join().unwrap(), 1);

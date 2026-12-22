@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::{
     classloader::class_loader::init_class,
@@ -7,17 +7,47 @@ use crate::{
         stack_frame::{create_stack_frame, StackFrame},
         value::StackFrameValue::{self, Reference},
     },
-    interpreter::instructions::op_code::run_shared,
+    interpreter::instructions::op_code::do_opcode,
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 
-// 启动时独占 Vm，执行 Java 代码时各线程共享同一个堆和元空间。
+// 每个线程持有自己的执行上下文。共享对象和类定义由 Runtime 持有。
 pub struct Vm {
     pub heap: Heap,
     pub metaspace: Metaspace,
 }
 
-pub type SharedRuntime = Arc<Mutex<Vm>>;
+pub struct Runtime {
+    heap: Arc<super::heap::SharedHeap>,
+    metadata: Arc<super::metaspace::SharedMetadata>,
+    classes: super::classes::Classes,
+    world: Arc<crate::memory::gc::World>,
+    trace_gc: bool,
+    options: Vec<String>,
+    start_time: std::time::SystemTime,
+    uptime: std::time::Instant,
+}
+pub type SharedRuntime = Arc<Runtime>;
+
+impl Runtime {
+    fn attach(&self) -> Vm {
+        let mut metaspace = Metaspace {
+            shared: self.metadata.clone(),
+            classes: self.classes.share(),
+            threads: self.world.threads.clone(),
+            start_time: self.start_time,
+            uptime: self.uptime,
+            ..Metaspace::create()
+        };
+        metaspace
+            .configure_jit(&self.options)
+            .expect("validated JIT options");
+        Vm {
+            heap: Heap::attach(self.heap.clone(), self.world.clone(), self.trace_gc),
+            metaspace,
+        }
+    }
+}
 
 impl Vm {
     pub fn create() -> Vm {
@@ -88,7 +118,7 @@ impl Vm {
         for (slot, &id) in args.iter().enumerate() {
             entry.store_local(slot, Reference(id))?;
         }
-        crate::interpreter::instructions::op_code::do_nested(
+        crate::interpreter::instructions::op_code::do_opcode(
             &mut vec![entry],
             &mut self.heap,
             &mut self.metaspace,
@@ -97,7 +127,16 @@ impl Vm {
 
     pub fn into_shared(self) -> SharedRuntime {
         let threads = Arc::clone(&self.metaspace.threads);
-        let runtime = Arc::new(Mutex::new(self));
+        let runtime = Arc::new(Runtime {
+            heap: self.heap.shared,
+            world: self.heap.roots.world.clone(),
+            trace_gc: self.heap.trace_gc,
+            metadata: self.metaspace.shared,
+            classes: self.metaspace.classes.share(),
+            options: self.metaspace.vm_options,
+            start_time: self.metaspace.start_time,
+            uptime: self.metaspace.uptime,
+        });
         threads.attach(&runtime);
         runtime
     }
@@ -107,23 +146,87 @@ pub struct JavaThread {
     pub runtime: SharedRuntime,
     stack: Vec<StackFrame>,
     object_id: u32,
-    world: Arc<crate::memory::gc::World>,
-    jit: bool,
+    vm: Vm,
 }
 
 impl JavaThread {
     pub fn new(runtime: SharedRuntime, object_id: u32) -> Self {
-        let vm = runtime.lock().unwrap();
-        let world = vm.heap.roots.world.clone();
-        let jit = vm.metaspace.jit.is_some();
-        drop(vm);
+        let vm = runtime.attach();
         Self {
             runtime,
-            world,
-            jit,
+            vm,
             stack: Vec::new(),
             object_id,
         }
+    }
+
+    pub fn metaspace(&self) -> &Metaspace {
+        &self.vm.metaspace
+    }
+
+    // 外部检查堆时也要进入安全点协议，不能让 GC 同时移动对象。
+    pub fn inspect_heap<T>(&mut self, read: impl FnOnce(&Heap) -> T) -> T {
+        self.vm.heap.roots.start();
+        let result = read(&self.vm.heap);
+        self.vm.heap.roots.finish();
+        result
+    }
+
+    pub fn prepare_main(
+        &mut self,
+        main_class_path: String,
+        args: Vec<String>,
+    ) -> Result<(u32, StackFrame), Throwable> {
+        self.vm.heap.roots.start();
+        let result = self.main_entry(main_class_path, args);
+        self.vm.heap.roots.finish();
+        result.map(|entry| (self.object_id, entry))
+    }
+
+    fn main_entry(
+        &mut self,
+        main_class_path: String,
+        args: Vec<String>,
+    ) -> Result<StackFrame, Throwable> {
+        self.object_id = self.vm.bootstrap().inspect_err(|error| {
+            if let Throwable::JavaObject(id) = error {
+                let class = &self.vm.metaspace.classes[self.vm.heap.get_class(*id) as usize];
+                eprintln!("JVM startup failed: {}", class.class_name.replace('/', "."));
+            }
+        })?;
+        let mut bootstrap = Vec::new();
+        let entry = {
+            let Vm { heap, metaspace } = &mut self.vm;
+            let class = init_class(&main_class_path, &mut bootstrap, heap, metaspace)?;
+            class
+                .method_info
+                .iter()
+                .find(|m| {
+                    m.method_name == "main"
+                        && m.descriptor == "([Ljava/lang/String;)V"
+                        && crate::classfile::class::MethodAccessFlag::Static.is_set(m.access_flag)
+                })
+                .and_then(create_stack_frame)
+        };
+        let Some(mut entry) = entry else {
+            return Err(JvmError::no_such_method(
+                main_class_path,
+                "main",
+                "Missing static main(String[])",
+            )
+            .into());
+        };
+
+        {
+            let Vm { heap, metaspace } = &mut self.vm;
+            let slot = entry.local.first_mut().ok_or_else(|| {
+                JvmError::class_format(&main_class_path, "Missing main argument slot", None)
+            })?;
+            let args = crate::utils::java::string_array(args, &mut bootstrap, heap, metaspace)?;
+            *slot = Reference(args);
+            metaspace.threads.set_pending(self.object_id, Some(args));
+        }
+        Ok(entry)
     }
 
     fn thread_method(&mut self, name: &str, args: &[StackFrameValue]) -> Result<(), Throwable> {
@@ -133,9 +236,7 @@ impl JavaThread {
             "(Ljava/lang/Throwable;)V"
         };
         let mut entry = self
-            .runtime
-            .lock()
-            .unwrap()
+            .vm
             .metaspace
             .get_method_from_pool("java/lang/Thread", name, desc)
             .and_then(create_stack_frame)
@@ -157,17 +258,26 @@ impl JavaThread {
         }
         let exit = self.thread_method("exit", &[]);
         // 线程表移除记录后，Java 仍靠此字段区分 TERMINATED 和 NEW。
-        let mut vm = self.runtime.lock().unwrap();
-        let class = &vm.metaspace.classes[vm.metaspace.class_map["java/lang/Thread"]];
+        let vm = &mut self.vm;
+        vm.heap.roots.start();
+        let class = &vm.metaspace.classes[vm.metaspace.class_id("java/lang/Thread")];
         let offset = class.field_info["threadStatus"].offset;
         vm.heap.put_field_i32(self.object_id, offset, 0x0002);
+        vm.heap.roots.finish();
         result.and(exit)
     }
 
     pub fn run(&mut self, mut entry: StackFrame) -> Result<(), Throwable> {
         entry.thread_object = self.object_id;
         self.stack.push(entry);
-        let result = run_shared(&mut self.stack, &self.runtime, &self.world, self.jit);
+        let Vm { heap, metaspace } = &mut self.vm;
+        heap.roots.start();
+        metaspace.threads.set_pending(self.object_id, None);
+        let result = do_opcode(&mut self.stack, heap, metaspace);
+        if let Err(Throwable::JavaObject(id)) = &result {
+            metaspace.threads.set_pending(self.object_id, Some(*id));
+        }
+        heap.roots.finish();
         // 异常分发本身失败时也不保留旧帧，避免报告异常时恢复已终止的入口。
         self.stack.clear();
         result

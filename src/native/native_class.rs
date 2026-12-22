@@ -90,7 +90,7 @@ pub fn test_type(
 ) -> Result<(), Throwable> {
     use crate::interpreter::instructions::opcode_instanceof::{assignable, matches_reference};
     let mirror = |id| -> Result<String, Throwable> {
-        let fields = &space.classes[space.class_map["java/lang/Class"]].field_info;
+        let fields = &space.classes[space.class_id("java/lang/Class")].field_info;
         let name = heap
             .get_field_ptr(id, fields["name"].offset)
             .ok_or_else(|| Exception::null_pointer("Class.name"))?;
@@ -124,7 +124,8 @@ pub fn lookup(
     frame.pop_reference()?;
     let name = java::convert_to_rust_string(arg, stack, heap, space)?.replace('.', "/");
     let found = if loaded {
-        space.class_map.contains_key(&name) || heap.get_constant_pool_class(&name).is_some()
+        space.class_map.read().unwrap().contains_key(&name)
+            || heap.get_constant_pool_class(&name).is_some()
     } else {
         crate::classloader::class_loader::bootstrap_jar(&name).is_some()
     };

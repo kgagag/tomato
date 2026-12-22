@@ -34,6 +34,8 @@ jobs:
         run: python3 tests/test_reports.py
       - name: Compare JIT output with OpenJDK and verify machine code ran
         run: python3 tests/jit.py
+      - name: Check concurrent initialization, heap access and Full GC
+        run: python3 tests/concurrency/run.py --tomato bin/tomato --rounds 0
       - name: Check for unexpected files or changes
         run: |
           git status --short

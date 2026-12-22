@@ -24,7 +24,7 @@ pub(super) fn denied(owner: &str, name: &str, kind: &str, caller: &str) -> Throw
 }
 
 // 检查常量池里引用的类。公开子类可以继承非公开父类的 public 成员。
-pub(super) fn check_class(caller: &str, class: &Class) -> Result<(), Throwable> {
+pub(crate) fn check_class(caller: &str, class: &Class) -> Result<(), Throwable> {
     if !Access::Public.is_set(class.access_flags) && !same_package(caller, &class.class_name) {
         return Err(denied(&class.class_name, "", "class", caller));
     }

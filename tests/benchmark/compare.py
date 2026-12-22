@@ -13,7 +13,7 @@ ROOT = HERE.parents[1]
 CASES = "arithmetic static_call fib20 array_sum arraycopy sort objects hashmap string".split()
 
 
-def build(work, gson, generic=False, access=False):
+def build(work, gson, generic=False, access=False, hashmap=False):
     sources = [HERE / "Benchmark.java", HERE / "Compare.java"]
     main = "Compare"
     if gson:
@@ -25,6 +25,9 @@ def build(work, gson, generic=False, access=False):
     if access:
         sources.append(HERE / "AccessCost.java")
         main = "AccessCost"
+    if hashmap:
+        sources.append(HERE / "HashMapBench.java")
+        main = "HashMapBench"
     classpath = ["-cp", gson] if gson else []
     subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", *classpath,
                     "-d", work, *sources], check=True)
@@ -111,6 +114,7 @@ def main():
     scenario.add_argument("--gson", type=Path, help="include JSON parsing using a local Gson 2.9.0 JAR")
     scenario.add_argument("--generic", action="store_true", help="measure only user-defined Java classes")
     scenario.add_argument("--access", action="store_true", help="compare local, field, getter and array reads")
+    scenario.add_argument("--hashmap", action="store_true", help="compare get, insertion, growth and replacement")
     args = parser.parse_args()
     if args.tomato is None:
         subprocess.run(["cargo", "build", "--locked", "--release", "--bin", "tomato"],
@@ -120,8 +124,10 @@ def main():
     print("Tomato binary:", tomato, flush=True)
     subprocess.run(["java", "-version"], check=True)
     with tempfile.TemporaryDirectory() as temp:
-        jar = build(Path(temp), args.gson, args.generic, args.access)
-        if args.access:
+        jar = build(Path(temp), args.gson, args.generic, args.access, args.hashmap)
+        if args.hashmap:
+            run(jar, ["get", "put_grow", "put_presized", "put_replace"], tomato, args.jit, "benchmark-hashmap")
+        elif args.access:
             run(jar, ["local", "field", "getter", "array"], tomato, args.jit, "benchmark-access")
         elif args.generic:
             run(jar, ["find4096", "put256", "apply4096"], tomato, args.jit, "benchmark-generic")

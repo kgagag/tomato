@@ -97,11 +97,13 @@ Tomato 默认从解释器开始执行。加上 `-Xjit` 后，它会统计方法�
 ./bin/tomato -Xint -Xmx512m -jar app.jar
 ```
 
-虚拟机参数放在主类或 `-jar` 前面。`-verbose:jit` 会在每个编译入口首次执行后向标准错误输出记录。`-Xint` 强制使用解释器，优先于 `-Xjit`。默认热点阈值为 `-Xjit-threshold=1000`。方法和循环默认共用 1024 个缓存位置，满了就替换最久没用的入口。可用 `-Xjit-cache-entries=2048` 调整容量。
+虚拟机参数放在主类或 `-jar` 前面。`-verbose:jit` 会在每个编译入口首次执行后向标准错误输出记录。`-Xint` 强制使用解释器，优先于 `-Xjit`。默认热点阈值为 `-Xjit-threshold=1000`。方法和循环默认共用 1024 个缓存位置，满了使用 CLOCK 算法，复用过的入口可以多留一轮。可用 `-Xjit-cache-entries=2048` 调整容量。
 
-JIT 能内联 Java 方法，[直接读写字段和数组](src/jit/compiler/heap.rs)。比如一个方法先更新计数器，再访问数组。如果下标越界，Tomato 会恢复 Java 栈帧，从出错的数组指令继续，由解释器抛异常。之前的计数只会加一次。
+加上 `-Xjit-stats`，程序结束时会向标准错误输出编译失败原因、机器码执行次数和回退最多的指令。若依等常驻服务可以用 `-Xjit -Xjit-stats=500000`，每进入机器码 50 万次输出一份[累计统计](docs/jit.md#怎样看-jit-统计)。
 
-JIT 面向 64 位 AArch64 和 x86-64，本地验证平台为 macOS arm64。带异常表的方法和同步方法仍由解释器执行。编译和执行机器码时都持有 VM 锁，可能让其他线程等待。详见[从操作数栈到机器码](docs/jit.md)。
+JIT 能为一个调用点内联最多两种接收者类型，复用已解析的类常量，分配对象和数组，并[直接读写字段和数组](src/jit/compiler/heap.rs)。比如一个方法先更新计数器，再访问数组。如果下标越界，Tomato 会恢复 Java 栈帧，从出错的数组指令继续，由解释器抛异常。之前的计数只会加一次。
+
+JIT 面向 64 位 AArch64 和 x86-64，本地验证平台为 macOS arm64。静态初始化和带异常表的方法也可以单独编译热点循环。异常处理和同步方法仍由解释器执行。编译和执行机器码时都持有 VM 锁，可能让其他线程等待。详见[从操作数栈到机器码](docs/jit.md)。
 
 ### 不使用 Maven 构建
 
@@ -291,7 +293,7 @@ git status --short
 
 本地实测通过 79 项 Rust 测试和 Java 统一入口 `Test` 的 1,565 项检查。[报告脚本](tests/test_reports.py)还核对了 `Test0` 和 207 个独立程序，结果有重叠。
 
-[JIT 专项测试](tests/jit.py)在 OpenJDK、Tomato 解释模式和 JIT 模式下得到一致的 227 行输出，还会检查机器码确实执行过，以及被淘汰的方法和循环能否重新编译。另行运行的[差分测试](docs/testing.md#与-openjdk-做差分测试)与 OpenJDK 核对 2,307 项结果，需要完整的 Java 8 类库。
+[JIT 专项测试](tests/jit.py)会在 OpenJDK、Tomato 解释模式和 JIT 模式下核对 JitProbe 的 227 行输出。另有分配与多态测试，检查 GC 后的对象、数组类型异常和接收者类型变化。缓存测试检查被淘汰的方法和循环能否重新编译。另行运行的[差分测试](docs/testing.md#与-openjdk-做差分测试)与 OpenJDK 核对 2,307 项结果，需要完整的 Java 8 类库。
 
 ## 测过哪些框架和类库
 
@@ -337,7 +339,10 @@ Excel 组还让 OpenJDK 重新打开 Tomato 写出的 4 份工作簿，核对工
 ./build.sh --pgo
 python3 tests/benchmark/compare.py --tomato bin/tomato --jit
 python3 tests/benchmark/compare.py --tomato bin/tomato --jit --access
+python3 tests/benchmark/compare.py --tomato bin/tomato --jit --hashmap
 ```
+
+[HashMap 专项基准](tests/benchmark/HashMapBench.java) 每批执行 4096 次操作，分开测查询、默认容量插入、初始容量 8192 的插入和覆盖已有键。字符串键已计算过哈希值，整数值提前装箱。计时包含 `put` 返回值检查和首次分配桶数组，构造 Map、核对大小及逐键读回都在计时之外。原始样本保存在 `target/benchmark-hashmap-jit.csv`。
 
 第一组结果保存到 `target/benchmark-jit.csv`。第二组单独比较[局部变量、字段、getter 和数组读取](tests/benchmark/AccessCost.java)，结果保存到 `target/benchmark-access-jit.csv`。两个历史版本的对比见[解释器性能基准](docs/benchmarks.md#运行性能基准)。
 

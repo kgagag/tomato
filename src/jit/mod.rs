@@ -1,10 +1,13 @@
 //! 方法级 JIT。调用时已经持有 Vm 锁，方法计数和机器码都归当前虚拟机所有。
+mod calls;
 mod compiler;
 mod decode;
 mod runtime;
 mod slots;
+mod stats;
 use runtime::{Operation, Runtime};
 use slots::{Kind, SLOTS};
+use stats::Stats;
 
 use std::{collections::HashMap, fmt};
 
@@ -30,8 +33,15 @@ struct SavedFrame {
     callee: Option<MethodIndex>,
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum ResumeKind {
+    Guard,
+    Unsupported,
+    LoopEnd,
+}
+
 enum Exit {
-    Resume(Vec<SavedFrame>),
+    Resume(Vec<SavedFrame>, ResumeKind),
     Return(usize, u8, Option<Kind>),
 }
 
@@ -40,6 +50,7 @@ struct Compiled {
     entry: Entry,
     operations: Vec<Operation>,
     input: Vec<Kind>,
+    preserve_locals: bool,
     exits: Vec<Exit>,
     size: usize,
 }
@@ -125,7 +136,7 @@ enum State {
     Interpreted,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
 enum Site {
     Method(MethodIndex),
     Loop(LoopSite),
@@ -133,16 +144,17 @@ enum Site {
 
 struct Cached {
     site: Site,
-    last_used: u64,
+    reused: bool,
     code: Box<Compiled>,
 }
 
 pub(crate) struct Jit {
     threshold: u32,
     capacity: usize,
-    clock: u64,
+    hand: usize,
     cache: Vec<Cached>,
     verbose: bool,
+    stats: Option<Box<Stats>>,
     methods: Vec<Vec<State>>,
     loops: HashMap<LoopSite, State>,
     call_conv: CallConv,
@@ -191,7 +203,8 @@ impl Metaspace {
         self.jit = Some(Box::new(Jit {
             threshold,
             capacity,
-            clock: 0,
+            stats: Stats::parse(options)?,
+            hand: 0,
             cache: Vec::new(),
             verbose: options.iter().any(|s| s == "-verbose:jit"),
             methods: Vec::new(),
@@ -211,23 +224,28 @@ impl Jit {
         }
     }
 
-    // 命中时只更新计数。只有编译成功且缓存已满，才扫描一次找最久没用的入口。
+    // CLOCK：只执行过一次的入口优先淘汰。复用过的入口多留一轮，无需每次遍历整个缓存。
     fn install(&mut self, site: Site, code: Compiled) -> usize {
         let entry = Cached {
             site,
-            last_used: 0,
+            reused: false,
             code: Box::new(code),
         };
         let slot = if self.cache.len() < self.capacity {
             self.cache.push(entry);
             self.cache.len() - 1
         } else {
-            let (slot, old) = self
-                .cache
-                .iter_mut()
-                .enumerate()
-                .min_by_key(|(_, c)| c.last_used)
-                .unwrap();
+            let slot = loop {
+                let slot = self.hand;
+                self.hand = (self.hand + 1) % self.capacity;
+                if !std::mem::take(&mut self.cache[slot].reused) {
+                    break slot;
+                }
+            };
+            let old = &mut self.cache[slot];
+            if let Some(stats) = &mut self.stats {
+                stats.evicted += 1;
+            }
             let evicted = old.site;
             *old = entry;
             // 淘汰后重新统计热度。只有不支持编译的代码才永久留在解释器。
@@ -321,24 +339,6 @@ fn execute(
         }
         let end = loop_end.unwrap_or(frame.code.len());
         *state = State::Interpreted;
-        if MethodAccessFlag::Synchronized.is_set(method.access_flag)
-            || method
-                .attributes
-                .iter()
-                .any(|a| matches!(a, AttributeInfo::Code(c) if !c.exception_table.is_empty()))
-        {
-            return Ok(());
-        }
-        let Some(c) = compiler::compile(
-            jit.call_conv,
-            frame,
-            &space.classes,
-            heap,
-            end,
-            loop_end.is_some(),
-        ) else {
-            return Ok(());
-        };
         let site = match loop_site {
             Some(site) => Site::Loop(site),
             None => Site::Method(MethodIndex {
@@ -346,34 +346,81 @@ fn execute(
                 method_id: frame.method_id,
             }),
         };
+        let start = jit.stats.as_ref().map(|_| std::time::Instant::now());
+        let result = if MethodAccessFlag::Synchronized.is_set(method.access_flag) {
+            Err("synchronized")
+        } else {
+            compiler::compile(
+                jit.call_conv,
+                frame,
+                &space.classes,
+                heap,
+                end,
+                loop_end.is_some(),
+            )
+        };
+        if let (Some(stats), Some(start)) = (&mut jit.stats, start) {
+            stats.compilation(
+                site,
+                result.as_ref().err().copied(),
+                start.elapsed(),
+                space,
+                jit.verbose,
+            );
+        }
+        let Ok(c) = result else {
+            return Ok(());
+        };
         jit.install(site, c)
     } else if let State::Compiled(slot) = *state {
         slot
     } else {
         return Ok(());
     };
-    let cached = &mut jit.cache[slot];
+    let cached = &jit.cache[slot];
     let compiled = &cached.code;
     let slots = &mut jit.slots;
     if compiled.input.len() != frame.local.len() {
+        if let Some(stats) = &mut jit.stats {
+            stats.skipped += 1;
+        }
         return Ok(());
     }
     for (i, &v) in frame.local.iter().enumerate() {
+        if compiled.input[i] == Kind::Empty && loop_site.is_some() && !compiled.preserve_locals {
+            continue;
+        }
         if Kind::of(v) != Some(compiled.input[i]) {
+            if let Some(stats) = &mut jit.stats {
+                stats.skipped += 1;
+            }
             return Ok(());
         }
         slots[i] = slots::pack(v);
     }
     // SAFETY: 编译时限制局部变量和栈深之和，入口按上述签名生成。VM 锁保护模块和堆。
     let mut context = Runtime::new(heap, space, &compiled.operations);
+    // 入口和每次直接调用都可能额外内联一层，留足恢复 Java 栈帧的空间。
+    let room = crate::common::stack_frame::MAX_STACK_FRAMES - stack_depth;
+    context.recursion_left = ((room - 1) / 2).min(32) as u32;
+    context.methods = &jit.methods;
+    context.cache = &jit.cache;
+    // 每次跨方法调用都要给被内联的帧预留恢复空间。
+    context.links_left = ((room + 1) / (MAX_INLINE_DEPTH + 1) - 1).min(4);
     let exit = unsafe { (compiled.entry)(slots.as_mut_ptr(), heap, &mut context) };
-    // 入口类型检查失败、原地回退都没有完成工作，不刷新使用时间。
-    if !matches!(&compiled.exits[exit as usize], Exit::Resume(frames)
-        if frames.len() == 1 && frames[0].pc == frame.pc)
-    {
-        jit.clock += 1;
-        cached.last_used = jit.clock;
+    if let Some(stats) = &mut jit.stats {
+        stats.executed(
+            cached.site,
+            &compiled.exits[exit as usize],
+            slots[SLOTS],
+            context.pending.first(),
+            space,
+        );
     }
+    // 刚安装时的首次执行，以及原地回退，均不计为复用。
+    let reused = !first
+        && !matches!(&compiled.exits[exit as usize], Exit::Resume(frames, _)
+        if frames.len() == 1 && frames[0].pc == frame.pc);
     if first && jit.verbose {
         eprintln!(
             "[jit] executed {} {}.{}{} pc={}..{} bytes={} exit={}",
@@ -386,34 +433,17 @@ fn execute(
             compiled.size,
             match &compiled.exits[exit as usize] {
                 Exit::Return(..) => "return",
-                Exit::Resume(frames) if frames.len() == 1 && Some(frames[0].pc) == loop_end =>
-                    "loop-end",
-                Exit::Resume(_) => "resume",
+                Exit::Resume(_, ResumeKind::LoopEnd) => "loop-end",
+                Exit::Resume(..) => "resume",
             }
         );
     }
-    match &compiled.exits[exit as usize] {
-        Exit::Resume(frames) => {
-            let mut values = slots.iter();
-            for saved in frames {
-                let current = stack.last_mut().unwrap();
-                current.pc = saved.pc;
-                current.instruction_pc = saved.instruction_pc;
-                for (i, k) in saved.kinds.iter().enumerate() {
-                    let value = k.unpack(*values.next().unwrap());
-                    if i < current.local.len() {
-                        current.local[i] = value;
-                    } else {
-                        current.op_stack.push(value);
-                    }
-                }
-                if let Some(target) = saved.callee {
-                    let mut child =
-                        crate::common::stack_frame::create_stack_frame(space.method_at(target))
-                            .unwrap();
-                    child.thread_object = current.thread_object;
-                    stack.push(child);
-                }
+    let result = match &compiled.exits[exit as usize] {
+        Exit::Resume(frames, _) => {
+            calls::restore(stack, space, frames, slots);
+            // 子方法可能已经写入堆。按调用顺序恢复到实际退出位置，不能重跑 invoke。
+            for call in context.pending.into_iter().rev() {
+                call.resume(stack, space)?;
             }
             Ok(())
         }
@@ -429,7 +459,11 @@ fn execute(
                 _ => opcode_return::return_value(stack, *op),
             }
         }
+    };
+    if reused {
+        jit.cache[slot].reused = true;
     }
+    result
 }
 
 #[cfg(all(
@@ -457,6 +491,24 @@ mod tests {
         assert!(space
             .configure_jit(&["-Xjit".into(), "-Xjit-cache-entries=0".into()])
             .is_err());
+    }
+
+    #[test]
+    fn jit_stats_require_an_active_jit_and_positive_interval() {
+        let mut space = Metaspace::create();
+        space.configure_jit(&["-Xjit-stats".into()]).unwrap();
+        assert!(!space.jit_stats_enabled());
+        space.configure_jit(&["-Xjit".into()]).unwrap();
+        assert!(!space.jit_stats_enabled());
+        space
+            .configure_jit(&["-Xjit".into(), "-Xjit-stats=5".into()])
+            .unwrap();
+        assert!(space.jit_stats_enabled());
+        for interval in ["0", "-1", "abc", ""] {
+            assert!(space
+                .configure_jit(&["-Xjit".into(), format!("-Xjit-stats={interval}")])
+                .is_err());
+        }
     }
 
     #[test]
@@ -566,7 +618,7 @@ mod tests {
             let exit = unsafe { (code.entry)(slots.as_mut_ptr(), heap, &mut context) };
             match &code.exits[exit as usize] {
                 Exit::Return(..) => Some(slots[0]),
-                Exit::Resume(frames) => {
+                Exit::Resume(frames, _) => {
                     assert_eq!(frames[0].pc, 2);
                     None
                 }
@@ -602,13 +654,17 @@ mod tests {
             vec![0x03, 0x03, 0x60, 0xac],       // exceeds max_stack
             vec![0xa7, 0, 1, 0xac],             // jump into an instruction
             vec![0x03, 0x99, 0, 4, 0x04, 0xac], // inconsistent branch stacks
-            vec![0x03],                         // no return
-            vec![0xb2, 0, 1, 0xac],             // getstatic
+            // Both branches write local 0, but iload_0 cannot read a reference.
+            vec![
+                0x03, 0x99, 0, 8, 0x01, 0x4b, 0xa7, 0, 5, 0x03, 0x3b, 0x1a, 0xac,
+            ],
+            vec![0x03],             // no return
+            vec![0xb2, 0, 1, 0xac], // getstatic
         ] {
             let frame = StackFrame::new(0, 1, 1, code, "calc".into(), "(I)I".into(), "Test".into());
             assert!(
                 compiler::compile(call_conv, &frame, &classes, &heap, frame.code.len(), false)
-                    .is_none()
+                    .is_err()
             );
         }
         // A failed translation must leave the module usable.

@@ -1,4 +1,4 @@
-mod access;
+pub(crate) mod access;
 pub mod op_code;
 pub mod opcode_array;
 pub mod opcode_checkcast;

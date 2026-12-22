@@ -97,11 +97,13 @@ Tomato starts in the interpreter. With `-Xjit`, it counts method calls and sampl
 ./bin/tomato -Xint -Xmx512m -jar app.jar
 ```
 
-Place VM options before the main class or `-jar`. `-verbose:jit` logs the first execution of each compiled entry to stderr. `-Xint` takes precedence over `-Xjit`. The default threshold is `-Xjit-threshold=1000`. Methods and loops share a cache of 1,024 entries. Adjust it with `-Xjit-cache-entries=2048`. When full, Tomato replaces the least recently used entry.
+Place VM options before the main class or `-jar`. `-verbose:jit` logs the first execution of each compiled entry to stderr. `-Xint` takes precedence over `-Xjit`. The default threshold is `-Xjit-threshold=1000`. Methods and loops share a cache of 1,024 entries. Adjust it with `-Xjit-cache-entries=2048`. When full, Tomato uses CLOCK to give reused entries a second chance.
 
-The JIT can inline Java calls and [access fields and arrays directly](src/jit/compiler/heap.rs). If an array index is out of bounds, it restores the Java frames at the failing instruction so the interpreter can throw the exception. Earlier writes are preserved.
+Add `-Xjit-stats` to report compilation rejections, machine code executions and frequent fallback sites on stderr at shutdown. For a long-running service, use `-Xjit -Xjit-stats=500000` to print a cumulative report every 500,000 entries into compiled code. See [JIT statistics](docs/jit.md#怎样看-jit-统计) (in Chinese).
 
-The JIT targets 64-bit AArch64 and x86-64. Local tests ran on macOS arm64. Methods with exception handlers and synchronized methods stay in the interpreter. Compilation and native code execution hold the VM lock, which can delay other threads. See the [implementation notes](docs/jit.md) in Chinese.
+The JIT can inline calls for up to two receiver types, reuse resolved class literals, allocate objects and arrays, and [access fields and arrays directly](src/jit/compiler/heap.rs). If an array index is out of bounds, it restores the Java frames at the failing instruction so the interpreter can throw the exception. Earlier writes are preserved.
+
+The JIT targets 64-bit AArch64 and x86-64. Local tests ran on macOS arm64. The JIT can compile hot loops during class initialization and inside methods with exception handlers. The interpreter still handles exceptions and executes synchronized methods. Compilation and native code execution hold the VM lock, which can delay other threads. See the [implementation notes](docs/jit.md) in Chinese.
 
 ### Building without Maven
 
@@ -293,7 +295,7 @@ git status --short
 
 The local run passed 79 Rust tests and 1,565 checks in the Java `Test` runner. The [reporting script](tests/test_reports.py) also checks `Test0` and 207 standalone programs. These results overlap.
 
-[The JIT suite](tests/jit.py) matched 227 lines of output across OpenJDK, the Tomato interpreter and Tomato JIT. It also verifies that machine code ran and that evicted methods and loops can be compiled again. The separate [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,307 results with OpenJDK and needs the full Java 8 libraries.
+[The JIT suite](tests/jit.py) compares 227 lines of JitProbe output across OpenJDK, the Tomato interpreter and Tomato JIT. Additional probes check allocations across GC, array store exceptions, dispatch across receiver types and recompilation after eviction. The separate [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,307 results with OpenJDK and needs the full Java 8 libraries.
 
 ## Tested frameworks and libraries
 
@@ -339,7 +341,10 @@ For example, the HashMap task performs 4,096 lookups with 1,024 existing string 
 ./build.sh --pgo
 python3 tests/benchmark/compare.py --tomato bin/tomato --jit
 python3 tests/benchmark/compare.py --tomato bin/tomato --jit --access
+python3 tests/benchmark/compare.py --tomato bin/tomato --jit --hashmap
 ```
+
+The [HashMap benchmark](tests/benchmark/HashMapBench.java) runs 4,096 operations per batch with the same pre-hashed String keys and pre-boxed values. It measures reads, inserts with growth, inserts with an initial capacity of 8,192, and replacements on a populated map. The timed loop checks each previous value by identity. Size and contents are checked after timing. See `target/benchmark-hashmap-jit.csv` for raw samples.
 
 The first benchmark writes `target/benchmark-jit.csv`. The second isolates [local, field, getter and array reads](tests/benchmark/AccessCost.java) and writes `target/benchmark-access-jit.csv`. See [earlier interpreter benchmarks](docs/benchmarks.en.md#benchmarks) for the comparison between two older revisions.
 

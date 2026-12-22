@@ -30,6 +30,7 @@ pub(crate) enum InvocationKind {
 pub(crate) struct ParameterLayout {
     // 同一个常量池项可能同时用于 super 调用和虚调用。
     pub last_call: Option<(InvocationKind, u32, MethodIndex)>,
+    pub previous_call: Option<(InvocationKind, u32, MethodIndex)>,
     pub static_target: Option<MethodIndex>,
     // 接口声明只需解析一次，具体实现仍取决于接收者。
     pub interface_resolved: bool,

@@ -94,9 +94,13 @@ pub(crate) fn run_native_body(
 }
 
 // 这些 Native 不分配 Java 对象、不阻塞、不会回调 Java。解释器和 JIT 共用绑定。
-pub(crate) type LeafNative = fn(&mut StackFrame, &mut Heap, &Metaspace) -> Result<(), Throwable>;
+pub(crate) enum LeafNative {
+    ArrayCopy,
+    BitCast(fn(&mut StackFrame) -> Result<(), Throwable>),
+}
 
 pub(crate) fn leaf_native(method: &MethodInfo) -> Option<LeafNative> {
+    use LeafNative::*;
     Some(
         match (
             method.class_name.as_str(),
@@ -104,18 +108,12 @@ pub(crate) fn leaf_native(method: &MethodInfo) -> Option<LeafNative> {
             method.descriptor.as_str(),
         ) {
             ("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V") => {
-                array_copy
+                ArrayCopy
             }
-            ("java/lang/Float", "floatToRawIntBits", "(F)I") => {
-                |frame, _, _| float_to_raw_int_bits(frame)
-            }
-            ("java/lang/Double", "doubleToRawLongBits", "(D)J") => {
-                |frame, _, _| double_to_raw_long_bits(frame)
-            }
-            ("java/lang/Double", "longBitsToDouble", "(J)D") => {
-                |frame, _, _| long_bits_to_double(frame)
-            }
-            ("java/lang/Float", "intBitsToFloat", "(I)F") => |frame, _, _| int_bits_to_float(frame),
+            ("java/lang/Float", "floatToRawIntBits", "(F)I") => BitCast(float_to_raw_int_bits),
+            ("java/lang/Double", "doubleToRawLongBits", "(D)J") => BitCast(double_to_raw_long_bits),
+            ("java/lang/Double", "longBitsToDouble", "(J)D") => BitCast(long_bits_to_double),
+            ("java/lang/Float", "intBitsToFloat", "(I)F") => BitCast(int_bits_to_float),
             _ => return None,
         },
     )
@@ -128,7 +126,11 @@ fn invoke_native(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     if let Some(call) = leaf_native(method) {
-        return call(vm_stack.last_mut().unwrap(), heap, metaspace);
+        let frame = vm_stack.last_mut().unwrap();
+        return match call {
+            LeafNative::ArrayCopy => array_copy(frame, heap, metaspace),
+            LeafNative::BitCast(convert) => convert(frame),
+        };
     }
     // 构造方法标识符，用于匹配
     let key = (

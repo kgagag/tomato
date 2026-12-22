@@ -63,6 +63,7 @@ fn run(
             eprintln!("{message}");
             std::process::exit(2);
         });
+    let report_jit = vm.metaspace.jit_stats_enabled();
     vm.metaspace.vm_options = vm_options;
     let runtime = vm.into_shared();
     let main_thread = {
@@ -115,6 +116,9 @@ fn run(
     let result = thread.run_entry(entry);
     threads.finish(main_thread);
     threads.await_non_daemons();
+    if report_jit {
+        thread.runtime.lock().unwrap().metaspace.report_jit_stats();
+    }
     result?;
     info!("执行时间: {:?}", start.elapsed().as_nanos());
     Ok(())

@@ -187,20 +187,18 @@ pub fn time_zone_id(
     Ok(())
 }
 
-pub fn array_copy(
-    frame: &mut StackFrame,
-    heap: &mut Heap,
-    space: &Metaspace,
-) -> Result<(), Throwable> {
-    let len = frame.pop_int()?;
-    let dst_pos = frame.pop_int()?;
-    let dst = frame.pop_reference()?;
-    let src_pos = frame.pop_int()?;
-    let src = frame.pop_reference()?;
-
-    let (StackFrameValue::Reference(src), StackFrameValue::Reference(dst)) = (src, dst) else {
+// 两条执行路径共用完整校验，返回 true 代表可以直接复制基本类型数组。
+pub(crate) fn check_array_copy(
+    heap: &Heap,
+    src: u32,
+    src_pos: i32,
+    dst: u32,
+    dst_pos: i32,
+    len: i32,
+) -> Result<bool, Throwable> {
+    if src == 0 || dst == 0 {
         return Err(Exception::null_pointer("arraycopy on null").into());
-    };
+    }
     if !heap.is_array(src as usize) || !heap.is_array(dst as usize) {
         return Err(Exception::ArrayStoreException("arraycopy requires arrays".into()).into());
     }
@@ -228,7 +226,24 @@ pub fn array_copy(
         }
     }
 
-    if src_type.is_some() {
+    Ok(src_type.is_some())
+}
+
+pub fn array_copy(
+    frame: &mut StackFrame,
+    heap: &mut Heap,
+    space: &Metaspace,
+) -> Result<(), Throwable> {
+    let len = frame.pop_int()?;
+    let dst_pos = frame.pop_int()?;
+    let dst = frame.pop_reference()?;
+    let src_pos = frame.pop_int()?;
+    let src = frame.pop_reference()?;
+
+    let (StackFrameValue::Reference(src), StackFrameValue::Reference(dst)) = (src, dst) else {
+        return Err(Exception::null_pointer("arraycopy on null").into());
+    };
+    if check_array_copy(heap, src, src_pos, dst, dst_pos, len)? {
         heap.copy_primitive_array(src, src_pos as usize, dst, dst_pos as usize, len as usize);
         return Ok(());
     }

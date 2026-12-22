@@ -56,7 +56,9 @@ pub(crate) fn do_nested(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    interpret(stack, RuntimeAccess::Borrowed(heap, metaspace), false)
+    // 静态初始化通常只执行一次，长循环仍需要按回跳次数触发 JIT。
+    let jit = metaspace.jit.is_some();
+    interpret(stack, RuntimeAccess::Borrowed(heap, metaspace), jit)
 }
 
 fn interpret(

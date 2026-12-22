@@ -311,6 +311,7 @@ fn invoke(
     if is_static {
         layout.static_target = Some(target);
     } else if let Some(id) = receiver_class {
+        layout.previous_call = layout.last_call;
         layout.last_call = Some((kind, id, target));
     }
     call(kind, target, stack, heap, metaspace)
@@ -641,7 +642,7 @@ fn next_type(input: &str) -> Option<(&str, &str)> {
     Some(input.split_at(input.len() - base.len() + width))
 }
 
-fn parameter_layout(descriptor: &str) -> Option<ParameterLayout> {
+pub(crate) fn parameter_layout(descriptor: &str) -> Option<ParameterLayout> {
     let mut rest = descriptor.strip_prefix('(')?;
     let mut parameters = Vec::new();
     let mut slots = 0;
@@ -660,6 +661,7 @@ fn parameter_layout(descriptor: &str) -> Option<ParameterLayout> {
         slots,
         parameters,
         last_call: None,
+        previous_call: None,
         static_target: None,
         interface_resolved: false,
     })

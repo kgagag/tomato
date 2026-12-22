@@ -1,22 +1,25 @@
 // Two cache slots. No library calls between the first and last probe.
 public final class CacheProbe {
+    static int prime(int x) { return x; }
     static int hot(int x) { return x + 1; }
     static int cold(int x) { return x * 3; }
     static int late(int x) { return x - 7; }
 
+    // The synchronized call keeps the two loop entries independent of whole-method compilation.
+    static synchronized int seed(int n) { return n; }
+
     static int loop(int n) {
-        // Allocation prevents whole-method compilation. Both calls need an OSR entry.
-        int[] seed = {n};
-        int sum = seed[0];
+        int sum = seed(n);
         for (int i = 0; i < n; i++) sum += i;
         return sum;
     }
 
     public static void main(String[] args) {
-        int n = hot(hot(2));
+        // Clear any second chances left over from VM startup.
+        int n = prime(prime(2));
+        n = hot(hot(hot(n)));
+        // hot was reused, cold was only executed once. LRU would evict hot.
         n = cold(cold(n));
-        // Touch hot again so that cold is evicted even though hot arrived first.
-        n = hot(n);
         n = late(late(n));
         n = hot(n);
         n = cold(cold(n));

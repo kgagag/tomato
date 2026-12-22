@@ -1,5 +1,9 @@
 //! 机器码复用解释器的堆布局和类型检查。这里只保存类编号、描述符和字段偏移。
-use super::slots::{pack, Kind};
+use super::{
+    calls::Pending,
+    slots::{pack, Kind, SLOTS},
+    Cached, MethodIndex, State,
+};
 use crate::{
     classfile::class::{Class, ConstantPoolInfo as Cp, FieldAccessFlag as Flag, InitState},
     common::param::DataType,
@@ -14,6 +18,12 @@ pub(super) struct Runtime<'a> {
     pub map: *const u32,
     pub count: usize,
     pub used: usize,
+    pub recursion_left: u32,
+    pub calls_left: u32,
+    pub cache: &'a [Cached],
+    pub methods: &'a [Vec<State>],
+    pub pending: Vec<Pending<'a>>,
+    pub links_left: usize,
     pub space: &'a Metaspace,
     pub operations: &'a [Operation],
 }
@@ -25,6 +35,12 @@ impl<'a> Runtime<'a> {
             map: heap.address_map.as_ptr(),
             count: heap.address_map.len(),
             used: heap.used,
+            recursion_left: 0,
+            calls_left: 32_768,
+            cache: &[],
+            methods: &[],
+            pending: Vec::new(),
+            links_left: 0,
             space,
             operations,
         }
@@ -32,8 +48,13 @@ impl<'a> Runtime<'a> {
 }
 
 pub(super) enum Operation {
+    Call(MethodIndex, Box<[Kind]>, Option<Kind>),
+    Object(usize),
+    BasicArray(u8),
+    ReferenceArray { class: u32, rank: u8, atype: u8 },
+    ArrayStore,
     Subclass(usize),
-    Native(crate::native::native::LeafNative, Vec<Kind>),
+    ArrayCopy,
     Descriptor(String),
     Cast(String),
     InstanceOf(String),
@@ -47,6 +68,7 @@ pub(super) enum Field {
         instance_size: u32,
         offset: u32,
         ty: DataType,
+        reference_write: Option<String>,
     },
 }
 
@@ -64,7 +86,13 @@ impl Kind {
 }
 
 impl Field {
-    pub fn resolve(classes: &[Class], caller: &Class, index: u16, op: u8) -> Option<(Self, Kind)> {
+    pub fn resolve(
+        classes: &[Class],
+        caller: &Class,
+        index: u16,
+        op: u8,
+        constructor: bool,
+    ) -> Option<(Self, Kind)> {
         if op == 0xb2 {
             let (id, name) = caller.static_fields.get(&index)?;
             let owner = classes.get(*id)?;
@@ -92,32 +120,40 @@ impl Field {
             return None;
         };
         let owner = caller.class_name_at(*owner)?;
-        // 自己声明的字段可直接确定。跨类字段要求解释器已解析，且不涉及 protected 接收者限制。
-        let (owner_id, field) =
+        // 尚未走过的分支也可以读取已加载类直接声明的字段。继承字段仍依赖解释器的解析结果。
+        let (owner_id, declaring) =
             if owner == &caller.class_name && caller.field_info.contains_key(name) {
-                (caller.id, caller.field_info.get(name)?)
-            } else {
-                let resolved = caller.instance_fields.get(index as usize)?.as_ref()?;
+                (caller.id, caller)
+            } else if let Some(Some(resolved)) = caller.instance_fields.get(index as usize) {
                 let declaring = classes
                     .iter()
                     .find(|c| c.class_name == resolved.declaring)?;
-                let field = declaring.field_info.get(name)?;
-                if !Flag::Public.is_set(field.access_flag)
-                    && (Flag::Private.is_set(field.access_flag)
-                        || declaring.class_name.rsplit_once('/').map(|p| p.0)
-                            != caller.class_name.rsplit_once('/').map(|p| p.0))
-                {
-                    return None;
-                }
-                (resolved.owner_id, field)
+                (resolved.owner_id, declaring)
+            } else {
+                let class = classes.iter().find(|c| c.class_name == *owner)?;
+                crate::interpreter::instructions::access::check_class(&caller.class_name, class)
+                    .ok()?;
+                (class.id, class)
             };
+        let field = declaring.field_info.get(name)?;
+        // 跨包 protected 还要检查实际接收者，保留给解释器处理。
+        if declaring.id != caller.id
+            && !Flag::Public.is_set(field.access_flag)
+            && (Flag::Private.is_set(field.access_flag)
+                || declaring.class_name.rsplit_once('/').map(|p| p.0)
+                    != caller.class_name.rsplit_once('/').map(|p| p.0))
+        {
+            return None;
+        }
         let write = op == 0xb5;
         let flags = field.access_flag;
         let kind = Kind::descriptor(desc)?;
+        let own_init =
+            constructor && owner == &caller.class_name && caller.field_info.contains_key(name);
         if &field.descriptor != desc
             || Flag::Static.is_set(flags)
             || Flag::Volatile.is_set(flags)
-            || write && (Flag::Final.is_set(flags) || kind == Kind::Ref)
+            || write && Flag::Final.is_set(flags) && !own_init
         {
             return None;
         }
@@ -127,6 +163,7 @@ impl Field {
                 instance_size: classes.get(owner_id)?.instance_size,
                 offset: field.offset,
                 ty: field.data_type.clone(),
+                reference_write: (write && kind == Kind::Ref).then(|| desc.clone()),
             },
             kind,
         ))
@@ -136,35 +173,47 @@ impl Field {
 impl Operation {
     fn apply(&self, heap: &mut Heap, space: &Metaspace, id: u32, slots: &[u64]) -> Option<u64> {
         match self {
-            Self::Native(call, kinds) => {
-                let mut frame = crate::common::stack_frame::StackFrame::new(
-                    0,
-                    0,
-                    0,
-                    vec![],
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                );
-                for (&kind, &bits) in kinds.iter().zip(slots) {
-                    let arg = kind.unpack(bits);
-                    // 引用数组复制可能先写入前缀再抛异常。只允许原子完成的基本类型数组操作。
-                    if kind == Kind::Ref {
-                        let id = bits as u32;
-                        if id == 0 || !heap.is_array(id as usize) {
-                            return None;
-                        }
-                        let (_, ty, depth) = heap.get_array_info(id);
-                        if depth != 1 || ty == 12 || heap.get_array_length(id) > 65536 {
-                            return None;
-                        }
-                    }
-                    frame.op_stack.push(arg);
+            Self::Call(..) => unreachable!("handled by Runtime::call"),
+            Self::Object(class) => Some(heap.jit_alloc(space).object(*class).ok()? as u64),
+            Self::BasicArray(atype) => {
+                let len = u32::try_from(id as i32).ok()?;
+                Some(heap.jit_alloc(space).basic_array(*atype, len, 1).ok()? as u64)
+            }
+            Self::ReferenceArray { class, rank, atype } => {
+                let len = u32::try_from(id as i32).ok()?;
+                Some(
+                    heap.jit_alloc(space)
+                        .reference_array(*class, len, *rank, *atype)
+                        .ok()? as u64,
+                )
+            }
+            Self::ArrayStore => {
+                let value = slots[0] as u32;
+                if value != 0 {
+                    opcode_instanceof::check_store(id, value, heap, space).ok()?;
                 }
-                call(&mut frame, heap, space).ok()?;
-                let result = frame.op_stack.pop().map_or(0, pack);
-                frame.recycle();
-                Some(result)
+                Some(0)
+            }
+            Self::ArrayCopy => {
+                let (src, src_pos) = (slots[0] as u32, slots[1] as i32);
+                let (dst, dst_pos, len) = (slots[2] as u32, slots[3] as i32, slots[4] as i32);
+                // 引用数组可能只写入部分元素就抛异常，必须在写入前交回解释器。
+                if len > 65536
+                    || !crate::native::native_system::check_array_copy(
+                        heap, src, src_pos, dst, dst_pos, len,
+                    )
+                    .ok()?
+                {
+                    return None;
+                }
+                heap.copy_primitive_array(
+                    src,
+                    src_pos as usize,
+                    dst,
+                    dst_pos as usize,
+                    len as usize,
+                );
+                Some(0)
             }
             Self::Subclass(owner) => {
                 space.classes.get(id as usize)?;
@@ -181,11 +230,17 @@ impl Operation {
             Self::InstanceOf(name) => Some(u64::from(
                 id != 0 && opcode_instanceof::matches_reference(id, name, heap, space).ok()?,
             )),
-            Self::Static(class, name) => {
-                Some(pack(space.classes[*class].field_info.get(name)?.value))
-            }
+            Self::Static(..) => unreachable!("handled by read_static"),
         }
     }
+}
+
+// Field::resolve 已确认字段存在且类已初始化。已加载类的字段表不会删除条目。
+pub(super) extern "C" fn read_static(runtime: &Runtime<'_>, index: u32) -> u64 {
+    let Operation::Static(class, name) = &runtime.operations[index as usize] else {
+        unreachable!()
+    };
+    pack(runtime.space.classes[*class].field_info[name].value)
 }
 
 pub(super) unsafe extern "C" fn access(
@@ -197,15 +252,24 @@ pub(super) unsafe extern "C" fn access(
 ) -> i32 {
     // SAFETY: run 持有 Vm 锁，表、堆和临时槽的生命周期覆盖本次调用。
     let (heap, runtime) = unsafe { (&mut *heap, &mut *runtime) };
-    let Some(result) = runtime.operations.get(index as usize).and_then(|op| {
-        op.apply(heap, runtime.space, id, unsafe {
-            std::slice::from_raw_parts(out, super::SLOTS)
-        })
-    }) else {
+    // SAFETY: out 是本次 JIT 入口持有的完整参数区，最后一槽保存循环预算。
+    let slots = unsafe { &mut *out.cast::<[u64; SLOTS + 1]>() };
+    let Some(op) = runtime.operations.get(index as usize) else {
         return 0;
     };
-    // arraycopy 等 Native 可能借用并修改堆。重新取指针供后续机器码使用。
+    if let Operation::Call(target, input, result) = op {
+        return i32::from(runtime.call(heap, slots, *target, input, *result).is_some());
+    }
+    let Some(result) = op.apply(heap, runtime.space, id, &slots[..SLOTS]) else {
+        return 0;
+    };
+    // 分配可能使地址表扩容，后续指令必须看见新对象和新表。
     runtime.memory = heap.jit_memory();
-    unsafe { out.write(result) };
+    if runtime.used != heap.used {
+        runtime.map = heap.address_map.as_ptr();
+        runtime.count = heap.address_map.len();
+        runtime.used = heap.used;
+    }
+    slots[0] = result;
     1
 }

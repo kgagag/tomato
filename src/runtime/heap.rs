@@ -70,6 +70,7 @@ pub(crate) struct Allocator<'a> {
     heap: &'a mut Heap,
     stack: &'a [StackFrame],
     classes: &'a [Class],
+    allow_gc: bool,
 }
 
 impl Heap {
@@ -82,6 +83,15 @@ impl Heap {
             heap: self,
             stack,
             classes: &space.classes,
+            allow_gc: true,
+        }
+    }
+
+    // 机器码里的引用可能仍在寄存器里。必须先回到解释器恢复栈帧，才能触发 GC。
+    pub(crate) fn jit_alloc<'a>(&'a mut self, space: &'a Metaspace) -> Allocator<'a> {
+        Allocator {
+            allow_gc: false,
+            ..self.alloc(&[], space)
         }
     }
 
@@ -91,6 +101,7 @@ impl Heap {
             heap: self,
             stack: &[],
             classes: &[],
+            allow_gc: true,
         }
     }
 
@@ -124,7 +135,7 @@ impl Heap {
         }
     }
 
-    // 仅在持有 VM 锁、不会分配或移动 Java 对象的机器码调用期间使用。
+    // 仅在持有 VM 锁、不会移动 Java 对象的机器码调用期间使用。
     pub(crate) fn jit_memory(&mut self) -> *mut u8 {
         self.memory.as_mut_ptr()
     }
@@ -252,6 +263,15 @@ impl Allocator<'_> {
     // 每次 Full GC 后只剩一段连续的空闲空间。
     fn malloc(&mut self, size: u32) -> Result<usize, Throwable> {
         let bytes = size as usize;
+        // allocated() 在刚好用满时也会触发收集，所以这里包含等号。
+        if !self.allow_gc && bytes >= self.heap.free_bytes() {
+            return Err(JvmError::out_of_memory(
+                self.heap.capacity() as u64,
+                size as u64,
+                "Java heap space",
+            )
+            .into());
+        }
         if bytes > self.heap.free_bytes() && bytes <= self.heap.capacity() {
             self.collect()?;
         }
@@ -892,6 +912,21 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jit_allocation_returns_before_filling_the_heap() {
+        let mut heap = Heap::with_limit(32);
+        let space = Metaspace::create();
+        let id = heap.jit_alloc(&space).basic_array(10, 2, 1).unwrap();
+        assert_eq!(heap.free_bytes(), 16);
+        for len in [2, 3, u32::MAX] {
+            assert!(heap.jit_alloc(&space).basic_array(10, len, 1).is_err());
+            assert_eq!(heap.collection_count(), 0);
+            assert_eq!(heap.free_bytes(), 16);
+            assert_eq!(heap.order.len(), 1);
+        }
+        assert_eq!(heap.get_array_length(id as u32), 2);
+    }
 
     #[test]
     fn oversized_allocation_leaves_heap_usable() {

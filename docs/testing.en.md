@@ -2,7 +2,52 @@
 
 [Tomato](../README.en.md) · [简体中文](testing.md) | English
 
-Run commands from the project root after the [quick start](../README.en.md#quick-start).
+## Batch verification
+
+Install the [build tools](../README.en.md#quick-start) and Python 3.8 or later. From the repository root, run
+
+```sh
+./test.sh
+```
+
+The [runner](../tests/run_all.py) builds the current sources into `target/release/tomato`, refreshes the Java test JAR and runtime data, and preserves the installed `bin/tomato`. If a build fails, dependent checks skip to avoid testing an old executable.
+
+| Default groups | What they cover |
+|---|---|
+| `fmt`, `clippy`, `rust`, `rust-release` | Formatting, lints and Rust tests in both debug and release builds |
+| `java` | `Test`, `Test0`, standalone programs and four loopback cases |
+| `diff` | OpenJDK comparisons, including Gson and Spring IoC when available |
+| `threads`, `concurrency`, `jit` | Thread demos, Full GC with 1 to 8 threads, compiled execution and fallback |
+| `unsafe`, `fastjson` | Unsafe behavior, Fastjson2 2.0.53 and the version inside the local RuoYi JAR |
+| `https` | Trusted and untrusted temporary certificates, using OpenSSL and keytool |
+| `json`, `file`, `crypto`, `excel`, `net` | [25 framework checks](../tests/frameworks/README.md) split into five independent groups |
+| `netty`, `redis` | Buffers, codecs, TCP server and client, and Jedis interoperability |
+| `boot`, `boot-nested`, `boot-redis`, `boot-nested-redis` | Flat and nested Spring Boot JARs using local caching or a disposable Redis instance |
+
+Network tests require loopback ports. Full coverage requires [the Java 8 libraries](../README.en.md#using-a-full-java-8-runtime), a local `redis-server` executable and framework JARs. The runner uses cached framework JARs by default. Add `--download` to fetch missing ones. The Fastjson2 check only extracts a dependency from the RuoYi JAR.
+
+```sh
+./test.sh --list
+./test.sh --only java diff jit
+./test.sh --only netty --tomato bin/tomato
+./test.sh --download
+```
+
+`--tomato` reuses the supplied executable and installed Java test JARs. The following groups are opt-in.
+
+| Command | Additional checks |
+|---|---|
+| `./test.sh --jdbc` | [Read-only JDBC and MyBatis](#mysql-jdbc-and-mybatis) using environment variables |
+| `./test.sh --only jdbc-transactions` | Writes, commit and rollback in a session-local temporary table on a dedicated test database |
+| `./test.sh --ruoyi-port 8090` | Check CAPTCHA responses from an existing local RuoYi instance without logging in |
+| `./test.sh --only ruoyi-startup --ruoyi-port 8091` | Start RuoYi with local configuration on a free port, time the login page and CAPTCHA, then stop the process |
+| `./test.sh --bench` | Basic and concurrent benchmarks plus [five comparison groups](../README.en.md#performance-overview) |
+
+To benchmark specific workloads, select groups by name. For example, `./test.sh --only bench-hashmap bench-collections` compares HashMap and other collections. The other groups are `bench-basic` (simple timings), `bench-concurrency` (throughput), `bench` (classic workloads and optional Gson), `bench-access` (access costs) and `bench-generic` (user-defined classes).
+
+Each run creates a directory under `target/test-results/`. Open `summary.md` for links to individual logs or read `summary.json` from a script. Counts represent groups, including build steps. Some groups exercise the same Java cases.
+
+Failures allow subsequent groups to run and produce exit code 1 at the end. Missing prerequisites appear as `SKIP`. A skipped group requested with `--only` or `--jdbc` also produces exit code 1. Disabled groups are listed separately. The Netty client currently fails because Tomato lacks `sun.nio.ch.Net.connect0`.
 
 ## Running and adding regression tests
 
@@ -58,7 +103,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-**All 88 Rust tests passed** in the recorded run.
+**All 100 Rust tests passed** in the recorded run.
 
 - [Instruction checks](../tests/invalid_bytecode.rs) cover empty stacks, native arguments, uninitialized locals, overwritten wide slots, and incomplete switch tables.
 - [Class file parsing](../src/classloader/class_loader.rs) covers truncating a minimal class at every byte, invalid constant pool indices, and out-of-range exception tables.
@@ -67,6 +112,19 @@ cargo test --locked --release
 - [Dynamic invocation tests](../tests/invokedynamic.rs) cover reserved bytes, truncated bootstrap arguments, and independent caching of linkage errors at each call site.
 - Other integration tests cover [field descriptors](../tests/field_descriptor.rs), [constant pool index widths](../tests/ldc.rs), [operand stack slot widths](../tests/operand_stack.rs), and [wide instructions and long jumps](../tests/wide.rs).
 
+## Native inventory and Unsafe tests
+
+```sh
+python3 tests/native_inventory.py
+python3 tests/unsafe.py
+```
+
+The [inventory script](../tests/native_inventory.py) reads `bin/lib/rt.jar` if installed, falling back to `jre/lib/rt.jar`. Use `--jar` to select another Java 8 library. Each row in `target/native-inventory.csv` lists a class, method, descriptor and dispatch match (exact, wildcard or missing). This static scan of the Rust dispatch table cannot verify runtime behavior.
+
+The [Unsafe tests](../tests/unsafe.py) run the same Java 8 bytecode on OpenJDK 17 and Tomato in `-Xint`, `-Xjit` and `-Xjit-tiered` modes. The three Java 8 monitor methods and `defineClass` have separate assertions on Tomato. [Rust tests](../src/native/native_unsafe.rs) check invalid ranges, failed reallocations and reference slot protection without executing invalid memory accesses on OpenJDK.
+
+Optionally run `python3 tests/unsafe.py --fastjson ruoyi-admin.jar` to extract only Fastjson2 and compare JSON serialization of Chinese text. You can also pass a standalone Fastjson2 JAR and repeat `--fastjson` to check multiple versions.
+
 ## Concurrent execution and Full GC
 
 ```sh
@@ -74,7 +132,7 @@ cargo build --release --locked
 python3 tests/concurrency/run.py --rounds 11
 ```
 
-The [runner](../tests/concurrency/run.py) compiles [ConcurrentProbe](../tests/concurrency/ConcurrentProbe.java) once with JDK 17 targeting Java 8. It compares OpenJDK with the interpreter and JIT using 1, 2, 4 and 8 workers. Tomato runs with a 512 KiB heap. The test requires a Full GC in each run and checks that the JIT executed the worker's write method. It covers class initialization success and failure, waiting inside a static initializer, volatile publication, atomic updates, and writes to adjacent array elements.
+The [runner](../tests/concurrency/run.py) compiles [ConcurrentProbe](../tests/concurrency/ConcurrentProbe.java) once with JDK 17 targeting Java 8. It compares OpenJDK with the Tomato interpreter, regular JIT and tiered JIT using 1, 2, 4 and 8 workers. Tomato runs with a 512 KiB heap. The test requires a Full GC in each run and checks that the regular JIT executed the worker's write method. It covers class initialization success and failure, waiting inside a static initializer, volatile publication, atomic updates, and writes to adjacent array elements.
 
 Use `--rounds 0` for correctness checks only, as in CI. Use `--benchmark-only` and `--tomato PATH` to time a different build. After warmup, each worker performs 1.6 million iterations on its own data. One iteration increments a field and an array element. Throughput uses the median elapsed time from releasing the workers through joining them. This workload does not measure startup or web latency.
 
@@ -95,10 +153,10 @@ The script builds Tomato and compiles the Java 8 bytecode once in a temporary di
 | TypeMatrixTest | Casts, `instanceof`, and reflective type checks for interfaces and multidimensional arrays | 196 |
 | ReflectArrayMatrixTest | Array class names or exception types, lengths at each level, independent rows, and default values | 400 |
 | [ArithmeticProbe](../tests/java/ArithmeticProbe.java) | Arithmetic, remainders, bitwise operations, and shifts on `int` and `long` | 220 |
-| [RuntimeApiProbe](../tests/java/RuntimeApiProbe.java) | Atomic integers, references and arrays, lock reentry, encodings, byte order, CRC32, time zones, currencies, class loaders, resources, constructors, files, directories, RuntimeMXBean, static constants, and checked exceptions | 33 |
-| [NetworkProbe](../tests/java/NetworkProbe.java) | IPv4, IPv6, localhost, unresolved addresses, library naming, thread groups, socket options, and invalid states | 14 |
+| [RuntimeApiProbe](../tests/java/RuntimeApiProbe.java) | First use of `SecureRandom`, atomic integers, references and arrays, lock reentry, encodings, byte order, CRC32, time zones, currencies, class loaders, resources, constructors, files, directories, RuntimeMXBean, static constants, and checked exceptions | 34 |
+| [NetworkProbe](../tests/java/NetworkProbe.java) | Network interfaces, IPv4, IPv6, localhost, unresolved addresses, library naming, thread groups, socket options, and invalid states | 15 |
 | [AnnotationProbe](../tests/java/AnnotationProbe.java) | Annotations on classes, methods, parameters, and type uses, plus defaults, proxies, inner classes, and package objects | 12 |
-| [NioProbe](../tests/java/NioProbe.java) | 400 path combinations, directory permissions, file copies, channel reads and writes, seeking, and truncation | 414 |
+| [NioProbe](../tests/java/NioProbe.java) | 400 path combinations, directory iteration and permissions, file copies, channel reads and writes, seeking, and truncation | 417 |
 | [ObjectStreamProbe](../tests/java/ObjectStreamProbe.java) | Serialized bytes for classes with and without a static initializer, float and double arrays, and rejection of non-serializable objects | 5 |
 | [ZipProbe](../tests/java/ZipProbe.java) | Chunked compression and decompression, empty input, compression levels, raw DEFLATE, and exceptions | 31 |
 | [JarProbe](../tests/launcher/JarProbe.java) | Standalone JAR launch, class loaders, test JAR isolation, manifests, arguments, resources, inner classes, and JarFile reads | 14 |
@@ -112,9 +170,9 @@ The script builds Tomato and compiles the Java 8 bytecode once in a temporary di
 | [StandardStreamsProbe](../tests/java/StandardStreamsProbe.java) | UTF-8 input, object output, standard error, formatting, and unexpected output | 4 |
 | [UncaughtProbe](../tests/java/UncaughtProbe.java) | Complete uncaught exception traces, including causes and suppressed exceptions | 1 |
 
-These **2,307 checks** overlap with the regression suite. Count them separately. Missing or duplicate output, a timeout, an abnormal exit, or a mismatch makes the script exit with a nonzero status. For example, `cmp/float/4/5` identifies a comparison between elements 4 and 5 in the floating-point input array.
+These **2,312 checks** overlap with the regression suite. Count them separately. Missing or duplicate output, a timeout, an abnormal exit, or a mismatch makes the script exit with a nonzero status. For example, `cmp/float/4/5` identifies a comparison between elements 4 and 5 in the floating-point input array.
 
-If you have Gson 2.9.0 locally, enable the optional [Gson checks](../tests/gson). The script adds Gson classes only to the temporary JAR. Five extra checks cover streaming reads and writes, JSON round trips with private fields, arrays and nested objects, and invalid field values. This brings the total to **2,312 checks**.
+If you have Gson 2.9.0 locally, enable the optional [Gson checks](../tests/gson). The script adds Gson classes only to the temporary JAR. Five extra checks cover streaming reads and writes, JSON round trips with private fields, arrays and nested objects, and invalid field values. This brings the total to **2,317 checks**.
 
 ```sh
 python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
@@ -198,6 +256,6 @@ done
 python3 tests/differential.py --spring target/spring-5.3.39
 ```
 
-The script adds the Spring classes and `META-INF/spring.factories` to a temporary `tomato-tests.jar`, leaving `bin/` untouched. The message `SpringProbe: 13 matched` means all 13 results matched OpenJDK. The total is **2,320 checks** with the default suite or **2,325** when you also pass `--gson`.
+The script adds the Spring classes and `META-INF/spring.factories` to a temporary `tomato-tests.jar`, leaving `bin/` untouched. The message `SpringProbe: 13 matched` means all 13 results matched OpenJDK. The total is **2,325 checks** with the default suite or **2,330** when you also pass `--gson`.
 
 The JDK system class loader and generated proxies share the existing class table. Spring uses CGLIB to enhance the default `@Configuration` class. Calling an `@Bean` method directly on the configuration object still returns the container's singleton. These 13 tests cover IoC only. General AOP remains untested. See [Spring Boot Web](../README.en.md#spring-boot-web) for component scanning and web startup. A separate non-web application also read `application.properties` and ran a `CommandLineRunner`.

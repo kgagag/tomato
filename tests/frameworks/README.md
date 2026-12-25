@@ -8,6 +8,24 @@
 
 [Spring Boot Web 测试](../../README.md#运行-spring-boot-web) 由 [boot.py](boot.py) 单独运行。默认每个虚拟机各跑 13 项，覆盖 JSON 订单、异常处理、缓存与应用关闭。用 `--nested` 测试 Spring Boot 2 的原始嵌套 JAR 布局。加 `--redis` 后用 Spring Data Redis 验证两端互读订单、缓存命中和失效，共 38 项。
 
+## Netty 4.1.109.Final
+
+[Netty 专项测试](netty_check.py) 单独运行，不计入上面的 25 项。它把[同一份 Java 8 测试程序](NettyChecks.java)交给 OpenJDK 17 和 Tomato 的 `-Xint`、`-Xjit`、`-Xjit-tiered` 执行。TCP 测试只监听 `127.0.0.1` 随机端口，分别用普通 Java Socket 测试 Netty 的服务端和客户端。
+
+```sh
+python3 tests/frameworks/netty_check.py
+python3 tests/frameworks/netty_check.py --case server multi
+```
+
+缺少依赖时可加 `--download`。日志保存在 `target/framework-results/Netty-<用例>.<模式>.log`。任一用例失败时脚本返回非零退出码。
+
+| 用例 | OpenJDK 17 | Tomato 三种模式 |
+|---|---|---|
+| 堆缓冲区、直接缓冲区、池化直接缓冲区 | 3/3 | 3/3 |
+| UTF-8 拆包与多帧编解码、NIO 定时任务 | 2/2 | 2/2 |
+| TCP 服务端回显、双连接和 65,537 字节二进制回显 | 2/2 | 2/2 |
+| NIO 客户端主动连接 | 通过 | 缺少 `sun.nio.ch.Net.connect0` |
+
 ## 复现
 
 先在仓库根目录构建 Tomato，确保 `bin/` 中有 `tomato`、`rt.jar`、`tomato-tests.jar`、`lib/tzdb.dat` 和 `lib/currency.data`。需要 Python 3、支持 `javac --release 8` 的 JDK 和 curl。

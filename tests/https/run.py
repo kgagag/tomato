@@ -1,5 +1,6 @@
 """Run the same HTTPS client on OpenJDK and Tomato with a temporary test certificate."""
 
+import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import ssl
@@ -34,8 +35,8 @@ def prepare(work):
     subprocess.run(["jar", "cfe", "probe.jar", "HttpsProbe", "HttpsProbe.class"], cwd=work, check=True)
 
 
-def check(work, url, mode):
-    for vm in ("java", BIN / "tomato"):
+def check(work, url, mode, binary):
+    for vm in ("java", binary):
         result = subprocess.run([vm, "-Xmx128m", "-jar", "probe.jar", url, mode],
                                 cwd=work, capture_output=True, timeout=180, text=True)
         print(Path(vm).name, result.stdout.strip(), flush=True)
@@ -44,10 +45,15 @@ def check(work, url, mode):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tomato", type=Path, default=BIN / "tomato")
+    binary = parser.parse_args().tomato.resolve(strict=True)
     if not (BIN / "lib/jsse.jar").is_file():
-        raise SystemExit("Build with TOMATO_JAVA8_HOME and install the release binary in bin/ first.")
+        raise SystemExit("Build with TOMATO_JAVA8_HOME first.")
     with tempfile.TemporaryDirectory() as path:
         work = Path(path)
+        (work / "rt.jar").symlink_to(BIN / "rt.jar")
+        (work / "lib").symlink_to(BIN / "lib", target_is_directory=True)
         prepare(work)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(work / "cert.pem", work / "key.pem")
@@ -57,8 +63,8 @@ def main():
             thread.start()
             try:
                 url = f"https://127.0.0.1:{server.server_port}/"
-                check(work, url, "trusted")
-                check(work, url, "untrusted")
+                check(work, url, "trusted", binary)
+                check(work, url, "untrusted", binary)
             finally:
                 server.shutdown()
                 thread.join()

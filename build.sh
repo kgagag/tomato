@@ -8,8 +8,8 @@ fail() {
     exit 1
 }
 
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --pgo ) ]]; then
-    fail '用法为 ./build.sh [--pgo]'
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --pgo && $1 != --java-only ) ]]; then
+    fail '用法为 ./build.sh [--pgo|--java-only]'
 fi
 
 for tool in cargo mvn java javac; do
@@ -65,10 +65,13 @@ stage=$(mktemp -d "bin/.tomato-build.XXXXXXXX")
 trap 'rm -f "$stage/tomato" "$stage/rt.jar" "$stage/tomato-tests.jar"; rmdir "$stage"' EXIT
 install -m 644 jre/lib/rt.jar "$stage/"
 
-echo '[1/3] 编译 Tomato'
-if [[ ${1:-} == --pgo ]]; then
+if [[ ${1:-} == --java-only ]]; then
+    echo '[1/3] 只更新 Java 测试包和运行库，保留 bin/tomato'
+elif [[ ${1:-} == --pgo ]]; then
+    echo '[1/3] 编译 Tomato (PGO)'
     build_pgo
 else
+    echo '[1/3] 编译 Tomato'
     cargo build --locked --bin tomato --target-dir "$target_dir"
     install -m 755 "$target_dir/debug/tomato" "$stage/tomato"
 fi
@@ -81,7 +84,11 @@ echo '[3/3] 安装到 bin/'
 javac -encoding UTF-8 -d jre/target jre/tools/RuntimeData.java
 install -m 644 jre/target/tomato-tests.jar "$stage/"
 java -cp jre/target RuntimeData bin/lib "$stage/tomato-tests.jar"
-mv -f "$stage/rt.jar" "$stage/tomato-tests.jar" "$stage/tomato" bin/
+mv -f "$stage/rt.jar" "$stage/tomato-tests.jar" bin/
+if [[ ${1:-} == --java-only ]]; then
+    exit 0
+fi
+mv -f "$stage/tomato" bin/
 
 printf '构建完成，产物位于 %s/bin/\n' "$PWD"
 echo '在项目根目录运行 ./bin/tomato tomato/test/Test1 验证。'

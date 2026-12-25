@@ -2,7 +2,53 @@
 
 [Tomato](../README.md) · 简体中文 | [English](testing.en.md)
 
-按[快速运行](../README.md#快速运行)完成构建后，在项目根目录执行本文命令。
+## 批量验证
+
+准备好[构建工具](../README.md#快速运行)和 Python 3.8 以上版本，在项目根目录运行一次命令。
+
+```sh
+./test.sh
+```
+
+[批量脚本](../tests/run_all.py) 编译当前源码到 `target/release/tomato`，更新 Java 测试包和运行库，保留已安装的 `bin/tomato`。它逐组执行原有脚本。构建失败时，依赖新构建的组会跳过，避免误测旧二进制。
+
+| 默认组 | 检查内容 |
+|---|---|
+| `fmt`、`clippy`、`rust`、`rust-release` | 格式、静态检查、调试版和发布版 Rust 测试 |
+| `java` | `Test`、`Test0`、独立入口和四个本机网络入口 |
+| `diff` | OpenJDK 差分，自动加入本机可用的 Gson 和 Spring IoC |
+| `threads`、`concurrency`、`jit` | 线程示例、1 至 8 线程与 Full GC、机器码执行和回退 |
+| `unsafe`、`fastjson` | Unsafe 行为、Fastjson2 2.0.53 和本地若依包里的 Fastjson2 |
+| `https` | 使用临时证书检查信任及拒绝路径，需要 OpenSSL 和 keytool |
+| `json`、`file`、`crypto`、`excel`、`net` | [25 项框架测试](../tests/frameworks/README.md)，每组独立执行 |
+| `netty`、`redis` | Netty 缓冲区、编解码、TCP 双端和 Jedis 互操作 |
+| `boot`、`boot-nested`、`boot-redis`、`boot-nested-redis` | Spring Boot 普通包和嵌套包，分别验证本地缓存及临时 Redis |
+
+网络用例需要监听回环端口。完整覆盖需要[配套的 Java 8 类库](../README.md#为什么有两个-jar)、本机 `redis-server` 和框架依赖。框架默认从本机缓存读取，加 `--download` 可下载缺失的 JAR。Redis 测试使用临时实例。Fastjson2 测试只读取若依包里的依赖。
+
+```sh
+./test.sh --list
+./test.sh --only java diff jit
+./test.sh --only netty --tomato bin/tomato
+./test.sh --download
+./test.sh --bench
+```
+
+`--tomato` 复用指定二进制和已安装的 Java 测试包，跳过构建。以下项目按需启用。
+
+| 命令 | 额外范围 |
+|---|---|
+| `./test.sh --jdbc` | 增加[只读 JDBC 和 MyBatis](#mysql-jdbc-和-mybatis)，从环境读取数据库配置 |
+| `./test.sh --only jdbc-transactions` | 在专用测试库中使用会话临时表验证写入、提交和回滚 |
+| `./test.sh --ruoyi-port 8090` | 追加已运行的本机若依验证码检查，不提交登录表单 |
+| `./test.sh --only ruoyi-startup --ruoyi-port 8091` | 使用本地配置及空闲端口启动若依，测量登录页和验证码，随后关闭该进程 |
+| `./test.sh --bench` | 追加基础、并发和[五组性能对比](../README.md#性能概览)，用 `--list` 查看单组名称 |
+
+只测性能时，用 `--only` 选择分组。比如 `./test.sh --only bench-hashmap bench-collections` 只比较 HashMap 和其他集合。其余分组为 `bench-basic`（基础计时）、`bench-concurrency`（并发吞吐）、`bench`（经典场景及可选 Gson）、`bench-access`（访问开销）和 `bench-generic`（自定义类）。
+
+每次运行在 `target/test-results/` 下新建目录。打开 `summary.md` 可点进各组日志，`summary.json` 供脚本读取。统计单位是组，包含构建步骤。不同组会重复验证部分 Java 用例，不能把各组数字相加当作独立用例总数。
+
+任何一组失败，脚本会继续跑其他组，最后返回 1。环境不满足的组显示 `SKIP`。用 `--only` 或 `--jdbc` 点名的组若无法执行，也返回 1。未启用的组单独列出。当前 Netty 客户端缺少 `sun.nio.ch.Net.connect0`，完整运行会报告该失败。
 
 ## 运行和增加回归测试
 
@@ -51,7 +97,20 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-Rust 测试共 **88 条，全部通过**。[指令边界测试](../tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](../src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](../tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](../tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查类注册表写锁被占用时，栈指令和数组访问仍能执行。[动态调用测试](../tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](../tests/field_descriptor.rs)、[常量池索引宽度](../tests/ldc.rs)、[操作数栈的槽位宽度](../tests/operand_stack.rs)和[宽指令及长跳转](../tests/wide.rs)。
+Rust 测试共 **100 条，全部通过**。[指令边界测试](../tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](../src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](../tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](../tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查类注册表写锁被占用时，栈指令和数组访问仍能执行。[动态调用测试](../tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](../tests/field_descriptor.rs)、[常量池索引宽度](../tests/ldc.rs)、[操作数栈的槽位宽度](../tests/operand_stack.rs)和[宽指令及长跳转](../tests/wide.rs)。
+
+## Native 清单与 Unsafe 测试
+
+```sh
+python3 tests/native_inventory.py
+python3 tests/unsafe.py
+```
+
+[清单脚本](../tests/native_inventory.py) 优先读取 `bin/lib/rt.jar`，缺少时使用 `jre/lib/rt.jar`。可用 `--jar` 指定其他 Java 8 类库。`target/native-inventory.csv` 按类名、方法名和描述符列出 Native 声明，标记为精确匹配、通配匹配或未匹配。脚本静态扫描 Rust 分派表，匹配结果不能证明行为正确。
+
+[Unsafe 测试](../tests/unsafe.py) 将同一份 Java 8 字节码交给 OpenJDK 17 和 Tomato 的 `-Xint`、`-Xjit`、`-Xjit-tiered` 执行。Java 8 的三个监视器方法和 `defineClass` 在 Tomato 上单独断言。越界、失败扩容和引用槽保护由 [Rust 测试](../src/native/native_unsafe.rs) 检查，避免在 OpenJDK 中执行非法内存访问。
+
+可选的 `python3 tests/unsafe.py --fastjson ruoyi-admin.jar` 只提取包中的 Fastjson2，比较中文 JSON 序列化结果。也可以用 `--fastjson` 直接指定 Fastjson2 JAR，重复该参数可测试多个版本。
 
 ## 并发执行与 Full GC
 
@@ -60,7 +119,7 @@ cargo build --release --locked
 python3 tests/concurrency/run.py --rounds 11
 ```
 
-[测试脚本](../tests/concurrency/run.py) 用 JDK 17 将 [ConcurrentProbe](../tests/concurrency/ConcurrentProbe.java) 编译成 Java 8 字节码，分别用 1、2、4、8 个工作线程对比 OpenJDK、Tomato 解释器和 JIT 的输出。Tomato 使用 512 KiB 堆。每次运行都要触发 Full GC，JIT 模式还要确认工作线程的写入方法执行过机器码。测试覆盖类初始化成功与失败、静态初始化期间等待、volatile 发布、原子更新和相邻数组元素写入。
+[测试脚本](../tests/concurrency/run.py) 用 JDK 17 将 [ConcurrentProbe](../tests/concurrency/ConcurrentProbe.java) 编译成 Java 8 字节码，分别用 1、2、4、8 个工作线程对比 OpenJDK、Tomato 解释器、普通 JIT 和分层 JIT 的输出。Tomato 使用 512 KiB 堆。每次运行都要触发 Full GC，普通 JIT 模式还要确认工作线程的写入方法执行过机器码。测试覆盖类初始化成功与失败、静态初始化期间等待、volatile 发布、原子更新和相邻数组元素写入。
 
 CI 使用 `--rounds 0` 只检查正确性。用 `--benchmark-only` 和 `--tomato 路径` 可以单独测试其他版本的吞吐量。预热后，每个线程在自己的数据上循环 160 万次，每次递增一个实例字段和一个数组元素。从统一唤醒到全部线程退出计时，用多轮耗时的中位数计算吞吐量。这个结果只反映这组写入操作的速度，不能用来推算启动和 Web 接口耗时。
 
@@ -81,10 +140,10 @@ python3 tests/differential.py
 | TypeMatrixTest | 强转、instanceof、反射类型检查，覆盖接口和多维数组 | 196 |
 | ReflectArrayMatrixTest | 比较反射创建的数组类名或异常类型，检查每层长度、各行独立性和默认值 | 400 |
 | [ArithmeticProbe](../tests/java/ArithmeticProbe.java) | int 和 long 的四则运算、取余、位运算和移位的实际值 | 220 |
-| [RuntimeApiProbe](../tests/java/RuntimeApiProbe.java) | 原子整数、引用和数组、锁重入、字符编码、字节序、CRC32、时区和货币、类加载器、资源读取、构造器、文件与目录、RuntimeMXBean、静态常量和受检异常 | 33 |
-| [NetworkProbe](../tests/java/NetworkProbe.java) | IPv4、IPv6、localhost、未解析的地址、库命名、线程组、Socket 选项和非法状态 | 14 |
+| [RuntimeApiProbe](../tests/java/RuntimeApiProbe.java) | `SecureRandom` 首次调用、原子整数、引用和数组、锁重入、字符编码、字节序、CRC32、时区和货币、类加载器、资源读取、构造器、文件与目录、RuntimeMXBean、静态常量和受检异常 | 34 |
+| [NetworkProbe](../tests/java/NetworkProbe.java) | 网卡枚举、IPv4、IPv6、localhost、未解析的地址、库命名、线程组、Socket 选项和非法状态 | 15 |
 | [AnnotationProbe](../tests/java/AnnotationProbe.java) | 类、方法、参数和类型使用注解，默认值、代理、内部类与包对象 | 12 |
-| [NioProbe](../tests/java/NioProbe.java) | 400 组路径组合，以及目录权限、文件复制、通道读写、定位和截断等操作 | 414 |
+| [NioProbe](../tests/java/NioProbe.java) | 400 组路径组合，以及目录遍历与权限、文件复制、通道读写、定位和截断等操作 | 417 |
 | [ObjectStreamProbe](../tests/java/ObjectStreamProbe.java) | 比较有无静态初始化方法的类、浮点数组和双精度数组的序列化字节，核对不可序列化对象抛出的异常 | 5 |
 | [ZipProbe](../tests/java/ZipProbe.java) | 分块压缩与解压，覆盖空输入、压缩级别、原始 DEFLATE 流及异常 | 31 |
 | [JarProbe](../tests/launcher/JarProbe.java) | 从单独的应用 JAR 启动，检查类加载器、测试包隔离、清单、参数、资源、内部类和 JarFile 读取 | 14 |
@@ -98,9 +157,9 @@ python3 tests/differential.py
 | [StandardStreamsProbe](../tests/java/StandardStreamsProbe.java) | UTF-8 输入、对象输出、错误流和格式化，检查是否存在多余输出 | 4 |
 | [UncaughtProbe](../tests/java/UncaughtProbe.java) | 对比未捕获异常的整段堆栈，包含原因链和 suppressed 异常 | 1 |
 
-这 **2307 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
+这 **2312 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
 
-如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](../tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **2312 项**。
+如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](../tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **2317 项**。
 
 ```sh
 python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
@@ -184,6 +243,6 @@ done
 python3 tests/differential.py --spring target/spring-5.3.39
 ```
 
-脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `tomato-tests.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2320 项**，同时传入 `--gson` 时共 **2325 项**。
+脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `tomato-tests.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2325 项**，同时传入 `--gson` 时共 **2330 项**。
 
 JDK 的系统类加载器和运行时生成的代理类共用现有类表。测试使用默认的 `@Configuration`，由 Spring 通过 CGLIB 增强配置类。直接调用配置对象的 `@Bean` 方法也会返回容器里的单例。这 13 项只覆盖 IoC 场景，未验证通用 AOP。组件扫描和 Web 启动见[运行 Spring Boot Web](../README.md#运行-spring-boot-web)。非 Web 应用还单独验证过读取 `application.properties` 和执行 `CommandLineRunner`。

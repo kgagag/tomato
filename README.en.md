@@ -2,11 +2,11 @@
 
 [简体中文](README.md) | English
 
-Tomato is a Java 8 virtual machine I wrote in Rust. It interprets Java bytecode by default and can compile hot methods and loops to machine code with `-Xjit`. It manages its own Java heap, threads, and garbage collector.
+Tomato is a Java 8 virtual machine I wrote in Rust. It runs bytecode from the unmodified Java 8 standard library and manages its own threads, heap and garbage collector. It interprets bytecode by default. With the [tiered JIT](#running-with-the-jit) enabled, hot methods and loops can switch to machine code at runtime.
 
-**Tomato runs a [Spring Boot 2.7.18 web application](#spring-boot-web).** The example accepts JSON orders through Spring MVC. Two instances running on OpenJDK and Tomato can read each other's orders, share a Redis cache and invalidate cached entries. The demo runs as a flat JAR or a Spring Boot 2 nested JAR.
+**Tomato can start [Spring Boot 2.7.18](#spring-boot-web) and [RuoYi 4.8.4](#ruoyi-support).** In the order demo, services running on Tomato and OpenJDK can read each other's orders, share a Redis cache and invalidate entries. Local tests of the original nested RuoYi JAR cover login and selected admin queries.
 
-For a smaller example, [start two threads](#quick-start) or limit the heap to 256 KiB and [watch a Full GC](docs/runtime.en.md#full-gc).
+[Start two threads](#quick-start) and try the same program with the JIT. For a look at performance, see [what changed when iterating over 4,096 integers](#performance-overview).
 
 ## Why write my own JVM?
 
@@ -26,7 +26,7 @@ If an interviewer asks me “What happens when the JVM executes `new`?”, I wan
 | Recursion | [Recover from a stack overflow](docs/runtime.en.md#recovering-from-a-stack-overflow) and see when frames and locks are released |
 | Lambdas and method references | [Trace a lambda call](docs/runtime.en.md#tracing-a-lambda-call) to see how `invokedynamic` captures a variable |
 | Threads | [Run the threading examples](docs/runtime.en.md#threading-examples) to see OS threads execute Java code and compete for monitors |
-| Memory | [Watch the GC thread pause the interpreter, mark objects breadth-first, and compact the heap](docs/runtime.en.md#full-gc) |
+| Memory | [Watch the GC thread pause all Java workers, mark objects breadth-first, and compact the heap](docs/runtime.en.md#full-gc) |
 | Networking | [Open a page served by Java](docs/runtime.en.md#local-http-server) in a browser or with curl |
 | Spring Web | [Send a request to embedded Tomcat](#spring-boot-web) from a separate client |
 | RuoYi | [Start the RuoYi admin application](#ruoyi-support) and check the login page |
@@ -34,10 +34,10 @@ If an interviewer asks me “What happens when the JVM executes `new`?”, I wan
 | Databases | [Exercise TLS, transactions, mapper proxies, XML mappings, and dynamic SQL](docs/testing.en.md#mysql-jdbc-and-mybatis) |
 | Libraries | [Check tested versions and features](#tested-frameworks-and-libraries) for Jackson, Fastjson2, OkHttp, Hutool, Apache POI, and more |
 | Compatibility | [Compare results with OpenJDK](docs/testing.en.md#differential-testing-with-openjdk) on identical Java 8 bytecode |
-| Performance | [Compare two Tomato builds with OpenJDK](docs/benchmarks.en.md#benchmarks) in interpreted and default modes |
+| Performance | [Review the 54-case comparison and run the benchmarks](#performance-overview) or see [earlier interpreter results](docs/benchmarks.en.md#benchmarks) |
 | Runtime internals | [Follow a field write, method lookup, and class initialization](docs/runtime.en.md#runtime-organization) |
-| Tests | [Run the regression suite or add a case](docs/testing.en.md#running-and-adding-regression-tests) |
-| JIT | [Enable the JIT](#running-with-the-jit) and [compare performance](#performance-overview) |
+| Tests | [Run the suites with `./test.sh`](docs/testing.en.md#batch-verification) or [add a case](docs/testing.en.md#adding-a-test) |
+| JIT | [Enable the JIT](#running-with-the-jit) and see [how it avoids repeated checks in a loop](docs/jit.md#遍历时如何减少重复工作) (in Chinese) |
 
 ## Quick start
 
@@ -90,20 +90,42 @@ After changing Rust code, use `cargo run --locked -- tomato/test/Test` to compil
 
 ### Running with the JIT
 
-Tomato starts in the interpreter. With `-Xjit`, it counts method calls and samples loop back edges. Once a method or loop becomes hot, [the compiler](src/jit/compiler.rs) translates operand stack values into virtual registers. Cranelift generates native code. A long loop can switch to native code while it is running.
+Run the two-thread example again with compilation logging. Both threads call the same synchronized method. The expected result is still `synchronized count=2000`. The `-verbose:jit` flag logs the first execution of each compiled entry to stderr.
 
 ```sh
-./bin/tomato -Xjit -verbose:jit -Xmx512m -jar app.jar
-./bin/tomato -Xint -Xmx512m -jar app.jar
+./bin/tomato -Xjit-tiered -verbose:jit tomato/test/ThreadCounterDemo
 ```
 
-Place VM options before the main class or `-jar`. `-verbose:jit` logs the first execution of each compiled entry to stderr. `-Xint` takes precedence over `-Xjit`. The default threshold is `-Xjit-threshold=1000`. Each thread has 1,024 cache slots for methods and loops. Adjust it with `-Xjit-cache-entries=2048`. When full, Tomato uses CLOCK to give reused entries a second chance.
+Choose one mode and place the VM options before the main class or `-jar`.
 
-Add `-Xjit-stats` to report compilation rejections, machine code executions and frequent fallback sites on stderr at shutdown. For a long-running service, use `-Xjit -Xjit-stats=500000` to print a cumulative report every 500,000 entries into compiled code. See [JIT statistics](docs/jit.md#怎样看-jit-统计) (in Chinese).
+| Option | Execution | Default hotness threshold | Cache entries per thread |
+| --- | --- | ---: | ---: |
+| No option or `-Xint` | Interpret bytecode. `-Xint` overrides all JIT flags. | — | — |
+| `-Xjit` | Compile optimized code directly for execution speed | 1,000 | 1,024 |
+| `-Xjit-startup` | Reduce initial compilation cost and keep using baseline code | 1,000 | 4,096 |
+| `-Xjit-tiered` | Compile baseline code first, then optimize entries that stay hot | 320 | 4,096 |
 
-The JIT can inline calls for up to two receiver types, reuse resolved class literals, allocate objects and arrays, and [access fields and arrays directly](src/jit/compiler/heap.rs). If an array index is out of bounds, it restores the Java frames at the failing instruction so the interpreter can throw the exception. Earlier writes are preserved.
+[The compiler](src/jit/compiler.rs) maps Java operand stack values to virtual registers. Cranelift generates machine code. A long loop can switch to compiled code mid-execution even if its method runs only once. This is called on-stack replacement (OSR). In [tiered mode](docs/jit.md#分层编译), Java threads translate bytecode and a background thread generates and publishes machine code. Threads can share compiled entries.
 
-The JIT targets 64-bit AArch64 and x86-64. Local tests ran on macOS arm64. The JIT can compile hot loops during class initialization and inside methods with exception handlers. The interpreter still handles exceptions and executes synchronized methods. Threads can compile and run machine code concurrently and reuse compiled entries across threads. See the [implementation notes](docs/jit.md) in Chinese.
+Use `-Xjit-threshold=1000` and `-Xjit-cache-entries=2048` to adjust the threshold and cache capacity. CLOCK gives recently reused entries a second chance when the cache fills. `-Xjit-stats` reports compilation and fallbacks at shutdown. `-Xjit-stats=500000` prints [cumulative statistics](docs/jit.md#怎样看-jit-统计) every 500,000 entries into compiled code.
+
+### How iteration works
+
+The [collections benchmark](tests/benchmark/CollectionsBench.java) traverses a `List<Integer>` and returns a checksum that depends on element order.
+
+```java
+int hash = 1;
+for (int key : list) hash = 31 * hash + key;
+return hash;
+```
+
+1. **Resolve the call.** The interpreter caches method resolution by constant pool index. The JIT can inline up to two receiver types per call site. When inlining stops, it can call a compiled method directly or resume the caller's machine code after the interpreter returns from a callee.
+2. **Avoid repeated work.** [The loop optimizer](src/jit/compiler/loops.rs) starts on the original path. Once it establishes which references and lengths stay unchanged on the selected path, later iterations can reuse them, [combine bounds checks](src/jit/compiler/loops/bounds.rs) and keep some `int` fields of a small, unescaped object in registers. The iterator still lives on the heap. Each element is still loaded and type-checked.
+3. **Preserve progress on exceptions.** On a null reference, type change or bounds failure, Tomato writes back completed iterations and retries the current iteration on the original path. [GuardProbe](tests/jit/GuardProbe.java) checks that `items[cursor.index++]` advances the cursor exactly once when a load or cast fails.
+
+This optimization uses instructions and data dependencies to select a path. It skips methods that access `volatile` instance fields. The chosen path must be free of external calls, synchronization and shared writes.
+
+The JIT targets 64-bit AArch64 and x86-64. Local tests ran on macOS arm64. It supports [field and array access](src/jit/compiler/heap.rs), selected [recursive calls](src/jit/compiler/recursion.rs), hot loops during class initialization, normal paths through methods with exception handlers, and synchronized instance methods. The interpreter handles contended monitor acquisition, static synchronized methods and exception dispatch. See the [implementation notes](docs/jit.md) in Chinese.
 
 ### Building without Maven
 
@@ -266,20 +288,43 @@ ln -s ../RuoYi/ruoyi-admin/target/ruoyi-admin.jar ruoyi-admin.jar
 python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.local/local.properties
 ```
 
-Choose one of the two launch modes.
+Choose a launch mode.
 
 ```sh
 ./bin/tomato -Xmx512m -jar ruoyi-admin.jar
 ./bin/tomato -Xjit -Xmx512m -jar ruoyi-admin.jar
+./bin/tomato -Xjit-startup -Xmx512m -jar ruoyi-admin.jar
+./bin/tomato -Xjit-tiered -Xmx512m -jar ruoyi-admin.jar
 ```
 
-Both modes served the login form locally. In a separate JIT run, the demo account signed in with a CAPTCHA and loaded the home page, user, role and department pages. Read-only list queries also passed. These checks cover selected routes.
+Open the [login page](http://127.0.0.1:8090/login) after `若依启动成功` appears in the log. In local tests the demo account signed in with a CAPTCHA and opened the home, user, role and department pages. With “Remember me” enabled, the same account could reopen the home page after the session cookie was removed. Read-only list queries passed for users, roles, departments and menus. These tests cover selected routes.
 
-Open the [login page](http://127.0.0.1:8090/login) after `若依启动成功`. The [setup script](tests/frameworks/ruoyi.py) leaves the original JAR intact. It creates a local directory for the loopback port, log path, in-memory Ehcache settings and a [CAPTCHA controller](tests/frameworks/ruoyi/TomatoCaptchaController.java). The first CAPTCHA can take several minutes while the user agent library initializes. The host JDK generates glyphs during setup. Tomato renders the PNG and Shiro validates the session as usual. This is a local demo with an external rendering adapter. Native AWT drawing remains incomplete.
+The [setup script](tests/frameworks/ruoyi.py) leaves the original JAR intact. It creates a directory next to the JAR for the loopback port, log path, in-memory Ehcache settings and a [CAPTCHA controller](tests/frameworks/ruoyi/TomatoCaptchaController.java). The host JDK generates glyphs during setup. Tomato renders the PNG at runtime, while RuoYi and Shiro handle the challenge and validation. The adapter is for local demos. Native AWT drawing remains incomplete.
 
-Run `python3 -B tests/frameworks/ruoyi/check.py --port 8090` to check image format, refreshes and caching without submitting the login form.
+While the service is running, use `python3 -B tests/frameworks/ruoyi/check.py --port 8090` to check the image format, refreshes and caching without submitting the login form.
+
+### Startup and the first CAPTCHA
+
+[Early measurements of the tiered JIT](docs/jit-redesign.md#第一版实测) used the same RuoYi JAR and a 512 MiB heap limit on macOS arm64. Each column records a single process launch from that experiment.
+
+| Stage | Earlier `-Xjit-startup` | First `-Xjit-tiered` build |
+| --- | ---: | ---: |
+| Launch to startup confirmation | 51.01 s | 35.85 s |
+| Login page request | 1.74 s | 1.25 s |
+| First CAPTCHA request | 47.54 s | 27.81 s |
+| Total from launch to first CAPTCHA | 100.29 s | 64.91 s |
+
+Why did the first CAPTCHA take so long? In the tiered run, `request.getSession()` alone took 27.75 seconds. Creating the first session triggered Yauaa to load its browser identification rules. Once the process had loaded those rules, the next three CAPTCHA requests in fresh sessions took 30, 17 and 29 ms.
+
+With port 8090 free, run `python3 -B tests/frameworks/ruoyi/startup.py --mode Xjit-tiered`. The [startup script](tests/frameworks/ruoyi/startup.py) launches a new process, times startup, the login page, the first CAPTCHA and a refresh within the same session, then stops that process. Measuring `getSession()` separately requires additional instrumentation.
 
 ## Checking a build
+
+Run `./test.sh` from the repository root. It builds the current sources and checks Rust, Java, OpenJDK comparisons, JIT, concurrency, GC and local frameworks. It continues after failures and returns a nonzero exit code if any group fails. Each run has its own reports and logs under `target/test-results/`.
+
+Run `./test.sh --list` to see the [groups and requirements](docs/testing.en.md#batch-verification), or `./test.sh --only netty` to rerun Netty. Database connections, an existing RuoYi service and performance benchmarks are opt-in.
+
+### Reproducing CI
 
 [Tomato CI](.github/workflows/ci.yml) runs formatting and lint checks, Rust tests, the build, Java regression checks, JIT comparisons with OpenJDK, and concurrent heap tests. It also checks that the working tree stays clean. To reproduce the checks locally, start in a clean checkout with Python 3 and the [build tools](#quick-start) installed.
 
@@ -289,14 +334,15 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ./build.sh
 python3 tests/test_reports.py
+python3 tests/unsafe.py
 python3 tests/jit.py
 python3 tests/concurrency/run.py --tomato bin/tomato --rounds 0
 git status --short
 ```
 
-The local run passed 88 Rust tests and 1,565 checks in the Java `Test` runner. The [reporting script](tests/test_reports.py) also checks `Test0` and 207 standalone programs. These results overlap.
+The local run passed 100 Rust tests and 1,565 checks in the Java `Test` runner. The [reporting script](tests/test_reports.py) also verified 148 checks in `Test0` and 207 standalone programs. These results overlap.
 
-[The JIT suite](tests/jit.py) compares 227 lines of JitProbe output across OpenJDK, the Tomato interpreter and Tomato JIT. Additional probes check allocations across GC, array store exceptions, dispatch across receiver types and recompilation after eviction. The separate [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,307 results with OpenJDK and needs the full Java 8 libraries.
+[The JIT suite](tests/jit.py) compares 227 lines of JitProbe output across OpenJDK, the Tomato interpreter and Tomato JIT. [TieredProbe](tests/jit/TieredProbe.java) checks calls between methods, GC, exceptions and cache eviction. [CollectionProbe](tests/jit/CollectionProbe.java) covers virtual dispatch, synchronized calls, resizing and on-stack replacement. The separate [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,312 results with OpenJDK and needs the full Java 8 libraries.
 
 ## Tested frameworks and libraries
 
@@ -322,32 +368,53 @@ OpenJDK also reopened four workbooks written by Tomato and checked sheet names, 
 
 ## Performance overview
 
-The [benchmark](tests/benchmark/Compare.java) runs the same Java 8 bytecode on macOS arm64 with a 64 MiB Java heap and OpenJDK 17.0.19 as the reference VM. Both Tomato modes use the same PGO build. Times are **microseconds per task** after warm-up. Each value is the median of three process medians, with seven samples per process. Speedup divides Tomato interpreter time by Tomato JIT time.
+**Iterating over 4,096 preboxed integers in an `ArrayList` took 8.59 µs per batch, down from 32.11 µs. OpenJDK took 2.98 µs.** The [loop optimization](#how-iteration-works) cut iteration time by 73.2%. Random reads took 32.0% less time and appends took 5.3% less.
 
-| Workload | Tomato interpreter | Tomato JIT | OpenJDK default | Tomato speedup |
+Across 54 equally weighted cases, the geometric mean of Tomato time divided by OpenJDK time fell from **10.36× to 9.96×**, a 3.88% reduction. Excluding the three `ArrayList` cases, the reduction was 0.73% across the other 51. These are single-threaded results after warmup. [Startup and request latency](#startup-and-the-first-captcha) are measured separately.
+
+The table shows 16 cases in **microseconds per batch**. Lower is better. Before and After refer to two saved release binaries built just before and after the loop optimization. Both used `-Xjit-tiered` without PGO. The last column divides the updated Tomato time by OpenJDK time.
+
+| Work per batch | Before | After | OpenJDK 17 | After / JDK |
 |---|---:|---:|---:|---:|
-| Integer arithmetic | 3,937.65 | 97.08 | 48.04 | 40.56× |
-| Static calls | 8,910.97 | 96.14 | 48.29 | 92.69× |
-| Recursive Fibonacci | 1,609.73 | 981.55 | 8.93 | 1.64× |
-| Array sum | 3,682.29 | 81.25 | 16.27 | 45.32× |
-| Array copy | 14.98 | 13.69 | 4.72 | 1.09× |
-| Sort | 2,006.18 | 236.01 | 18.70 | 8.50× |
-| Object allocation and field reads | 3,877.03 | 3,250.06 | 39.01 | 1.19× |
-| HashMap lookups | 3,073.41 | 149.40 | 6.41 | 20.57× |
-| StringBuilder appends and hash | 1,295.74 | 132.52 | 4.90 | 9.78× |
+| `ArrayList` iteration | 32.11 | 8.59 | 2.98 | 2.88× |
+| `ArrayList.get`, shuffled indices | 30.86 | 20.99 | 3.03 | 6.94× |
+| `ArrayList.add` with growth | 47.65 | 45.11 | 5.28 | 8.54× |
+| `HashMap.put`, 4,096 integer keys | 242.42 | 232.62 | 27.92 | 8.33× |
+| 100,000 arithmetic steps | 97.16 | 97.96 | 49.05 | 2.00× |
+| 100,000 static calls | 98.02 | 97.01 | 48.80 | 1.99× |
+| Recursive `fib(20)` | 41.48 | 41.47 | 8.82 | 4.70× |
+| Sum 65,536 integers | 35.17 | 35.40 | 15.69 | 2.26× |
+| Copy 65,536 integers in 64 chunks | 14.85 | 15.07 | 4.78 | 3.15× |
+| Copy, sort and hash 2,048 integers | 74.96 | 74.39 | 18.71 | 3.98× |
+| Allocate 10,000 objects and read fields | 226.04 | 220.96 | 39.08 | 5.65× |
+| Append 500 records with `StringBuilder` and hash the result | 59.72 | 58.67 | 4.63 | 12.67× |
+| Parse 20 JSON objects with Gson | 88.73 | 86.92 | 7.75 | 11.21× |
+| 4,096 `HashMap.get` calls with 1,024 string keys | 112.89 | 128.62 | 6.18 | 20.80× |
+| `HashMap.get`, 4,096 distinct string keys | 105.48 | 101.61 | 8.39 | 12.12× |
+| Custom linked lookup `find4096` | 39.45 | 51.29 | 4.00 | 12.84× |
 
-For example, the HashMap task performs 4,096 lookups with 1,024 existing string keys. The string task builds 500 records and hashes the result. These timings exclude startup and do not predict web request latency.
+**Two results to watch.** The [custom linked lookup](tests/jit/GenericProbe.java) `find4096` took 30.0% longer and remained 29.2% slower in a repeat run. Repeated `HashMap` lookups over 1,024 string keys took 13.9% longer initially and 1.9% less time on a repeat, so the direction of that change is uncertain.
+
+### Running the benchmarks
+
+The comparison ran the same Java 8 bytecode on macOS arm64 with a 64 MiB heap limit. Tomato used the Java 8 class library. OpenJDK 17.0.19 used its own class library and default execution mode. Launch order rotated across three processes per runtime for each case. In each process the [benchmark](tests/benchmark/Compare.java) warmed up for 350 ms and took the median of seven samples. The table reports the median of those three process medians. Checksums matched across all 54 cases.
+
+For `ArrayList` alone, run `python3 -B tests/benchmark/compare.py --tiered --collections ArrayList`. To run all 54 cases, supply a local Gson 2.9.0 JAR and run the five groups below. Omit `--gson` and its path in the first command to skip the JSON test.
 
 ```sh
-./build.sh --pgo
-python3 tests/benchmark/compare.py --tomato bin/tomato --jit
-python3 tests/benchmark/compare.py --tomato bin/tomato --jit --access
-python3 tests/benchmark/compare.py --tomato bin/tomato --jit --hashmap
+python3 -B tests/benchmark/compare.py --tiered --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
+python3 -B tests/benchmark/compare.py --tiered --hashmap
+python3 -B tests/benchmark/compare.py --tiered --access
+python3 -B tests/benchmark/compare.py --tiered --generic
+python3 -B tests/benchmark/compare.py --tiered --collections
 ```
 
-The [HashMap benchmark](tests/benchmark/HashMapBench.java) runs 4,096 operations per batch with the same pre-hashed String keys and pre-boxed values. It measures reads, inserts with growth, inserts with an initial capacity of 8,192, and replacements on a populated map. The timed loop checks each previous value by identity. Size and contents are checked after timing. See `target/benchmark-hashmap-jit.csv` for raw samples.
+- The 10 [general cases](tests/benchmark/Compare.java) cover arithmetic, calls, recursion, arrays, objects, strings, collections and [Gson parsing](tests/benchmark/GsonBench.java).
+- The [string-key HashMap suite](tests/benchmark/HashMapBench.java) measures 4,096 lookups, inserts with default or preset capacity, and replacements in separate batches. Keys have cached hashes and values are preboxed. Timing includes initial bucket allocation. Readback checks follow the timed section.
+- The [access benchmark](tests/benchmark/AccessCost.java) compares locals, fields, getters and array reads. [Custom classes](tests/benchmark/GenericBench.java) exercise linked lookups, buffer writes and interface calls.
+- The [collections suite](tests/benchmark/CollectionsBench.java) covers 33 operations on 14 implementations. Each runs in a separate JVM with 4,096 preboxed integers. Inserts include resizing, half the set queries hit, and each queue batch includes 4,096 enqueues and 4,096 dequeues.
 
-The first benchmark writes `target/benchmark-jit.csv`. The second isolates [local, field, getter and array reads](tests/benchmark/AccessCost.java) and writes `target/benchmark-access-jit.csv`. See [earlier interpreter benchmarks](docs/benchmarks.en.md#benchmarks) for the comparison between two older revisions.
+The [comparison script](tests/benchmark/compare.py) builds the current release binary by default. Compare the `TieredJIT` and `OpenJDK` columns. Multiply the reported milliseconds by 1,000 for microseconds. Raw samples go to `target/benchmark*-tiered.csv`. To compare builds, run each saved binary with `--tomato` and copy the CSV files after each run to avoid overwriting them. See [earlier benchmarks](docs/benchmarks.en.md#benchmarks) for interpreter results.
 
 ## Current limitations
 
@@ -362,7 +429,7 @@ Tomato is a learning project for experimenting with Java 8 bytecode. You can lau
 
 ### Threads and class initialization
 
-Tomato supports thread startup, state queries, daemon threads, child thread exceptions, sleep, wait, notification, interrupts, timed joins, synchronized blocks, and synchronized instance and static methods. Thread groups support queries, inheritance, and explicit selection. Managing all threads in a group is incomplete. Each thread has its own stack, allocation buffer and resolution caches. Threads can access instance fields and array elements concurrently. Each static field has a separate lock. The Java Memory Model, thread groups, and `java.util.concurrent` are only partially implemented.
+Tomato supports thread startup, state queries, daemon threads, child thread exceptions, sleep, wait, notification, interrupts, timed joins, synchronized blocks, and synchronized instance and static methods. Thread groups support queries, inheritance, and explicit selection. Managing all threads in a group is incomplete. Each Java thread has its own stack, resolution caches and [thread-local allocation buffer (TLAB)](src/runtime/heap.rs) for small objects. Threads can read and write ordinary instance fields and array elements concurrently without taking a global VM lock. Each static field has a separate lock. The Java Memory Model, thread groups, and `java.util.concurrent` are only partially implemented.
 
 Each class tracks its initialization state. The initializing thread can access the class recursively. Other threads that need the same class initialized wait for the result. Unrelated classes can initialize concurrently. Full GC still pauses all Java workers. See the [runtime guide](docs/runtime.en.md#runtime-organization) and [concurrency tests](tests/concurrency/ConcurrentProbe.java).
 
@@ -370,13 +437,13 @@ The JDK manages `ThreadLocal` and `InheritableThreadLocal`. [AccessController.do
 
 ### Memory, types, and arrays
 
-[Unsafe](src/native/native_unsafe.rs) supports layout queries, reads, writes, and compare-and-swap for `int`, `long`, and reference fields and array elements. CAS operates directly on aligned 32-bit and 64-bit values. The JDK's `java.nio.Bits` can determine byte order with `allocateMemory`, `putLong`, `getByte`, and `freeMemory`. Off-heap buffers use virtual addresses and have a separate total capacity limit equal to `-Xmx`. They expose no host pointers.
+[Unsafe](src/native/native_unsafe.rs) supports field and array access for all eight primitive types and references. Plain reads and writes can span primitive array elements in native byte order, such as reading a `short` from a `byte[]`. CAS supports aligned `int`, `long`, and reference slots. Off-heap buffers use 32-bit virtual addresses, support allocation, resizing, copying and release, and have a separate capacity limit equal to `-Xmx`. The monitor methods share locks with `synchronized`. Java 8's `defineAnonymousClass` remains unsupported. See the [native inventory and Unsafe tests](docs/testing.en.md#native-inventory-and-unsafe-tests).
 
 Full GC collects only the Java heap. Classes stay loaded. The stack scanner follows references in slots, so an unused local can keep an object alive until the slot is overwritten or the method returns. Weak references still keep their targets alive. Reference queues support explicit operations only. Finalization is unsupported.
 
 The same [assignability check](src/interpreter/instructions/opcode_instanceof.rs) handles `instanceof`, `checkcast`, reflective type checks, and reference array stores. Querying an unloaded interface only reads its class file. Creating a reference array leaves the element class uninitialized. `Array.newInstance` accepts multiple lengths. Dimensions already present in the element type count toward the 255-dimension limit. [ArrayDescriptorTest](jre/src/tomato/test/ArrayDescriptorTest.java) checks the boundary and verifies that `Class.forName` throws `ClassNotFoundException` for invalid array descriptors.
 
-[`System.arraycopy`](src/native/native_system.rs) checks types and bounds before copying a block between matching one-dimensional primitive arrays. Overlapping copies within an array also work. When copying references between arrays, Tomato checks each element and preserves the prefix already copied if an incompatible element appears.
+[`System.arraycopy`](src/native/native_system.rs) checks types and bounds and handles overlapping copies within an array. Tomato copies elements directly when the component types match. When copying references between different component types, it checks each element and preserves the prefix already copied if an incompatible element appears.
 
 ### Standard library coverage
 

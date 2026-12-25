@@ -1,6 +1,7 @@
 //! 两种 GC 共用根扫描和引用处理。只有 Full GC 与线程转储需要暂停全部线程。
 #[path = "concurrent_gc.rs"]
 mod concurrent;
+use super::bitmap::Bitmap;
 use crate::{
     classfile::class::{Class, FieldAccessFlag},
     common::{stack_frame::StackFrame, value::StackFrameValue},
@@ -27,6 +28,7 @@ pub(crate) enum ReferenceKind {
 
 #[derive(Clone, Default)]
 pub(crate) struct GcFields {
+    pub bytes: u32,
     pub offsets: Vec<u32>,
     pub kind: ReferenceKind,
 }
@@ -480,28 +482,30 @@ fn full_gc(
 ) {
     let before = heap.capacity() - heap.free_bytes();
     let mut queue = VecDeque::new();
-    let mut marked = vec![false; heap.id_limit()];
-    let enqueue = |id: u32, queue: &mut VecDeque<u32>, marked: &mut [bool]| {
-        if id != 0 && !marked[id as usize] {
-            marked[id as usize] = true;
+    let marked = Bitmap::new(heap.id_limit());
+    let mut live = 0;
+    let mut enqueue = |id: u32, queue: &mut VecDeque<u32>| {
+        if id != 0 && marked.insert(id as usize) {
+            live += 1;
             queue.push_back(id);
         }
     };
     heap_roots(heap, &mut roots);
     let fields = heap.fields.lock().unwrap();
     for root in roots {
-        enqueue(root, &mut queue, &mut marked);
+        enqueue(root, &mut queue);
     }
 
     while let Some(id) = queue.pop_front() {
         trace(heap, id, &fields, &mut references, clear_soft, |child| {
-            enqueue(child, &mut queue, &mut marked)
+            enqueue(child, &mut queue)
         });
     }
     if let Some(refs) = references {
-        refs.process(heap, |id| marked[id as usize], null_queue);
+        refs.process(heap, |id| marked.contains(id as usize), null_queue);
     }
-    heap.compact(&marked);
+    drop(queue);
+    heap.compact(&marked, live, &fields);
     if heap.trace_gc {
         eprintln!(
             "[Full GC #{}] {} -> {} bytes, Xmx={}, live={}, thread={}",
@@ -509,7 +513,7 @@ fn full_gc(
             before,
             heap.capacity() - heap.free_bytes(),
             heap.capacity(),
-            marked.iter().filter(|&&v| v).count(),
+            live,
             thread::current().name().unwrap_or("unknown")
         );
     }

@@ -16,15 +16,19 @@ fn publication_exposes_initialized_header_and_array_layout() {
             let deadline = Instant::now() + Duration::from_secs(5);
             ready.wait();
             loop {
-                for (id, slot) in reader.address_map.iter().enumerate().skip(1) {
-                    if slot.load(Acquire) == 0 {
+                for id in 1..reader.address_map.len() {
+                    if reader
+                        .address_map
+                        .get(id)
+                        .is_none_or(|slot| slot.load(Acquire) == 0)
+                    {
                         continue;
                     }
                     let id = id as u32;
                     let pos = reader.address(id as usize);
                     assert_eq!(pos % 8, 0);
-                    assert!(reader.wide[pos / 8].load(Relaxed));
-                    assert!(!reader.wide[pos / 8 + 1].load(Relaxed));
+                    assert!(!reader.wide.contains(pos / 8));
+                    assert!(!reader.wide.contains(pos / 8 + 1));
                     assert_eq!(reader.get_array_info(id), (Some(123), 12, 1));
                     assert_eq!(reader.get_array_length(id), 1);
                     assert_eq!(reader.get_reference_array_element(id, 0), None);
@@ -51,15 +55,15 @@ fn reclaimed_word_can_change_width_in_both_collectors() {
             let len = if kind == 10 { 2 } else { 1 };
             let id = heap.create_basic_array(kind, len, 1).unwrap();
             assert_eq!(heap.address(id), 0);
-            assert!(heap.wide[0].load(Relaxed));
-            assert_eq!(heap.wide[1].load(Relaxed), kind != 10);
+            assert!(!heap.wide.contains(0));
+            assert_eq!(heap.wide.contains(1), kind != 10);
             for i in 0..len as usize {
                 assert_eq!(heap.get_basic_array_element(id as u32, i), (kind, Some(0)));
                 heap.put_basic_array_element(id as u32, i, u64::MAX);
             }
             heap.standalone().collect().unwrap();
             assert_eq!(heap.address_map[id].load(Acquire), 0);
-            assert!(!heap.wide[0].load(Relaxed) && !heap.wide[1].load(Relaxed));
+            assert!(!heap.wide.contains(0) && !heap.wide.contains(1));
         }
     }
 }
@@ -98,4 +102,105 @@ fn unsafe_cas_checks_width_alignment_and_neighbors() {
     );
     assert_eq!(heap.get_basic_array_element(ints, 1).1, Some(123));
     assert_eq!(heap.get_basic_array_element(longs, 0).1, Some(u64::MAX));
+}
+
+#[test]
+fn user_fields_fill_three_words_and_survive_clone_and_gc() {
+    use crate::classfile::class::ConstantPoolInfo::{Unusable, Utf8};
+    use crate::classloader::class_loader::{get_field, parse_method_field};
+    use std::io::Cursor;
+
+    // int age, int score, long balance, String name
+    let mut class = Class::new();
+    class.id = 1;
+    let mut pool = vec![Unusable];
+    let mut fields = Vec::new();
+    for (name, ty) in [
+        ("age", "I"),
+        ("score", "I"),
+        ("balance", "J"),
+        ("name", "Ljava/lang/String;"),
+    ] {
+        let i = pool.len() as u8;
+        pool.extend([Utf8(name.into()), Utf8(ty.into())]);
+        fields.extend([0, 0, 0, i, 0, i + 1, 0, 0]);
+    }
+    class.field_info = get_field(&pool, 4, &mut Cursor::new(fields), "User").unwrap();
+    parse_method_field(&mut class, &mut HashMap::new()).unwrap();
+    let age = class.field_info["age"].offset;
+    let score = class.field_info["score"].offset;
+    let balance = class.field_info["balance"].offset;
+    let name = class.field_info["name"].offset;
+    assert_eq!(instance_bytes(&class), 24);
+    assert_eq!(OBJECT_HEADER_SIZE + balance, 8);
+    assert_eq!(class.field_info["balance"].field_index, 2);
+    for concurrent in [false, true] {
+        let mut heap = Heap::with_limit(512);
+        if concurrent {
+            heap.enable_concurrent_gc().unwrap();
+        }
+        let user = heap.create_object(&class).unwrap() as u32;
+        let string = heap.create_object(&Class::new()).unwrap() as u32;
+        heap.put_field_i32(user, age, -1);
+        heap.put_field_i32(user, score, 100);
+        heap.put_field_i64(user, balance, i64::MIN);
+        heap.put_field_reference(user, name, string);
+        let copy = heap.clone_instance(user, &class).unwrap() as u32;
+        heap.roots.temporary.push(copy);
+        heap.standalone().collect().unwrap();
+        assert_eq!(heap.capacity() - heap.free_bytes(), 24 + 8);
+        assert_eq!(heap.instance_class(copy), Some(1));
+        assert_eq!(heap.get_field_i32(copy, age), -1);
+        assert_eq!(heap.get_field_i32(copy, score), 100);
+        assert_eq!(heap.get_field_i64(copy, balance), i64::MIN);
+        assert_eq!(heap.get_field_ptr(copy, name), Some(string));
+        assert_eq!(heap.instance_class(string), Some(0));
+    }
+}
+
+#[test]
+fn packed_array_header_preserves_all_class_ids_and_dimensions() {
+    let mut heap = Heap::with_limit(512);
+    for component in [0, u32::MAX >> CLASS_SHIFT, UNRESOLVED_COMPONENT] {
+        for rank in [1, 255] {
+            let before = heap.free_bytes();
+            let id = heap.create_reference_array(component, 2, rank, 12).unwrap() as u32;
+            assert_eq!(before - heap.free_bytes(), 16);
+            heap.put_reference_array_element(id, 0, id.into());
+            assert_eq!(heap.get_array_info(id), (Some(component), 12, rank));
+            assert_eq!(heap.get_reference_array_element(id, 0), Some(id.into()));
+            assert_eq!(heap.get_array_length(id), 2);
+        }
+    }
+    let matrix = heap.create_reference_array(0, 2, 255, 11).unwrap() as u32;
+    assert_eq!(heap.get_array_info(matrix), (None, 11, 255));
+    heap.standalone().collect().unwrap();
+    assert_eq!(heap.free_bytes(), heap.capacity());
+}
+
+#[test]
+fn address_pages_grow_only_when_needed_and_ids_keep_working_after_gc() {
+    for concurrent in [false, true] {
+        let mut heap = Heap::with_limit(PAGE_SIZE * 32);
+        if concurrent {
+            heap.enable_concurrent_gc().unwrap();
+        }
+        assert!(heap.address_map.get(1).is_none());
+        let first = heap.create_basic_array(10, 1, 1).unwrap();
+        assert_eq!(heap.address(first), 0);
+        assert!(heap.address_map.get(PAGE_SIZE).is_none());
+        heap.roots.temporary.push(first as u32);
+        for _ in 2..PAGE_SIZE {
+            heap.create_basic_array(8, 0, 1).unwrap();
+        }
+        let last = heap.create_basic_array(10, 1, 1).unwrap();
+        assert_eq!(last, PAGE_SIZE);
+        heap.put_basic_array_element(last as u32, 0, 42);
+        heap.roots.temporary.push(last as u32);
+        heap.standalone().collect().unwrap();
+        assert_eq!(heap.live_ids(), [first as u32, last as u32]);
+        assert_eq!(heap.get_basic_array_element(last as u32, 0).1, Some(42));
+        assert_eq!(heap.address(first), 0);
+        assert!(heap.address_map.get(2 * PAGE_SIZE).is_none());
+    }
 }

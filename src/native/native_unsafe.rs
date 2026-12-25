@@ -12,7 +12,7 @@ use crate::{
         opcode_instanceof::check_store,
     },
     runtime::{
-        heap::{Heap, ARRAY_HEADER_SIZE_BASIC, ARRAY_HEADER_SIZE_REFERENCE},
+        heap::{Heap, ARRAY_HEADER_SIZE},
         metaspace::Metaspace,
     },
 };
@@ -66,13 +66,11 @@ pub(super) fn layout(
         return Ok(());
     }
     let (base, scale) = match class_name(arg, heap, space)?.as_str() {
-        "[Z" | "[B" => (ARRAY_HEADER_SIZE_BASIC, 1),
-        "[S" | "[C" => (ARRAY_HEADER_SIZE_BASIC, 2),
-        "[I" | "[F" => (ARRAY_HEADER_SIZE_BASIC, 4),
-        "[J" | "[D" => (ARRAY_HEADER_SIZE_BASIC, 8),
-        name if name.starts_with("[L") || name.starts_with("[[") => {
-            (ARRAY_HEADER_SIZE_REFERENCE, 4)
-        }
+        "[Z" | "[B" => (ARRAY_HEADER_SIZE, 1),
+        "[S" | "[C" => (ARRAY_HEADER_SIZE, 2),
+        "[I" | "[F" => (ARRAY_HEADER_SIZE, 4),
+        "[J" | "[D" => (ARRAY_HEADER_SIZE, 8),
+        name if name.starts_with("[L") || name.starts_with("[[") => (ARRAY_HEADER_SIZE, 4),
         _ => return Err(invalid().into()),
     };
     frame.op_stack.push(Int(if op == "arrayBaseOffset" {
@@ -131,15 +129,15 @@ enum Slot<'a> {
 fn array_slot(heap: &Heap, id: u32, offset: u32, op: &str) -> Option<Slot<'static>> {
     let (_, kind, depth) = heap.get_array_info(id);
     let (base, scale) = match (kind, depth) {
-        (4, 1) if op.contains("Boolean") => (ARRAY_HEADER_SIZE_BASIC, 1),
-        (5, 1) if op.contains("Char") => (ARRAY_HEADER_SIZE_BASIC, 2),
-        (6, 1) if op.contains("Float") => (ARRAY_HEADER_SIZE_BASIC, 4),
-        (7, 1) if op.contains("Double") => (ARRAY_HEADER_SIZE_BASIC, 8),
-        (8, 1) if op.contains("Byte") => (ARRAY_HEADER_SIZE_BASIC, 1),
-        (9, 1) if op.contains("Short") => (ARRAY_HEADER_SIZE_BASIC, 2),
-        (10, 1) if op.contains("Int") => (ARRAY_HEADER_SIZE_BASIC, 4),
-        (11, 1) if op.contains("Long") => (ARRAY_HEADER_SIZE_BASIC, 8),
-        _ if (kind == 12 || depth > 1) && op.contains("Object") => (ARRAY_HEADER_SIZE_REFERENCE, 4),
+        (4, 1) if op.contains("Boolean") => (ARRAY_HEADER_SIZE, 1),
+        (5, 1) if op.contains("Char") => (ARRAY_HEADER_SIZE, 2),
+        (6, 1) if op.contains("Float") => (ARRAY_HEADER_SIZE, 4),
+        (7, 1) if op.contains("Double") => (ARRAY_HEADER_SIZE, 8),
+        (8, 1) if op.contains("Byte") => (ARRAY_HEADER_SIZE, 1),
+        (9, 1) if op.contains("Short") => (ARRAY_HEADER_SIZE, 2),
+        (10, 1) if op.contains("Int") => (ARRAY_HEADER_SIZE, 4),
+        (11, 1) if op.contains("Long") => (ARRAY_HEADER_SIZE, 8),
+        _ if (kind == 12 || depth > 1) && op.contains("Object") => (ARRAY_HEADER_SIZE, 4),
         _ => return None,
     };
     let bytes = offset.checked_sub(base)?;
@@ -147,7 +145,7 @@ fn array_slot(heap: &Heap, id: u32, offset: u32, op: &str) -> Option<Slot<'stati
         return None;
     }
     let index = (bytes / scale) as usize;
-    Some(if base == ARRAY_HEADER_SIZE_BASIC {
+    Some(if kind != 12 && depth == 1 {
         Slot::Primitive(index)
     } else {
         Slot::Object(index)
@@ -171,9 +169,7 @@ fn byte_range(heap: &Heap, id: u32, offset: u32, len: usize) -> Result<(usize, u
     if !heap.is_array(id as usize) {
         return Err(invalid().into());
     }
-    let start = offset
-        .checked_sub(ARRAY_HEADER_SIZE_BASIC)
-        .ok_or_else(invalid)? as usize;
+    let start = offset.checked_sub(ARRAY_HEADER_SIZE).ok_or_else(invalid)? as usize;
     let width = match heap.get_array_info(id) {
         (None, 4 | 8, 1) => 1,
         (None, 5 | 9, 1) => 2,
@@ -678,7 +674,7 @@ mod tests {
         for i in 0..9 {
             heap.put_basic_array_element(id, i, i as u64);
         }
-        let base = ARRAY_HEADER_SIZE_BASIC;
+        let base = ARRAY_HEADER_SIZE;
         assert_eq!(bytes::<4>(&heap, Some(id), base + 1).unwrap(), [1, 2, 3, 4]);
         assert_eq!(
             bytes::<8>(&heap, Some(id), base + 1).unwrap(),
@@ -708,7 +704,7 @@ mod tests {
         let mut heap = Heap::with_limit(256);
         let id = heap.create_reference_array(0, 2, 1, 12).unwrap() as u32;
         let bytes = heap.create_basic_array(8, 16, 1).unwrap() as u32;
-        let base = u64::from(ARRAY_HEADER_SIZE_REFERENCE);
+        let base = u64::from(ARRAY_HEADER_SIZE);
         heap.put_reference_array_element(id, 1, bytes.into());
         assert_eq!(read_array_reference(&heap, id, base), Some(0));
         assert_eq!(
@@ -732,7 +728,7 @@ mod tests {
     fn array_offsets_must_match_element_type_and_bounds() {
         let mut heap = Heap::with_limit(256);
         let id = heap.create_basic_array(11, 2, 1).unwrap() as u32;
-        let base = ARRAY_HEADER_SIZE_BASIC;
+        let base = ARRAY_HEADER_SIZE;
         assert!(matches!(
             array_slot(&heap, id, base + 8, "getLongVolatile"),
             Some(Slot::Primitive(1))
@@ -766,8 +762,8 @@ mod tests {
         let mut heap = Heap::with_limit(256);
         let dst = heap.create_basic_array(10, 1, 1).unwrap() as u32;
         let refs = heap.create_reference_array(0, 1, 1, 12).unwrap() as u32;
-        let base = i64::from(ARRAY_HEADER_SIZE_BASIC);
-        let reference_base = i64::from(ARRAY_HEADER_SIZE_REFERENCE);
+        let base = i64::from(ARRAY_HEADER_SIZE);
+        let reference_base = i64::from(ARRAY_HEADER_SIZE);
         heap.put_basic_array_element(dst, 0, 1234);
         heap.put_reference_array_element(refs, 0, dst.into());
         let mut frame =

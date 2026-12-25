@@ -15,7 +15,7 @@ use crate::common::param::DataType;
 use crate::common::stack_frame::*;
 use crate::common::value::StackFrameValue;
 use crate::interpreter::instructions::access::check_class;
-use crate::runtime::heap::Heap;
+use crate::runtime::heap::{Heap, OBJECT_HEADER_SIZE};
 use crate::runtime::metaspace::Metaspace;
 use crate::utils::invoke;
 use crate::utils::u8c;
@@ -558,11 +558,12 @@ pub fn parse_method_field(
         }
     }
 
-    let mut field_offset = class.instance_size;
+    // 声明顺序和反射编号保持不变，只有实例内的存放位置按宽度排列。
+    let mut groups: [std::collections::VecDeque<&mut FieldInfo>; 4] = Default::default();
     for (index, (_, field)) in class.field_info.iter_mut().enumerate() {
         field.field_index = index as u16;
 
-        let (value, width) = match &field.data_type {
+        let (value, width): (_, u32) = match &field.data_type {
             DataType::Array { .. } | DataType::Reference(_) => (StackFrameValue::Null, 4),
             DataType::Byte => (StackFrameValue::Byte(0), 1),
             DataType::Char => (StackFrameValue::Char(0), 2),
@@ -580,15 +581,26 @@ pub fn parse_method_field(
         };
         *field.value.lock().unwrap() = value;
         if !FieldAccessFlag::Static.is_set(field.access_flag) {
-            field_offset = field_offset.next_multiple_of(width);
-            field.offset = field_offset;
-            if width == 8 {
-                class.wide_offsets.push(field_offset);
-            }
-            field_offset += width;
+            groups[width.trailing_zeros() as usize].push_back(field);
         }
     }
-    class.instance_size = field_offset;
+    // 从父类末尾接着放。优先选当前位置能对齐的最宽字段，空隙先让小字段填。
+    let mut field_offset = OBJECT_HEADER_SIZE + class.instance_size;
+    while let Some(smallest) = groups.iter().position(|g| !g.is_empty()) {
+        field_offset = field_offset.next_multiple_of(1 << smallest);
+        let mut group = (field_offset.trailing_zeros() as usize).min(3);
+        while groups[group].is_empty() {
+            group -= 1;
+        }
+        let field = groups[group].pop_front().unwrap();
+        field.offset = field_offset - OBJECT_HEADER_SIZE;
+        let width = 1 << group;
+        if width == 8 {
+            class.wide_offsets.push(field.offset);
+        }
+        field_offset += width;
+    }
+    class.instance_size = field_offset - OBJECT_HEADER_SIZE;
     for method in &class.method_info {
         let key = format!("{}.{}.{}", class.id, method.method_name, method.descriptor);
         let index = MethodIndex {

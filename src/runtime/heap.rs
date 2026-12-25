@@ -1,4 +1,5 @@
 //! Heap 是线程自己的分配器和临时根。所有线程通过 SharedHeap 访问同一块对象内存。
+mod address_map;
 use crate::{
     classfile::class::{Class, FieldAccessFlag},
     classloader::loader::Loader,
@@ -8,33 +9,60 @@ use crate::{
         stack_frame::StackFrame,
     },
     memory::{
+        bitmap::Bitmap,
         free_list::{FreeList, Segments, SPLIT},
         gc::{Collector, Concurrent, GcFields, ReferenceKind, Roots},
     },
     runtime::{classes::Classes, metaspace::Metaspace},
 };
+use address_map::AddressMap;
+pub(crate) use address_map::{PAGE_SHIFT, PAGE_SIZE, PRESENT};
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
         Arc, Mutex, RwLock,
     },
 };
 
 pub const DEFAULT_HEAP_SIZE: usize = 4 * 1024 * 1024;
-// 头部低 32 位保存标记、维度和元素类型，高 32 位是类编号或长度。
-// 引用数组再用 4 字节保存元素类编号。所有对象起点均按 8 字节对齐。
-pub(crate) const OBJECT_HEADER_SIZE: u32 = 8;
-pub(crate) const ARRAY_HEADER_SIZE_BASIC: u32 = 8;
-pub(crate) const ARRAY_HEADER_SIZE_REFERENCE: u32 = 12;
-// 类编号从 0 开始。只有分配时元素类还未加载的数组才按名称查找。
+// 第一个 32 位字从高到低依次为类编号 20 位、元素类型 4 位、维度 8 位。
+// 普通对象的低 12 位为 0，后面直接放字段。数组第二个字保存长度。
+pub(crate) const OBJECT_HEADER_SIZE: u32 = 4;
+pub(crate) const ARRAY_HEADER_SIZE: u32 = 8;
+pub(crate) const CLASS_SHIFT: u32 = 12;
+pub(crate) const SHAPE_MASK: u32 = (1 << CLASS_SHIFT) - 1;
 pub(crate) const UNRESOLVED_COMPONENT: u32 = u32::MAX;
-// 标记位定义
-pub(crate) const OBJECT_FLAG: u8 = 0b10000000;
-//引用类型数组
-pub(crate) const REFERENCE_ARRAY_FLAG: u8 = 0b01100000;
-//基本类型多维数组
-pub(crate) const REFERENCE_ARRAY_MULTI_FLAG: u8 = 0b01000000;
+// 保留类型 13 表示还没有加载元素类的引用数组，避免占用一个合法类编号。
+const UNRESOLVED_TYPE: u8 = 13;
+
+#[inline]
+fn class_bits(id: u32) -> u32 {
+    assert!(id <= u32::MAX >> CLASS_SHIFT);
+    id << CLASS_SHIFT
+}
+
+#[inline]
+fn is_reference_array(tag: u32) -> bool {
+    tag as u8 > 1 || (tag & SHAPE_MASK) >> 8 >= 12
+}
+
+#[inline]
+fn array_width(tag: u32) -> u32 {
+    if is_reference_array(tag) {
+        4
+    } else {
+        primitive_width((tag >> 8) as u8)
+    }
+}
+
+fn array_bytes(len: u32, width: u32) -> u64 {
+    (u64::from(ARRAY_HEADER_SIZE) + u64::from(len) * u64::from(width)).next_multiple_of(8)
+}
+
+fn instance_bytes(class: &Class) -> u32 {
+    (OBJECT_HEADER_SIZE + class.instance_size).next_multiple_of(8)
+}
 
 fn primitive_width(atype: u8) -> u32 {
     match atype {
@@ -103,10 +131,10 @@ impl std::ops::Deref for Heap {
 pub struct SharedHeap {
     memory: Box<[AtomicU64]>,
     // 一个 8 字节单元只允许一种原子宽度。对象生存期间不改变。
-    wide: Box<[AtomicBool]>,
-    // 只有跨块对象占用段表。地址表低 32 位含首块偏移和 SPLIT 位，高 32 位为字节数。
+    wide: Bitmap,
+    // 只有跨块对象占用段表。地址表只保存首块偏移和标记位。
     segments: RwLock<HashMap<usize, Segments>>,
-    pub(crate) address_map: Box<[AtomicU64]>,
+    pub(crate) address_map: AddressMap,
     limit: usize,
     pool: Mutex<Pool>,
     pub(crate) fields: Mutex<HashMap<u32, GcFields>>,
@@ -138,7 +166,7 @@ pub(crate) struct Allocator<'a> {
     classes: Option<&'a Classes>,
     allow_gc: bool,
     full: bool,
-    pending_entry: u64,
+    pending_entry: usize,
     reservation: Option<u32>,
 }
 
@@ -192,11 +220,8 @@ impl Heap {
         Self {
             shared: Arc::new(SharedHeap {
                 memory: words(limit.div_ceil(8)),
-                // SAFETY: 全零即 AtomicBool(false)，默认使用两个 32 位单元。
-                wide: unsafe {
-                    Box::<[AtomicBool]>::new_zeroed_slice(limit.div_ceil(8)).assume_init()
-                },
-                address_map: words(limit / 8 + 1),
+                wide: Bitmap::new(limit.div_ceil(8)),
+                address_map: AddressMap::new(limit / 8 + 1),
                 limit,
                 ..Default::default()
             }),
@@ -327,19 +352,35 @@ impl Heap {
                 layout.offsets.push(field.offset);
             }
         }
+        layout.bytes = instance_bytes(class);
         fields.insert(class.id as u32, layout);
     }
 
+    // 类的实例大小只记一次。数组大小由不会变化的类型和长度决定。
+    fn allocation_bytes(&self, start: usize, fields: &HashMap<u32, GcFields>) -> usize {
+        let tag = self.word32(start).load(Relaxed);
+        if tag & SHAPE_MASK == 0 {
+            fields[&(tag >> CLASS_SHIFT)].bytes as usize
+        } else {
+            let len = self.word32(start + 4).load(Relaxed);
+            array_bytes(len, array_width(tag)) as usize
+        }
+    }
+
     // STW 期间按物理地址向前移动。TLAB 的尾部空隙不属于任何对象。
-    pub(crate) fn compact(&self, marked: &[bool]) {
+    pub(crate) fn compact(
+        &self,
+        marked: &Bitmap,
+        live_count: usize,
+        fields: &HashMap<u32, GcFields>,
+    ) {
         let mut pool = self.pool.lock().unwrap();
-        let mut live = Vec::new();
+        let mut live = Vec::with_capacity(live_count);
         pool.free.clear();
-        for (id, &keep) in marked.iter().enumerate().take(pool.highest + 1).skip(1) {
+        for id in 1..=pool.highest {
             let entry = &self.address_map[id];
-            if keep {
-                let word = entry.load(Relaxed);
-                live.push((word as u32 as usize, id, (word >> 32) as usize));
+            if marked.contains(id) {
+                live.push((entry.load(Relaxed) & !PRESENT, id as u32));
             } else {
                 entry.store(0, Relaxed);
                 pool.free.push(id as u32);
@@ -347,28 +388,36 @@ impl Heap {
         }
         live.sort_unstable_by_key(|v| v.0);
         let mut dest = 0;
-        for (start, id, size) in live {
+        for (start, id) in live {
+            let start = start as usize;
+            let size = self.allocation_bytes(start, fields);
             if start != dest {
                 // 只有 GC 可以在所有工作线程暂停后统一按 64 位搬运。
                 for i in 0..size / 8 {
                     let src = start / 8 + i;
                     let dst = dest / 8 + i;
                     self.memory[dst].store(self.memory[src].load(Relaxed), Relaxed);
-                    self.wide[dst].store(self.wide[src].load(Relaxed), Relaxed);
+                    if self.wide.contains(src) {
+                        self.wide.insert(dst);
+                    } else if self.wide.contains(dst) {
+                        self.wide.remove(dst);
+                    }
                 }
-                self.address_map[id].store((size as u64) << 32 | dest as u64, Relaxed);
+                self.address_map[id as usize].store(dest as u32 | PRESENT, Relaxed);
             }
             dest += size;
         }
         for word in &self.memory[dest / 8..pool.used / 8] {
             word.store(0, Relaxed);
         }
-        for flag in &self.wide[dest / 8..pool.used / 8] {
-            flag.store(false, Relaxed);
+        for index in dest / 8..pool.used / 8 {
+            if self.wide.contains(index) {
+                self.wide.remove(index);
+            }
         }
         pool.used = dest;
         pool.free_after_gc = self.limit - dest;
-        self.clean_handles(|id| marked[id as usize]);
+        self.clean_handles(|id| marked.contains(id as usize));
         self.collections.fetch_add(1, Release);
     }
 
@@ -425,7 +474,12 @@ impl Heap {
     }
 
     // 先清除以对象编号为键的弱表和宿主资源，再归还物理块，最后才能复用编号。
-    pub(crate) fn sweep(&self, end: usize, live: impl Fn(u32) -> bool) -> usize {
+    pub(crate) fn sweep(
+        &self,
+        end: usize,
+        fields: &HashMap<u32, GcFields>,
+        live: impl Fn(u32) -> bool,
+    ) -> usize {
         self.clean_handles(&live);
         let mut freed = 0;
         let mut retired = Vec::with_capacity(128);
@@ -435,8 +489,8 @@ impl Heap {
             if word == 0 || live(id as u32) {
                 continue;
             }
-            let key = word as u32 as usize;
-            let size = (word >> 32) as usize;
+            let key = (word & !PRESENT) as usize;
+            let size = self.allocation_bytes(key & !SPLIT, fields);
             entry.store(0, Release);
             let parts =
                 (key & SPLIT != 0).then(|| self.segments.write().unwrap().remove(&key).unwrap());
@@ -448,9 +502,9 @@ impl Heap {
             for (start, len) in blocks {
                 // 清零在分配池锁外完成，保留原来的原子访问宽度。
                 for i in start / 8..(start + len) / 8 {
-                    if self.wide[i].load(Relaxed) {
+                    if self.wide.contains(i) {
                         self.memory[i].store(0, Relaxed);
-                        self.wide[i].store(false, Relaxed);
+                        self.wide.remove(i);
                     } else {
                         self.word32(i * 8).store(0, Relaxed);
                         self.word32(i * 8 + 4).store(0, Relaxed);
@@ -608,7 +662,7 @@ impl Allocator<'_> {
     fn reserve(&mut self, bytes: usize) -> Option<usize> {
         let heap = &mut self.heap;
         if let Some(id) = self.reservation.take() {
-            self.pending_entry = (bytes as u64) << 32 | heap.claim_reserved(bytes) as u64;
+            self.pending_entry = heap.claim_reserved(bytes);
             return Some(id as usize);
         }
         let shared = &heap.shared;
@@ -639,6 +693,7 @@ impl Allocator<'_> {
                         local.ids.push(id);
                     } else if pool.highest < limit / 8 {
                         pool.highest += 1;
+                        shared.address_map.reserve(pool.highest);
                         local.ids.push(pool.highest as u32);
                     } else {
                         break;
@@ -699,7 +754,7 @@ impl Allocator<'_> {
         if split {
             start = heap.claim_reserved(bytes);
         }
-        self.pending_entry = (bytes as u64) << 32 | start as u64;
+        self.pending_entry = start;
         if let (Some(gc), Some(classes), Some(used)) = (gc, self.classes, refill) {
             gc.trigger(heap, classes, used);
         }
@@ -730,15 +785,14 @@ impl Allocator<'_> {
         )
     }
 
-    fn allocated(&mut self, id: usize, header: u64) -> Result<usize, Throwable> {
-        let start = self.pending_entry as u32 as usize & !SPLIT;
-        self.heap.wide[start / 8].store(true, Relaxed);
-        self.heap.memory[start / 8].store(header, Release);
+    fn allocated(&mut self, id: usize, tag: u32) -> Result<usize, Throwable> {
+        let start = self.pending_entry & !SPLIT;
+        self.heap.word32(start).store(tag, Relaxed);
         // 宽度、数组元素类和对象头全部就绪，并保护本轮新对象后才发布地址。
         if let Some(gc) = self.heap.concurrent() {
             gc.marker.allocated(id as u32);
         }
-        self.heap.address_map[id].store(self.pending_entry, Release);
+        self.heap.address_map[id].store(self.pending_entry as u32 | PRESENT, Release);
         if self.heap.roots.depth != 0 || self.full {
             self.heap.roots.temporary.push(id as u32);
         }
@@ -761,16 +815,15 @@ impl Allocator<'_> {
         if self.classes.is_none() {
             self.heap.register_class(class);
         }
-        let size = (OBJECT_HEADER_SIZE + class.instance_size).next_multiple_of(8);
-        let id = self.malloc(size)?;
+        let id = self.malloc(instance_bytes(class))?;
         for &offset in &class.wide_offsets {
-            self.heap.wide[self
+            let pos = self
                 .heap
-                .position(self.pending_entry as u32 as usize, 8 + offset as usize)
-                / 8]
-            .store(true, Relaxed);
+                .position(self.pending_entry, (OBJECT_HEADER_SIZE + offset) as usize);
+            assert!(pos.is_multiple_of(8));
+            self.heap.wide.insert(pos / 8);
         }
-        self.allocated(id, (class.id as u64) << 32 | OBJECT_FLAG as u64)
+        self.allocated(id, class_bits(class.id as u32))
     }
 
     pub(crate) fn clone_instance(&mut self, id: u32, class: &Class) -> Result<usize, Throwable> {
@@ -792,9 +845,9 @@ impl Allocator<'_> {
                 i += 4;
                 continue;
             }
-            let src = self.heap.position(from, 8 + i);
-            let dst = self.heap.position(to, 8 + i);
-            let width = if self.heap.wide[src / 8].load(Relaxed) {
+            let src = self.heap.position(from, OBJECT_HEADER_SIZE as usize + i);
+            let dst = self.heap.position(to, OBJECT_HEADER_SIZE as usize + i);
+            let width = if self.heap.wide.contains(src / 8) {
                 8
             } else {
                 4
@@ -805,10 +858,8 @@ impl Allocator<'_> {
         }
         Ok(copy)
     }
-    fn allocate_array(&mut self, header: u32, len: u32, width: u32) -> Result<usize, Throwable> {
-        // 先在 u64 中算出包含对象头和对齐填充的字节数，防止大数组回绕成小分配。
-        let bytes = u64::from(header) + u64::from(len) * u64::from(width);
-        let aligned = (bytes + 7) & !7;
+    fn allocate_array(&mut self, len: u32, width: u32) -> Result<usize, Throwable> {
+        let aligned = array_bytes(len, width);
         let size = u32::try_from(aligned).map_err(|_| {
             JvmError::out_of_memory(
                 self.heap.capacity() as u64,
@@ -816,7 +867,10 @@ impl Allocator<'_> {
                 "Requested array size exceeds VM limit",
             )
         })?;
-        self.malloc(size)
+        let id = self.malloc(size)?;
+        let start = self.pending_entry & !SPLIT;
+        self.heap.word32(start + 4).store(len, Relaxed);
+        Ok(id)
     }
 
     pub(crate) fn basic_array(
@@ -826,26 +880,26 @@ impl Allocator<'_> {
         dimension: u8,
     ) -> Result<usize, Throwable> {
         let size = primitive_width(atype);
-        let id = self.allocate_array(ARRAY_HEADER_SIZE_BASIC, len, size)?;
+        assert_eq!(dimension, 1);
+        let id = self.allocate_array(len, size)?;
         if size == 8 {
-            let key = self.pending_entry as u32 as usize;
-            let set_wide = |start: usize, size: usize| {
-                for flag in &self.heap.wide[start / 8..(start + size) / 8] {
-                    flag.store(true, Relaxed);
-                }
+            let key = self.pending_entry;
+            let mut skip = 1; // 首块的前 8 字节是两个 32 位头部单元。
+            let mut set_wide = |start: usize, size: usize| {
+                self.heap
+                    .wide
+                    .insert_range(start / 8 + skip, (start + size) / 8);
+                skip = 0;
             };
             if key & SPLIT == 0 {
-                set_wide(key + 8, len as usize * 8);
+                set_wide(key, array_bytes(len, size) as usize);
             } else {
                 for (start, len) in self.heap.segments.read().unwrap()[&key].blocks() {
                     set_wide(start, len);
                 }
             }
         }
-        self.allocated(
-            id,
-            (len as u64) << 32 | (atype as u64) << 16 | (dimension as u64) << 8,
-        )
+        self.allocated(id, u32::from(atype) << 8 | u32::from(dimension))
     }
 
     pub(crate) fn reference_array(
@@ -855,21 +909,14 @@ impl Allocator<'_> {
         dimension: u8,
         atype: u8,
     ) -> Result<usize, Throwable> {
-        let id = self.allocate_array(ARRAY_HEADER_SIZE_REFERENCE, len, 4)?;
-        let flag = if atype == 12 {
-            REFERENCE_ARRAY_FLAG
-        } else {
-            REFERENCE_ARRAY_MULTI_FLAG
-        };
-        self.heap.write(
-            self.heap.position(self.pending_entry as u32 as usize, 8),
-            4,
-            class_id as u64,
-        );
-        self.allocated(
-            id,
-            (len as u64) << 32 | (atype as u64) << 16 | (dimension as u64) << 8 | flag as u64,
-        )
+        let tag = match (atype, class_id) {
+            (12, UNRESOLVED_COMPONENT) => u32::from(UNRESOLVED_TYPE) << 8,
+            (12, id) => class_bits(id) | (12 << 8),
+            _ => u32::from(atype) << 8,
+        } | u32::from(dimension);
+        assert!(is_reference_array(tag));
+        let id = self.allocate_array(len, 4)?;
+        self.allocated(id, tag)
     }
 }
 
@@ -881,7 +928,7 @@ impl Heap {
 
     #[inline]
     fn location(&self, id: u32) -> usize {
-        self.address_map[id as usize].load(Acquire) as u32 as usize
+        (self.address_map[id as usize].load(Acquire) & !PRESENT) as usize
     }
 
     #[inline]
@@ -901,15 +948,15 @@ impl Heap {
     // 数据布局在对象发布前确定。两种原子访问绝不同时覆盖同一段内存。
     #[inline]
     fn word32(&self, pos: usize) -> &AtomicU32 {
-        assert!(!self.wide[pos / 8].load(Relaxed));
+        assert!(!self.wide.contains(pos / 8));
         let base = self.memory[pos / 8].as_ptr().cast::<u32>();
         // SAFETY: base 按 8 字节对齐，选择其中一个 4 字节单元。上面的宽度检查
-        // 排除了对象头、long 和 double。对象不可达并且清理完成后才能复用这段内存。
+        // 排除了 long 和 double。对象不可达并且清理完成后才能复用这段内存。
         unsafe { AtomicU32::from_ptr(base.add((pos / 4) & 1)) }
     }
     #[inline]
     fn word64(&self, pos: usize) -> &AtomicU64 {
-        assert!(pos.is_multiple_of(8) && self.wide[pos / 8].load(Relaxed));
+        assert!(pos.is_multiple_of(8) && self.wide.contains(pos / 8));
         &self.memory[pos / 8]
     }
 
@@ -958,22 +1005,21 @@ impl Heap {
     }
 
     #[inline]
-    fn header(&self, id: u32) -> u64 {
-        self.word64(self.address(id as usize)).load(Acquire)
+    fn header(&self, id: u32) -> u32 {
+        self.word32(self.address(id as usize)).load(Relaxed)
     }
 
-    // 对象头的高 32 位在数组中是长度，只有普通对象才返回类编号。
     #[inline]
     pub(crate) fn instance_class(&self, id: u32) -> Option<u32> {
-        let header = self.header(id);
-        (header as u8 == OBJECT_FLAG).then_some((header >> 32) as u32)
+        let tag = self.header(id);
+        (tag & SHAPE_MASK == 0).then_some(tag >> CLASS_SHIFT)
     }
 
     pub fn is_array(&self, id: usize) -> bool {
-        self.header(id as u32) as u8 != OBJECT_FLAG
+        self.header(id as u32) & SHAPE_MASK != 0
     }
     pub fn get_class(&self, id: u32) -> u32 {
-        (self.header(id) >> 32) as u32
+        self.header(id) >> CLASS_SHIFT
     }
     pub fn get_object_class_id(&self, id: usize) -> Result<u32, Throwable> {
         self.instance_class(id as u32).ok_or_else(|| {
@@ -981,13 +1027,16 @@ impl Heap {
         })
     }
     pub fn get_array_length(&self, id: u32) -> u32 {
-        (self.header(id) >> 32) as u32
+        self.word32(self.address(id as usize) + 4).load(Relaxed)
     }
     pub fn get_array_info(&self, id: u32) -> (Option<u32>, u8, u8) {
-        let header = self.header(id);
-        let class =
-            (header as u8 == REFERENCE_ARRAY_FLAG).then(|| self.read(self.at(id, 8), 4) as u32);
-        (class, (header >> 16) as u8, (header >> 8) as u8)
+        let tag = self.header(id);
+        let depth = tag as u8;
+        match ((tag & SHAPE_MASK) >> 8) as u8 {
+            12 => (Some(tag >> CLASS_SHIFT), 12, depth),
+            UNRESOLVED_TYPE => (Some(UNRESOLVED_COMPONENT), 12, depth),
+            atype => (None, atype, depth),
+        }
     }
 
     pub(crate) fn unresolved_component(&self, id: u32) -> Result<String, Throwable> {
@@ -1000,13 +1049,23 @@ impl Heap {
     }
 
     pub fn put_basic_array_element(&self, id: u32, index: usize, value: u64) {
-        let width = primitive_width((self.header(id) >> 16) as u8) as usize;
-        self.write(self.at(id, 8 + index * width), width, value);
+        let width = primitive_width((self.header(id) >> 8) as u8) as usize;
+        self.write(
+            self.at(id, ARRAY_HEADER_SIZE as usize + index * width),
+            width,
+            value,
+        );
     }
     pub fn get_basic_array_element(&self, id: u32, index: usize) -> (u8, Option<u64>) {
-        let kind = (self.header(id) >> 16) as u8;
+        let kind = (self.header(id) >> 8) as u8;
         let width = primitive_width(kind) as usize;
-        (kind, Some(self.read(self.at(id, 8 + index * width), width)))
+        (
+            kind,
+            Some(self.read(
+                self.at(id, ARRAY_HEADER_SIZE as usize + index * width),
+                width,
+            )),
+        )
     }
     // 覆盖前保护旧值和新值。CAS 失败说明另一个线程抢先写入，必须重新保护实际旧值。
     fn store_reference(&self, slot: &AtomicU32, value: u32) {
@@ -1027,45 +1086,43 @@ impl Heap {
     }
 
     pub fn put_reference_array_element(&self, id: u32, index: usize, value: u64) {
-        self.store_reference(self.word32(self.at(id, 12 + index * 4)), value as u32);
+        self.store_reference(
+            self.word32(self.at(id, ARRAY_HEADER_SIZE as usize + index * 4)),
+            value as u32,
+        );
     }
     pub fn get_reference_array_element(&self, id: u32, index: usize) -> Option<u64> {
-        let v = self.read(self.at(id, 12 + index * 4), 4);
+        let v = self.read(self.at(id, ARRAY_HEADER_SIZE as usize + index * 4), 4);
         (v != 0).then_some(v)
     }
     pub fn put_array_element(&self, id: u32, index: usize, value: u64) {
-        if self.header(id) as u8 == 0 {
+        if !is_reference_array(self.header(id)) {
             self.put_basic_array_element(id, index, value);
         } else {
             self.put_reference_array_element(id, index, value);
         }
     }
     pub fn get_array_element(&self, id: u32, index: usize) -> (u8, Option<u64>) {
-        if self.header(id) as u8 == 0 {
+        if !is_reference_array(self.header(id)) {
             self.get_basic_array_element(id, index)
         } else {
             (12, self.get_reference_array_element(id, index))
         }
     }
 
-    // 只对整个有效载荷都按 32 位访问的数组建立视图，排除对象头和引用数组的类编号。
+    // 只对连续的窄数组建立视图，不包含头部。
     fn array_words32(&self, id: u32) -> &[AtomicU32] {
-        let entry = self.address_map[id as usize].load(Acquire);
-        let start = entry as u32 as usize / 8;
-        let size = (entry >> 32) as usize / 8;
-        let words = &self.memory[start + 1..start + size];
-        let header = self.memory[start].load(Acquire);
-        let skip = match header as u8 {
-            0 if primitive_width((header >> 16) as u8) <= 4 => 0,
-            REFERENCE_ARRAY_FLAG | REFERENCE_ARRAY_MULTI_FLAG => 1,
-            _ => unreachable!("Expected a narrow array"),
-        };
+        let start = self.location(id);
+        assert_eq!(start & SPLIT, 0);
+        let tag = self.word32(start).load(Relaxed);
+        let width = array_width(tag);
+        assert!(width <= 4);
+        let len = self.word32(start + 4).load(Relaxed);
+        let size = array_bytes(len, width) as usize;
+        let words = &self.memory[start / 8 + 1..(start + size) / 8];
         // SAFETY: 分配时已固定为 32 位原子单元，范围来自实际分配大小，起点按 8 字节对齐。
         // 复制期间没有 GC 安全点，两端都用共享原子引用，允许同一数组重叠。
-        let data = unsafe {
-            std::slice::from_raw_parts(words.as_ptr().cast::<AtomicU32>(), words.len() * 2)
-        };
-        &data[skip..]
+        unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<AtomicU32>(), words.len() * 2) }
     }
 
     // 一段内的原子复制。byte/short 只在目标字的边缘做 CAS，完整的字一次写入。
@@ -1122,12 +1179,8 @@ impl Heap {
         }
         let reverse = src == dst && src_pos < dst_pos && dst_pos < src_pos + len;
         let header = self.header(src);
-        let refs = header as u8 != 0;
-        let width = if refs {
-            4
-        } else {
-            primitive_width((header >> 16) as u8) as usize
-        };
+        let refs = is_reference_array(header);
+        let width = array_width(header) as usize;
         let source = self.location(src);
         let target = self.location(dst);
         if (source | target) & SPLIT != 0 {
@@ -1139,7 +1192,7 @@ impl Heap {
                     self.segments.read().unwrap()[&key].span(offset, reverse)
                 }
             };
-            let header = if refs { 12 } else { 8 };
+            let header = ARRAY_HEADER_SIZE as usize;
             let mut left = len * width;
             while left != 0 {
                 let offset = header
@@ -1237,48 +1290,59 @@ impl Heap {
         let value = self.get_field_i32(id, offset) as u32;
         (value != 0).then_some(value)
     }
+    #[inline]
+    fn field_at(&self, id: u32, offset: u32) -> usize {
+        self.at(id, OBJECT_HEADER_SIZE as usize + offset as usize)
+    }
+
     pub fn get_field_i8(&self, id: u32, offset: u32) -> i8 {
-        self.read(self.at(id, 8 + offset as usize), 1) as i8
+        self.read(self.field_at(id, offset), 1) as i8
     }
     pub fn put_field_i8(&self, id: u32, offset: u32, value: i8) {
-        self.write(self.at(id, 8 + offset as usize), 1, value as u64);
+        self.write(self.field_at(id, offset), 1, value as u64);
     }
     pub fn get_field_i16(&self, id: u32, offset: u32) -> i16 {
-        self.read(self.at(id, 8 + offset as usize), 2) as i16
+        self.read(self.field_at(id, offset), 2) as i16
     }
     pub fn put_field_i16(&self, id: u32, offset: u32, value: i16) {
-        self.write(self.at(id, 8 + offset as usize), 2, value as u64);
+        self.write(self.field_at(id, offset), 2, value as u64);
     }
     pub fn get_field_i32(&self, id: u32, offset: u32) -> i32 {
-        self.read(self.at(id, 8 + offset as usize), 4) as i32
+        self.read(self.field_at(id, offset), 4) as i32
     }
     pub fn put_field_i32(&self, id: u32, offset: u32, value: i32) {
-        self.write(self.at(id, 8 + offset as usize), 4, value as u64);
+        self.write(self.field_at(id, offset), 4, value as u64);
     }
     pub fn get_field_i64(&self, id: u32, offset: u32) -> i64 {
-        self.read(self.at(id, 8 + offset as usize), 8) as i64
+        self.read(self.field_at(id, offset), 8) as i64
     }
     pub fn put_field_i64(&self, id: u32, offset: u32, value: i64) {
-        self.write(self.at(id, 8 + offset as usize), 8, value as u64);
+        self.write(self.field_at(id, offset), 8, value as u64);
     }
     pub fn get_field_f32(&self, id: u32, offset: u32) -> f32 {
-        f32::from_bits(self.read(self.at(id, 8 + offset as usize), 4) as _)
+        f32::from_bits(self.read(self.field_at(id, offset), 4) as _)
     }
     pub fn put_field_f32(&self, id: u32, offset: u32, value: f32) {
-        self.write(self.at(id, 8 + offset as usize), 4, value.to_bits() as u64);
+        self.write(self.field_at(id, offset), 4, value.to_bits() as u64);
     }
     pub fn get_field_f64(&self, id: u32, offset: u32) -> f64 {
-        f64::from_bits(self.read(self.at(id, 8 + offset as usize), 8) as _)
+        f64::from_bits(self.read(self.field_at(id, offset), 8) as _)
     }
     pub fn put_field_f64(&self, id: u32, offset: u32, value: f64) {
-        self.write(self.at(id, 8 + offset as usize), 8, value.to_bits());
+        self.write(self.field_at(id, offset), 8, value.to_bits());
     }
     pub fn put_field_reference(&self, id: u32, offset: u32, value: u32) {
-        self.store_reference(self.word32(self.at(id, 8 + offset as usize)), value);
+        self.store_reference(self.word32(self.field_at(id, offset)), value);
     }
 
     pub(crate) fn cas_reference(&self, id: u32, offset: u32, old: u32, new: u32) -> bool {
-        self.compare_exchange(id, 8 + offset as usize, 4, old.into(), new.into())
+        self.compare_exchange(
+            id,
+            OBJECT_HEADER_SIZE as usize + offset as usize,
+            4,
+            old.into(),
+            new.into(),
+        )
     }
 
     pub fn put_field_u32(&self, id: u32, offset: u32, value: u32) {
@@ -1410,16 +1474,16 @@ mod tests {
         check_array_copies(&mut heap);
         let mut class = Class::new();
         class.instance_size = 24;
-        class.wide_offsets.push(8);
+        class.wide_offsets.push(12);
         let obj = heap.create_object(&class).unwrap() as u32;
         heap.put_field_i32(obj, 4, -13);
-        heap.put_field_i64(obj, 8, i64::MIN);
-        heap.put_field_i16(obj, 18, -200);
+        heap.put_field_i64(obj, 12, i64::MIN);
+        heap.put_field_i16(obj, 20, -200);
         let copy = heap.clone_instance(obj, &class).unwrap() as u32;
         assert_ne!(heap.location(copy) & SPLIT, 0);
         assert_eq!(heap.get_field_i32(copy, 4), -13);
-        assert_eq!(heap.get_field_i64(copy, 8), i64::MIN);
-        assert_eq!(heap.get_field_i16(copy, 18), -200);
+        assert_eq!(heap.get_field_i64(copy, 12), i64::MIN);
+        assert_eq!(heap.get_field_i16(copy, 20), -200);
         heap.roots.temporary.clear();
         heap.standalone().collect().unwrap();
         assert!(heap.segments.read().unwrap().is_empty());

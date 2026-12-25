@@ -87,10 +87,20 @@ For `obj.value = 42`, `putfield` has to find both the object and the field withi
 Object ID on the operand stack  →  address_map[id]  →  object start
 Fieldref in the constant pool   →  class, name, descriptor  →  field offset
 
-Field address = object start + 8-byte header + field offset
+Field address = object start + 4-byte header + field offset
 ```
 
-- The [heap](../src/runtime/heap.rs) stores aligned objects. Ordinary objects and primitive arrays have 8-byte headers. Reference arrays use 12 bytes. Reference 0 means `null`. Every `address_map` entry holds the byte offset and allocation size. The VM reserves additional space outside `-Xmx` for this table and a width flag per 8 bytes.
+The [heap](../src/runtime/heap.rs) aligns objects to 8 bytes. An ordinary object has a 4-byte header with a 20-bit class ID and 12 zero bits. Arrays use those 12 bits for the element type and rank, plus a second 4-byte word for the length. Reference arrays store the component class ID in the top 20 bits. A separate type code identifies unresolved components.
+
+For `User { int age; int score; long balance; String name; }`, the class loader places `balance` at an aligned offset while preserving declaration order and reflection indices. The [layout tests](../src/runtime/heap/access_tests.rs) check the values after cloning and collection with both collectors.
+
+| Byte offsets | 0–3 | 4–7 | 8–15 | 16–19 | 20–23 |
+| --- | --- | --- | --- | --- | --- |
+| Contents | Header | age | balance | score | name reference |
+
+The instance occupies 24 bytes, excluding the string itself. An instance with only one `long` still needs 4 bytes of padding after the header.
+
+- Reference 0 means `null`. The [address table](../src/runtime/heap/address_map.rs) stores up to 4096 IDs per page. Each entry uses 4 bytes for the heap offset and flags. GC derives allocation sizes from class layouts or array lengths. The [width bitmap](../src/memory/bitmap.rs) uses one bit per 8 bytes of heap to identify 64-bit accesses. These tables sit outside `-Xmx`. The VM creates their directories at startup, allocates data pages on demand and keeps them for reuse until the heap is dropped.
 - Each thread allocates small objects in a local buffer (TLAB) of up to 16 KiB. It refills the buffer and reserves batches of IDs under a short lock. Reserved space counts as used. Full GC invalidates all buffers after compaction. Concurrent GC preserves active buffers.
 - The interpreter and JIT use aligned atomic accesses. A 32-bit word holds an `int` or a reference. A 64-bit word holds a `long` or `double`. Narrow writes use compare-and-swap to preserve adjacent fields. A Java expression such as `i++` still takes multiple operations.
 - The [class loader](../src/classloader/class_loader.rs) starts subclass field offsets at the superclass's `instance_size`, preserving space for private superclass fields. Static field values live in class metadata.

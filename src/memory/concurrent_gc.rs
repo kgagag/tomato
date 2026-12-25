@@ -1,9 +1,10 @@
 //! 非移动并发标记清除。握手只等每个线程回答一次，工作线程不互相等待。
 use super::{heap_roots, trace, Classes, Heap, World};
+use crate::memory::bitmap::Bitmap;
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*},
+        atomic::{AtomicBool, AtomicUsize, Ordering::*},
         mpsc, Arc, Condvar, Mutex,
     },
     thread,
@@ -20,7 +21,7 @@ struct Queue {
 pub(crate) struct Marker {
     active: AtomicBool,
     pub(crate) referent: std::sync::OnceLock<u32>,
-    bits: Vec<AtomicU64>,
+    bits: Bitmap,
     queue: Mutex<Queue>,
 }
 
@@ -29,7 +30,7 @@ impl Marker {
         Self {
             active: AtomicBool::new(false),
             referent: Default::default(),
-            bits: (0..ids.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            bits: Bitmap::new(ids),
             queue: Mutex::default(),
         }
     }
@@ -39,15 +40,14 @@ impl Marker {
     }
 
     fn live(&self, id: u32) -> bool {
-        self.bits[id as usize / 64].load(Acquire) & (1 << (id % 64)) != 0
+        self.bits.contains(id as usize)
     }
 
     fn first(&self, id: u32) -> bool {
         if id == 0 || self.live(id) {
             return false;
         }
-        let mask = 1 << (id % 64);
-        self.bits[id as usize / 64].fetch_or(mask, AcqRel) & mask == 0
+        self.bits.insert(id as usize)
     }
 
     // 在发布地址之前染黑新对象。它此时没有子节点，后续的引用写入走屏障。
@@ -86,9 +86,7 @@ impl Marker {
         let world = &heap.roots.world;
         let before = heap.capacity() - heap.free_bytes();
         let end = heap.id_limit();
-        for word in &self.bits[..end.div_ceil(64)] {
-            word.store(0, Relaxed);
-        }
+        self.bits.clear(end);
         self.queue.lock().unwrap().closed = false;
         self.active.store(true, Release);
 
@@ -124,7 +122,7 @@ impl Marker {
         if let Some(refs) = references {
             refs.process(heap, |id| self.live(id), null_queue);
         }
-        let freed = heap.sweep(end, |id| self.live(id));
+        let freed = heap.sweep(end, &fields, |id| self.live(id));
         self.active.store(false, Release);
         if heap.trace_gc {
             eprintln!(

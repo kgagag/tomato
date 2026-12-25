@@ -27,7 +27,7 @@ If an interviewer asks me “What happens when the JVM executes `new`?”, I wan
 | Recursion | [Recover from a stack overflow](docs/runtime.en.md#recovering-from-a-stack-overflow) and see when frames and locks are released |
 | Lambdas and method references | [Trace a lambda call](docs/runtime.en.md#tracing-a-lambda-call) to see how `invokedynamic` captures a variable |
 | Threads | [Run the threading examples](docs/runtime.en.md#threading-examples) to see OS threads execute Java code and compete for monitors |
-| Memory | [Compare Full GC and concurrent GC](#choosing-a-garbage-collector) and see how a 900 KiB array can use scattered free space |
+| Memory | [Keep a million objects on a 32 MiB heap](#memory-use-for-one-million-objects) or [compare Full GC and concurrent GC](#choosing-a-garbage-collector) |
 | Networking | [Open a page served by Java](docs/runtime.en.md#local-http-server) in a browser or with curl |
 | Spring Web | [Send a request to embedded Tomcat](#spring-boot-web) from a separate client |
 | RuoYi | [Start the RuoYi admin application](#ruoyi-support) and check the login page |
@@ -357,7 +357,7 @@ All 28 groups passed locally with `./test.sh --tomato target/release/tomato` usi
 
 | Rerun | Local results and coverage |
 | --- | --- |
-| `./test.sh --only rust rust-release` | 119 Rust tests passed in each of the debug and release builds |
+| `./test.sh --only rust rust-release` | 123 Rust tests passed in each of the debug and release builds |
 | `./test.sh --only java` | 1,565 checks in `Test` and 148 in `Test0`. The [standalone runner](tests/test_reports.py) checks 207 programs by default. The batch run includes six loopback programs for a total of 213 |
 | `./test.sh --only diff` | [OpenJDK comparison](docs/testing.en.md#differential-testing-with-openjdk) matched 2,379 base cases plus 5 Gson and 13 Spring IoC cases available locally, for 2,397 in total. Requires the full Java 8 libraries |
 | `./test.sh --only classloader` | [Eight checks](tests/classloader/LoaderProbe.java) matched OpenJDK in interpreter, JIT and tiered JIT modes, covering delegation, isolation of identically named classes and concurrent loading |
@@ -411,6 +411,32 @@ OpenJDK also reopened four workbooks written by Tomato and checked sheet names, 
 [Run the 25 checks](docs/testing.en.md#rerunning-the-25-framework-checks) · [MySQL JDBC and MyBatis](docs/testing.en.md#mysql-jdbc-and-mybatis) · [Spring IoC](docs/testing.en.md#spring-ioc)
 
 ## Performance overview
+
+### Memory use for one million objects
+
+[Users.java](tests/benchmark/Users.java) keeps a million `User` instances in one array, calls `System.gc()` and checks every field. With a **32 MiB heap**, revision `9293c523` threw `OutOfMemoryError`. The compact layout produced the expected sum of `3499996500000` in three configurations, using the default interpreter, the regular JIT and the tiered JIT with concurrent GC.
+
+Each `User` holds two `int` fields, one `long` and a reference to a shared string. The ordinary object header shrank from 8 to 4 bytes. The [class loader](src/classloader/class_loader.rs) places one `int` after the header so the `long` starts at offset 8. This [instance layout](docs/runtime.en.md#runtime-organization) needs no padding. Objects still start on 8-byte boundaries, so other field combinations may leave gaps. Reference array headers shrank from 12 to 8 bytes, matching primitive array headers.
+
+| Metric | Revision `9293c523` | Compact layout | Reduction |
+| --- | ---: | ---: | ---: |
+| One `User` | 32 B | 24 B | 25% |
+| Java heap after Full GC | 34.47 MiB | 26.83 MiB | 22.1% |
+| Peak process resident memory (RSS) | 105.59 MiB | 74.61 MiB | 29.3% |
+
+Both versions could finish with `-Xmx512m`, so the table uses that limit. The measurements are medians of five runs per version, alternating release builds on macOS arm64 with the default interpreter and Full GC. Median process CPU time changed from 1.939 s to 1.962 s for this workload.
+
+Peak RSS includes memory outside the Java heap. The [address table](src/runtime/heap/address_map.rs) now allocates pages on demand and uses 4 bytes per entry, down from 8. The [width bitmap](src/memory/bitmap.rs) uses one bit per 8 bytes of heap, down from one byte.
+
+Run the 32 MiB case from the project root. Change the limit to `-Xmx512m` to compare heap usage after Full GC with the table.
+
+```sh
+cargo build --locked --release --bin tomato
+mkdir -p target/users
+javac --release 8 -d target/users tests/benchmark/Users.java
+jar cfe target/users.jar Users -C target/users .
+./target/release/tomato -Xmx32m -verbose:gc -jar target/users.jar
+```
 
 ### Worker progress during GC
 

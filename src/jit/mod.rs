@@ -1033,9 +1033,9 @@ mod tests {
         };
         assert_eq!(run(&mut heap, live), Some(123));
         let old = heap.address(live);
-        let mut marked = vec![false; heap.address_map.len()];
-        marked[live] = true;
-        heap.compact(&marked);
+        let marked = crate::memory::bitmap::Bitmap::new(heap.id_limit());
+        marked.insert(live);
+        heap.compact(&marked, 1, &heap.fields.lock().unwrap());
         assert_ne!(heap.address(live), old);
         heap.put_basic_array_element(live as u32, 0, 456);
         assert_eq!(run(&mut heap, live), Some(456));
@@ -1045,6 +1045,18 @@ mod tests {
         let reused = heap.create_basic_array(5, 1, 1).unwrap();
         assert_eq!(reused, dead);
         assert_eq!(run(&mut heap, reused), None);
+
+        // 同一份机器码先遇到未分配的页，再从新发布的第二页读值。
+        let page = crate::runtime::heap::PAGE_SIZE;
+        let mut larger = Heap::with_limit(page * 32);
+        assert_eq!(run(&mut larger, page), None);
+        for _ in 1..page {
+            larger.create_basic_array(8, 0, 1).unwrap();
+        }
+        let next = larger.create_basic_array(10, 1, 1).unwrap();
+        assert_eq!(next, page);
+        larger.put_basic_array_element(next as u32, 0, 789);
+        assert_eq!(run(&mut larger, next), Some(789));
     }
 
     #[test]

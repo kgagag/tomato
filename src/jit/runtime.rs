@@ -15,7 +15,7 @@ use crate::{
 #[repr(C)]
 pub(super) struct Runtime<'a> {
     pub memory: *const std::sync::atomic::AtomicU64,
-    pub map: *const std::sync::atomic::AtomicU64,
+    pub map: *const std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicU32>,
     pub count: usize,
     pub definitions: &'a std::sync::atomic::AtomicUsize,
 
@@ -39,7 +39,7 @@ impl<'a> Runtime<'a> {
     pub fn new(heap: &mut Heap, space: &'a Metaspace, operations: &'a [Operation]) -> Self {
         Self {
             memory: heap.jit_memory(),
-            map: heap.address_map.as_ptr(),
+            map: heap.address_map.jit_pages(),
             count: heap.address_map.len(),
             definitions: &space.definitions,
 

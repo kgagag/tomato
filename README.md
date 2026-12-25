@@ -27,7 +27,7 @@ Tomato 是我用 Rust 写的 Java 8 虚拟机。它直接执行原版 Java 8 类
 | 递归和栈溢出 | [捕获栈溢出后继续递归](docs/runtime.md#捕获栈溢出后继续递归)，看栈帧如何释放、同步锁何时解开 |
 | Lambda 和方法引用 | [跟踪一次 Lambda 调用](docs/runtime.md#跟踪一次-lambda-调用)，看 `invokedynamic` 如何保存捕获变量 |
 | 多线程 | [运行多线程示例](docs/runtime.md#运行多线程示例)，看操作系统线程如何执行 Java 代码、竞争对象锁 |
-| 内存管理 | [对比 Full GC 和并发 GC](#选择垃圾收集器)，看一个 900 KiB 的数组怎样用上分散的空闲空间 |
+| 内存管理 | [用 32 MiB 堆保留 100 万个对象](#百万对象的内存占用)，或[对比 Full GC 和并发 GC](#选择垃圾收集器) |
 | 网络和标准库 | [在本机验证 HTTP](docs/runtime.md#在本机验证-http)，用浏览器或 curl 访问 Java 返回的中文页面 |
 | Spring Web | [运行 Spring Boot Web](#运行-spring-boot-web)，用独立 HTTP 客户端访问内嵌 Tomcat |
 | 若依 RuoYi | [查看若依支持情况](#若依-ruoyi-支持情况)，看如何启动若依后台和验证登录页 |
@@ -355,7 +355,7 @@ python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.lo
 
 | 复测命令 | 本地结果与范围 |
 | --- | --- |
-| `./test.sh --only rust rust-release` | 调试版和发布版各通过 119 项 Rust 测试 |
+| `./test.sh --only rust rust-release` | 调试版和发布版各通过 123 项 Rust 测试 |
 | `./test.sh --only java` | `Test` 通过 1,565 项，`Test0` 通过 148 项。[独立程序](tests/test_reports.py)默认检查 207 个，批量脚本加上 6 个本机网络程序，共 213 个 |
 | `./test.sh --only diff` | [OpenJDK 差分](docs/testing.md#与-openjdk-做差分测试)基础 2,379 项，本机另有 Gson 5 项、Spring IoC 13 项，共 2,397 项结果一致。需要完整的 Java 8 类库 |
 | `./test.sh --only classloader` | [8 项检查](tests/classloader/LoaderProbe.java)在解释器、普通 JIT 和分层 JIT 下均与 OpenJDK 一致，覆盖父子委派、同名类隔离和并发加载 |
@@ -409,6 +409,32 @@ Excel 组还让 OpenJDK 重新打开 Tomato 写出的 4 份工作簿，核对工
 [复测 25 个框架用例](docs/testing.md#复测-25-个框架用例) · [MySQL JDBC 和 MyBatis](docs/testing.md#mysql-jdbc-和-mybatis) · [Spring IoC](docs/testing.md#运行-spring-ioc)
 
 ## 性能概览
+
+### 百万对象的内存占用
+
+[Users.java](tests/benchmark/Users.java) 把 100 万个 `User` 放进同一个数组，调用 `System.gc()` 后逐个核对字段。把堆上限设为 **32 MiB**，旧版 `9293c523` 抛出 `OutOfMemoryError`。新版在默认解释器、普通 JIT、分层 JIT 搭配并发 GC 三种配置下都输出 `3499996500000`。
+
+每个 `User` 有两个 `int`、一个 `long` 和一个指向共享字符串的引用。普通对象头从 8 字节缩到 4 字节。[类加载器](src/classloader/class_loader.rs)把一个 `int` 放在对象头后，`long` 正好从偏移量 8 开始。这个[实例布局](docs/runtime.md#运行时怎么组织)没有填充。对象仍按 8 字节对齐，其他字段组合可能留有空隙。引用数组的头部也从 12 字节缩到 8 字节，与基本类型数组一致。
+
+| 指标 | 旧版 `9293c523` | 压缩后 | 节省 |
+| --- | ---: | ---: | ---: |
+| 单个 `User` | 32 B | 24 B | 25% |
+| Full GC 后 Java 堆占用 | 34.47 MiB | 26.83 MiB | 22.1% |
+| 进程峰值常驻内存（RSS） | 105.59 MiB | 74.61 MiB | 29.3% |
+
+为了让两版都能跑完，表中实测使用 `-Xmx512m`。在 macOS arm64 上用 release 构建、默认解释器和 Full GC，交替运行两版各 5 次，取中位数。这组用例的进程 CPU 时间从 1.939 秒变为 1.962 秒。
+
+进程峰值还包括 Java 堆外的辅助数据。[地址表](src/runtime/heap/address_map.rs)改为按需分页，每项从 8 字节降到 4 字节。每 8 字节堆空间对应的[宽度标记](src/memory/bitmap.rs)从 1 字节压缩到 1 位。
+
+在项目根目录复测 32 MiB 堆的用例，改用 `-Xmx512m` 可查看表中的 Full GC 后堆占用。
+
+```sh
+cargo build --locked --release --bin tomato
+mkdir -p target/users
+javac --release 8 -d target/users tests/benchmark/Users.java
+jar cfe target/users.jar Users -C target/users .
+./target/release/tomato -Xmx32m -verbose:gc -jar target/users.jar
+```
 
 ### 回收期间工作线程要等多久
 

@@ -3,8 +3,7 @@ use super::*;
 use crate::common::param::DataType;
 use crate::jit::runtime::Runtime;
 use crate::runtime::heap::{
-    ARRAY_HEADER_SIZE_BASIC, ARRAY_HEADER_SIZE_REFERENCE, OBJECT_FLAG, OBJECT_HEADER_SIZE,
-    REFERENCE_ARRAY_FLAG, REFERENCE_ARRAY_MULTI_FLAG,
+    ARRAY_HEADER_SIZE, CLASS_SHIFT, OBJECT_HEADER_SIZE, PAGE_SHIFT, PAGE_SIZE, PRESENT, SHAPE_MASK,
 };
 use cranelift_codegen::ir::Type;
 use std::mem::offset_of;
@@ -18,11 +17,17 @@ fn word(f: &mut FunctionBuilder, ptr: Value, offset: i32) -> (Value, Value) {
     (base, f.ins().ireduce(I32, shift))
 }
 
-// 标记、维度、类型和长度都在同一个不可变的对象头里，只需读一次。
-fn header(f: &mut FunctionBuilder, ptr: Value) -> (Value, Value) {
-    let raw = f.ins().atomic_load(I64, MemFlagsData::new(), ptr);
-    let high = f.ins().ushr_imm(raw, 32);
-    (f.ins().ireduce(I32, raw), f.ins().ireduce(I32, high))
+// 对象头只占 4 字节，旁边可能是被其它线程修改的字段，不能合成 64 位读。
+fn object_header(f: &mut FunctionBuilder, ptr: Value) -> (Value, Value) {
+    let tag = load(f, ptr, 0, I32);
+    let shape = f.ins().band_imm(tag, i64::from(SHAPE_MASK));
+    let object = f.ins().icmp_imm(IntCC::Equal, shape, 0);
+    let class = f.ins().ushr_imm(tag, CLASS_SHIFT as i64);
+    (object, class)
+}
+
+fn array_header(f: &mut FunctionBuilder, ptr: Value) -> (Value, Value) {
+    (load(f, ptr, 0, I32), load(f, ptr, 4, I32))
 }
 
 fn load(f: &mut FunctionBuilder, ptr: Value, offset: i32, ty: Type) -> Value {
@@ -99,20 +104,18 @@ pub(super) struct ArrayCheck {
 
 // Object[] 也能接收 String[] 和 int[][]，它们的元素都是引用。
 fn reference_array(f: &mut FunctionBuilder, tag: Value) -> Value {
-    let flag = f.ins().ireduce(I8, tag);
+    let shape = f.ins().band_imm(tag, i64::from(SHAPE_MASK));
     let refs = f
         .ins()
-        .icmp_imm(IntCC::Equal, flag, REFERENCE_ARRAY_FLAG as i64);
-    let multi = f
-        .ins()
-        .icmp_imm(IntCC::Equal, flag, REFERENCE_ARRAY_MULTI_FLAG as i64);
+        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, shape, 12 << 8);
+    let depth = f.ins().ireduce(I8, tag);
+    let multi = f.ins().icmp_imm(IntCC::UnsignedGreaterThan, depth, 1);
     f.ins().bor(refs, multi)
 }
 
 fn primitive_array(f: &mut FunctionBuilder, tag: Value, atype: u8) -> Value {
-    // 低 32 位依次为标记 0、维度 1、元素类型、保留位 0。
     f.ins()
-        .icmp_imm(IntCC::Equal, tag, (i64::from(atype) << 16) | (1 << 8))
+        .icmp_imm(IntCC::Equal, tag, (i64::from(atype) << 8) | 1)
 }
 
 // 只复用同一基本块内、已验证的对象地址。
@@ -188,8 +191,9 @@ impl Output<'_> {
             let fail = f.create_block();
             let start = self.offset(f, id, fail);
             let ptr = self.address(f, start);
-            let (tag, length) = header(f, ptr);
-            let mut ok = f.ins().icmp_imm(IntCC::NotEqual, tag, OBJECT_FLAG as i64);
+            let (tag, length) = array_header(f, ptr);
+            let shape = f.ins().band_imm(tag, i64::from(SHAPE_MASK));
+            let mut ok = f.ins().icmp_imm(IntCC::NotEqual, shape, 0);
             if min_length > 0 {
                 let fits = f.ins().icmp_imm(
                     IntCC::UnsignedGreaterThanOrEqual,
@@ -228,7 +232,7 @@ impl Output<'_> {
         f.switch_to_block(non_null);
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
-        let (tag, _) = header(f, ptr);
+        let tag = load(f, ptr, 0, I32);
         let ok = if atype == 12 {
             reference_array(f, tag)
         } else {
@@ -285,16 +289,24 @@ impl Output<'_> {
         let valid = f.ins().icmp(IntCC::UnsignedLessThan, id, count);
         check(f, valid, fail);
 
-        // 地址表固定。高 32 位为分配长度，回收后整个表项清零。
+        // 地址表按需分页。页指针发布之后不移动，GC 只更新页内的 32 位偏移。
         let map = f
             .ins()
             .load(I64, flags, self.table, offset_of!(Runtime, map) as i32);
-        let index = f.ins().ishl_imm(id, 3);
-        let entry = f.ins().iadd(map, index);
-        let bits = f.ins().atomic_load(I64, flags, entry);
-        let offset = f.ins().band_imm(bits, u32::MAX as i64);
+        let page = f.ins().ushr_imm(id, i64::from(PAGE_SHIFT));
+        let delta = f.ins().ishl_imm(page, 3);
+        let ptr = f.ins().iadd(map, delta);
+        let slots = f.ins().atomic_load(I64, flags, ptr);
+        let allocated = f.ins().icmp_imm(IntCC::NotEqual, slots, 0);
+        check(f, allocated, fail);
+        let slot = f.ins().band_imm(id, (PAGE_SIZE - 1) as i64);
+        let delta = f.ins().ishl_imm(slot, 2);
+        let entry = f.ins().iadd(slots, delta);
+        let bits = f.ins().atomic_load(I32, flags, entry);
         let live = f.ins().icmp_imm(IntCC::NotEqual, bits, 0);
         check(f, live, fail);
+        let offset = f.ins().band_imm(bits, i64::from(!PRESENT));
+        let offset = f.ins().uextend(I64, offset);
         // 跨块对象不能按连续地址做指针运算。回到当前指令，由运行时按段表访问。
         if self.concurrent_gc {
             let split = f
@@ -347,9 +359,8 @@ impl Output<'_> {
         let fail = alternate.unwrap_or_else(|| f.create_block());
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
-        // 类编号和对象标记正好组成一个 64 位对象头。
-        let raw = f.ins().atomic_load(I64, MemFlagsData::new(), ptr);
-        let expected = (i64::from(class) << 32) | i64::from(OBJECT_FLAG);
+        let raw = load(f, ptr, 0, I32);
+        let expected = i64::from(class) << CLASS_SHIFT;
         let ok = f.ins().icmp_imm(IntCC::Equal, raw, expected);
         if alternate.is_some() {
             check(f, ok, fail);
@@ -385,8 +396,7 @@ impl Output<'_> {
         let fail = f.create_block();
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
-        let (flag, actual) = header(f, ptr);
-        let object = f.ins().icmp_imm(IntCC::Equal, flag, OBJECT_FLAG as i64);
+        let (object, actual) = object_header(f, ptr);
         self.checked(f, object, fail, before, pc);
         let same = f.ins().icmp_imm(IntCC::Equal, actual, owner as i64);
         // 同类直接访问。子类沿用元空间的继承关系检查，保留父类字段的偏移。
@@ -495,7 +505,9 @@ impl Output<'_> {
             }
             DataType::Unknown => return None,
         };
-        if !offset.is_multiple_of(width.bytes())
+        // 字段偏移从头部之后算起，对齐则要看相对对象起点的实际位置。
+        let position = OBJECT_HEADER_SIZE.checked_add(offset)?;
+        if !position.is_multiple_of(width.bytes())
             || offset.checked_add(width.bytes())? > instance_size
         {
             return None;
@@ -516,7 +528,7 @@ impl Output<'_> {
             }
         }
         let scalar = self.scalars.field(f, owner, id, offset);
-        let offset = i32::try_from(OBJECT_HEADER_SIZE.checked_add(offset)?).ok()?;
+        let offset = i32::try_from(position).ok()?;
         if let Some(v) = value {
             let v = if ty == DataType::Boolean {
                 f.ins().band_imm(v, 1)
@@ -586,14 +598,10 @@ impl Output<'_> {
         f.switch_to_block(non_null);
 
         // Object[][] 和 int[][] 的元素本身是数组，交给运行时判断维度和协变。
-        let one_dim = f.ins().icmp_imm(
-            IntCC::Equal,
-            array.tag,
-            (12 << 16) | (1 << 8) | i64::from(REFERENCE_ARRAY_FLAG),
-        );
+        let shape = f.ins().band_imm(array.tag, i64::from(SHAPE_MASK));
+        let one_dim = f.ins().icmp_imm(IntCC::Equal, shape, (12 << 8) | 1);
         check(f, one_dim, slow);
-        let ptr = self.address(f, array.start);
-        let component = load(f, ptr, ARRAY_HEADER_SIZE_BASIC as i32, I32);
+        let component = f.ins().ushr_imm(array.tag, i64::from(CLASS_SHIFT));
         // 看实际数组的元素类。Object[] 变量也可能指向 String[]。
         if let Some(object) = self
             .classes
@@ -609,8 +617,7 @@ impl Output<'_> {
         // 普通对象的类编号等于元素类编号时可直接写。子类和接口仍走完整检查。
         let offset = self.offset(f, value, slow);
         let ptr = self.address(f, offset);
-        let (flag, actual) = header(f, ptr);
-        let object = f.ins().icmp_imm(IntCC::Equal, flag, OBJECT_FLAG as i64);
+        let (object, actual) = object_header(f, ptr);
         let same = f.ins().icmp(IntCC::Equal, actual, component);
         let exact = f.ins().band(object, same);
         f.ins().brif(exact, ready, &[], slow, &[]);
@@ -656,8 +663,9 @@ impl Output<'_> {
             let fail = f.create_block();
             let start = self.offset(f, id, fail);
             let ptr = self.address(f, start);
-            let (tag, len) = header(f, ptr);
-            let array = f.ins().icmp_imm(IntCC::NotEqual, tag, OBJECT_FLAG as i64);
+            let (tag, len) = array_header(f, ptr);
+            let shape = f.ins().band_imm(tag, i64::from(SHAPE_MASK));
+            let array = f.ins().icmp_imm(IntCC::NotEqual, shape, 0);
             self.checked(f, array, fail, &before, ins.pc);
             r.stack.push(Reg(Int, len));
             return Some(());
@@ -675,7 +683,7 @@ impl Output<'_> {
             } else {
                 let start = self.offset(f, id, fail);
                 let ptr = self.address(f, start);
-                let (tag, len) = header(f, ptr);
+                let (tag, len) = array_header(f, ptr);
                 (start, tag, len)
             };
             let mut boolean = None;
@@ -722,11 +730,7 @@ impl Output<'_> {
                 return Some(());
             }
         }
-        let header = if k == Ref {
-            ARRAY_HEADER_SIZE_REFERENCE
-        } else {
-            ARRAY_HEADER_SIZE_BASIC
-        };
+        let header = ARRAY_HEADER_SIZE;
         let ptr = self.address(f, array.start);
         let index = f.ins().uextend(I64, index);
         let delta = f.ins().imul_imm(index, ty.bytes() as i64);

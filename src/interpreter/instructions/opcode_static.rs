@@ -68,10 +68,10 @@ pub fn putstatic(
         heap,
         metaspace,
     )?;
-    *metaspace.classes[id].field_info[name.as_ref()]
-        .value
-        .lock()
-        .unwrap() = value;
+    heap.store_static(
+        &mut class.field_info[name.as_ref()].value.lock().unwrap(),
+        value,
+    );
     Ok(())
 }
 

@@ -1176,7 +1176,10 @@ fn init_constants(
             }
             _ => return Err(invalid().into()),
         };
-        *space.classes[id].field_info[&name].value.lock().unwrap() = value;
+        heap.store_static(
+            &mut space.classes[id].field_info[&name].value.lock().unwrap(),
+            value,
+        );
     }
     Ok(())
 }

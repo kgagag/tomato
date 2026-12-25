@@ -117,6 +117,7 @@ fn from_bits(f: &mut FunctionBuilder, raw: Value, k: Kind) -> Reg {
 }
 
 struct Output<'a> {
+    concurrent_gc: bool,
     // 只有整个方法没有返回路径或循环没有回跳时，才使用这条依赖安排重试。
     waiting: Vec<Dependency>,
     typed: bool,
@@ -1498,6 +1499,7 @@ fn translate(
         waiting: Vec::new(),
         typed,
         optimized,
+        concurrent_gc: program.heap.concurrent().is_some(),
         classes: program.classes,
         optimize_loop: false,
         guards: Default::default(),

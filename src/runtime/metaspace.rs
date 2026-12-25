@@ -257,7 +257,15 @@ impl Metaspace {
         loop {
             let class = &self.classes[id];
             if let Some(field) = class.field_info.get(field_name) {
-                *field.value.lock().unwrap() = value;
+                let mut slot = field.value.lock().unwrap();
+                if let Some(marker) = self.threads.marker.get() {
+                    for v in [*slot, value] {
+                        if let StackFrameValue::Reference(id) = v {
+                            marker.protect(id);
+                        }
+                    }
+                }
+                *slot = value;
                 return Ok(());
             }
             if class.super_class_name.is_empty() {

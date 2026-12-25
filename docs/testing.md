@@ -19,6 +19,7 @@
 | `diff` | OpenJDK 差分，自动加入本机可用的 Gson 和 Spring IoC |
 | `classloader` | 自定义类加载器委派、同名类隔离和独立 JAR 加载 |
 | `threads`、`concurrency`、`jit` | 线程示例、1 至 8 线程与 Full GC、机器码执行和回退 |
+| `concurrent-gc` | 运行解释器、普通 JIT 和分层 JIT，检查跨块分配、并发引用转移、小堆回收、引用队列和直接缓冲区 |
 | `unsafe`、`fastjson` | Unsafe 行为、Fastjson2 2.0.53 和本地若依包里的 Fastjson2 |
 | `https` | 使用临时证书检查信任及拒绝路径，需要 OpenSSL 和 keytool |
 | `json`、`file`、`crypto`、`excel`、`net` | [25 项框架测试](../tests/frameworks/README.md)，每组独立执行 |
@@ -102,7 +103,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-Rust 测试共 **102 条，全部通过**。[指令边界测试](../tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](../src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](../tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](../tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查类注册表写锁被占用时，栈指令和数组访问仍能执行。[动态调用测试](../tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](../tests/field_descriptor.rs)、[常量池索引宽度](../tests/ldc.rs)、[操作数栈的槽位宽度](../tests/operand_stack.rs)和[宽指令及长跳转](../tests/wide.rs)。
+Rust 测试共 **109 条，全部通过**。[指令边界测试](../tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](../src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](../tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](../tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查类注册表写锁被占用时，栈指令和数组访问仍能执行。[动态调用测试](../tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](../tests/field_descriptor.rs)、[常量池索引宽度](../tests/ldc.rs)、[操作数栈的槽位宽度](../tests/operand_stack.rs)和[宽指令及长跳转](../tests/wide.rs)。
 
 ## Native 清单与 Unsafe 测试
 
@@ -129,6 +130,14 @@ python3 tests/concurrency/run.py --rounds 11
 运行 `./test.sh --only concurrency` 也会执行 [ReferenceProbe](../tests/concurrency/ReferenceProbe.java)。它核对 1,000 个弱引用、虚引用入队、循环引用、强引用存活、`WeakHashMap` 和软引用在堆压力下的行为。直接内存用例保留一个可读的缓冲区视图，在 16 MiB 限额下连续分配 64 个 1 MiB 缓冲区，全程由 JDK 请求回收。
 
 CI 使用 `--rounds 0` 只检查正确性。用 `--benchmark-only` 和 `--tomato 路径` 可以单独测试其他版本的吞吐量。预热后，每个线程在自己的数据上循环 160 万次，每次递增一个实例字段和一个数组元素。从统一唤醒到全部线程退出计时，用多轮耗时的中位数计算吞吐量。这个结果只反映这组写入操作的速度，不能用来推算启动和 Web 接口耗时。
+
+运行 `./test.sh --only concurrent-gc` 验证[跨块数组](../tests/concurrency/FragmentationProbe.java)和[跨线程对象图](../tests/concurrency/ConcurrentGcProbe.java)。运行 `./test.sh --only bench-gc` 对比两种收集器下的[工作线程采样间隔](runtime.md#并发-gc)。
+
+```sh
+python3 -B tests/classloader/run.py --concurrent-gc --tomato bin/tomato
+python3 -B tests/jit.py --concurrent-gc --tomato bin/tomato
+```
+
 
 ## 与 OpenJDK 做差分测试
 

@@ -91,7 +91,7 @@ JavaThread B → 栈 B、Vm B ─┘
 ```
 
 - [堆](../src/runtime/heap.rs)里的对象按 8 字节对齐。普通对象和基本类型数组的头部为 8 字节，引用数组为 12 字节。引用值 0 表示 `null`。`address_map` 的每个表项记录对象起点和分配大小。地址表和每 8 字节一个的宽度标记会在 `-Xmx` 之外额外预留空间。
-- 每个线程用自己的分配区（TLAB）分配小对象，最大 16 KiB。补充分配区或批量领取对象编号时才锁住共享分配池。分配区预留的空间也算已使用，回收后旧分配区失效。
+- 每个线程用自己的分配区（TLAB）分配小对象，最大 16 KiB。补充分配区或批量领取对象编号时才锁住共享分配池。分配区预留的空间也算已使用。Full GC 压缩后旧分配区失效，并发 GC 保留工作线程仍在使用的分配区。
 - 解释器和 JIT 都按对齐后的宽度进行原子读写。`int` 和引用占 32 位，`long` 和 `double` 占 64 位。更新较窄的值时用 CAS 保留相邻字段。Java 里的 `i++` 仍分成读、加、写三步，多线程共享计数器需要自己同步。
 - [类加载器](../src/classloader/class_loader.rs) 从父类的 `instance_size` 开始为子类分配字段偏移，保留父类私有字段的空间。静态字段的值保存在类元数据中。
 - [元空间](../src/runtime/metaspace.rs) 从 `Fieldref` 指定的类开始，沿继承链匹配字段名和描述符。可以用 [FieldHidingTest](../jre/src/tomato/test/FieldHidingTest.java) 和 [FieldDescriptorTest](../jre/src/tomato/test/FieldDescriptorTest.java) 分别观察同名字段和同名异型字段的行为。
@@ -243,7 +243,7 @@ OpenJDK 17 和 Tomato 各运行两次同一份 [Java 客户端](../tests/https/H
 
 ## Full GC
 
-Tomato 使用独立线程执行 **Stop the World（STW）全堆标记与压缩**。默认 Java 堆上限为 4 MiB。`-Xmx` 接受字节数或带 `k`、`m`、`g` 的整数，后缀不区分大小写。堆地址为 32 位，上限必须小于 4 GiB。这个限制只适用于 Java 堆，Rust 侧的元空间、线程栈和 GC 辅助数据另占内存。
+默认模式 `-Xgc:full` 使用独立线程执行 **Stop the World（STW）全堆标记与压缩**。默认 Java 堆上限为 4 MiB。`-Xmx` 接受字节数或带 `k`、`m`、`g` 的整数，后缀不区分大小写。堆地址为 32 位，上限必须小于 4 GiB。这个限制只适用于 Java 堆，Rust 侧的元空间、线程栈和 GC 辅助数据另占内存。
 
 ```sh
 cargo run --locked -- -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
@@ -283,3 +283,27 @@ cargo run --locked -- -Xmx256k tomato/test/FullGcTest
 # 用存活对象填满小堆，捕获 OutOfMemoryError 后再次分配
 cargo run --locked -- -Xmx256k tomato/test/FullGcRecoveryTest
 ```
+
+## 并发 GC
+
+```sh
+./bin/tomato -Xgc:concurrent -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
+./test.sh --only concurrent-gc bench-gc
+```
+
+[并发收集器](../src/memory/concurrent_gc.rs)和 Full GC 共用根扫描、广度优先遍历和引用队列处理。启动时选定模式。并发模式不会自动切回 Full GC，也不会搬动存活对象。
+
+1. 补充分配区时检查堆用量。初始触发线为 70%。如果一轮结束时已用空间还在触发线上方，等再消耗四分之一剩余空间后才发起下一轮。空间不足时立即请求回收。
+2. GC 先开启写屏障，等每个运行线程走过一次安全点，再请求各线程提交栈里的引用。每个线程提交后就继续运行。阻塞线程使用已经登记的引用。JIT 退出到可以读取栈帧的位置后响应。一个线程迟迟不响应会延后清扫。
+3. 标记期间覆盖强引用前保护旧值和新值。解释器、JIT、静态字段、引用数组、批量复制和 Unsafe 写入都需要遵守这条规则。本轮新分配的对象直接保留。并发删除的部分引用指向的对象可能多活一轮。
+4. GC 排空遍历队列和写屏障提交的引用，在同一把短时锁下封闭队列。弱引用读取和动态字符串池查询也参与这个步骤，封闭后不能再取到未标记的目标。处理引用队列和宿主资源后，清零死对象并分批交还空间。
+
+### 分散的空闲空间
+
+[分配器](../src/runtime/heap.rs)优先使用单个连续块。[空闲表](../src/memory/free_list.rs)按地址合并相邻块，按大小查找可用块。当空闲总量够、最大单块不够时，先按总字节数预留，再从多个块取得空间。比如两个 32 字节的空洞可以装下一个 48 字节对象，剩余 16 字节仍可分配。
+
+连续对象仍按偏移访问。跨块对象在地址表中设置最低位，并单独保存逻辑偏移到物理地址的映射。分段边界按 8 字节对齐，单次字段读写不会跨段。JIT 遇到不能按连续地址访问的对象时，会将相关指令交回解释器。空洞可复用，物理地址仍然分散，8 字节对齐、线程预留和段表都有成本。
+
+`System.gc()` 会等待从请求后开始的一轮回收。缺少空间的分配线程可以等待预留块，仍无法分配时抛出 `OutOfMemoryError`。其他线程继续运行。线程转储仍使用原有的全局安全点。
+
+[延迟测试](../tests/concurrency/GcLatency.java)在 32 MiB 堆中保留 12 万个数组，主线程连续调用 20 次 `System.gc()`，另一线程反复读取 `System.nanoTime()`。每种模式丢弃一轮预热，再按交替顺序取 5 轮中位数。最长采样间隔也包含操作系统调度、时钟调用和线程本身的开销，不能当作 GC 停顿上限。

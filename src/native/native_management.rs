@@ -10,7 +10,7 @@ use crate::{
     utils::java,
 };
 
-// Tomato 只有一个 Java 堆和一个 Full GC。由 JDK 构造并缓存对应的 MXBean。
+// 按启动选项选择唯一的收集器。由 JDK 构造并缓存对应的 MXBean。
 pub(super) fn memory_beans(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -30,7 +30,11 @@ pub(super) fn memory_beans(
             "java/lang/management/MemoryManagerMXBean",
             "sun/management/GarbageCollectorImpl",
             "(Ljava/lang/String;)V",
-            "Tomato Full GC",
+            if heap.concurrent().is_some() {
+                "Tomato Concurrent GC"
+            } else {
+                "Tomato Full GC"
+            },
         )
     };
     let class = init_class(&owner.to_owned(), stack, heap, space)?.id;

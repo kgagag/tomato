@@ -7,14 +7,17 @@ use crate::{
         param::DataType,
         stack_frame::StackFrame,
     },
-    memory::gc::{Collector, GcFields, ReferenceKind, Roots},
+    memory::{
+        free_list::{FreeList, Segments, SPLIT},
+        gc::{Collector, Concurrent, GcFields, ReferenceKind, Roots},
+    },
     runtime::{classes::Classes, metaspace::Metaspace},
 };
 use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
     },
 };
 
@@ -57,6 +60,29 @@ struct Pool {
     free_after_gc: usize,
     highest: usize,
     free: Vec<u32>,
+    blocks: FreeList,
+    waiting: Vec<AllocationRequest>,
+}
+
+// 在分配池锁内给已经在等空间的线程预留一块，避免刚释放的空间被别的线程抢光。
+struct AllocationRequest {
+    thread: std::thread::ThreadId,
+    bytes: usize,
+    reserved: Option<u32>,
+}
+
+impl Pool {
+    fn grant_waiters(&mut self, limit: usize) {
+        for request in &mut self.waiting {
+            if request.reserved.is_some() || self.free.is_empty() {
+                continue;
+            }
+            if limit - self.used >= request.bytes {
+                self.used += request.bytes;
+                request.reserved = self.free.pop();
+            }
+        }
+    }
 }
 
 pub struct Heap {
@@ -76,9 +102,10 @@ impl std::ops::Deref for Heap {
 #[derive(Default)]
 pub struct SharedHeap {
     memory: Box<[AtomicU64]>,
-    // 一个 8 字节单元只允许一种原子宽度。分配时写入，直到 STW 回收才会改变。
+    // 一个 8 字节单元只允许一种原子宽度。对象生存期间不改变。
     wide: Box<[AtomicBool]>,
-    // 每项低 32 位为偏移，高 32 位为对象实际字节数。零表示空闲。
+    // 只有跨块对象占用段表。地址表低 32 位含首块偏移和 SPLIT 位，高 32 位为字节数。
+    segments: RwLock<HashMap<usize, Segments>>,
     pub(crate) address_map: Box<[AtomicU64]>,
     limit: usize,
     pool: Mutex<Pool>,
@@ -111,6 +138,8 @@ pub(crate) struct Allocator<'a> {
     classes: Option<&'a Classes>,
     allow_gc: bool,
     full: bool,
+    pending_entry: u64,
+    reservation: Option<u32>,
 }
 
 fn words(count: usize) -> Box<[AtomicU64]> {
@@ -130,6 +159,8 @@ impl Heap {
             classes: Some(&space.classes),
             allow_gc: true,
             full: false,
+            pending_entry: 0,
+            reservation: None,
         }
     }
 
@@ -147,6 +178,8 @@ impl Heap {
             classes: None,
             allow_gc: true,
             full: false,
+            pending_entry: 0,
+            reservation: None,
         }
     }
 
@@ -171,6 +204,51 @@ impl Heap {
             local: Tlab::default(),
             trace_gc: false,
         }
+    }
+
+    // 在启动任何 Java 线程、分配第一个对象之前选择收集器。
+    pub fn enable_concurrent_gc(&mut self) -> std::io::Result<()> {
+        let world = &self.roots.world;
+        let mut pool = self.pool.lock().unwrap();
+        if pool.highest != 0
+            || Arc::strong_count(&self.shared) != 1
+            || world.concurrent.get().is_some()
+        {
+            return Err(std::io::Error::other(
+                "GC mode must be set once before startup",
+            ));
+        }
+        let gc = Concurrent::start(self)?;
+        world.threads.marker.set(gc.marker.clone()).unwrap();
+        world.concurrent.set(gc).unwrap();
+        pool.blocks.release(0, self.limit & !7);
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn concurrent(&self) -> Option<&Concurrent> {
+        self.roots.world.concurrent.get()
+    }
+
+    pub(crate) fn protect(&self, id: u32) {
+        if let Some(gc) = self.concurrent() {
+            gc.marker.protect(id);
+        }
+    }
+
+    pub(crate) fn store_static(
+        &self,
+        slot: &mut crate::common::value::StackFrameValue,
+        value: crate::common::value::StackFrameValue,
+    ) {
+        use crate::common::value::StackFrameValue::Reference;
+        if let Reference(id) = *slot {
+            self.protect(id);
+        }
+        if let Reference(id) = value {
+            self.protect(id);
+        }
+        *slot = value;
     }
 
     pub(crate) fn attach(
@@ -214,6 +292,17 @@ impl Heap {
     }
 
     pub(crate) fn register_class(&self, class: &Class) {
+        if class.class_name == "java/lang/ref/Reference" {
+            if let (Some(gc), Some(field)) = (self.concurrent(), class.field_info.get("referent")) {
+                gc.marker.referent.set(field.offset).ok();
+            }
+        }
+        if let Some(id) = class.protection_domain {
+            self.protect(id);
+        }
+        if let Loader::User(id) = class.loader {
+            self.protect(id);
+        }
         let mut fields = self.fields.lock().unwrap();
         let mut layout = if class.super_class_name.is_empty() {
             GcFields::default()
@@ -281,33 +370,131 @@ impl Heap {
         }
         pool.used = dest;
         pool.free_after_gc = self.limit - dest;
-        self.str_pool
-            .lock()
-            .unwrap()
-            .retain(|_, id| marked[*id as usize]);
+        self.clean_handles(|id| marked[id as usize]);
+        self.collections.fetch_add(1, Release);
+    }
+
+    fn clean_handles(&self, live: impl Fn(u32) -> bool) {
+        self.str_pool.lock().unwrap().retain(|_, id| live(*id));
         self.unresolved_components
             .lock()
             .unwrap()
-            .retain(|&id, _| marked[id as usize]);
-        self.files
-            .lock()
-            .unwrap()
-            .retain(|&id, _| marked[id as usize]);
-        self.archives
-            .lock()
-            .unwrap()
-            .retain(|&id, _| marked[id as usize]);
-        self.zip_streams
-            .lock()
-            .unwrap()
-            .retain(|&id, _| marked[id as usize]);
-        self.sockets
-            .lock()
-            .unwrap()
-            .retain(|&id, _| marked[id as usize]);
+            .retain(|&id, _| live(id));
+        self.files.lock().unwrap().retain(|&id, _| live(id));
+        self.archives.lock().unwrap().retain(|&id, _| live(id));
+        self.zip_streams.lock().unwrap().retain(|&id, _| live(id));
+        self.sockets.lock().unwrap().retain(|&id, _| live(id));
         #[cfg(unix)]
-        self.channels.lock().unwrap().collect(marked);
+        self.channels.lock().unwrap().collect(live);
+    }
+
+    // 调用时已按总大小扣过账，其他线程不会挤占这份容量。
+    // 每次只从共享池取一块，不在持锁时遍历所有空洞或构造整张段表。
+    fn claim_reserved(&self, bytes: usize) -> usize {
+        let (first, len) = self.pool.lock().unwrap().blocks.take_part(bytes);
+        if len == bytes {
+            return first;
+        }
+        let mut parts = Segments::default();
+        parts.push(first, len);
+        let mut remaining = bytes - len;
+        while remaining > 0 {
+            let (start, len) = self.pool.lock().unwrap().blocks.take_part(remaining);
+            parts.push(start, len);
+            remaining -= len;
+        }
+        if self.trace_gc {
+            eprintln!(
+                "[Concurrent allocation] bytes={bytes}, segments={}",
+                parts.blocks().count()
+            );
+        }
+        let key = first | SPLIT;
+        self.segments.write().unwrap().insert(key, parts);
+        key
+    }
+
+    fn release_batch(&self, retired: &mut Vec<(usize, usize, u32)>) {
+        let mut pool = self.pool.lock().unwrap();
+        for (start, size, id) in retired.drain(..) {
+            pool.blocks.release(start, size);
+            pool.used -= size;
+            if id != 0 {
+                pool.free.push(id);
+            }
+        }
+        pool.grant_waiters(self.limit);
+    }
+
+    // 先清除以对象编号为键的弱表和宿主资源，再归还物理块，最后才能复用编号。
+    pub(crate) fn sweep(&self, end: usize, live: impl Fn(u32) -> bool) -> usize {
+        self.clean_handles(&live);
+        let mut freed = 0;
+        let mut retired = Vec::with_capacity(128);
+        for id in 1..end {
+            let entry = &self.address_map[id];
+            let word = entry.load(Acquire);
+            if word == 0 || live(id as u32) {
+                continue;
+            }
+            let key = word as u32 as usize;
+            let size = (word >> 32) as usize;
+            entry.store(0, Release);
+            let parts =
+                (key & SPLIT != 0).then(|| self.segments.write().unwrap().remove(&key).unwrap());
+            let single = (parts.is_none()).then_some((key, size));
+            let blocks = single
+                .into_iter()
+                .chain(parts.iter().flat_map(Segments::blocks));
+            let mut remaining = size;
+            for (start, len) in blocks {
+                // 清零在分配池锁外完成，保留原来的原子访问宽度。
+                for i in start / 8..(start + len) / 8 {
+                    if self.wide[i].load(Relaxed) {
+                        self.memory[i].store(0, Relaxed);
+                        self.wide[i].store(false, Relaxed);
+                    } else {
+                        self.word32(i * 8).store(0, Relaxed);
+                        self.word32(i * 8 + 4).store(0, Relaxed);
+                    }
+                }
+                remaining -= len;
+                retired.push((start, len, if remaining == 0 { id as u32 } else { 0 }));
+                if retired.len() == 128 {
+                    self.release_batch(&mut retired);
+                }
+            }
+            debug_assert_eq!(remaining, 0);
+            freed += size;
+        }
+        if !retired.is_empty() {
+            self.release_batch(&mut retired);
+        }
         self.collections.fetch_add(1, Release);
+        freed
+    }
+
+    pub(crate) fn has_reservation(&self) -> bool {
+        let thread = std::thread::current().id();
+        self.pool
+            .lock()
+            .unwrap()
+            .waiting
+            .iter()
+            .any(|w| w.thread == thread && w.reserved.is_some())
+    }
+
+    fn release_tlab(&mut self) {
+        if self.concurrent().is_some()
+            && (!self.local.ids.is_empty() || self.local.cursor < self.local.end)
+        {
+            let mut pool = self.shared.pool.lock().unwrap();
+            let tail = self.local.end - self.local.cursor;
+            pool.blocks.release(self.local.cursor, tail);
+            pool.used -= tail;
+            pool.free.append(&mut self.local.ids);
+            self.local.cursor = self.local.end;
+        }
     }
 
     #[cfg(test)]
@@ -347,13 +534,49 @@ impl Heap {
     }
 }
 
+impl Drop for Heap {
+    fn drop(&mut self) {
+        self.release_tlab();
+    }
+}
+
 impl Allocator<'_> {
     pub(crate) fn collect(&mut self) -> Result<(), Throwable> {
-        self.full_gc(None)
+        self.collect_for(None)
     }
 
     // None 表示显式 GC，Some 表示堆已满或有分配在等待空间。
-    fn full_gc(&mut self, allocation: Option<usize>) -> Result<(), Throwable> {
+    fn collect_for(&mut self, allocation: Option<usize>) -> Result<(), Throwable> {
+        if self.heap.concurrent().is_some() {
+            self.heap.release_tlab();
+            let heap = &self.heap;
+            let classes = self.classes.map(Classes::share).unwrap_or_default();
+            let thread = std::thread::current().id();
+            if let Some(bytes) = allocation {
+                let mut pool = heap.pool.lock().unwrap();
+                pool.waiting.push(AllocationRequest {
+                    thread,
+                    bytes,
+                    reserved: None,
+                });
+                pool.grant_waiters(heap.limit);
+            }
+            heap.roots.pause(self.stack, || {
+                heap.concurrent()
+                    .unwrap()
+                    .wait(heap, &classes, allocation.is_some());
+            });
+            if allocation.is_some() {
+                let mut pool = heap.pool.lock().unwrap();
+                let index = pool
+                    .waiting
+                    .iter()
+                    .position(|w| w.thread == thread)
+                    .unwrap();
+                self.reservation = pool.waiting.remove(index).reserved;
+            }
+            return Ok(());
+        }
         let heap = self.heap.fork();
         let epoch = heap.collection_count();
         let shared = heap.shared.clone();
@@ -386,15 +609,26 @@ impl Allocator<'_> {
     // 小对象在本线程的分配区内递增指针。只有补充空间或编号时才访问共享池。
     fn reserve(&mut self, bytes: usize) -> Option<usize> {
         let heap = &mut self.heap;
+        if let Some(id) = self.reservation.take() {
+            self.pending_entry = (bytes as u64) << 32 | heap.claim_reserved(bytes) as u64;
+            return Some(id as usize);
+        }
         let shared = &heap.shared;
         let local = &mut heap.local;
-        let epoch = shared.collections.load(Acquire);
+        let gc = heap.roots.world.concurrent.get();
+        let epoch = if gc.is_some() {
+            0
+        } else {
+            shared.collections.load(Acquire)
+        };
         if local.epoch != epoch {
             *local = Tlab {
                 epoch,
                 ..Default::default()
             };
         }
+        let mut refill = None;
+        let mut split = false;
         let mut start = local.cursor;
         if local.ids.is_empty() || local.end - start < bytes {
             let mut pool = shared.pool.lock().unwrap();
@@ -417,7 +651,31 @@ impl Allocator<'_> {
                     return None;
                 }
             }
-            if local.end - start < bytes {
+            if local.end - start < bytes && gc.is_some() {
+                let tail = local.end - local.cursor;
+                pool.blocks.release(local.cursor, tail);
+                pool.used -= tail;
+                local.cursor = local.end;
+                let preferred = if bytes > chunk / 2 || limit - pool.used <= chunk * 2 {
+                    bytes
+                } else {
+                    chunk
+                };
+                let available = (limit & !7) - pool.used;
+                if available < bytes {
+                    return None;
+                }
+                if let Some((pos, reserved)) = pool.blocks.take(bytes, preferred.min(available)) {
+                    start = pos;
+                    pool.used += reserved;
+                    local.cursor = pos + bytes;
+                    local.end = pos + reserved;
+                } else {
+                    // 零散空闲量足够时直接预留，既不等 GC，也不搬动存活对象。
+                    pool.used += bytes;
+                    split = true;
+                }
+            } else if local.end - start < bytes {
                 let free = limit - pool.used;
                 if bytes > free || !self.allow_gc && bytes == free {
                     return None;
@@ -435,11 +693,18 @@ impl Allocator<'_> {
             } else {
                 local.cursor += bytes;
             }
+            refill = Some(pool.used);
         } else {
             local.cursor += bytes;
         }
         let id = local.ids.pop().unwrap() as usize;
-        shared.address_map[id].store((bytes as u64) << 32 | start as u64, Release);
+        if split {
+            start = heap.claim_reserved(bytes);
+        }
+        self.pending_entry = (bytes as u64) << 32 | start as u64;
+        if let (Some(gc), Some(classes), Some(used)) = (gc, self.classes, refill) {
+            gc.trigger(heap, classes, used);
+        }
         Some(id)
     }
 
@@ -449,13 +714,15 @@ impl Allocator<'_> {
             return Ok(id);
         }
         while self.allow_gc && bytes <= self.heap.capacity() {
-            self.full_gc(Some(bytes))?;
+            self.collect_for(Some(bytes))?;
             if let Some(id) = self.reserve(bytes) {
                 return Ok(id);
             }
-            // GC 后空间够，但本线程恢复前被别的线程用完了。只有压缩完
-            // 仍放不下时，才能确定这次分配确实超出了堆上限。
-            if self.heap.pool.lock().unwrap().free_after_gc < bytes {
+            // 并发清扫按空闲总量给等待者预留空间，耗尽时不退回压缩。
+            // Full GC 则要区分压缩后仍然不足和其他线程抢先分配。
+            if self.heap.concurrent().is_some()
+                || self.heap.pool.lock().unwrap().free_after_gc < bytes
+            {
                 break;
             }
         }
@@ -466,15 +733,20 @@ impl Allocator<'_> {
     }
 
     fn allocated(&mut self, id: usize, header: u64) -> Result<usize, Throwable> {
-        let start = self.heap.address(id);
+        let start = self.pending_entry as u32 as usize & !SPLIT;
         self.heap.wide[start / 8].store(true, Relaxed);
         self.heap.memory[start / 8].store(header, Release);
+        // 宽度、数组元素类和对象头全部就绪，并保护本轮新对象后才发布地址。
+        if let Some(gc) = self.heap.concurrent() {
+            gc.marker.allocated(id as u32);
+        }
+        self.heap.address_map[id].store(self.pending_entry, Release);
         if self.heap.roots.depth != 0 || self.full {
             self.heap.roots.temporary.push(id as u32);
         }
         if self.full {
             self.full = false;
-            let result = self.full_gc(Some(0));
+            let result = self.collect_for(Some(0));
             if self.heap.roots.depth == 0 {
                 self.heap.roots.temporary.pop();
             }
@@ -494,24 +766,43 @@ impl Allocator<'_> {
         let size = (OBJECT_HEADER_SIZE + class.instance_size).next_multiple_of(8);
         let id = self.malloc(size)?;
         for &offset in &class.wide_offsets {
-            self.heap.wide[(self.heap.address(id) + 8 + offset as usize) / 8].store(true, Relaxed);
+            self.heap.wide[self
+                .heap
+                .position(self.pending_entry as u32 as usize, 8 + offset as usize)
+                / 8]
+            .store(true, Relaxed);
         }
         self.allocated(id, (class.id as u64) << 32 | OBJECT_FLAG as u64)
     }
 
     pub(crate) fn clone_instance(&mut self, id: u32, class: &Class) -> Result<usize, Throwable> {
         let copy = self.create_object(class)?;
-        let from = self.heap.address(id as usize) + 8;
-        let to = self.heap.address(copy) + 8;
+        let from = self.heap.location(id);
+        let to = self.heap.location(copy as u32);
         let mut i = 0;
+        let layout = self
+            .heap
+            .concurrent()
+            .map(|_| self.heap.fields.lock().unwrap()[&(class.id as u32)].clone());
         while i < class.instance_size as usize {
-            let width = if self.heap.wide[(from + i) / 8].load(Relaxed) {
+            if layout
+                .as_ref()
+                .is_some_and(|l| l.offsets.contains(&(i as u32)))
+            {
+                let value = self.heap.get_field_ptr(id, i as u32).unwrap_or(0);
+                self.heap.put_field_reference(copy as u32, i as u32, value);
+                i += 4;
+                continue;
+            }
+            let src = self.heap.position(from, 8 + i);
+            let dst = self.heap.position(to, 8 + i);
+            let width = if self.heap.wide[src / 8].load(Relaxed) {
                 8
             } else {
                 4
             };
-            let bits = self.heap.read(from + i, width);
-            self.heap.write(to + i, width, bits);
+            let bits = self.heap.read(src, width);
+            self.heap.write(dst, width, bits);
             i += width;
         }
         Ok(copy)
@@ -539,9 +830,18 @@ impl Allocator<'_> {
         let size = primitive_width(atype);
         let id = self.allocate_array(ARRAY_HEADER_SIZE_BASIC, len, size)?;
         if size == 8 {
-            let first = self.heap.address(id) / 8 + 1;
-            for flag in &self.heap.wide[first..first + len as usize] {
-                flag.store(true, Relaxed);
+            let key = self.pending_entry as u32 as usize;
+            let set_wide = |start: usize, size: usize| {
+                for flag in &self.heap.wide[start / 8..(start + size) / 8] {
+                    flag.store(true, Relaxed);
+                }
+            };
+            if key & SPLIT == 0 {
+                set_wide(key + 8, len as usize * 8);
+            } else {
+                for (start, len) in self.heap.segments.read().unwrap()[&key].blocks() {
+                    set_wide(start, len);
+                }
             }
         }
         self.allocated(
@@ -563,8 +863,11 @@ impl Allocator<'_> {
         } else {
             REFERENCE_ARRAY_MULTI_FLAG
         };
-        self.heap
-            .write(self.heap.address(id) + 8, 4, class_id as u64);
+        self.heap.write(
+            self.heap.position(self.pending_entry as u32 as usize, 8),
+            4,
+            class_id as u64,
+        );
         self.allocated(
             id,
             (len as u64) << 32 | (atype as u64) << 16 | (dimension as u64) << 8 | flag as u64,
@@ -575,7 +878,26 @@ impl Allocator<'_> {
 impl Heap {
     #[inline]
     pub(crate) fn address(&self, id: usize) -> usize {
-        self.address_map[id].load(Acquire) as u32 as usize
+        self.location(id as u32) & !SPLIT
+    }
+
+    #[inline]
+    fn location(&self, id: u32) -> usize {
+        self.address_map[id as usize].load(Acquire) as u32 as usize
+    }
+
+    #[inline]
+    fn position(&self, key: usize, offset: usize) -> usize {
+        if key & SPLIT == 0 {
+            key + offset
+        } else {
+            self.segments.read().unwrap()[&key].position(offset)
+        }
+    }
+
+    #[inline]
+    fn at(&self, id: u32, offset: usize) -> usize {
+        self.position(self.location(id), offset)
     }
 
     // 数据布局在对象发布前确定。两种原子访问绝不同时覆盖同一段内存。
@@ -584,7 +906,7 @@ impl Heap {
         assert!(!self.wide[pos / 8].load(Relaxed));
         let base = self.memory[pos / 8].as_ptr().cast::<u32>();
         // SAFETY: base 按 8 字节对齐，选择其中一个 4 字节单元。上面的宽度检查
-        // 排除了对象头、long 和 double。GC 只在所有工作线程停下后改变布局。
+        // 排除了对象头、long 和 double。对象不可达并且清理完成后才能复用这段内存。
         unsafe { AtomicU32::from_ptr(base.add((pos / 4) & 1)) }
     }
     #[inline]
@@ -625,7 +947,7 @@ impl Heap {
         old: u64,
         new: u64,
     ) -> bool {
-        let pos = self.address(id as usize) + offset;
+        let pos = self.at(id, offset);
         if width == 8 {
             self.word64(pos)
                 .compare_exchange(old, new, SeqCst, SeqCst)
@@ -663,8 +985,8 @@ impl Heap {
     }
     pub fn get_array_info(&self, id: u32) -> (Option<u32>, u8, u8) {
         let header = self.header(id);
-        let class = (header as u8 == REFERENCE_ARRAY_FLAG)
-            .then(|| self.read(self.address(id as usize) + 8, 4) as u32);
+        let class =
+            (header as u8 == REFERENCE_ARRAY_FLAG).then(|| self.read(self.at(id, 8), 4) as u32);
         (class, (header >> 16) as u8, (header >> 8) as u8)
     }
 
@@ -679,21 +1001,36 @@ impl Heap {
 
     pub fn put_basic_array_element(&self, id: u32, index: usize, value: u64) {
         let width = primitive_width((self.header(id) >> 16) as u8) as usize;
-        self.write(self.address(id as usize) + 8 + index * width, width, value);
+        self.write(self.at(id, 8 + index * width), width, value);
     }
     pub fn get_basic_array_element(&self, id: u32, index: usize) -> (u8, Option<u64>) {
         let kind = (self.header(id) >> 16) as u8;
         let width = primitive_width(kind) as usize;
-        (
-            kind,
-            Some(self.read(self.address(id as usize) + 8 + index * width, width)),
-        )
+        (kind, Some(self.read(self.at(id, 8 + index * width), width)))
     }
+    // 覆盖前保护旧值和新值。CAS 失败说明另一个线程抢先写入，必须重新保护实际旧值。
+    fn store_reference(&self, slot: &AtomicU32, value: u32) {
+        if let Some(gc) = self.concurrent() {
+            if gc.marker.is_active() {
+                gc.marker.protect(value);
+                let mut old = slot.load(SeqCst);
+                loop {
+                    gc.marker.protect(old);
+                    match slot.compare_exchange(old, value, SeqCst, SeqCst) {
+                        Ok(_) => return,
+                        Err(seen) => old = seen,
+                    }
+                }
+            }
+        }
+        slot.store(value, SeqCst);
+    }
+
     pub fn put_reference_array_element(&self, id: u32, index: usize, value: u64) {
-        self.write(self.address(id as usize) + 12 + index * 4, 4, value);
+        self.store_reference(self.word32(self.at(id, 12 + index * 4)), value as u32);
     }
     pub fn get_reference_array_element(&self, id: u32, index: usize) -> Option<u64> {
-        let v = self.read(self.address(id as usize) + 12 + index * 4, 4);
+        let v = self.read(self.at(id, 12 + index * 4), 4);
         (v != 0).then_some(v)
     }
     pub fn put_array_element(&self, id: u32, index: usize, value: u64) {
@@ -731,6 +1068,46 @@ impl Heap {
         &data[skip..]
     }
 
+    // 一段内的原子复制。byte/short 只在目标字的边缘做 CAS，完整的字一次写入。
+    fn copy_segment(
+        &self,
+        src: usize,
+        dst: usize,
+        bytes: usize,
+        width: usize,
+        reverse: bool,
+        refs: bool,
+    ) {
+        let mut left = bytes;
+        while left != 0 {
+            let edge = if reverse { left } else { bytes - left };
+            let step = if width < 4 && left >= 4 && (dst + edge).is_multiple_of(4) {
+                4
+            } else {
+                width
+            };
+            let pos = if reverse { left - step } else { edge };
+            let (from, to) = (src + pos, dst + pos);
+            if refs {
+                self.store_reference(self.word32(to), self.word32(from).load(Acquire));
+            } else if step == 8 {
+                self.word64(to)
+                    .store(self.word64(from).load(Relaxed), Relaxed);
+            } else if step == 4 {
+                let shift = (from & 3) * 8;
+                let mut bits = self.word32(from).load(Relaxed);
+                if shift != 0 {
+                    let high = self.word32(from + 3).load(Relaxed);
+                    bits = (bits >> shift) | (high << (32 - shift));
+                }
+                self.word32(to).store(bits, Relaxed);
+            } else {
+                self.write(to, step, self.read(from, step));
+            }
+            left -= step;
+        }
+    }
+
     // 调用者已确认类型和范围。只有同一数组向右重叠时才需要倒序复制。
     pub(crate) fn copy_array(
         &self,
@@ -751,6 +1128,35 @@ impl Heap {
         } else {
             primitive_width((header >> 16) as u8) as usize
         };
+        let source = self.location(src);
+        let target = self.location(dst);
+        if (source | target) & SPLIT != 0 {
+            // 仅在源或目的跨段时重新查表。逆向复制从最后一个字节开始。
+            let span = |key, offset| {
+                if key & SPLIT == 0 {
+                    (key + offset, usize::MAX)
+                } else {
+                    self.segments.read().unwrap()[&key].span(offset, reverse)
+                }
+            };
+            let header = if refs { 12 } else { 8 };
+            let mut left = len * width;
+            while left != 0 {
+                let offset = header
+                    + if reverse {
+                        left - 1
+                    } else {
+                        len * width - left
+                    };
+                let (a, read) = span(source, src_pos * width + offset);
+                let (b, write) = span(target, dst_pos * width + offset);
+                let count = left.min(read).min(write);
+                let back = if reverse { count - 1 } else { 0 };
+                self.copy_segment(a - back, b - back, count, width, reverse, refs);
+                left -= count;
+            }
+            return;
+        }
         let from = src_pos * width;
         let to = dst_pos * width;
         let bytes = len * width;
@@ -761,7 +1167,7 @@ impl Heap {
             let pairs = source.iter().zip(target);
             let copy = |(a, b): (&AtomicU32, &AtomicU32)| {
                 if refs {
-                    b.store(a.load(Acquire), Release);
+                    self.store_reference(b, a.load(Acquire));
                 } else {
                     b.store(a.load(Relaxed), Relaxed);
                 }
@@ -798,88 +1204,70 @@ impl Heap {
         }
         Some(Chars {
             heap: self,
-            start: self.address(id as usize) + 8,
+            start: self.location(id),
             len: self.get_array_length(id) as usize,
         })
     }
 
     pub fn get_field_ptr(&self, id: u32, offset: u32) -> Option<u32> {
+        if let Some(gc) = self.concurrent() {
+            if gc.marker.is_active() && gc.marker.referent.get() == Some(&offset) {
+                return gc.marker.weak_read(|| self.raw_reference(id, offset));
+            }
+        }
+        self.raw_reference(id, offset)
+    }
+
+    pub(crate) fn raw_reference(&self, id: u32, offset: u32) -> Option<u32> {
         let value = self.get_field_i32(id, offset) as u32;
         (value != 0).then_some(value)
     }
     pub fn get_field_i8(&self, id: u32, offset: u32) -> i8 {
-        self.read(self.address(id as usize) + 8 + offset as usize, 1) as i8
+        self.read(self.at(id, 8 + offset as usize), 1) as i8
     }
     pub fn put_field_i8(&self, id: u32, offset: u32, value: i8) {
-        self.write(
-            self.address(id as usize) + 8 + offset as usize,
-            1,
-            value as u64,
-        );
+        self.write(self.at(id, 8 + offset as usize), 1, value as u64);
     }
     pub fn get_field_i16(&self, id: u32, offset: u32) -> i16 {
-        self.read(self.address(id as usize) + 8 + offset as usize, 2) as i16
+        self.read(self.at(id, 8 + offset as usize), 2) as i16
     }
     pub fn put_field_i16(&self, id: u32, offset: u32, value: i16) {
-        self.write(
-            self.address(id as usize) + 8 + offset as usize,
-            2,
-            value as u64,
-        );
+        self.write(self.at(id, 8 + offset as usize), 2, value as u64);
     }
     pub fn get_field_i32(&self, id: u32, offset: u32) -> i32 {
-        self.read(self.address(id as usize) + 8 + offset as usize, 4) as i32
+        self.read(self.at(id, 8 + offset as usize), 4) as i32
     }
     pub fn put_field_i32(&self, id: u32, offset: u32, value: i32) {
-        self.write(
-            self.address(id as usize) + 8 + offset as usize,
-            4,
-            value as u64,
-        );
+        self.write(self.at(id, 8 + offset as usize), 4, value as u64);
     }
     pub fn get_field_i64(&self, id: u32, offset: u32) -> i64 {
-        self.read(self.address(id as usize) + 8 + offset as usize, 8) as i64
+        self.read(self.at(id, 8 + offset as usize), 8) as i64
     }
     pub fn put_field_i64(&self, id: u32, offset: u32, value: i64) {
-        self.write(
-            self.address(id as usize) + 8 + offset as usize,
-            8,
-            value as u64,
-        );
+        self.write(self.at(id, 8 + offset as usize), 8, value as u64);
     }
     pub fn get_field_f32(&self, id: u32, offset: u32) -> f32 {
-        f32::from_bits(self.read(self.address(id as usize) + 8 + offset as usize, 4) as _)
+        f32::from_bits(self.read(self.at(id, 8 + offset as usize), 4) as _)
     }
     pub fn put_field_f32(&self, id: u32, offset: u32, value: f32) {
-        self.write(
-            self.address(id as usize) + 8 + offset as usize,
-            4,
-            value.to_bits() as u64,
-        );
+        self.write(self.at(id, 8 + offset as usize), 4, value.to_bits() as u64);
     }
     pub fn get_field_f64(&self, id: u32, offset: u32) -> f64 {
-        f64::from_bits(self.read(self.address(id as usize) + 8 + offset as usize, 8) as _)
+        f64::from_bits(self.read(self.at(id, 8 + offset as usize), 8) as _)
     }
     pub fn put_field_f64(&self, id: u32, offset: u32, value: f64) {
-        self.write(
-            self.address(id as usize) + 8 + offset as usize,
-            8,
-            value.to_bits(),
-        );
+        self.write(self.at(id, 8 + offset as usize), 8, value.to_bits());
     }
     pub fn put_field_reference(&self, id: u32, offset: u32, value: u32) {
-        self.write(
-            self.address(id as usize) + 8 + offset as usize,
-            4,
-            value as u64,
-        );
+        self.store_reference(self.word32(self.at(id, 8 + offset as usize)), value);
     }
+
+    pub(crate) fn cas_reference(&self, id: u32, offset: u32, old: u32, new: u32) -> bool {
+        self.compare_exchange(id, 8 + offset as usize, 4, old.into(), new.into())
+    }
+
     pub fn put_field_u32(&self, id: u32, offset: u32, value: u32) {
-        self.write(
-            self.address(id as usize) + 8 + offset as usize,
-            4,
-            value as u64,
-        );
+        self.put_field_reference(id, offset, value);
     }
 
     pub fn get_constant_pool_class(&self, name: &str) -> Option<u32> {
@@ -898,6 +1286,10 @@ impl Heap {
         self.publish_mirror(Loader::Bootstrap, name, id)
     }
     pub(crate) fn publish_mirror(&self, loader: Loader, name: String, id: u32) -> u32 {
+        self.protect(id);
+        if let Loader::User(loader) = loader {
+            self.protect(loader);
+        }
         let name: Arc<str> = name.into();
         *self
             .class_pool
@@ -926,10 +1318,22 @@ impl Heap {
             .map_or(Loader::Bootstrap, |(loader, _)| *loader)
     }
     pub fn get_constant_string_pool(&self, units: &[u16]) -> Option<u32> {
-        self.str_pool.lock().unwrap().get(units).copied()
+        let pool = self.str_pool.lock().unwrap();
+        let read = || pool.get(units).copied();
+        match self.concurrent() {
+            Some(gc) => gc.marker.weak_read(read),
+            None => read(),
+        }
     }
     pub fn intern_string(&self, units: Vec<u16>, id: u32) -> u32 {
-        *self.str_pool.lock().unwrap().entry(units).or_insert(id)
+        let mut pool = self.str_pool.lock().unwrap();
+        let current = pool.entry(units).or_insert(id);
+        if let Some(gc) = self.concurrent() {
+            if gc.marker.weak_read(|| Some(*current)).is_none() {
+                *current = id;
+            }
+        }
+        *current
     }
 }
 // 只在当前指令内借用字符数组，不把可并发修改的数据暴露成普通字节切片。
@@ -942,11 +1346,14 @@ pub(crate) struct Chars<'a> {
 
 impl Chars<'_> {
     pub fn get(self, index: usize) -> Option<u16> {
-        (index < self.len).then(|| self.heap.read(self.start + 2 * index, 2) as u16)
+        (index < self.len).then(|| {
+            self.heap
+                .read(self.heap.position(self.start, 8 + 2 * index), 2) as u16
+        })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = u16> + '_ {
-        (0..self.len).map(|i| self.heap.read(self.start + 2 * i, 2) as u16)
+        (0..self.len).map(|i| self.heap.read(self.heap.position(self.start, 8 + 2 * i), 2) as u16)
     }
 
     pub fn starts_at(self, offset: usize, pattern: Self) -> bool {
@@ -965,8 +1372,41 @@ mod tests {
 
     #[test]
     fn array_copy_matches_copy_within_for_every_primitive_layout() {
+        check_array_copies(&mut Heap::with_limit(4096));
+    }
+
+    #[test]
+    fn split_arrays_copy_in_both_directions_and_instances_keep_field_widths() {
+        let mut heap = Heap::with_limit(1024);
+        heap.enable_concurrent_gc().unwrap();
+        for i in 0..128 {
+            let id = heap.create_basic_array(8, 0, 1).unwrap();
+            if i % 2 == 0 {
+                heap.roots.temporary.push(id as u32);
+            }
+        }
+        heap.standalone().collect().unwrap();
+        check_array_copies(&mut heap);
+        let mut class = Class::new();
+        class.instance_size = 24;
+        class.wide_offsets.push(8);
+        let obj = heap.create_object(&class).unwrap() as u32;
+        heap.put_field_i32(obj, 4, -13);
+        heap.put_field_i64(obj, 8, i64::MIN);
+        heap.put_field_i16(obj, 18, -200);
+        let copy = heap.clone_instance(obj, &class).unwrap() as u32;
+        assert_ne!(heap.location(copy) & SPLIT, 0);
+        assert_eq!(heap.get_field_i32(copy, 4), -13);
+        assert_eq!(heap.get_field_i64(copy, 8), i64::MIN);
+        assert_eq!(heap.get_field_i16(copy, 18), -200);
+        heap.roots.temporary.clear();
+        heap.standalone().collect().unwrap();
+        assert!(heap.segments.read().unwrap().is_empty());
+        assert_eq!(heap.free_bytes(), 1024);
+    }
+
+    fn check_array_copies(heap: &mut Heap) {
         const N: usize = 9;
-        let mut heap = Heap::with_limit(4096);
         for atype in 4..=11 {
             let id = heap.create_basic_array(atype, N as u32, 1).unwrap() as u32;
             let mask = u64::MAX >> (64 - primitive_width(atype) * 8);

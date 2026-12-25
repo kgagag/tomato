@@ -49,6 +49,23 @@ fn run(
     mut vm_options: Vec<String>,
 ) -> Result<(), Throwable> {
     let mut vm = Vm::with_limit(limit);
+    if let Some(mode) = vm_options
+        .iter()
+        .rev()
+        .find_map(|arg| arg.strip_prefix("-Xgc:"))
+    {
+        match mode {
+            "full" => (),
+            "concurrent" => vm.heap.enable_concurrent_gc().unwrap_or_else(|err| {
+                eprintln!("Cannot start concurrent GC: {err}");
+                std::process::exit(1);
+            }),
+            _ => {
+                eprintln!("Unknown GC mode: {mode} (expected full or concurrent)");
+                std::process::exit(2);
+            }
+        }
+    }
     vm.heap.trace_gc = vm_options.iter().any(|s| s == "-verbose:gc");
     // -jar 是启动器参数，不属于 RuntimeMXBean.getInputArguments()。
     vm_options.retain(|arg| arg != "-jar");

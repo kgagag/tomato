@@ -270,15 +270,7 @@ impl RuntimeAccess<'_> {
     }
 
     fn safepoint(&self, stack: &[StackFrame]) {
-        if self
-            .0
-            .roots
-            .world
-            .requested
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            self.pause(stack, || ());
-        }
+        self.0.roots.poll(stack);
     }
 
     fn execute<T>(

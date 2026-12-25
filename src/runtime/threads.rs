@@ -16,6 +16,7 @@ use crate::common::{
 #[derive(Default, Debug)]
 pub struct Threads {
     runtime: OnceLock<Weak<Runtime>>,
+    pub(crate) marker: OnceLock<Arc<crate::memory::gc::Marker>>,
     main: OnceLock<u32>,
     table: Mutex<Table>,
     changed: Condvar,
@@ -177,6 +178,11 @@ impl Threads {
 
     pub fn set_pending(&self, id: u32, object: Option<u32>) {
         if let Some(thread) = self.table.lock().unwrap().live.get_mut(&id) {
+            if let Some(marker) = self.marker.get() {
+                for id in thread.pending.into_iter().chain(object) {
+                    marker.protect(id);
+                }
+            }
             thread.pending = object;
         }
     }
@@ -195,6 +201,9 @@ impl Threads {
     }
 
     fn register(&self, id: u32, daemon: bool) {
+        if let Some(marker) = self.marker.get() {
+            marker.protect(id);
+        }
         self.table.lock().unwrap().live.insert(
             id,
             Thread {
@@ -303,6 +312,9 @@ impl Threads {
 
     // 无竞争和同线程重入时直接返回。确实需要等待才交出 GC 根。
     pub(crate) fn try_enter(&self, id: u32, object: u32) -> bool {
+        if let Some(marker) = self.marker.get() {
+            marker.protect(object);
+        }
         self.table.lock().unwrap().try_enter(id, object)
     }
 

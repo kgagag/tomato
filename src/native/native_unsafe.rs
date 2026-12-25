@@ -357,9 +357,10 @@ pub(super) fn atomic(
                     return Ok(());
                 }
             }
-            *current = value
+            let new = value
                 .narrow_int(field.descriptor.as_bytes()[0])
                 .unwrap_or(value);
+            heap.store_static(&mut current, new);
         } else {
             frame.op_stack.push(*current);
         }
@@ -458,6 +459,12 @@ pub(crate) fn atomic_write(
             Slot::Field(_) => crate::runtime::heap::OBJECT_HEADER_SIZE as usize + offset as usize,
             _ => offset as usize,
         };
+        if let Reference(old) = expected {
+            heap.protect(old);
+        }
+        if let Reference(value) = new {
+            heap.protect(value);
+        }
         let success = heap.compare_exchange(id, pos, width, bits(expected)?, bits(new)?);
         return Ok(Some(success));
     }

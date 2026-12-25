@@ -131,6 +131,9 @@ pub(super) enum Operation {
         enter: bool,
     },
     ReadReference,
+    ReadReferent(u32),
+    StoreReference(u32),
+    StoreArrayReference,
     AtomicWrite {
         name: Box<str>,
         kind: Kind,
@@ -161,6 +164,7 @@ pub(super) enum Field {
         offset: u32,
         ty: DataType,
         reference_write: Option<String>,
+        referent: bool,
         final_ref: bool,
         volatile: bool,
     },
@@ -281,6 +285,7 @@ impl Field {
                 instance_size: classes.get(owner_id)?.instance_size,
                 offset: field.offset,
                 ty: field.data_type.clone(),
+                referent: declaring.class_name == "java/lang/ref/Reference" && name == "referent",
                 reference_write: (write && kind == Kind::Ref).then(|| desc.clone()),
                 final_ref: kind == Kind::Ref && Flag::Final.is_set(flags),
                 volatile: Flag::Volatile.is_set(flags),
@@ -347,6 +352,15 @@ impl Operation {
                 crate::native::native_class::type_query(id, slots[0] as u32, *instance, heap, space)
                     .ok()
                     .map(u64::from)
+            }
+            Self::ReadReferent(offset) => Some(heap.get_field_ptr(id, *offset).unwrap_or(0).into()),
+            Self::StoreReference(offset) => {
+                heap.put_field_reference(id, *offset, slots[0] as u32);
+                Some(0)
+            }
+            Self::StoreArrayReference => {
+                heap.put_reference_array_element(id, slots[1] as usize, slots[0]);
+                Some(0)
             }
             Self::ReadReference => {
                 crate::native::native_unsafe::read_array_reference(heap, id, slots[0])
@@ -429,7 +443,7 @@ impl Operation {
                 {
                     return None;
                 }
-                *field.lock().ok()? = v;
+                heap.store_static(&mut *field.lock().ok()?, v);
                 Some(0)
             }
             Self::Static(..) => unreachable!("handled by read_static"),

@@ -169,6 +169,7 @@ pub(crate) fn string_literal(
             heap.intern_string(units, id)
         }
     };
+    heap.protect(id);
     heap.roots.world.literals.lock().unwrap().insert(id);
     Ok(id)
 }

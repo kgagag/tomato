@@ -43,6 +43,7 @@ def suites(args):
         "classloader": probe("classloader/run"),
         "threads": probe("thread_demos"),
         "concurrency": probe("concurrency/run", "--rounds", "0"),
+        "concurrent-gc": probe("concurrency/run", "--rounds", "0", "--concurrent-gc"),
         "jit": probe("jit"),
         "unsafe": probe("unsafe"),
         "fastjson": probe("unsafe", "--fastjson-only"),
@@ -63,6 +64,7 @@ def suites(args):
         "ruoyi-startup": probe("frameworks/ruoyi/startup", "--mode", "Xjit-tiered",
                                "--port", str(args.ruoyi_port or 8090)),
         "bench-basic": probe("benchmark/run", "--jit"),
+        "bench-gc": probe("concurrency/run", "--benchmark-gc", "--rounds", "5"),
         "bench-concurrency": probe("concurrency/run", "--benchmark-only"),
         "bench": probe("benchmark/compare", "--tiered"),
         **{"bench-" + group: probe("benchmark/compare", "--tiered", "--" + group)
@@ -167,6 +169,12 @@ def describe(name, lines, code):
     if name in ("rust", "rust-release"):
         passed = sum(int(m[1]) for line in lines if (m := re.match(r"test result: ok\. (\d+) passed", line)))
         return f"{passed} passed"
+    if name == "concurrent-gc":
+        probes = ("FragmentationProbe ", "ConcurrentGcProbe ", "ReferenceProbe ", "FullGcThreadTest ", "FullGcTest ")
+        runs = sum(" collections" in line or line.startswith(probes) for line in lines)
+        return f"{runs} concurrent GC runs passed"
+    if name == "bench-gc":
+        return " | ".join(lines[-2:])
     if name == "concurrency":
         threads = sum(' collections' in line for line in lines)
         refs = sum(line.startswith("ReferenceProbe ") for line in lines)

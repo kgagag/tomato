@@ -28,7 +28,10 @@ def build(work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tomato", type=Path, default=ROOT / "target/release/tomato")
+    parser.add_argument("--concurrent-gc", action="store_true")
     args = parser.parse_args()
+    flags = ["-Xgc:concurrent"] if args.concurrent_gc else []
+    label = "[Concurrent GC #" if args.concurrent_gc else "[Full GC #"
     with tempfile.TemporaryDirectory() as tmp:
         options = build(Path(tmp))
 
@@ -43,8 +46,8 @@ def main():
             raise RuntimeError(expected)
         print(expected)
         for mode in ("-Xint", "-Xjit", "-Xjit-tiered"):
-            actual, log = run(args.tomato.resolve(), mode, "-Xjit-threshold=32", "-verbose:jit", "-verbose:gc")
-            if "[Full GC #" not in log:
+            actual, log = run(args.tomato.resolve(), *flags, mode, "-Xjit-threshold=32", "-verbose:jit", "-verbose:gc")
+            if label not in log:
                 raise RuntimeError(f"{mode}: loader callback did not trigger GC")
             if mode != "-Xint" and log.count("executed method probe/Plugin.value()I ") < 3:
                 raise RuntimeError(f"{mode}: expected compiled calls on all three definitions")

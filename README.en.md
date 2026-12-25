@@ -6,7 +6,7 @@ Tomato is a Java 8 virtual machine I wrote in Rust. It runs bytecode from the un
 
 **Tomato can start [Spring Boot 2.7.18](#spring-boot-web) and [RuoYi 4.8.4](#ruoyi-support).** In the order demo, services running on Tomato and OpenJDK can read each other's orders, share a Redis cache and invalidate entries. Local tests of the original nested RuoYi JAR cover login and selected admin queries.
 
-[Start two threads](#quick-start) and try the same program with the JIT. For a look at performance, see [what changed when iterating over 4,096 integers](#performance-overview).
+[Start two threads](#quick-start) and run the same program [with the JIT](#running-with-the-jit). The default Full GC pauses all Java workers. With [concurrent GC](#choosing-a-garbage-collector), workers can keep running during collection. See the [measurements](#performance-overview) for the effects on latency and execution time.
 
 ## Why write my own JVM?
 
@@ -23,10 +23,11 @@ If an interviewer asks me “What happens when the JVM executes `new`?”, I wan
 | Topic | What to try |
 | --- | --- |
 | Bytecode and exceptions | [Follow `1 / 0` into a `catch` block](docs/runtime.en.md#tracing-an-exception) |
+| Class loading and verification | See [how Tomato checks unused methods](docs/runtime.en.md#when-does-tomato-verify-bytecode) and [why two classes with the same name can fail a cast](docs/runtime.en.md#why-can-two-classes-with-the-same-name-fail-a-cast) |
 | Recursion | [Recover from a stack overflow](docs/runtime.en.md#recovering-from-a-stack-overflow) and see when frames and locks are released |
 | Lambdas and method references | [Trace a lambda call](docs/runtime.en.md#tracing-a-lambda-call) to see how `invokedynamic` captures a variable |
 | Threads | [Run the threading examples](docs/runtime.en.md#threading-examples) to see OS threads execute Java code and compete for monitors |
-| Memory | [Watch the GC thread pause all Java workers, mark objects breadth-first, and compact the heap](docs/runtime.en.md#full-gc) |
+| Memory | [Compare Full GC and concurrent GC](#choosing-a-garbage-collector) and see how a 900 KiB array can use scattered free space |
 | Networking | [Open a page served by Java](docs/runtime.en.md#local-http-server) in a browser or with curl |
 | Spring Web | [Send a request to embedded Tomcat](#spring-boot-web) from a separate client |
 | RuoYi | [Start the RuoYi admin application](#ruoyi-support) and check the login page |
@@ -64,9 +65,6 @@ Run the examples from the project root. Use slashes in class names and put VM op
 # Catch division by zero
 ./bin/tomato tomato/test/TryCatchTest01
 
-# Watch a waiting thread and concurrent allocations on a 256 KiB heap
-./bin/tomato -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
-
 # Run all registered Java regression tests
 ./bin/tomato tomato/test/Test
 ```
@@ -88,6 +86,28 @@ An optional sibling directory named `<jar>.d/` takes precedence on the class pat
 
 After changing Rust code, use `cargo run --locked -- tomato/test/Test` to compile and run the latest version. After changing Java code, run `./build.sh` again to rebuild `tomato-tests.jar`.
 
+### Choosing a garbage collector
+
+The Java heap defaults to 4 MiB. Set its size with `-Xmx`. You can choose the collector independently of the JIT. Run this [two-thread test](jre/src/tomato/test/FullGcThreadTest.java) on a 256 KiB heap to trigger frequent collections.
+
+```sh
+./bin/tomato -Xgc:full       -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
+./bin/tomato -Xgc:concurrent -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
+```
+
+Each run should print `tomato/test/FullGcThreadTest passed` twice. The first check reads an array after its owner wakes up. The second verifies the results of two threads allocating arrays concurrently. Look for `[Full GC #…]` or `[Concurrent GC #…]` on standard error with `-verbose:gc`.
+
+| Mode | Java workers | Free space |
+| --- | --- | --- |
+| [Full GC](docs/runtime.en.md#full-gc) (default, `-Xgc:full`) | All workers pause at safepoints until collection finishes | The collector moves live objects to the front of the heap, leaving one contiguous free region |
+| [Concurrent GC](docs/runtime.en.md#concurrent-gc) (`-Xgc:concurrent`) | Each worker resumes after reporting its stack references. A background thread marks and sweeps | Live objects stay in place. The allocator merges adjacent free blocks and can spread one object across several blocks |
+
+Concurrent GC starts with a threshold of 70% heap usage. During marking, workers report both the old and new values on strong reference writes so the [collector](src/memory/concurrent_gc.rs) can still find live objects. The collector never switches to Full GC. A thread calling `System.gc()` waits for a collection to finish. An allocating thread may also wait for space.
+
+**What if no single block is large enough?** The [fragmentation test](tests/concurrency/FragmentationProbe.java) allocates 320 arrays of 4 KiB each on a 2 MiB heap, releases every other array and requests one 900 KiB array. In one run the [allocator](src/memory/free_list.rs) used 74 blocks. The test checks an overlapping copy, the data after another collection and neighboring live arrays. The block count depends on the heap layout.
+
+The gaps remain usable. [Accessing a split object](docs/runtime.en.md#reusing-scattered-free-space) requires a segment lookup. JIT instructions that need contiguous addresses fall back to the interpreter. Alignment and thread-local reservations also consume space.
+
 ### Running with the JIT
 
 Run the two-thread example again with compilation logging. Both threads call the same synchronized method. The expected result is still `synchronized count=2000`. The `-verbose:jit` flag logs the first execution of each compiled entry to stderr.
@@ -108,6 +128,8 @@ Choose one mode and place the VM options before the main class or `-jar`.
 [The compiler](src/jit/compiler.rs) maps Java operand stack values to virtual registers. Cranelift generates machine code. A long loop can switch to compiled code mid-execution even if its method runs only once. This is called on-stack replacement (OSR). In [tiered mode](docs/jit.md#分层编译), Java threads translate bytecode and a background thread generates and publishes machine code. Threads can share compiled entries.
 
 Use `-Xjit-threshold=1000` and `-Xjit-cache-entries=2048` to adjust the threshold and cache capacity. CLOCK gives recently reused entries a second chance when the cache fills. `-Xjit-stats` reports compilation and fallbacks at shutdown. `-Xjit-stats=500000` prints [cumulative statistics](docs/jit.md#怎样看-jit-统计) every 500,000 entries into compiled code.
+
+If a hot method needs a class that is still initializing, the regular and tiered JITs let the interpreter continue. When the method reaches the threshold again, the compiler checks whether the class is ready before [retrying compilation](tests/jit/RetryProbe.java). If optimization fails, the existing baseline code remains available.
 
 ### How iteration works
 
@@ -300,6 +322,8 @@ Choose a launch mode.
 ./bin/tomato -Xjit-tiered -Xmx512m -jar ruoyi-admin.jar
 ```
 
+To try [concurrent GC](#choosing-a-garbage-collector) with RuoYi, run `./bin/tomato -Xjit-tiered -Xgc:concurrent -Xmx512m -verbose:gc -jar ruoyi-admin.jar`. The historical startup measurements below used the first tiered JIT with Full GC.
+
 Open the [login page](http://127.0.0.1:8090/login) after `若依启动成功` appears in the log. In local tests the demo account signed in with a CAPTCHA and opened the home, user, role and department pages. With “Remember me” enabled, the same account could reopen the home page after the session cookie was removed. Read-only list queries passed for users, roles, departments and menus. These tests cover selected routes.
 
 The [setup script](tests/frameworks/ruoyi.py) leaves the original JAR intact. It creates a directory next to the JAR for the loopback port, log path, in-memory Ehcache settings and a [CAPTCHA controller](tests/frameworks/ruoyi/TomatoCaptchaController.java). The host JDK generates glyphs during setup. Tomato renders the PNG at runtime, while RuoYi and Shiro handle the challenge and validation. The adapter is for local demos. Native AWT drawing remains incomplete.
@@ -327,6 +351,18 @@ Run `./test.sh` from the repository root. It builds the current sources and chec
 
 Run `./test.sh --list` to see the [groups and requirements](docs/testing.en.md#batch-verification), or `./test.sh --only netty` to rerun Netty. Database connections, an existing RuoYi service and performance benchmarks are opt-in.
 
+All 28 groups passed locally with `./test.sh --tomato target/release/tomato` using an existing release build. The table combines that run and subsequent focused checks. The groups overlap, so count them separately.
+
+| Rerun | Local results and coverage |
+| --- | --- |
+| `./test.sh --only rust rust-release` | 109 Rust tests passed in each of the debug and release builds |
+| `./test.sh --only java` | 1,565 checks in `Test` and 148 in `Test0`. The [standalone runner](tests/test_reports.py) checks 207 programs by default. The batch run includes six loopback programs for a total of 213 |
+| `./test.sh --only diff` | [OpenJDK comparison](docs/testing.en.md#differential-testing-with-openjdk) matched 2,374 base cases plus 5 Gson and 13 Spring IoC cases available locally, for 2,392 in total. Requires the full Java 8 libraries |
+| `./test.sh --only classloader` | [Eight checks](tests/classloader/LoaderProbe.java) matched OpenJDK in interpreter, JIT and tiered JIT modes, covering delegation, isolation of identically named classes and concurrent loading |
+| `./test.sh --only concurrent-gc` | 30 runs passed across the three modes, covering [cross-thread reference transfers](tests/concurrency/ConcurrentGcProbe.java), split arrays, small heaps, reference queues and direct buffers |
+
+[The JIT suite](tests/jit.py) compares 227 lines of JitProbe output and checks that compiled code ran. [TieredProbe](tests/jit/TieredProbe.java) checks calls between methods, GC, exceptions and cache eviction. [CollectionProbe](tests/jit/CollectionProbe.java) covers virtual dispatch, synchronized calls, resizing and on-stack replacement.
+
 ### Reproducing CI
 
 [Tomato CI](.github/workflows/ci.yml) runs formatting and lint checks, Rust tests, the build, Java regression checks, JIT comparisons with OpenJDK, and concurrent heap tests. It also checks that the working tree stays clean. To reproduce the checks locally, start in a clean checkout with Python 3 and the [build tools](#quick-start) installed.
@@ -342,10 +378,6 @@ python3 tests/jit.py
 python3 tests/concurrency/run.py --tomato bin/tomato --rounds 0
 git status --short
 ```
-
-The local run passed 102 Rust tests and 1,565 checks in the Java `Test` runner. The [reporting script](tests/test_reports.py) also verified 148 checks in `Test0` and 207 standalone programs. These results overlap.
-
-[The JIT suite](tests/jit.py) compares 227 lines of JitProbe output across OpenJDK, the Tomato interpreter and Tomato JIT. [TieredProbe](tests/jit/TieredProbe.java) checks calls between methods, GC, exceptions and cache eviction. [CollectionProbe](tests/jit/CollectionProbe.java) covers virtual dispatch, synchronized calls, resizing and on-stack replacement. The separate [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,374 results with OpenJDK and needs the full Java 8 libraries.
 
 ## Tested frameworks and libraries
 
@@ -374,53 +406,78 @@ OpenJDK also reopened four workbooks written by Tomato and checked sheet names, 
 
 ## Performance overview
 
-**Iterating over 4,096 preboxed integers in an `ArrayList` took 8.59 µs per batch, down from 32.11 µs. OpenJDK took 2.98 µs.** The [loop optimization](#how-iteration-works) cut iteration time by 73.2%. Random reads took 32.0% less time and appends took 5.3% less.
+### Worker progress during GC
 
-Across 54 equally weighted cases, the geometric mean of Tomato time divided by OpenJDK time fell from **10.36× to 9.96×**, a 3.88% reduction. Excluding the three `ArrayList` cases, the reduction was 0.73% across the other 51. These are single-threaded results after warmup. [Startup and request latency](#startup-and-the-first-captcha) are measured separately.
+```sh
+./test.sh --only concurrent-gc bench-gc
+```
 
-The table shows 16 cases in **microseconds per batch**. Lower is better. Before and After refer to two saved release binaries built just before and after the loop optimization. Both used `-Xjit-tiered` without PGO. The last column divides the updated Tomato time by OpenJDK time.
+The first group checks correctness. The second runs [the same Java program](tests/concurrency/GcLatency.java) with each collector. It keeps 120,000 `int[1]` arrays alive on a 32 MiB heap. The main thread calls `System.gc()` 20 times while a worker records the longest gap between successive calls to `System.nanoTime()`.
 
-| Work per batch | Before | After | OpenJDK 17 | After / JDK |
-|---|---:|---:|---:|---:|
-| `ArrayList` iteration | 32.11 | 8.59 | 2.98 | 2.88× |
-| `ArrayList.get`, shuffled indices | 30.86 | 20.99 | 3.03 | 6.94× |
-| `ArrayList.add` with growth | 47.65 | 45.11 | 5.28 | 8.54× |
-| `HashMap.put`, 4,096 integer keys | 242.42 | 232.62 | 27.92 | 8.33× |
-| 100,000 arithmetic steps | 97.16 | 97.96 | 49.05 | 2.00× |
-| 100,000 static calls | 98.02 | 97.01 | 48.80 | 1.99× |
-| Recursive `fib(20)` | 41.48 | 41.47 | 8.82 | 4.70× |
-| Sum 65,536 integers | 35.17 | 35.40 | 15.69 | 2.26× |
-| Copy 65,536 integers in 64 chunks | 14.85 | 15.07 | 4.78 | 3.15× |
-| Copy, sort and hash 2,048 integers | 74.96 | 74.39 | 18.71 | 3.98× |
-| Allocate 10,000 objects and read fields | 226.04 | 220.96 | 39.08 | 5.65× |
-| Append 500 records with `StringBuilder` and hash the result | 59.72 | 58.67 | 4.63 | 12.67× |
-| Parse 20 JSON objects with Gson | 88.73 | 86.92 | 7.75 | 11.21× |
-| 4,096 `HashMap.get` calls with 1,024 string keys | 112.89 | 128.62 | 6.18 | 20.80× |
-| `HashMap.get`, 4,096 distinct string keys | 105.48 | 101.61 | 8.39 | 12.12× |
-| Custom linked lookup `find4096` | 39.45 | 51.29 | 4.00 | 12.84× |
+| Metric (median of five runs) | Full GC | Concurrent GC |
+| --- | ---: | ---: |
+| Longest gap between worker samples per run | 2.728 ms | 0.032 ms |
+| Observation window for 20 collections | 51.140 ms | 18.946 ms |
 
-**Two results to watch.** The [custom linked lookup](tests/jit/GenericProbe.java) `find4096` took 30.0% longer and remained 29.2% slower in a repeat run. Repeated `HashMap` lookups over 1,024 string keys took 13.9% longer initially and 1.9% less time on a repeat, so the direction of that change is uncertain.
+The [script](tests/concurrency/run.py) warmed up each collector once and alternated launch order on macOS arm64 with a release build and `-Xjit-tiered -Xjit-threshold=32`. Sample gaps include OS scheduling and clock overhead. They cannot establish a GC pause bound or predict HTTP latency.
+
+**Concurrent collection has a cost.** In a separate run of the 10 [general benchmarks](tests/benchmark/Compare.java) including [Gson](tests/benchmark/GsonBench.java), only the collector changed. Both modes used the same bytecode and `-Xjit-tiered -Xmx64m`. We alternated launch order across seven processes per collector. Each process took seven samples. The table shows four cases in microseconds per batch, using the median of the seven process medians.
+
+| Work per batch | Full GC | Concurrent GC | Time change |
+| --- | ---: | ---: | ---: |
+| 100,000 arithmetic steps | 96.57 | 96.68 | +0.11% |
+| Allocate 10,000 objects and read fields | 225.13 | 268.34 | +19.19% |
+| Append 500 records with `StringBuilder` and hash the result | 62.13 | 59.94 | −3.51% |
+| Parse 20 JSON objects with Gson | 92.20 | 108.55 | +17.73% |
+
+With concurrent GC, the seven Gson process medians ranged from 96.81 to 212.85 µs. One allocation run reached 1,056.63 µs. For allocation-heavy workloads, measure both worker delays and the time to finish a fixed amount of work.
+
+### Single-threaded JIT performance against OpenJDK
+
+**Checksums matched across all 54 cases.** The geometric mean of the per-case Tomato to OpenJDK time ratios was **10.51×** for the regular JIT and **10.37×** for the tiered JIT. The geometric mean of tiered JIT batch times was effectively unchanged, down 0.03% from the previous standard run saved before the concurrent collector was added. Both runs used the default Full GC.
+
+The table shows 18 cases in **microseconds per batch**. Lower is better. The last column divides tiered JIT time by OpenJDK time before rounding. Each collection benchmark uses one thread, including the `ConcurrentHashMap` cases.
+
+| Work per batch | `-Xjit` | `-Xjit-tiered` | OpenJDK 17 | Tiered JIT / JDK |
+| --- | ---: | ---: | ---: | ---: |
+| `ArrayList` iteration | 8.45 | 9.11 | 2.95 | 3.09× |
+| `ArrayList.get`, shuffled indices | 20.77 | 22.19 | 3.00 | 7.40× |
+| `ArrayList.add` with growth | 46.07 | 50.60 | 5.17 | 9.80× |
+| `HashMap.put`, 4,096 integer keys | 301.07 | 241.03 | 28.01 | 8.61× |
+| 100,000 arithmetic steps | 102.48 | 96.36 | 48.34 | 1.99× |
+| 100,000 static calls | 98.53 | 95.37 | 48.93 | 1.95× |
+| Recursive `fib(20)` | 40.94 | 40.57 | 8.75 | 4.64× |
+| Sum 65,536 integers | 34.45 | 34.57 | 15.66 | 2.21× |
+| Copy 65,536 integers in 64 chunks | 16.41 | 15.39 | 4.84 | 3.18× |
+| Copy, sort and hash 2,048 integers | 71.47 | 72.41 | 18.57 | 3.90× |
+| Allocate 10,000 objects and read fields | 225.96 | 227.35 | 38.41 | 5.92× |
+| Append 500 records with `StringBuilder` and hash the result | 39.17 | 58.59 | 4.56 | 12.85× |
+| Parse 20 JSON objects with Gson | 90.06 | 93.32 | 7.60 | 12.28× |
+| 4,096 `HashMap.get` calls with 1,024 string keys | 118.48 | 112.73 | 6.03 | 18.68× |
+| `HashMap.get`, 4,096 distinct string keys | 108.42 | 106.80 | 8.36 | 12.78× |
+| Custom linked lookup `find4096` | 44.06 | 50.71 | 3.87 | 13.12× |
+| `HashMap.put`, 4,096 distinct string keys with growth | 336.18 | 322.37 | 29.59 | 10.89× |
+| `ConcurrentHashMap.put`, 4,096 integer keys | 4000.19 | 3745.62 | 87.15 | 42.98× |
+
+The [tiered JIT](#running-with-the-jit) took about 20% less time than the regular JIT for `HashMap.put` with integer keys and about 50% more for string building. These figures cover warmed-up execution. See the [RuoYi measurements](#startup-and-the-first-captcha) for startup and first-request latency.
 
 ### Running the benchmarks
 
-The comparison ran the same Java 8 bytecode on macOS arm64 with a 64 MiB heap limit. Tomato used the Java 8 class library. OpenJDK 17.0.19 used its own class library and default execution mode. Launch order rotated across three processes per runtime for each case. In each process the [benchmark](tests/benchmark/Compare.java) warmed up for 350 ms and took the median of seven samples. The table reports the median of those three process medians. Checksums matched across all 54 cases.
-
-For `ArrayList` alone, run `python3 -B tests/benchmark/compare.py --tiered --collections ArrayList`. To run all 54 cases, supply a local Gson 2.9.0 JAR and run the five groups below. Omit `--gson` and its path in the first command to skip the JSON test.
+This command builds a release binary and measures basic operations, GC latency, concurrent updates and five groups of single-threaded tasks. Install Gson 2.9.0 locally to include the JSON case or append `--download` to fetch missing dependencies.
 
 ```sh
-python3 -B tests/benchmark/compare.py --tiered --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
-python3 -B tests/benchmark/compare.py --tiered --hashmap
-python3 -B tests/benchmark/compare.py --tiered --access
-python3 -B tests/benchmark/compare.py --tiered --generic
-python3 -B tests/benchmark/compare.py --tiered --collections
+./test.sh --only bench-basic bench-gc bench-concurrency bench \
+  bench-hashmap bench-access bench-generic bench-collections
 ```
+
+The [comparison script](tests/benchmark/compare.py) runs the same Java 8 bytecode with a 64 MiB heap. Tomato uses Java 8 libraries and OpenJDK 17.0.19 uses its own libraries. Launch order rotates across Tomato's interpreter, regular JIT and tiered JIT, and OpenJDK's interpreter and default mode. For each case and mode the script launches three processes. Each warms up for at least 350 ms and takes seven samples. The result is the median of the three process medians.
 
 - The 10 [general cases](tests/benchmark/Compare.java) cover arithmetic, calls, recursion, arrays, objects, strings, collections and [Gson parsing](tests/benchmark/GsonBench.java).
 - The [string-key HashMap suite](tests/benchmark/HashMapBench.java) measures 4,096 lookups, inserts with default or preset capacity, and replacements in separate batches. Keys have cached hashes and values are preboxed. Timing includes initial bucket allocation. Readback checks follow the timed section.
 - The [access benchmark](tests/benchmark/AccessCost.java) compares locals, fields, getters and array reads. [Custom classes](tests/benchmark/GenericBench.java) exercise linked lookups, buffer writes and interface calls.
 - The [collections suite](tests/benchmark/CollectionsBench.java) covers 33 operations on 14 implementations. Each runs in a separate JVM with 4,096 preboxed integers. Inserts include resizing, half the set queries hit, and each queue batch includes 4,096 enqueues and 4,096 dequeues.
 
-The [comparison script](tests/benchmark/compare.py) builds the current release binary by default. Compare the `TieredJIT` and `OpenJDK` columns. Multiply the reported milliseconds by 1,000 for microseconds. Raw samples go to `target/benchmark*-tiered.csv`. To compare builds, run each saved binary with `--tomato` and copy the CSV files after each run to avoid overwriting them. See [earlier benchmarks](docs/benchmarks.en.md#benchmarks) for interpreter results.
+For `ArrayList` alone, run `python3 -B tests/benchmark/compare.py --tiered --collections ArrayList`. The `TomatoJIT` and `TieredJIT` columns show the regular and tiered JITs. Multiply the reported milliseconds by 1,000 for microseconds. Raw samples go to `target/benchmark*-tiered.csv`. To compare builds, run each saved binary with `--tomato` and copy the CSV files after each run to avoid overwriting them. See [earlier benchmarks](docs/benchmarks.en.md#benchmarks) for interpreter results.
 
 ## Current limitations
 
@@ -438,7 +495,7 @@ Tomato is a learning project for experimenting with Java 8 bytecode. You can lau
 
 Tomato supports thread startup, state queries, daemon threads, child thread exceptions, sleep, wait, notification, interrupts, timed joins, synchronized blocks, and synchronized instance and static methods. Thread groups support queries, inheritance, and explicit selection. Managing all threads in a group is incomplete. Each Java thread has its own stack, resolution caches and [thread-local allocation buffer (TLAB)](src/runtime/heap.rs) for small objects. Threads can read and write ordinary instance fields and array elements concurrently without taking a global VM lock. Each static field has a separate lock. The Java Memory Model, thread groups, and `java.util.concurrent` are only partially implemented.
 
-Each class tracks its initialization state. The initializing thread can access the class recursively. Other threads that need the same class initialized wait for the result. Unrelated classes can initialize concurrently. Full GC still pauses all Java workers. See the [runtime guide](docs/runtime.en.md#runtime-organization) and [concurrency tests](tests/concurrency/ConcurrentProbe.java).
+Each class tracks its initialization state. The initializing thread can access the class recursively. Other threads that need the same class initialized wait for the result. Unrelated classes can initialize concurrently. The default Full GC pauses all Java workers. See the [runtime guide](docs/runtime.en.md#runtime-organization) and [concurrency tests](tests/concurrency/ConcurrentProbe.java).
 
 The JDK manages `ThreadLocal` and `InheritableThreadLocal`. [AccessController.doPrivileged](src/native/native_access.rs) supports `PrivilegedAction` and `PrivilegedExceptionAction`. The latter wraps checked exceptions in `PrivilegedActionException`. Security contexts and general JNI dynamic library loading are unsupported.
 
@@ -446,7 +503,7 @@ The JDK manages `ThreadLocal` and `InheritableThreadLocal`. [AccessController.do
 
 [Unsafe](src/native/native_unsafe.rs) supports field and array access for all eight primitive types and references. Plain reads and writes can span primitive array elements in native byte order, such as reading a `short` from a `byte[]`. CAS supports aligned `int`, `long`, and reference slots. Off-heap buffers use 32-bit virtual addresses, support allocation, resizing, copying and release, and have a separate capacity limit equal to `-Xmx`. The monitor methods share locks with `synchronized`. Java 8's `defineAnonymousClass` remains unsupported. See the [native inventory and Unsafe tests](docs/testing.en.md#native-inventory-and-unsafe-tests).
 
-Full GC collects only the Java heap. Classes stay loaded. The stack scanner follows references in slots, so an unused local can keep an object alive until the slot is overwritten or the method returns. The [collector](docs/runtime.en.md#full-gc) processes weak and phantom references, retains soft references during explicit GC and clears eligible soft references under heap pressure. The Java 8 `ReferenceHandler` enqueues references and runs `Cleaner` callbacks to release unreachable direct buffers. Finalization is unsupported.
+[Both collectors](#choosing-a-garbage-collector) reclaim Java heap memory. Classes stay loaded. Collecting stack traces from all threads still requires a global safepoint, even with concurrent GC. The stack scanner follows references in slots, so an unused local can keep an object alive until the slot is overwritten or the method returns. The [collector](docs/runtime.en.md#full-gc) processes weak and phantom references, retains soft references during explicit GC and clears eligible soft references under heap pressure. The Java 8 `ReferenceHandler` enqueues references and runs `Cleaner` callbacks to release unreachable direct buffers. Finalization is unsupported.
 
 The same [assignability check](src/interpreter/instructions/opcode_instanceof.rs) handles `instanceof`, `checkcast`, reflective type checks, and reference array stores. Querying an unloaded interface only reads its class file. Creating a reference array leaves the element class uninitialized. `Array.newInstance` accepts multiple lengths. Dimensions already present in the element type count toward the 255-dimension limit. [ArrayDescriptorTest](jre/src/tomato/test/ArrayDescriptorTest.java) checks the boundary and verifies that `Class.forName` throws `ClassNotFoundException` for invalid array descriptors.
 

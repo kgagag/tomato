@@ -36,7 +36,11 @@ def check_deep_calls(stderr):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tomato", type=Path, default=ROOT / "bin/tomato")
-    vm = parser.parse_args().tomato.resolve()
+    parser.add_argument("--concurrent-gc", action="store_true")
+    options = parser.parse_args()
+    vm = options.tomato.resolve()
+    concurrent = options.concurrent_gc
+    gc_label = "[Concurrent GC #" if concurrent else "[Full GC #"
     with tempfile.TemporaryDirectory() as temp:
         jar = Path(temp) / "probe.jar"
         subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-d", temp, SOURCE,
@@ -53,6 +57,8 @@ def main():
         subprocess.run(["jar", "cfe", jar, "JitProbe", *classes], cwd=temp, check=True)
 
         def run(*args, program_args=()):
+            if args[0] == vm and concurrent:
+                args = (vm, "-Xgc:concurrent", *args[1:])
             result = subprocess.run([*args, "-jar", jar, *program_args], cwd=ROOT, timeout=90,
                                     capture_output=True, text=True)
             if result.returncode:
@@ -89,8 +95,8 @@ def main():
             if sum(map(int, values)) != counts[key]:
                 raise SystemExit(f"Incorrect JIT totals for {label}")
         print("JIT stats passed, snapshots, inline fallback locations and exit counts verified")
-        if "[Full GC #" not in jit.stderr:
-            raise SystemExit("Expected a Full GC with the small test heap")
+        if gc_label not in jit.stderr:
+            raise SystemExit("Expected GC with the small test heap")
         hits = re.findall(r"\[jit\] executed (method|loop) JitProbe\.(\w+)\(", jit.stderr)
         for name in ("step fold nested dense sparse shifts wide divide copy bytes arrays "
                      "floating casts choose").split():
@@ -119,7 +125,7 @@ def main():
         alloc = run(vm, "-Xjit", "-Xjit-threshold=3", "-Xmx2m", "-verbose:gc", "-verbose:jit", "-Xjit-stats")
         if run(vm, "-Xint", "-Xmx2m").stdout != expected.stdout:
             raise SystemExit("AllocationProbe interpreter output mismatch")
-        if alloc.stdout != expected.stdout or "[Full GC #" not in alloc.stderr:
+        if alloc.stdout != expected.stdout or gc_label not in alloc.stderr:
             raise SystemExit(f"AllocationProbe output or GC mismatch: {alloc.stdout!r}")
         for name in ("literal", "arrayLiteral", "dispatch", "virtual", "boxes", "rows", "store", "pressure", "asObject"):
             if not re.search(rf"executed method AllocationProbe\.{name}\(.* exit=return", alloc.stderr):
@@ -203,7 +209,7 @@ def main():
         pressure = run(*flags, "-verbose:gc", program_args=("pressure",))
         if pressure.stdout != run("java", "-Xint", program_args=("pressure",)).stdout:
             raise SystemExit("Nested fallback lost a result or repeated a write")
-        for detail in ("[Full GC #", "guard newarray CallProbe$Input.read", "guard ldiv CallProbe$Input.read"):
+        for detail in (gc_label, "guard newarray CallProbe$Input.read", "guard ldiv CallProbe$Input.read"):
             if detail not in pressure.stderr:
                 raise SystemExit(f"Missing nested fallback: {detail}")
         evicted = run(*flags, "-Xjit-cache-entries=1")
@@ -348,7 +354,7 @@ def main():
         expected = run("java", "-Xint").stdout
         for options in (["-Xjit"], ["-Xjit-tiered", "-Xjit-sync"], ["-Xjit-tiered"]):
             result = run(vm, *options, "-Xjit-threshold=3", "-Xmx2m", "-verbose:jit", "-verbose:gc")
-            if result.stdout != expected or "[Full GC #" not in result.stderr:
+            if result.stdout != expected or gc_label not in result.stderr:
                 raise SystemExit(f"GuardProbe output or GC mismatch {options}: {result.stdout!r}")
             if "-Xjit-sync" in options:
                 for name in ("repeat", "indexed", "nested", "resume", "walk", "traverse", "scan", "readList", "locate"):
@@ -385,7 +391,7 @@ def main():
             if result.stdout != expected:
                 raise SystemExit(f"Tiered result mismatch {extra}: {result.stdout!r}")
             check_stats(result.stderr)
-            if "[Full GC #" not in result.stderr:
+            if gc_label not in result.stderr:
                 raise SystemExit("Expected GC while a compiled caller is suspended")
             if extra == ["-Xjit-sync"]:
                 for detail in ("continued TieredProbe.outer(", "executed method TieredProbe.leaf(",

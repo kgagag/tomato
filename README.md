@@ -6,7 +6,7 @@ Tomato 是我用 Rust 写的 Java 8 虚拟机。它直接执行原版 Java 8 类
 
 **Tomato 能启动 [Spring Boot 2.7.18](#运行-spring-boot-web) 和[若依 4.8.4](#若依-ruoyi-支持情况)。** 订单示例验证了 Tomato 和 OpenJDK 上的两个服务可以互读订单、共享 Redis 缓存并使缓存失效。若依使用原版嵌套 JAR 和本地配置，已验证登录及部分后台查询。
 
-想动手试试，可以先[跑两个线程](#快速运行)，再用同一个例子观察 JIT。想看优化效果，可以从[遍历 4,096 个整数的实测](#性能概览)开始。
+可以先[跑两个线程](#快速运行)，再用同一个例子[开启 JIT](#开启-jit)。默认的 Full GC 会暂停所有 Java 工作线程，选用[并发 GC](#选择垃圾收集器)后，工作线程可以在回收期间继续执行。两种模式的延迟和开销见[性能实测](#性能概览)。
 
 ## 为什么要自己写一个 JVM？
 
@@ -23,10 +23,11 @@ Tomato 是我用 Rust 写的 Java 8 虚拟机。它直接执行原版 Java 8 类
 | 想看什么 | 可以从这里开始 |
 | --- | --- |
 | 字节码和异常 | [跟踪一次异常跳转](docs/runtime.md#跟踪一次异常跳转)，看 `1 / 0` 怎样进入 `catch` |
+| 类加载和验证 | 看[验证器](docs/runtime.md#什么时候检查字节码)如何检查未调用的方法，了解[为什么两个同名类不能互相强转](docs/runtime.md#为什么两个同名类不能互相强转) |
 | 递归和栈溢出 | [捕获栈溢出后继续递归](docs/runtime.md#捕获栈溢出后继续递归)，看栈帧如何释放、同步锁何时解开 |
 | Lambda 和方法引用 | [跟踪一次 Lambda 调用](docs/runtime.md#跟踪一次-lambda-调用)，看 `invokedynamic` 如何保存捕获变量 |
 | 多线程 | [运行多线程示例](docs/runtime.md#运行多线程示例)，看操作系统线程如何执行 Java 代码、竞争对象锁 |
-| 内存管理 | [Full GC](docs/runtime.md#full-gc)，看独立 GC 线程如何暂停所有 Java 工作线程、广度优先标记并压缩堆 |
+| 内存管理 | [对比 Full GC 和并发 GC](#选择垃圾收集器)，看一个 900 KiB 的数组怎样用上分散的空闲空间 |
 | 网络和标准库 | [在本机验证 HTTP](docs/runtime.md#在本机验证-http)，用浏览器或 curl 访问 Java 返回的中文页面 |
 | Spring Web | [运行 Spring Boot Web](#运行-spring-boot-web)，用独立 HTTP 客户端访问内嵌 Tomcat |
 | 若依 RuoYi | [查看若依支持情况](#若依-ruoyi-支持情况)，看如何启动若依后台和验证登录页 |
@@ -64,9 +65,6 @@ PGO 需要 `llvm-profdata`。脚本会查找 Rust 工具链、PATH 和 macOS 的
 # 捕获除零异常
 ./bin/tomato tomato/test/TryCatchTest01
 
-# 在 256 KiB 堆上观察等待线程和并发分配
-./bin/tomato -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
-
 # 运行全部已注册的 Java 回归用例
 ./bin/tomato tomato/test/Test
 ```
@@ -88,6 +86,28 @@ PGO 需要 `llvm-profdata`。脚本会查找 Rust 工具链、PATH 和 macOS 的
 
 只改 Rust 时，用 `cargo run --locked -- tomato/test/Test` 编译并运行最新代码。修改 Java 源码后需要重新打包 `tomato-tests.jar`，可以重跑 `./build.sh`。
 
+### 选择垃圾收集器
+
+默认 Java 堆上限为 4 MiB，用 `-Xmx` 调整。收集器和 JIT 可以独立选择。下面用 256 KiB 的小堆让同一个[双线程测试](jre/src/tomato/test/FullGcThreadTest.java)频繁触发回收。
+
+```sh
+./bin/tomato -Xgc:full       -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
+./bin/tomato -Xgc:concurrent -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
+```
+
+每次运行应看到两行 `tomato/test/FullGcThreadTest passed`。第一项检查等待中的线程醒来后还能读到原数组，第二项检查两个线程并发分配数组时的计算结果。`-verbose:gc` 会在标准错误中打印 `[Full GC #…]` 或 `[Concurrent GC #…]`。
+
+| 模式 | Java 工作线程 | 回收后的空间 |
+| --- | --- | --- |
+| [Full GC](docs/runtime.md#full-gc)（默认，`-Xgc:full`） | 所有线程到达安全点后一起暂停，回收结束后恢复 | 把存活对象移到堆前部，空闲空间连成一片 |
+| [并发 GC](docs/runtime.md#并发-gc)（`-Xgc:concurrent`） | 各线程分别提交栈里的引用后继续执行，后台线程同时标记和清扫 | 存活对象留在原地，合并相邻空闲块，必要时一个对象可以分散存放 |
+
+并发 GC 的初始触发线是堆容量的 70%。标记期间，线程改写强引用时会把新旧引用都交给[收集器](src/memory/concurrent_gc.rs)，避免漏掉仍在使用的对象。并发模式不会自动切回 Full GC。调用 `System.gc()` 的线程会等待回收完成，申请不到空间的线程也可能等待。
+
+**空闲空间足够，却找不到一整块怎么办？** [碎片测试](tests/concurrency/FragmentationProbe.java)在 2 MiB 堆里创建 320 个 4 KiB 数组，隔一个释放一个，再申请一个 900 KiB 数组。一次实测中，[分配器](src/memory/free_list.rs)用 74 块空间装下了它。测试还检查了重叠复制、再次回收后的数据和相邻存活数组。实际块数取决于堆布局。
+
+这种做法能复用空洞，物理地址仍然分散。[跨块访问](docs/runtime.md#分散的空闲空间)需要查段表，依赖连续地址的 JIT 指令会回到解释器执行。对齐和线程预留的空间也有成本。
+
 ### 开启 JIT
 
 用分层 JIT 运行刚才的双线程示例，并打开编译日志。两个线程仍然调用同一个同步方法，最终结果应为 `synchronized count=2000`。`-verbose:jit` 会在编译入口首次执行时向标准错误输出日志。
@@ -108,6 +128,8 @@ PGO 需要 `llvm-profdata`。脚本会查找 Rust 工具链、PATH 和 macOS 的
 [编译器](src/jit/compiler.rs)把 Java 操作数栈上的值转换成虚拟寄存器，再由 Cranelift 生成机器码。即使方法只调用一次，长循环也能在中途切换到机器码，这叫栈上替换（OSR）。[分层编译](docs/jit.md#分层编译)时，Java 线程负责翻译字节码，后台线程负责生成和发布机器码。多个线程可以复用同一份编译结果。
 
 可以用 `-Xjit-threshold=1000` 调整热点阈值，用 `-Xjit-cache-entries=2048` 调整缓存容量。缓存满时，CLOCK 算法优先保留近期复用过的入口。`-Xjit-stats` 在退出时报告编译与回退情况，`-Xjit-stats=500000` 每进入机器码 50 万次输出一次[累计统计](docs/jit.md#怎样看-jit-统计)。
+
+如果热点方法依赖的类还在初始化，普通 JIT 和分层 JIT 会先让解释器继续执行。等这个方法再次达到热点阈值，编译器会检查类是否已就绪，再决定是否[重试编译](tests/jit/RetryProbe.java)。升级到优化版失败时，已有的基础版仍可继续运行。
 
 ### 一次遍历怎样执行
 
@@ -298,6 +320,8 @@ python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.lo
 ./bin/tomato -Xjit-tiered -Xmx512m -jar ruoyi-admin.jar
 ```
 
+要在若依上试用[并发 GC](#选择垃圾收集器)，可运行 `./bin/tomato -Xjit-tiered -Xgc:concurrent -Xmx512m -verbose:gc -jar ruoyi-admin.jar`。下方的启动计时来自早期分层 JIT 测试，未启用并发 GC。
+
 看到 `若依启动成功` 后访问[登录页](http://127.0.0.1:8090/login)。本地测试中，演示账号通过验证码登录后，成功打开了首页、用户管理、角色管理和部门管理页面。勾选“记住我”后，移除会话 Cookie 仍能打开当前账号的首页。用户、角色、部门和菜单列表通过了只读查询检查。测试只覆盖了部分功能。
 
 [准备脚本](tests/frameworks/ruoyi.py)保留原始 JAR，在旁边的目录中设置回环端口、日志路径和 Ehcache 内存缓存，并放入[验证码控制器](tests/frameworks/ruoyi/TomatoCaptchaController.java)。本机 JDK 在准备时生成字形，运行时 Tomato 绘制 PNG，若依和 Shiro 仍负责出题和校验。这个适配器只用于本地演示，Tomato 的原生 AWT 绘图功能仍不完整。
@@ -325,6 +349,18 @@ python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.lo
 
 用 `./test.sh --list` 查看[分组和依赖](docs/testing.md#批量验证)，用 `./test.sh --only netty` 单独复查 Netty。默认不连接业务数据库或已有若依服务，也不计时跑性能基准。
 
+本地使用已构建的 release 版运行 `./test.sh --tomato target/release/tomato`，28 组全部通过。下表汇总完整回归和后续专项复测的结果。各组有重叠，检查数量不能直接相加。
+
+| 复测命令 | 本地结果与范围 |
+| --- | --- |
+| `./test.sh --only rust rust-release` | 调试版和发布版各通过 109 项 Rust 测试 |
+| `./test.sh --only java` | `Test` 通过 1,565 项，`Test0` 通过 148 项。[独立程序](tests/test_reports.py)默认检查 207 个，批量脚本加上 6 个本机网络程序，共 213 个 |
+| `./test.sh --only diff` | [OpenJDK 差分](docs/testing.md#与-openjdk-做差分测试)基础 2,374 项，本机另有 Gson 5 项、Spring IoC 13 项，共 2,392 项结果一致。需要完整的 Java 8 类库 |
+| `./test.sh --only classloader` | [8 项检查](tests/classloader/LoaderProbe.java)在解释器、普通 JIT 和分层 JIT 下均与 OpenJDK 一致，覆盖父子委派、同名类隔离和并发加载 |
+| `./test.sh --only concurrent-gc` | 三种执行模式共通过 30 次运行，覆盖[跨线程传递引用](tests/concurrency/ConcurrentGcProbe.java)、跨块数组、小堆分配、引用队列和直接缓冲区 |
+
+[JIT 专项测试](tests/jit.py)核对 JitProbe 的 227 行输出，并检查机器码确实执行过。[分层编译测试](tests/jit/TieredProbe.java)检查跨方法调用、GC、异常和缓存淘汰。[集合测试](tests/jit/CollectionProbe.java)覆盖虚方法分派、同步调用、扩容和循环中途切换到机器码。
+
 ### 复现 CI
 
 [Tomato CI](.github/workflows/ci.yml) 依次检查 Rust 格式和代码规范、运行 Rust 测试、构建项目、核对 Java 回归、JIT 和并发专项测试结果，并确认工作区保持干净。准备好 Python 3 和[构建工具](#快速运行)后，可以在干净的项目目录里执行同样的检查。
@@ -340,10 +376,6 @@ python3 tests/jit.py
 python3 tests/concurrency/run.py --tomato bin/tomato --rounds 0
 git status --short
 ```
-
-本地实测通过 102 项 Rust 测试。Java 统一入口 `Test` 的 1,565 项检查全部通过。[报告脚本](tests/test_reports.py)还核对了 `Test0` 的 148 项检查和 207 个独立程序。这些入口覆盖的用例有重叠。
-
-[JIT 专项测试](tests/jit.py)会在 OpenJDK、Tomato 解释模式和 JIT 模式下核对 JitProbe 的 227 行输出。[分层编译测试](tests/jit/TieredProbe.java)检查跨方法调用、GC、异常和缓存淘汰。[集合测试](tests/jit/CollectionProbe.java)覆盖虚方法分派、同步调用、扩容和循环中途切换到机器码。另行运行的[差分测试](docs/testing.md#与-openjdk-做差分测试)与 OpenJDK 核对 2,374 项结果，需要完整的 Java 8 类库。
 
 ## 测过哪些框架和类库
 
@@ -372,53 +404,78 @@ Excel 组还让 OpenJDK 重新打开 Tomato 写出的 4 份工作簿，核对工
 
 ## 性能概览
 
-**遍历 4,096 个提前装箱的整数，`ArrayList` 每批耗时从 32.11 降到 8.59 微秒，OpenJDK 用了 2.98 微秒。** 这轮[循环优化](#一次遍历怎样执行)把遍历耗时降了 73.2%。同一个列表的随机读取耗时降了 32.0%，追加元素耗时降了 5.3%。
+### 回收期间工作线程要等多久
 
-按 54 项任务等权计算，Tomato 与 OpenJDK 耗时比的几何平均值从 **10.36× 降到 9.96×**，Tomato 耗时下降 3.88%。去掉 `ArrayList` 的三项后，其余 51 项按相同方法计算，耗时下降 0.73%。这些结果反映预热后的单线程性能，应用启动和请求延迟需要[单独测量](#启动和首张验证码分别要多久)。
+```sh
+./test.sh --only concurrent-gc bench-gc
+```
 
-下表选取 16 项，单位为**微秒/批**，越小越快。“优化前”和“优化后”分别对应本轮循环优化前后保存的两个 release 版本。两者都启用 `-Xjit-tiered`，均未使用 PGO。最后一列是优化后 Tomato 耗时除以 OpenJDK 耗时。
+第一组检查并发回收的正确性。第二组用[同一个 Java 程序](tests/concurrency/GcLatency.java)对比两种收集器。32 MiB 堆中保留 12 万个 `int[1]`，主线程连续调用 20 次 `System.gc()`，另一个线程反复读取 `System.nanoTime()`，记录相邻两次读数的最大间隔。
 
-| 每批任务 | 优化前 | 优化后 | OpenJDK 17 | 优化后耗时 / JDK |
-|---|---:|---:|---:|---:|
-| `ArrayList` 遍历 | 32.11 | 8.59 | 2.98 | 2.88× |
-| `ArrayList.get` 随机读取 | 30.86 | 20.99 | 3.03 | 6.94× |
-| `ArrayList.add` 含扩容 | 47.65 | 45.11 | 5.28 | 8.54× |
-| `HashMap.put` 插入 4,096 个整数键 | 242.42 | 232.62 | 27.92 | 8.33× |
-| 整数运算 10 万次 | 97.16 | 97.96 | 49.05 | 2.00× |
-| 静态调用 10 万次 | 98.02 | 97.01 | 48.80 | 1.99× |
-| 递归 `fib(20)` | 41.48 | 41.47 | 8.82 | 4.70× |
-| 65,536 个整数求和 | 35.17 | 35.40 | 15.69 | 2.26× |
-| 分 64 次复制 65,536 个整数 | 14.85 | 15.07 | 4.78 | 3.15× |
-| 复制、排序并计算 2,048 个整数的哈希 | 74.96 | 74.39 | 18.71 | 3.98× |
-| 创建 1 万个对象并读取字段 | 226.04 | 220.96 | 39.08 | 5.65× |
-| `StringBuilder` 拼接 500 组数据并计算哈希 | 59.72 | 58.67 | 4.63 | 12.67× |
-| Gson 解析 20 个 JSON 对象 | 88.73 | 86.92 | 7.75 | 11.21× |
-| `HashMap.get` 用 1,024 个字符串键查询 4,096 次 | 112.89 | 128.62 | 6.18 | 20.80× |
-| `HashMap.get` 查询 4,096 个不同字符串键 | 105.48 | 101.61 | 8.39 | 12.12× |
-| 自定义链表查询 `find4096` | 39.45 | 51.29 | 4.00 | 12.84× |
+| 指标（5 轮中位数） | Full GC | 并发 GC |
+| --- | ---: | ---: |
+| 工作线程每轮最长采样间隔 | 2.728 ms | 0.032 ms |
+| 连续 20 次回收的观测时长 | 51.140 ms | 18.946 ms |
 
-**两项需要继续跟踪。** [自定义链表查询](tests/jit/GenericProbe.java) `find4096` 耗时增加了 30.0%，独立复测仍增加 29.2%。`HashMap` 重复查询 1,024 个字符串键时，首轮耗时增加 13.9%，复测反而下降 1.9%，目前无法确认稳定变化。
+本机为 macOS arm64，使用 release 版、`-Xjit-tiered -Xjit-threshold=32`。[脚本](tests/concurrency/run.py)先为每种模式预热一轮，再交替启动进程。采样间隔包含系统调度和读时钟的开销，不能据此推算 GC 停顿上限或 Web 请求延迟。
+
+**并发回收也有成本。** 另用[通用基准](tests/benchmark/Compare.java)和 [Gson](tests/benchmark/GsonBench.java) 补测 10 项任务，固定 `-Xjit-tiered -Xmx64m`，只切换收集器。两种模式轮换启动顺序，各跑 7 个进程。先对每个进程的 7 次采样取中位数，再对 7 个进程的结果取中位数。下表选取 4 项，单位为微秒/批。
+
+| 每批任务 | Full GC | 并发 GC | 耗时变化 |
+| --- | ---: | ---: | ---: |
+| 整数运算 10 万次 | 96.57 | 96.68 | +0.11% |
+| 创建 1 万个对象并读取字段 | 225.13 | 268.34 | +19.19% |
+| `StringBuilder` 拼接 500 组数据并计算哈希 | 62.13 | 59.94 | −3.51% |
+| Gson 解析 20 个 JSON 对象 | 92.20 | 108.55 | +17.73% |
+
+并发 GC 下，Gson 的 7 个进程中位数分布在 96.81 至 212.85 微秒之间，对象分配有一轮达到 1,056.63 微秒。对分配密集的应用，建议同时测量工作线程停顿和处理同一批任务所需的时间。
+
+### 单线程 JIT 与 OpenJDK
+
+**54 项任务的校验值全部一致。** 按每项 Tomato 耗时除以 OpenJDK 耗时，再等权取几何平均，普通 JIT 为 **10.51×**，分层 JIT 为 **10.37×**。和加入并发收集器前保存的上一轮标准脚本结果相比，分层 JIT 的每批耗时几何平均下降 0.03%，整体持平。两轮都使用默认 Full GC。
+
+下表选取 18 项，单位为**微秒/批**，越小越快。最后一列用未舍入的分层 JIT 耗时除以 OpenJDK 耗时。集合基准由单线程执行，包括 `ConcurrentHashMap`。
+
+| 每批任务 | `-Xjit` | `-Xjit-tiered` | OpenJDK 17 | 分层 JIT / JDK |
+| --- | ---: | ---: | ---: | ---: |
+| `ArrayList` 遍历 | 8.45 | 9.11 | 2.95 | 3.09× |
+| `ArrayList.get` 随机读取 | 20.77 | 22.19 | 3.00 | 7.40× |
+| `ArrayList.add` 含扩容 | 46.07 | 50.60 | 5.17 | 9.80× |
+| `HashMap.put` 插入 4,096 个整数键 | 301.07 | 241.03 | 28.01 | 8.61× |
+| 整数运算 10 万次 | 102.48 | 96.36 | 48.34 | 1.99× |
+| 静态调用 10 万次 | 98.53 | 95.37 | 48.93 | 1.95× |
+| 递归 `fib(20)` | 40.94 | 40.57 | 8.75 | 4.64× |
+| 65,536 个整数求和 | 34.45 | 34.57 | 15.66 | 2.21× |
+| 分 64 次复制 65,536 个整数 | 16.41 | 15.39 | 4.84 | 3.18× |
+| 复制、排序并计算 2,048 个整数的哈希 | 71.47 | 72.41 | 18.57 | 3.90× |
+| 创建 1 万个对象并读取字段 | 225.96 | 227.35 | 38.41 | 5.92× |
+| `StringBuilder` 拼接 500 组数据并计算哈希 | 39.17 | 58.59 | 4.56 | 12.85× |
+| Gson 解析 20 个 JSON 对象 | 90.06 | 93.32 | 7.60 | 12.28× |
+| `HashMap.get` 用 1,024 个字符串键查询 4,096 次 | 118.48 | 112.73 | 6.03 | 18.68× |
+| `HashMap.get` 查询 4,096 个不同字符串键 | 108.42 | 106.80 | 8.36 | 12.78× |
+| 自定义链表查询 `find4096` | 44.06 | 50.71 | 3.87 | 13.12× |
+| `HashMap.put` 插入 4,096 个字符串键，含扩容 | 336.18 | 322.37 | 29.59 | 10.89× |
+| `ConcurrentHashMap.put` 插入 4,096 个整数键 | 4000.19 | 3745.62 | 87.15 | 42.98× |
+
+[分层 JIT](#开启-jit) 在整数键 `HashMap.put` 上比普通 JIT 耗时少约 20%，在字符串拼接上多约 50%。这些结果反映预热后的执行速度，应用启动和首次请求请看[若依实测](#启动和首张验证码分别要多久)。
 
 ### 如何复测
 
-本次在 macOS arm64 上运行相同的 Java 8 字节码，堆上限为 64 MiB。Tomato 使用 Java 8 类库，OpenJDK 17.0.19 使用默认执行模式和自带类库。三种程序轮换启动顺序，每项各跑 3 个独立进程。每个进程的[计时程序](tests/benchmark/Compare.java)先预热 350 毫秒，再采样 7 次取中位数，最后取 3 个进程的中位数。54 项的校验值全部一致。
-
-只看 `ArrayList` 时，运行 `python3 -B tests/benchmark/compare.py --tiered --collections ArrayList`。要覆盖全部 54 项，准备好本地 Gson 2.9.0 JAR，再执行以下五组命令。省略第一条命令的 `--gson` 和路径可跳过 JSON 测试。
+以下命令会构建 release 版，运行基础计时、GC 延迟、并发写入和五组单线程对照。要包含 Gson，请先准备 Gson 2.9.0，也可在命令末尾加 `--download` 下载缺少的依赖。
 
 ```sh
-python3 -B tests/benchmark/compare.py --tiered --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
-python3 -B tests/benchmark/compare.py --tiered --hashmap
-python3 -B tests/benchmark/compare.py --tiered --access
-python3 -B tests/benchmark/compare.py --tiered --generic
-python3 -B tests/benchmark/compare.py --tiered --collections
+./test.sh --only bench-basic bench-gc bench-concurrency bench \
+  bench-hashmap bench-access bench-generic bench-collections
 ```
+
+[对照脚本](tests/benchmark/compare.py)在 64 MiB 堆上运行同一份 Java 8 字节码。Tomato 使用 Java 8 类库，OpenJDK 17.0.19 使用自带类库。脚本轮换启动 Tomato 解释器、普通 JIT、分层 JIT 和 OpenJDK 的解释、默认两种模式。每项每种模式各跑 3 个独立进程，每个进程先预热至少 350 毫秒，再采样 7 次取中位数，最后取 3 个进程的中位数。
 
 - [通用任务](tests/benchmark/Compare.java)包含整数运算、方法调用、递归、数组、对象、字符串、集合和 [Gson 解析](tests/benchmark/GsonBench.java)，共 10 项。
 - [字符串键 HashMap](tests/benchmark/HashMapBench.java)每批处理 4,096 个键，分开测查询、默认容量插入、预设容量插入和覆盖。键的哈希已计算，值已装箱。计时包含首次分配桶数组，逐键读回校验在计时结束后进行。
 - [访问开销](tests/benchmark/AccessCost.java)比较局部变量、字段、getter 和数组读取。[自定义类](tests/benchmark/GenericBench.java)另测链表查询、缓冲区写入和接口调用。
 - [集合基准](tests/benchmark/CollectionsBench.java)覆盖 14 种集合的 33 项操作。每种集合单独启动 JVM，每批处理 4,096 个提前装箱的整数。插入计入扩容，Set 查询一半命中，队列每批入队、出队各 4,096 次。
 
-[对照脚本](tests/benchmark/compare.py)默认构建当前 release 版。对比 `TieredJIT` 和 `OpenJDK` 两列即可，脚本输出的毫秒数乘以 1,000 得到微秒数。原始样本写入 `target/benchmark*-tiered.csv`。对比两个版本时，用 `--tomato` 分别指定已保存的可执行文件，每轮结束后另存 CSV，避免覆盖。早期解释器结果见[历史基准](docs/benchmarks.md#运行性能基准)。
+只测 `ArrayList` 可运行 `python3 -B tests/benchmark/compare.py --tiered --collections ArrayList`。输出中的 `TomatoJIT` 和 `TieredJIT` 分别对应普通和分层 JIT，毫秒数乘以 1,000 得到微秒数。原始样本写入 `target/benchmark*-tiered.csv`。对比两个版本时，用 `--tomato` 分别指定已保存的可执行文件，每轮结束后另存 CSV，避免覆盖。早期解释器结果见[历史基准](docs/benchmarks.md#运行性能基准)。
 
 ## 当前边界
 
@@ -436,7 +493,7 @@ Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 J
 
 线程支持覆盖启动、状态查询、守护线程、子线程异常处理、睡眠、等待、唤醒、中断、限时 join、同步块以及实例和静态同步方法。线程组支持查询、继承和显式指定，尚未实现完整的组内线程管理。每个 Java 线程都有自己的栈、解析缓存和[本地分配区（TLAB）](src/runtime/heap.rs)。小对象优先在本线程的分配区内分配。多个线程可以并行读写普通实例字段和数组元素，无需争用整台虚拟机的一把锁。静态字段各自加锁。尚未完整实现 Java 内存模型、线程组和 JUC。
 
-每个类单独记录初始化状态。执行 `<clinit>` 的线程可以递归访问本类，其他需要初始化该类的线程等待结果。无关的类可以并行初始化。Full GC 仍会暂停全部 Java 工作线程。详见[运行时说明](docs/runtime.md#运行时怎么组织)和[并发测试](tests/concurrency/ConcurrentProbe.java)。
+每个类单独记录初始化状态。执行 `<clinit>` 的线程可以递归访问本类，其他需要初始化该类的线程等待结果。无关的类可以并行初始化。默认 Full GC 会暂停全部 Java 工作线程。详见[运行时说明](docs/runtime.md#运行时怎么组织)和[并发测试](tests/concurrency/ConcurrentProbe.java)。
 
 `ThreadLocal` 和 `InheritableThreadLocal` 由 JDK 管理。[AccessController.doPrivileged](src/native/native_access.rs) 支持 `PrivilegedAction` 和 `PrivilegedExceptionAction`，后者将受检异常包装为 `PrivilegedActionException`。Tomato 没有实现安全上下文或通用 JNI 动态库加载。
 
@@ -454,7 +511,7 @@ Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 J
 - 日期测试覆盖 `Date`、`Instant`、`Duration`、闰日和时间进位。已验证 `SimpleDateFormat` 按 `Asia/Shanghai` 格式化 Unix 纪元。默认时区取自 `TZ` 或 `/etc/localtime` 的时区链接，无法识别链接时使用 UTC。
 - 系统属性初始化默认使用 UTF-8 和 en_US。`System.getenv()` 可以读取启动 Tomato 的进程环境变量。
 
-Full GC 只回收 Java 堆，不卸载类。栈扫描按槽位中的引用判断存活，局部变量即使已不再使用，只要槽位尚未覆盖，对象仍可能保留到方法返回。[引用处理](docs/runtime.md#full-gc)支持弱引用、虚引用和引用队列。软引用在显式 GC 时保留，在堆分配遇到容量限制时按可达性清理。Java 8 的 `ReferenceHandler` 负责入队和执行 `Cleaner`，包括释放不再使用的直接缓冲区。暂不支持 `finalize()`。
+[两种收集器](#选择垃圾收集器)都只回收 Java 堆，不卸载类。即使开启并发 GC，采集所有线程的调用栈仍需要全局安全点。栈扫描按槽位中的引用判断存活，局部变量即使已不再使用，只要槽位尚未覆盖，对象仍可能保留到方法返回。[引用处理](docs/runtime.md#full-gc)支持弱引用、虚引用和引用队列。软引用在显式 GC 时保留，在堆分配遇到容量限制时按可达性清理。Java 8 的 `ReferenceHandler` 负责入队和执行 `Cleaner`，包括释放不再使用的直接缓冲区。暂不支持 `finalize()`。
 
 `instanceof`、`checkcast`、反射类型检查和引用数组赋值共用[类型兼容性判断](src/interpreter/instructions/opcode_instanceof.rs)。查询尚未加载的接口时只读取类文件。创建引用数组不会初始化元素类。`Array.newInstance` 支持指定多维长度，已有的元素数组维度也计入 255 维上限。[ArrayDescriptorTest](jre/src/tomato/test/ArrayDescriptorTest.java) 检查维度边界和 `Class.forName` 对非法数组描述符抛出的 `ClassNotFoundException`。
 

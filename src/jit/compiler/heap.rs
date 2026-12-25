@@ -295,6 +295,14 @@ impl Output<'_> {
         let offset = f.ins().band_imm(bits, u32::MAX as i64);
         let live = f.ins().icmp_imm(IntCC::NotEqual, bits, 0);
         check(f, live, fail);
+        // 跨块对象不能按连续地址做指针运算。回到当前指令，由运行时按段表访问。
+        if self.concurrent_gc {
+            let split = f
+                .ins()
+                .band_imm(offset, crate::memory::free_list::SPLIT as i64);
+            let direct = f.ins().icmp_imm(IntCC::Equal, split, 0);
+            check(f, direct, fail);
+        }
         offset
     }
 
@@ -414,7 +422,7 @@ impl Output<'_> {
         field: Field,
         k: Kind,
     ) -> Option<()> {
-        let (owner, offset, ty, instance_size, reference_write, final_ref) = match field {
+        let (owner, offset, ty, instance_size, reference_write, final_ref, referent) = match field {
             Field::WriteStatic(field, desc, loader) => {
                 let reg = *r.stack.last()?;
                 if reg.0 != k {
@@ -444,11 +452,20 @@ impl Output<'_> {
                 ty,
                 instance_size,
                 reference_write,
+                referent,
                 final_ref,
                 volatile,
             } => {
                 self.loops.has_volatile |= volatile;
-                (owner, offset, ty, instance_size, reference_write, final_ref)
+                (
+                    owner,
+                    offset,
+                    ty,
+                    instance_size,
+                    reference_write,
+                    final_ref,
+                    referent,
+                )
             }
         };
         let before = r.clone();
@@ -482,6 +499,21 @@ impl Output<'_> {
             || offset.checked_add(width.bytes())? > instance_size
         {
             return None;
+        }
+        // 编译时选择屏障，默认 Full GC 仍直接生成原子存取指令。
+        if self.concurrent_gc && k == Ref {
+            if let Some(v) = value {
+                let bits = f.ins().uextend(I64, v);
+                f.ins().store(MemFlagsData::new(), bits, self.slots, 0);
+                self.access(f, &before, ins.pc, Operation::StoreReference(offset), id);
+                return Some(());
+            }
+            if referent {
+                self.access(f, &before, ins.pc, Operation::ReadReferent(offset), id);
+                let raw = f.ins().load(I64, MemFlagsData::new(), self.slots, 0);
+                r.stack.push(from_bits(f, raw, Ref));
+                return Some(());
+            }
         }
         let scalar = self.scalars.field(f, owner, id, offset);
         let offset = i32::try_from(OBJECT_HEADER_SIZE.checked_add(offset)?).ok()?;
@@ -681,6 +713,14 @@ impl Output<'_> {
         if let (Ref, Some(value)) = (k, value) {
             self.scalars.publish(f, value);
             self.check_reference_store(f, &before, ins.pc, array, value);
+            if self.concurrent_gc {
+                let v = f.ins().uextend(I64, value);
+                let i = f.ins().uextend(I64, index);
+                f.ins().store(MemFlagsData::new(), v, self.slots, 0);
+                f.ins().store(MemFlagsData::new(), i, self.slots, 8);
+                self.access(f, &before, ins.pc, Operation::StoreArrayReference, id);
+                return Some(());
+            }
         }
         let header = if k == Ref {
             ARRAY_HEADER_SIZE_REFERENCE

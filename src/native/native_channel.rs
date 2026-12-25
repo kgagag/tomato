@@ -73,9 +73,8 @@ impl Channels {
             .map(|c| c.socket.clone())
     }
 
-    pub(crate) fn collect(&mut self, marked: &[bool]) {
-        self.sockets
-            .retain(|_, c| c.owner.is_none_or(|id| marked[id as usize]));
+    pub(crate) fn collect(&mut self, live: impl Fn(u32) -> bool) {
+        self.sockets.retain(|_, c| c.owner.is_none_or(&live));
         for keys in self.selectors.values_mut() {
             keys.retain(|fd, _| self.sockets.contains_key(fd));
         }

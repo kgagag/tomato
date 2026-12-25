@@ -19,6 +19,7 @@ The [runner](../tests/run_all.py) builds the current sources into `target/releas
 | `diff` | OpenJDK comparisons, including Gson and Spring IoC when available |
 | `classloader` | Custom loader delegation, isolated definitions and JAR loading |
 | `threads`, `concurrency`, `jit` | Thread demos, Full GC with 1 to 8 threads, compiled execution and fallback |
+| `concurrent-gc` | Exercise split allocations, concurrent graph transfers, small heaps, reference queues and direct buffers in all three execution modes |
 | `unsafe`, `fastjson` | Unsafe behavior, Fastjson2 2.0.53 and the version inside the local RuoYi JAR |
 | `https` | Trusted and untrusted temporary certificates, using OpenSSL and keytool |
 | `json`, `file`, `crypto`, `excel`, `net` | [25 framework checks](../tests/frameworks/README.md) split into five independent groups |
@@ -108,7 +109,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-**All 102 Rust tests passed** in the recorded run.
+**All 109 Rust tests passed** in the recorded run.
 
 - [Instruction checks](../tests/invalid_bytecode.rs) cover empty stacks, native arguments, uninitialized locals, overwritten wide slots, and incomplete switch tables.
 - [Class file parsing](../src/classloader/class_loader.rs) covers truncating a minimal class at every byte, invalid constant pool indices, and out-of-range exception tables.
@@ -142,6 +143,14 @@ The [runner](../tests/concurrency/run.py) compiles [ConcurrentProbe](../tests/co
 The command `./test.sh --only concurrency` also runs [ReferenceProbe](../tests/concurrency/ReferenceProbe.java). It checks 1,000 weak references, phantom delivery, cycles, strongly reachable targets, `WeakHashMap` and soft references under memory pressure. The direct memory case retains a live view while allocating 64 one-MiB buffers under a 16 MiB limit. Only the JDK requests collection during that test.
 
 Use `--rounds 0` for correctness checks only, as in CI. Use `--benchmark-only` and `--tomato PATH` to time a different build. After warmup, each worker performs 1.6 million iterations on its own data. One iteration increments a field and an array element. Throughput uses the median elapsed time from releasing the workers through joining them. This workload does not measure startup or web latency.
+
+Run `./test.sh --only concurrent-gc` to check [split arrays](../tests/concurrency/FragmentationProbe.java) and [cross-thread graph transfers](../tests/concurrency/ConcurrentGcProbe.java). Run `./test.sh --only bench-gc` to compare [worker sampling gaps](runtime.en.md#concurrent-gc).
+
+```sh
+python3 -B tests/classloader/run.py --concurrent-gc --tomato bin/tomato
+python3 -B tests/jit.py --concurrent-gc --tomato bin/tomato
+```
+
 
 ## Differential testing with OpenJDK
 

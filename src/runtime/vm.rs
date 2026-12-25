@@ -128,7 +128,7 @@ impl Vm {
     pub fn into_shared(self) -> SharedRuntime {
         let threads = Arc::clone(&self.metaspace.threads);
         let runtime = Arc::new(Runtime {
-            heap: self.heap.shared,
+            heap: self.heap.shared.clone(),
             world: self.heap.roots.world.clone(),
             trace_gc: self.heap.trace_gc,
             metadata: self.metaspace.shared,

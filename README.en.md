@@ -357,7 +357,7 @@ All 28 groups passed locally with `./test.sh --tomato target/release/tomato` usi
 
 | Rerun | Local results and coverage |
 | --- | --- |
-| `./test.sh --only rust rust-release` | 114 Rust tests passed in each of the debug and release builds |
+| `./test.sh --only rust rust-release` | 119 Rust tests passed in each of the debug and release builds |
 | `./test.sh --only java` | 1,565 checks in `Test` and 148 in `Test0`. The [standalone runner](tests/test_reports.py) checks 207 programs by default. The batch run includes six loopback programs for a total of 213 |
 | `./test.sh --only diff` | [OpenJDK comparison](docs/testing.en.md#differential-testing-with-openjdk) matched 2,379 base cases plus 5 Gson and 13 Spring IoC cases available locally, for 2,397 in total. Requires the full Java 8 libraries |
 | `./test.sh --only classloader` | [Eight checks](tests/classloader/LoaderProbe.java) matched OpenJDK in interpreter, JIT and tiered JIT modes, covering delegation, isolation of identically named classes and concurrent loading |
@@ -487,7 +487,7 @@ For `ArrayList` alone, run `python3 -B tests/benchmark/compare.py --tiered --col
 
 ## Current limitations
 
-[Proposed runtime changes](docs/runtime-hardening.md) (in Chinese) describe experiments and acceptance criteria for atomic heap access, the Java Memory Model and JIT recovery points. These changes are pending review.
+[Proposed runtime changes](docs/runtime-hardening.md) (in Chinese) document the heap access rules and measurements. Run `./test.sh --only bench-heap` to repeat the experiment. Changes to the Java Memory Model implementation and JIT recovery points are pending review.
 
 Tomato is a learning project for experimenting with Java 8 bytecode. You can launch a main class or an application JAR. **Use small, trusted programs.** A malformed class file can still trigger a Rust panic.
 

@@ -43,9 +43,9 @@ Network tests require loopback ports. Full coverage requires [the Java 8 librari
 | `./test.sh --only jdbc-transactions` | Writes, commit and rollback in a session-local temporary table on a dedicated test database |
 | `./test.sh --ruoyi-port 8090` | Check CAPTCHA responses from an existing local RuoYi instance without logging in |
 | `./test.sh --only ruoyi-startup --ruoyi-port 8091` | Start RuoYi with local configuration on a free port, time the login page and CAPTCHA, then stop the process |
-| `./test.sh --bench` | Basic and concurrent benchmarks plus [five comparison groups](../README.en.md#performance-overview) |
+| `./test.sh --bench` | Basic, heap access and concurrent benchmarks plus [five comparison groups](../README.en.md#performance-overview) |
 
-To benchmark specific workloads, select groups by name. For example, `./test.sh --only bench-hashmap bench-collections` compares HashMap and other collections. The other groups are `bench-basic` (simple timings), `bench-concurrency` (throughput), `bench` (classic workloads and optional Gson), `bench-access` (access costs) and `bench-generic` (user-defined classes).
+To benchmark specific workloads, select groups by name. For example, `./test.sh --only bench-hashmap bench-collections` compares HashMap and other collections. Run `./test.sh --only bench-heap` to verify heap layouts and reuse, then compare two write strategies across three Rust test processes. See the [experiment notes](runtime-hardening.md) (in Chinese). The other groups are `bench-basic` (simple timings), `bench-concurrency` (throughput), `bench` (classic workloads and optional Gson), `bench-access` (access costs) and `bench-generic` (user-defined classes).
 
 Each run creates a directory under `target/test-results/`. Open `summary.md` for links to individual logs or read `summary.json` from a script. Counts represent groups, including build steps. Some groups exercise the same Java cases.
 
@@ -109,7 +109,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-**All 114 Rust tests passed** in the recorded run.
+**All 119 Rust tests passed** in the recorded run.
 
 - [Instruction checks](../tests/invalid_bytecode.rs) cover empty stacks, native arguments, uninitialized locals, overwritten wide slots, and incomplete switch tables.
 - [Class file parsing](../src/classloader/class_loader.rs) covers truncating a minimal class at every byte, invalid constant pool indices, and out-of-range exception tables.

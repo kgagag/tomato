@@ -44,9 +44,9 @@
 | `./test.sh --only jdbc-transactions` | 在专用测试库中使用会话临时表验证写入、提交和回滚 |
 | `./test.sh --ruoyi-port 8090` | 追加已运行的本机若依验证码检查，不提交登录表单 |
 | `./test.sh --only ruoyi-startup --ruoyi-port 8091` | 使用本地配置及空闲端口启动若依，测量登录页和验证码，随后关闭该进程 |
-| `./test.sh --bench` | 追加基础、并发和[五组性能对比](../README.md#性能概览)，用 `--list` 查看单组名称 |
+| `./test.sh --bench` | 追加基础计时、堆访问、并发和[五组性能对比](../README.md#性能概览)，用 `--list` 查看单组名称 |
 
-只测性能时，用 `--only` 选择分组。比如 `./test.sh --only bench-hashmap bench-collections` 只比较 HashMap 和其他集合。其余分组为 `bench-basic`（基础计时）、`bench-concurrency`（并发吞吐）、`bench`（经典场景及可选 Gson）、`bench-access`（访问开销）和 `bench-generic`（自定义类）。
+只测性能时，用 `--only` 选择分组。比如 `./test.sh --only bench-hashmap bench-collections` 只比较 HashMap 和其他集合。堆访问实验使用 `./test.sh --only bench-heap`，先验证堆布局和回收复用，再用三个独立的 Rust 测试进程比较两种写入方式。详见[实验说明](runtime-hardening.md)。其余分组为 `bench-basic`（基础计时）、`bench-concurrency`（并发吞吐）、`bench`（经典场景及可选 Gson）、`bench-access`（访问开销）和 `bench-generic`（自定义类）。
 
 每次运行在 `target/test-results/` 下新建目录。打开 `summary.md` 可点进各组日志，`summary.json` 供脚本读取。统计单位是组，包含构建步骤。不同组会重复验证部分 Java 用例，不能把各组数字相加当作独立用例总数。
 
@@ -103,7 +103,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-Rust 测试共 **114 条，全部通过**。[指令边界测试](../tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](../src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](../tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](../tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查类注册表写锁被占用时，栈指令和数组访问仍能执行。[动态调用测试](../tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](../tests/field_descriptor.rs)、[常量池索引宽度](../tests/ldc.rs)、[操作数栈的槽位宽度](../tests/operand_stack.rs)和[宽指令及长跳转](../tests/wide.rs)。
+Rust 测试共 **119 条，全部通过**。[指令边界测试](../tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](../src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](../tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](../tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查类注册表写锁被占用时，栈指令和数组访问仍能执行。[动态调用测试](../tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](../tests/field_descriptor.rs)、[常量池索引宽度](../tests/ldc.rs)、[操作数栈的槽位宽度](../tests/operand_stack.rs)和[宽指令及长跳转](../tests/wide.rs)。
 
 ## Native 清单与 Unsafe 测试
 

@@ -65,6 +65,7 @@ def suites(args):
         "ruoyi-startup": probe("frameworks/ruoyi/startup", "--mode", "Xjit-tiered",
                                "--port", str(args.ruoyi_port or 8090)),
         "bench-basic": probe("benchmark/run", "--jit"),
+        "bench-heap": [*PYTHON, "tests/benchmark/heap_access.py"],
         "bench-gc": probe("concurrency/run", "--benchmark-gc", "--rounds", "5"),
         "bench-concurrency": probe("concurrency/run", "--benchmark-only"),
         "bench": probe("benchmark/compare", "--tiered"),

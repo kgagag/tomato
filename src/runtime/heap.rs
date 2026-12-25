@@ -1382,6 +1382,12 @@ impl Chars<'_> {
 }
 
 #[cfg(test)]
+mod access_tests;
+
+#[cfg(test)]
+mod atomic_bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

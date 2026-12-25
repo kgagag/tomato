@@ -355,7 +355,7 @@ python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.lo
 
 | 复测命令 | 本地结果与范围 |
 | --- | --- |
-| `./test.sh --only rust rust-release` | 调试版和发布版各通过 114 项 Rust 测试 |
+| `./test.sh --only rust rust-release` | 调试版和发布版各通过 119 项 Rust 测试 |
 | `./test.sh --only java` | `Test` 通过 1,565 项，`Test0` 通过 148 项。[独立程序](tests/test_reports.py)默认检查 207 个，批量脚本加上 6 个本机网络程序，共 213 个 |
 | `./test.sh --only diff` | [OpenJDK 差分](docs/testing.md#与-openjdk-做差分测试)基础 2,379 项，本机另有 Gson 5 项、Spring IoC 13 项，共 2,397 项结果一致。需要完整的 Java 8 类库 |
 | `./test.sh --only classloader` | [8 项检查](tests/classloader/LoaderProbe.java)在解释器、普通 JIT 和分层 JIT 下均与 OpenJDK 一致，覆盖父子委派、同名类隔离和并发加载 |
@@ -485,7 +485,7 @@ Excel 组还让 OpenJDK 重新打开 Tomato 写出的 4 份工作簿，核对工
 
 ## 当前边界
 
-[运行时改造提案](docs/runtime-hardening.md)列出了堆原子访问、Java 内存模型和 JIT 恢复点的下一步实验及验收条件。这些方案仍待评审。
+[运行时改造提案](docs/runtime-hardening.md)记录了堆原子访问的约束和 A/B 实验结果。可运行 `./test.sh --only bench-heap` 复测。Java 内存模型和 JIT 恢复点的方案仍待评审。
 
 [Unsafe](src/native/native_unsafe.rs) 支持八种基本类型和引用的字段与数组读写。普通读写可以按本机字节序跨基本类型数组元素访问，例如从 `byte[]` 读取 `short`。CAS 支持对齐的 `int`、`long` 和引用。堆外缓冲区使用 32 位虚拟地址，支持分配、扩缩容、复制和释放，总容量单独限制为 `-Xmx`。`monitorEnter` 等方法与 `synchronized` 共用监视器。Java 8 的 `defineAnonymousClass` 尚未实现。详见 [Native 清单和 Unsafe 测试](docs/testing.md#native-清单与-unsafe-测试)。
 

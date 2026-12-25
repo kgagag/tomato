@@ -8,7 +8,7 @@ use crate::{
     common::{
         error::{Exception, Throwable},
         stack_frame::StackFrame,
-        value::StackFrameValue::{Int, Long, Reference},
+        value::StackFrameValue::{Int, Long, Null, Reference},
     },
     runtime::{heap::Heap, metaspace::Metaspace},
 };
@@ -61,6 +61,22 @@ fn invalid() -> Throwable {
     Exception::IllegalArgumentException("Invalid NIO argument".into()).into()
 }
 
+fn push_bytes(
+    stack: &mut [StackFrame],
+    heap: &mut Heap,
+    space: &Metaspace,
+    bytes: &[u8],
+) -> Result<(), Throwable> {
+    let id = heap
+        .alloc(stack, space)
+        .basic_array(8, bytes.len() as u32, 1)? as u32;
+    for (i, &byte) in bytes.iter().enumerate() {
+        heap.put_basic_array_element(id, i, byte.into());
+    }
+    stack.last_mut().unwrap().op_stack.push(Reference(id));
+    Ok(())
+}
+
 pub(super) fn unix(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -81,13 +97,49 @@ pub(super) fn unix(
                     .to_string()
                     .into_bytes()
             };
-            let id = heap
-                .alloc(stack, space)
-                .basic_array(8, bytes.len() as u32, 1)? as u32;
-            for (i, b) in bytes.into_iter().enumerate() {
-                heap.put_array_element(id, i, b.into());
+            push_bytes(stack, heap, space, &bytes)?;
+            Ok(())
+        }
+        "opendir0" => {
+            let name = path(heap, frame.pop_long()?)?;
+            fs::read_dir(name).map(|dir| {
+                let mut dirs = heap.nio_dirs.lock().unwrap();
+                let mut handle = 1;
+                while dirs.contains_key(&handle) {
+                    handle += 1;
+                }
+                dirs.insert(handle, dir);
+                frame.op_stack.push(Long(handle));
+            })
+        }
+        "readdir" => {
+            let handle = frame.pop_long()?;
+            // 只在取下一项时持锁，分配 Java 字节数组前先释放。
+            let entry = heap
+                .nio_dirs
+                .lock()
+                .unwrap()
+                .get_mut(&handle)
+                .ok_or_else(invalid)?
+                .next();
+            match entry {
+                Some(Ok(entry)) => {
+                    push_bytes(stack, heap, space, entry.file_name().as_encoded_bytes())?;
+                    Ok(())
+                }
+                Some(Err(error)) => Err(error),
+                None => {
+                    frame.op_stack.push(Null);
+                    Ok(())
+                }
             }
-            stack.last_mut().unwrap().op_stack.push(Reference(id));
+        }
+        "closedir" => {
+            heap.nio_dirs
+                .lock()
+                .unwrap()
+                .remove(&frame.pop_long()?)
+                .ok_or_else(invalid)?;
             Ok(())
         }
         "mkdir0" => {

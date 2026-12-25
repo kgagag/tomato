@@ -25,4 +25,4 @@ pub mod opcode_store;
 pub mod opcode_swap;
 pub mod opcode_thread;
 pub mod opcode_wide;
-mod string_intrinsics;
+pub(crate) mod string_intrinsics;

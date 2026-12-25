@@ -37,12 +37,24 @@ public class NioProbe {
         Path src = dir.resolve("番茄.txt"), dst = dir.resolve("copy.txt");
         Files.createDirectory(dir);
         try {
+            try (DirectoryStream<Path> empty = Files.newDirectoryStream(dir)) {
+                check("empty-directory", !empty.iterator().hasNext());
+            }
             check("directory-access", dir.toFile().canWrite() && Files.isWritable(dir));
             check("absent-access", !Files.isReadable(src) && !Files.isWritable(src));
             check("relativize", dir.relativize(src).equals(src.getFileName()));
             check("subpath", src.subpath(0, 1).equals(dir));
             check("file", src.toFile().toPath().equals(src));
             Files.write(src, new byte[]{1, 2, 3});
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
+                java.util.Iterator<Path> entries = stream.iterator();
+                check("directory-entry", entries.next().equals(src) && !entries.hasNext());
+            }
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(src)) {
+                throw new AssertionError("opened file as directory");
+            } catch (NotDirectoryException expected) {
+                check("not-directory", true);
+            }
             Files.write(src, new byte[]{4, 5}, StandardOpenOption.APPEND);
             check("append", Arrays.equals(Files.readAllBytes(src), new byte[]{1, 2, 3, 4, 5}));
             try (FileInputStream in = new FileInputStream(src.toFile())) {

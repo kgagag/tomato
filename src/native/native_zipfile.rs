@@ -1,6 +1,7 @@
 // ZipFile 读取压缩后的原始字节，解压由 JDK 的 InflaterInputStream 负责。
 // jzfile 是对象 ID，jzentry 的高 32 位是 ID，低 32 位是条目索引。没有宿主机指针。
 use super::native_io::{byte_range, io_error, pop_ref};
+use crate::classloader::zip_reader::ZipReader;
 use crate::{
     common::{
         error::{Exception, Throwable},
@@ -17,7 +18,7 @@ use std::{
 use zip::ZipArchive;
 
 pub(crate) struct Archive {
-    zip: ZipArchive<File>,
+    zip: ZipArchive<ZipReader>,
     raw: File,
 }
 
@@ -67,7 +68,7 @@ pub(super) fn run(
             };
             let file = File::open(path).map_err(io_error)?;
             let raw = file.try_clone().map_err(io_error)?;
-            let zip = ZipArchive::new(file).map_err(|e| io_error(e.into()))?;
+            let zip = ZipArchive::new(ZipReader::new(file)).map_err(|e| io_error(e.into()))?;
             heap.archives
                 .lock()
                 .unwrap()

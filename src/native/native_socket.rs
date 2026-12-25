@@ -4,11 +4,12 @@ use crate::{
     common::{
         error::{Exception, IOErrorKind, Throwable},
         stack_frame::StackFrame,
-        value::StackFrameValue::{Int, Reference},
+        value::StackFrameValue::{Int, Null, Reference},
     },
     runtime::{heap::Heap, metaspace::Metaspace},
     utils::java,
 };
+use getifaddrs::{InterfaceFilter, InterfaceFlags};
 use socket2::{Domain, Socket, Type};
 use std::{
     io::Write,
@@ -124,6 +125,109 @@ pub(super) fn address(
         }
     }
     Ok(id)
+}
+
+pub(super) fn network_interfaces(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    // 同一网卡可以有多个 IPv4 和 IPv6 地址，按系统接口编号合并。
+    let interfaces = InterfaceFilter::new()
+        .v4()
+        .v6()
+        .collect()
+        .map_err(io_error)?;
+    let class = space.class_id("java/net/NetworkInterface");
+    let inet = init_class(&"java/net/InetAddress".into(), stack, heap, space)?.id;
+    let binding = init_class(&"java/net/InterfaceAddress".into(), stack, heap, space)?.id;
+    let result =
+        heap.alloc(stack, space)
+            .reference_array(class as u32, interfaces.len() as u32, 1, 12)? as u32;
+    let children = heap
+        .alloc(stack, space)
+        .reference_array(class as u32, 0, 1, 12)? as u32;
+    for (i, (index, interface)) in interfaces.into_iter().enumerate() {
+        let id = heap.alloc(stack, space).object(class)? as u32;
+        let name = java::create_string_object(interface.name, stack, heap, space)?;
+        let addresses: Vec<_> = interface
+            .address
+            .iter()
+            .flatten()
+            .filter_map(|network| Some((network, network.ip_addr()?)))
+            .collect();
+        let len = addresses.len() as u32;
+        let addrs = heap
+            .alloc(stack, space)
+            .reference_array(inet as u32, len, 1, 12)? as u32;
+        let bindings = heap
+            .alloc(stack, space)
+            .reference_array(binding as u32, len, 1, 12)? as u32;
+        let fields = &space.classes[class].field_info;
+        heap.put_field_reference(id, fields["name"].offset, name);
+        heap.put_field_reference(id, fields["displayName"].offset, name);
+        heap.put_field_i32(id, fields["index"].offset, index as i32);
+        heap.put_field_reference(id, fields["addrs"].offset, addrs);
+        heap.put_field_reference(id, fields["bindings"].offset, bindings);
+        heap.put_field_reference(id, fields["childs"].offset, children);
+        heap.put_array_element(result, i, id.into());
+
+        for (j, (network, addr)) in addresses.into_iter().enumerate() {
+            let ip = address(stack, heap, space, None, addr)?;
+            let entry = heap.alloc(stack, space).object(binding)? as u32;
+            let prefix = match network.netmask() {
+                Some(IpAddr::V4(mask)) => u32::from(mask).leading_ones() as i16,
+                Some(IpAddr::V6(mask)) => u128::from(mask).leading_ones() as i16,
+                None => -1,
+            };
+            let fields = &space.classes[binding].field_info;
+            heap.put_field_reference(entry, fields["address"].offset, ip);
+            heap.put_field_i16(entry, fields["maskLength"].offset, prefix);
+            if interface.flags.contains(InterfaceFlags::BROADCAST) {
+                if let Some(ip @ IpAddr::V4(_)) = network.associated_address() {
+                    let offset = fields["broadcast"].offset;
+                    let broadcast = address(stack, heap, space, None, ip)?;
+                    heap.put_field_reference(entry, offset, broadcast);
+                }
+            }
+            heap.put_array_element(addrs, j, ip.into());
+            heap.put_array_element(bindings, j, entry.into());
+        }
+    }
+    stack.last_mut().unwrap().op_stack.push(Reference(result));
+    Ok(())
+}
+
+pub(super) fn hardware_address(
+    stack: &mut [StackFrame],
+    heap: &mut Heap,
+    space: &Metaspace,
+) -> Result<(), Throwable> {
+    let frame = stack.last_mut().unwrap();
+    let index = frame.pop_int()? as u32;
+    let name = String::from_utf16_lossy(&java::string_units(pop_ref(frame)?, heap, space)?);
+    frame.pop_reference()?; // JDK 8 还传入可选的 IPv4 地址，系统可直接按网卡编号查询。
+    let mut matches = InterfaceFilter::new()
+        .index(index)
+        .mac()
+        .get()
+        .map_err(io_error)?;
+    let mac = matches
+        .find(|nic| nic.name == name)
+        .and_then(|nic| nic.address.mac_addr());
+    let value = if let Some(bytes) = mac {
+        let array = heap
+            .alloc(stack, space)
+            .basic_array(8, bytes.len() as u32, 1)? as u32;
+        for (i, byte) in bytes.into_iter().enumerate() {
+            heap.put_basic_array_element(array, i, byte.into());
+        }
+        Reference(array)
+    } else {
+        Null
+    };
+    stack.last_mut().unwrap().op_stack.push(value);
+    Ok(())
 }
 
 pub(super) fn addresses(

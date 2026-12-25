@@ -279,10 +279,9 @@ fn invoke(
         }
     };
     // null 和数组不走实例缓存。静态调用始终检查声明类的初始化状态。
-    let receiver_class = match receiver {
-        Some(id) if !heap.is_array(id as usize) => Some(heap.get_object_class_id(id as usize)?),
-        _ => None,
-    };
+    let receiver_class = receiver.and_then(|id| heap.instance_class(id));
+    let tiered = metaspace.jit.as_ref().is_some_and(|j| j.tiered);
+    let site = (frame.method_id, frame.pc);
     let cached = if is_static {
         layout.static_target.filter(|target| {
             metaspace.classes[target.class_id as usize]
@@ -292,12 +291,31 @@ fn invoke(
     } else {
         match layout.last_call {
             Some((op, id, target)) if op == kind && Some(id) == receiver_class => Some(target),
+            _ if tiered => receiver_class.and_then(|id| {
+                metaspace
+                    .classes
+                    .cache(caller)
+                    .dispatch
+                    .get(&(cp_index, kind, id))
+                    .copied()
+            }),
             _ => None,
         }
     };
     if let Some(target) = cached {
         let descriptor = &metaspace.method_at(target).descriptor;
         check_reference_arguments(frame, layout, descriptor, heap, metaspace)?;
+        if tiered {
+            if let Some(id) = receiver_class {
+                metaspace
+                    .classes
+                    .cache_mut(caller)
+                    .profiles
+                    .entry(site)
+                    .or_default()
+                    .record(kind, id, target);
+            }
+        }
         return call(kind, target, stack, heap, metaspace);
     }
 
@@ -318,6 +336,15 @@ fn invoke(
     } else if let Some(id) = receiver_class {
         layout.previous_call = layout.last_call;
         layout.last_call = Some((kind, id, target));
+        if tiered {
+            let resolution = metaspace.classes.cache_mut(caller);
+            resolution.dispatch.insert((cp_index, kind, id), target);
+            resolution
+                .profiles
+                .entry(site)
+                .or_default()
+                .record(kind, id, target);
+        }
     }
     call(kind, target, stack, heap, metaspace)
 }
@@ -594,16 +621,14 @@ fn call(
             return Ok(());
         }
     }
-    push_stack_frame(stack, method)?;
     if metaspace
         .jit
         .as_ref()
-        .is_some_and(|jit| !jit.interpreted(target))
-        && method.method_name != "<init>"
+        .is_some_and(|jit| jit.tiered || method.method_name != "<init>")
     {
-        crate::jit::run(stack, heap, metaspace, None)?;
+        return crate::jit::invoke(target, stack, heap, metaspace);
     }
-    Ok(())
+    push_stack_frame(stack, method)
 }
 
 pub fn invokevirtual(

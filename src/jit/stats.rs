@@ -11,16 +11,25 @@ pub(super) struct Stats {
     rejected: BTreeMap<&'static str, (u64, Site)>,
     pub evicted: u64,
     pub skipped: u64,
+    pub continued: u64,
+    pub typed_calls: u64,
+    pub misses: BTreeMap<&'static str, u64>,
+    pub promoted: u64,
+    pub queued: u64,
+    pub shared: u64,
+    pub code_bytes: usize,
     executions: u64,
     returns: u64,
     loop_ends: u64,
     budget: u64,
+    samples: HashMap<MethodIndex, u64>,
     hits: HashMap<Site, u64>,
+    completed: HashMap<Site, u64>,
     fallbacks: HashMap<(MethodIndex, usize, ResumeKind), u64>,
 }
 
 impl Site {
-    fn method(self) -> MethodIndex {
+    pub(super) fn method(self) -> MethodIndex {
         match self {
             Site::Method(m) => m,
             Site::Loop(l) => l.method,
@@ -38,6 +47,24 @@ impl Site {
 }
 
 impl Metaspace {
+    // 每次解释器预算耗尽时抽样。它反映解释指令分布，不是 CPU 时间。
+    pub(crate) fn sample_interpreter(&self, frame: &crate::common::stack_frame::StackFrame) {
+        let Some(stats) = self.jit.as_ref().and_then(|j| j.stats.as_ref()) else {
+            return;
+        };
+        let method = MethodIndex {
+            class_id: frame.class as u32,
+            method_id: frame.method_id,
+        };
+        if self
+            .classes
+            .get(frame.class)
+            .and_then(|c| c.method_info.get(frame.method_id as usize))
+            .is_some()
+        {
+            *stats.lock().unwrap().samples.entry(method).or_default() += 1;
+        }
+    }
     pub fn jit_stats_enabled(&self) -> bool {
         self.jit.as_ref().is_some_and(|jit| jit.stats.is_some())
     }
@@ -110,7 +137,10 @@ impl Stats {
             _ => (site.method(), exit, fuel),
         };
         match exit {
-            Exit::Return(..) => self.returns += 1,
+            Exit::Return(..) => {
+                self.returns += 1;
+                *self.completed.entry(site).or_default() += 1;
+            }
             Exit::Resume(_, ResumeKind::LoopEnd) => self.loop_ends += 1,
             Exit::Resume(_, ResumeKind::Guard) if fuel == 0 => self.budget += 1,
             Exit::Resume(frames, kind) => {
@@ -130,6 +160,21 @@ impl Stats {
         let fallbacks: u64 = self.fallbacks.values().sum();
         eprintln!("[jit-stats] {phase} compiled={} rejected={rejected} compile_ms={:.2} evicted={} skipped={} executions={} returns={} loop_ends={} budget={} fallbacks={fallbacks}",
             self.compiled, self.compile_time.as_secs_f64() * 1000.0, self.evicted, self.skipped, self.executions, self.returns, self.loop_ends, self.budget);
+        if self.queued > 0 {
+            eprintln!(
+                "[jit-stats] tier queued={} promoted={} shared={} generated_bytes={}",
+                self.queued, self.promoted, self.shared, self.code_bytes
+            );
+        }
+        if self.continued != 0 || self.typed_calls != 0 {
+            eprintln!(
+                "[jit-stats] bridge continued={} typed={}",
+                self.continued, self.typed_calls
+            );
+        }
+        for (cause, count) in &self.misses {
+            eprintln!("[jit-stats] link-miss {cause} count={count}");
+        }
         for (reason, (count, example)) in &self.rejected {
             eprintln!(
                 "[jit-stats] reject {reason} count={count} example={}",
@@ -164,6 +209,14 @@ impl Stats {
         );
         top("fallback", limit, locations);
         top(
+            "interpreted",
+            limit,
+            self.samples
+                .iter()
+                .map(|(&method, &n)| (n, Site::Method(method).label(space)))
+                .collect(),
+        );
+        top(
             "hot",
             limit,
             self.hits
@@ -171,6 +224,16 @@ impl Stats {
                 .map(|(site, n)| (*n, site.label(space)))
                 .collect(),
         );
+        if limit == usize::MAX {
+            top(
+                "returned",
+                limit,
+                self.completed
+                    .iter()
+                    .map(|(site, n)| (*n, site.label(space)))
+                    .collect(),
+            );
+        }
     }
 }
 
@@ -210,6 +273,8 @@ fn mnemonic(op: u8) -> String {
         0xbf => "athrow",
         0xc0 => "checkcast",
         0xc1 => "instanceof",
+        0xc2 => "monitorenter",
+        0xc3 => "monitorexit",
         _ => return format!("0x{op:02x}"),
     }
     .into()

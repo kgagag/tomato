@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.AccessController;
 import java.security.PrivilegedActionException;
 import java.security.PrivilegedExceptionAction;
+import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Currency;
 import java.util.Locale;
@@ -137,6 +138,13 @@ public class RuntimeApiProbe {
     }
 
     public static void main(String[] args) throws Exception {
+        // 不手动设置种子，覆盖 Java 8 第一次 nextBytes 时的系统初始化。
+        SecureRandom random = SecureRandom.getInstance("SHA1PRNG");
+        byte[] first = new byte[16], second = new byte[16];
+        random.nextBytes(first);
+        random.nextBytes(second);
+        check("secureRandom", !Arrays.equals(first, second));
+
         atomics();
         encoding();
         runtimeData();

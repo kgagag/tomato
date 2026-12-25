@@ -1,5 +1,7 @@
 //! 大方法之间按方法编号调用。缓存只在解释器中替换，本次执行期间保持只读。
-use super::{Exit, Kind, MethodIndex, Runtime, SavedFrame, Site, State, SLOTS};
+use super::{
+    Exit, Kind, MethodGuard, MethodIndex, MethodLock, Runtime, SavedFrame, Site, State, SLOTS,
+};
 use crate::{
     common::{
         error::Throwable,
@@ -12,12 +14,33 @@ use crate::{
 // 正常返回只传值。退出到解释器时，父方法也要使用临时槽，先保存子方法的有效部分。
 pub(super) struct Pending<'a> {
     pub target: MethodIndex,
+    code: &'a std::sync::Arc<super::Compiled>,
     pub exit: &'a Exit,
     pub fuel: u64,
+    guard: Option<MethodGuard>,
     values: Vec<u64>,
 }
 
+pub(super) fn try_lock(space: &Metaspace, owner: u32, object: u32) -> Option<MethodGuard> {
+    if owner == 0 || object == 0 || !space.threads.try_enter(owner, object) {
+        return None;
+    }
+    Some(MethodGuard::held(space.threads.clone(), owner, object))
+}
+
 impl Runtime<'_> {
+    fn count_link(&mut self, slot: usize, remaining: u64) {
+        if self.promote.is_some() {
+            return;
+        }
+        if let Some(tier) = &self.cache[slot].tier {
+            let iterations = (super::LOOP_BUDGET as u64).saturating_sub(remaining) as u32;
+            if tier.hot(1 + iterations) {
+                self.promote = Some(slot);
+            }
+        }
+    }
+
     pub(super) fn call(
         &mut self,
         heap: &mut Heap,
@@ -26,21 +49,110 @@ impl Runtime<'_> {
         input: &[Kind],
         result: Option<Kind>,
     ) -> Option<()> {
-        if self.links_left == 0 || self.calls_left < 2 {
+        // 两种 JIT 都可能调用只有解释器快捷入口、没有独立机器码的方法。
+        let method = self.space.method_at(target);
+        use crate::classfile::class::MethodAccessFlag as Access;
+        let synchronized = Access::Synchronized.is_set(method.access_flag);
+        if Access::Native.is_set(method.access_flag) {
+            if synchronized {
+                self.missed = Some("synchronized");
+                return None;
+            }
+            if matches!(
+                crate::native::native::leaf_native(method),
+                Some(crate::native::native::LeafNative::IdentityHash)
+            ) {
+                return Some(());
+            }
+            if method.class_name == "java/lang/Object"
+                && method.method_name == "getClass"
+                && method.descriptor == "()Ljava/lang/Class;"
+            {
+                if let Some(mirror) =
+                    super::runtime::cached_class(heap, self.space, slots[0] as u32)
+                {
+                    slots[0] = u64::from(mirror);
+                    return Some(());
+                }
+            }
+            self.missed = Some("native");
             return None;
         }
-        let State::Compiled(slot) = *self
-            .methods
-            .get(target.class_id as usize)?
-            .get(target.method_id as usize)?
-        else {
+        // 分派和参数检查已经结束。空的 Java 方法无需再占一层本机栈。
+        if !synchronized
+            && result.is_none()
+            && method.descriptor.ends_with(")V")
+            && method.attributes.iter().any(
+                |a| matches!(a,super::AttributeInfo::Code(c) if c.body.code.as_slice()==[0xb1]),
+            )
+        {
+            return Some(());
+        }
+        // 复用解释器中已有的无分配操作。这些入口有时根本不会累计到编译阈值。
+        if !synchronized
+            && method.class_name == "java/lang/String"
+            && !Access::Static.is_set(method.access_flag)
+            && input.len() <= 3
+            && !input.contains(&Kind::Tail)
+        {
+            use crate::common::value::StackFrameValue;
+            let mut args = [StackFrameValue::Null; 3];
+            for (i, &k) in input.iter().enumerate() {
+                args[i] = k.unpack(slots[i]);
+            }
+            let class = &self.space.classes[target.class_id as usize];
+            if let Some(value) = crate::interpreter::instructions::string_intrinsics::evaluate(
+                method,
+                &args[..input.len()],
+                class,
+                heap,
+            ) {
+                slots[0] = super::slots::pack(value);
+                return Some(());
+            }
+        }
+        if self.links_left == 0 || self.calls_left < 2 {
+            self.missed = Some(if self.links_left == 0 {
+                "depth"
+            } else {
+                "budget"
+            });
             return None;
+        }
+        let state = self
+            .methods
+            .get(target.class_id as usize)
+            .and_then(|c| c.get(target.method_id as usize));
+        let slot = match state {
+            Some(State::Compiled(slot)) => *slot,
+            _ => {
+                self.missed = Some(match state {
+                    Some(State::Interpreted) => "rejected",
+                    Some(State::Queued(_)) => "queued",
+                    _ => "cold",
+                });
+                return None;
+            }
         };
         let cached = self.cache.get(slot)?;
         let code = &cached.code;
-        if cached.site != Site::Method(target) || code.input != input {
+        // 动态分派时，不同实现的局部变量表长度可能不同。参数之后只能是空槽。
+        if cached.site != Site::Method(target)
+            || !code.input.starts_with(input)
+            || code.input[input.len()..].iter().any(|k| *k != Kind::Empty)
+        {
+            self.missed = Some("parameters");
             return None;
         }
+        let guard = if code.lock_receiver {
+            let Some(guard) = try_lock(self.space, self.thread_object, slots[0] as u32) else {
+                self.missed = Some("monitor");
+                return None;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         // 被调方法有自己的字段、分配和调用记录。跨方法时暂时关闭独立的自递归路径。
         let previous = std::mem::replace(&mut self.operations, &code.operations);
         let depth = std::mem::take(&mut self.recursion_left);
@@ -51,6 +163,7 @@ impl Runtime<'_> {
         self.links_left += 1;
         self.recursion_left = depth;
         self.operations = previous;
+        self.count_link(slot, slots[SLOTS]);
 
         let exit = &code.exits[id];
         let len = match exit {
@@ -65,8 +178,10 @@ impl Runtime<'_> {
         };
         self.pending.push(Pending {
             target,
+            code,
             exit,
             fuel: slots[SLOTS],
+            guard,
             values: slots[..len].to_vec(),
         });
         None
@@ -100,8 +215,19 @@ impl Pending<'_> {
         // 保留 instruction_pc，异常处理器仍然按调用指令定位。
         caller.pc += if caller.code[caller.pc] == 0xb9 { 5 } else { 3 };
         push_stack_frame(stack, space.method_at(self.target))?;
+        if let Some(guard) = self.guard {
+            stack.last_mut().unwrap().method_lock = MethodLock::Held { _guard: guard };
+        }
         match self.exit {
-            Exit::Resume(frames, _) => restore(stack, space, frames, &self.values),
+            Exit::Resume(frames, _) => {
+                super::continuation::save(
+                    stack.last_mut().unwrap(),
+                    self.code,
+                    Site::Method(self.target),
+                    frames,
+                );
+                restore(stack, space, frames, &self.values)
+            }
             Exit::Return(pc, _, kind) => {
                 let callee = stack.last_mut().unwrap();
                 callee.pc = *pc;
@@ -140,4 +266,130 @@ pub(super) fn restore(
             stack.push(child);
         }
     }
+}
+
+// 复用 Java 的窄整数和引用返回规则。检查失败时补建栈帧，由原 return 指令报错。
+pub(super) fn return_to_caller(
+    caller: &mut StackFrame,
+    argc: usize,
+    descriptor: &str,
+    kind: Option<Kind>,
+    bits: u64,
+    heap: &Heap,
+    space: &Metaspace,
+) -> bool {
+    let start = caller.op_stack.len() - argc;
+    if descriptor == "V" && kind.is_none() {
+        caller.op_stack.truncate(start);
+        return true;
+    }
+    let Some(kind) = kind else { return false };
+    if Kind::descriptor(descriptor) != Some(kind) {
+        return false;
+    }
+    let mut value = kind.unpack(bits);
+    if kind == Kind::Int {
+        let Some(narrow) = value.narrow_int(descriptor.as_bytes()[0]) else {
+            return false;
+        };
+        value = narrow;
+    }
+    if kind == Kind::Ref
+        && bits != 0
+        && !opcode_instanceof::matches_descriptor(bits as u32, descriptor, heap, space)
+            .unwrap_or(false)
+    {
+        return false;
+    }
+    caller.op_stack.truncate(start);
+    caller.op_stack.push(value);
+    true
+}
+
+// 固定目标的机器码通道。只在当前线程缓存保持只读的这一批机器码内有效。
+#[derive(Clone, Copy)]
+pub(super) struct Active<'a> {
+    slot: usize,
+    code: &'a std::sync::Arc<super::Compiled>,
+    target: MethodIndex,
+    operations: &'a [super::Operation],
+    depth: u32,
+}
+
+pub(super) extern "C" fn begin(runtime: &mut Runtime<'_>, index: u32) -> usize {
+    if runtime.links_left == 0 || runtime.calls_left < 2 {
+        return 0;
+    }
+    let Some(super::Operation::Link(target, input)) = runtime.operations.get(index as usize) else {
+        return 0;
+    };
+    let Some(State::Compiled(slot)) = runtime
+        .methods
+        .get(target.class_id as usize)
+        .and_then(|c| c.get(target.method_id as usize))
+    else {
+        return 0;
+    };
+    let Some(cached) = runtime.cache.get(*slot) else {
+        return 0;
+    };
+    let code = &cached.code;
+    let Some(entry) = code.typed else { return 0 };
+    if cached.site != Site::Method(*target)
+        || !code.input.starts_with(input)
+        || code.input[input.len()..].iter().any(|k| *k != Kind::Empty)
+    {
+        return 0;
+    }
+    runtime.links_left -= 1;
+    runtime.calls_left -= 1;
+    runtime.active[runtime.links_left] = Some(Active {
+        slot: *slot,
+        code,
+        target: *target,
+        operations: runtime.operations,
+        depth: runtime.recursion_left,
+    });
+    runtime.recursion_left = 0;
+    runtime.operations = &code.operations;
+    runtime.typed_calls += 1;
+    entry
+}
+
+pub(super) extern "C" fn end(
+    runtime: &mut Runtime<'_>,
+    heap: &Heap,
+    slots: &[u64; SLOTS + 1],
+    id: u32,
+    value: u64,
+) -> i32 {
+    // begin 成功后无论子方法是否正常返回都必须恢复调用者的上下文。
+    let call = runtime.active[runtime.links_left].take().unwrap();
+    runtime.links_left += 1;
+    runtime.operations = call.operations;
+    runtime.recursion_left = call.depth;
+    runtime.count_link(call.slot, slots[SLOTS]);
+    let exit = &call.code.exits[id as usize];
+    let values = match exit {
+        Exit::Return(_, _, kind) => {
+            let expected = Kind::descriptor(&call.code.return_type);
+            if *kind == expected && runtime.valid_return(call.target, *kind, value, heap) {
+                return 1;
+            }
+            vec![value]
+        }
+        Exit::Resume(frames, _) => {
+            let len: usize = frames.iter().map(|f| f.kinds.len()).sum();
+            slots[..len].to_vec()
+        }
+    };
+    runtime.pending.push(Pending {
+        target: call.target,
+        code: call.code,
+        exit,
+        fuel: slots[SLOTS],
+        guard: None,
+        values,
+    });
+    0
 }

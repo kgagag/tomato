@@ -1,6 +1,6 @@
 //! 从后往前看，哪些局部变量在下一次赋值前还会被读取。
 //! 跳转目标只需要接收这些值，分支内的临时变量可以使用不同的类型。
-use super::{decode, local_slot, Body, Instruction, SLOTS};
+use super::{decode, local_slot, Body, ExceptionTable, Instruction, SLOTS};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Live([u64; SLOTS / 64]);
@@ -19,22 +19,41 @@ impl Live {
     }
 }
 
-pub(super) fn analyze(body: &Body, code: &[Instruction]) -> Option<Vec<Live>> {
-    // 只编译循环时，循环之后的指令也可能读取局部变量。
-    // 看不到完整方法时，保守地保留出口处的所有值。
-    if body.osr && body.code.len() <= 2048 {
-        if let Some((all, _)) = decode(body.code, 0, body.code.len()) {
-            if all.iter().any(|i| i.pc == body.start) && all.iter().any(|i| i.pc == body.end) {
-                let mut live = compute(&all, 0, body.code.len(), Live::default())?;
-                return Some(live.split_off(body.start));
-            }
-        }
+// OSR 需要同时看循环后的代码和异常处理器。只保留下一次赋值前会读取的槽。
+pub(super) fn whole_method(
+    code: &[u8],
+    start: usize,
+    end: usize,
+    handlers: &[ExceptionTable],
+) -> Option<Vec<Live>> {
+    if code.len() > 2048 {
+        return None;
     }
-    let exit = if body.osr { Live::ALL } else { Live::default() };
-    compute(code, body.start, body.end, exit)
+    let (all, _) = decode(code, 0, code.len())?;
+    if !all.iter().any(|i| i.pc == start) || (end != code.len() && !all.iter().any(|i| i.pc == end))
+    {
+        return None;
+    }
+    let mut live = compute(&all, 0, code.len(), Live::default(), handlers)?;
+    Some(live.split_off(start))
 }
 
-fn compute(code: &[Instruction], start: usize, end: usize, exit: Live) -> Option<Vec<Live>> {
+pub(super) fn analyze(body: &Body, code: &[Instruction]) -> Option<Vec<Live>> {
+    if body.osr && !body.handlers.is_empty() {
+        // 看不到整个方法时，循环外的异常处理器仍可能读取任意局部变量。
+        return Some(vec![Live::ALL; body.end - body.start + 1]);
+    }
+    let exit = if body.osr { Live::ALL } else { Live::default() };
+    compute(code, body.start, body.end, exit, body.handlers)
+}
+
+fn compute(
+    code: &[Instruction],
+    start: usize,
+    end: usize,
+    exit: Live,
+    handlers: &[ExceptionTable],
+) -> Option<Vec<Live>> {
     let mut entry = vec![Live::default(); end - start + 1];
     entry[end - start] = exit;
     // 回跳可能把下一轮需要的变量带回本轮，直到所有入口都不再变化。
@@ -50,8 +69,8 @@ fn compute(code: &[Instruction], start: usize, end: usize, exit: Live) -> Option
             }
             if ins.op == 0x84 {
                 // iinc 先读后写。
-                let i = (ins.arg >> 8) as usize;
-                live.0[i / 64] |= 1 << (i % 64);
+                let i = (ins.arg as u32 >> 16) as usize;
+                *live.0.get_mut(i / 64)? |= 1 << (i % 64);
             } else if matches!(ins.op, 0x15..=0x2d | 0x36..=0x4e) {
                 let (kind, i) = local_slot(ins);
                 for slot in i..=i + usize::from(kind.wide()) {
@@ -62,6 +81,13 @@ fn compute(code: &[Instruction], start: usize, end: usize, exit: Live) -> Option
                     } else {
                         *word &= !bit;
                     }
+                }
+            }
+            // 正常路径上已经不用的局部变量，catch 或 finally 可能还要读。
+            // 在发生异常的指令之前恢复栈帧，处理器从解释器重新进入。
+            for h in handlers {
+                if (h.start_pc as usize..h.end_pc as usize).contains(&ins.pc) {
+                    live.union(*entry.get((h.handler_pc as usize).checked_sub(start)?)?);
                 }
             }
             let old = &mut entry[ins.pc - start];
@@ -80,7 +106,7 @@ mod tests {
 
     fn analyze_bytes(code: &[u8]) -> Vec<Live> {
         let (ops, _) = decode(code, 0, code.len()).unwrap();
-        compute(&ops, 0, code.len(), Live::default()).unwrap()
+        compute(&ops, 0, code.len(), Live::default(), &[]).unwrap()
     }
 
     #[test]
@@ -100,8 +126,8 @@ mod tests {
             assert!(!live[1].contains(i));
             assert!(live[3].contains(i));
         }
-        let (ops, _) = decode(&[0x16, 255, 0xad], 0, 3).unwrap();
-        assert!(compute(&ops, 0, 3, Live::default()).is_none());
+        let (ops, _) = decode(&[0xc4, 0x16, 1, 255, 0xad], 0, 5).unwrap();
+        assert!(compute(&ops, 0, 5, Live::default(), &[]).is_none());
     }
 
     #[test]

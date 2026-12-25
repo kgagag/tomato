@@ -36,6 +36,9 @@ fn interpret(
     while !vm_stack.is_empty() {
         if budget == 0 {
             runtime.safepoint(vm_stack);
+            if jit {
+                runtime.1.sample_interpreter(vm_stack.last().unwrap());
+            }
         }
         budget = budget.wrapping_add(1);
         if matches!(
@@ -231,7 +234,10 @@ fn interpret(
                 }
                 result
             }
-            0xac..=0xb1 | 0xb6..=0xba => result.and_then(|_| runtime.resume(vm_stack)),
+            0xc2 | 0xc3 if vm_stack[frame_index].jit_return.is_none() => result,
+            0xac..=0xb1 | 0xb6..=0xba | 0xc2 | 0xc3 => {
+                result.and_then(|_| runtime.finish_call(vm_stack))
+            }
             _ => result,
         };
         if let Err(error) = result {
@@ -337,6 +343,30 @@ impl RuntimeAccess<'_> {
         Ok(())
     }
 
+    // 机器码可能直接返回给另一层已挂起的调用者，逐层处理，避免宿主栈递归。
+    fn finish_call(&mut self, stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
+        loop {
+            self.resume(stack)?;
+            let Some(frame) = stack.last_mut() else {
+                return Ok(());
+            };
+            let Some(addr) = &frame.jit_return else {
+                return Ok(());
+            };
+            // 刚从机器码退出时 invoke 还没有执行。
+            if frame.pc != addr.next_pc() {
+                return Ok(());
+            }
+            let addr = frame.jit_return.take().unwrap();
+            self.safepoint(stack);
+            let returned =
+                self.execute(stack, |stack, heap, space| addr.resume(stack, heap, space))?;
+            if !returned {
+                return Ok(());
+            }
+        }
+    }
+
     fn resume(&mut self, stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
         let Some(frame) = stack.last_mut() else {
             return Ok(());
@@ -371,6 +401,10 @@ impl RuntimeAccess<'_> {
                 })?;
                 // 阻塞 I/O、sleep 和 wait 完成后才退出同步方法。出错时也由 guard 解锁。
                 self.resume(stack)?;
+            }
+            Pause::MonitorEnter(object) => {
+                let owner = stack.last().unwrap().thread_object;
+                self.acquire(stack, &self.threads(), owner, object);
             }
             Pause::Yield => std::thread::yield_now(),
             Pause::Io(task) => {

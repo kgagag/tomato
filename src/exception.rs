@@ -167,6 +167,8 @@ pub fn dispatch(
         let thrown = &metaspace.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
         let frame = stack.last_mut().unwrap();
         if let Some(pc) = handler(frame, thrown, metaspace)? {
+            // 异常进入处理器，不能再走原调用的正常返回入口。
+            frame.jit_return = None;
             frame.op_stack.clear();
             frame.op_stack.push(StackFrameValue::Reference(id));
             frame.pc = pc;

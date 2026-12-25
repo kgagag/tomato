@@ -32,6 +32,8 @@ jobs:
         run: ./build.sh
       - name: Check Java test reports
         run: python3 tests/test_reports.py
+      - name: Compare Unsafe behavior with OpenJDK and check Java 8 monitors and class definition
+        run: python3 tests/unsafe.py
       - name: Compare JIT output with OpenJDK and verify machine code ran
         run: python3 tests/jit.py
       - name: Check concurrent initialization, heap access and Full GC

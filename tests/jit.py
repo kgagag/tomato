@@ -22,6 +22,17 @@ def check_stats(stderr):
     return counts
 
 
+def check_deep_calls(stderr):
+    if "executed method ExceptionProbe.deep(" not in stderr or not re.search(
+            r"executed method ExceptionProbe\.level7\(.* exit=return", stderr):
+        raise SystemExit("Expected separate compiled entries for deep and level7")
+    misses = re.findall(r"fallback count=(\d+) \w+ invokestatic ExceptionProbe\.(?:deep|level\d+)\(", stderr)
+    if sum(map(int, misses)) > 1:
+        raise SystemExit("Repeated fallback at the inlining limit")
+    if "count=1 guard idiv ExceptionProbe.level7(" not in stderr:
+        raise SystemExit("Expected one division fallback in the linked method")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tomato", type=Path, default=ROOT / "bin/tomato")
@@ -33,7 +44,10 @@ def main():
                         SOURCE.with_name("CacheProbe.java"), SOURCE.with_name("HeapProbe.java"),
                         SOURCE.with_name("AllocationProbe.java"), SOURCE.with_name("BranchProbe.java"),
                         SOURCE.with_name("RecursionProbe.java"), SOURCE.with_name("CallProbe.java"),
-                        SOURCE.with_name("OptimizationProbe.java"), SOURCE.with_name("InitProbe.java")], check=True)
+                        SOURCE.with_name("OptimizationProbe.java"), SOURCE.with_name("InitProbe.java"),
+                        SOURCE.with_name("DirectCallProbe.java"), SOURCE.with_name("ExceptionProbe.java"),
+                        SOURCE.with_name("TieredProbe.java"), SOURCE.with_name("GuardProbe.java"),
+                        SOURCE.with_name("CollectionProbe.java"), SOURCE.with_name("ArrayTypeProbe.java")], check=True)
         classes = sorted(p.name for p in Path(temp).glob("*.class"))
         subprocess.run(["jar", "cfe", jar, "JitProbe", *classes], cwd=temp, check=True)
 
@@ -62,13 +76,14 @@ def main():
             raise SystemExit(f"Unexpected cumulative snapshots: {snapshots}")
         if not counts["budget"] or not counts["loop_ends"]:
             raise SystemExit("Expected both budget exits and completed loops")
-        for detail in ("rejected synchronized JitProbe.locked", "rejected exception-table JitProbe.caught",
+        for detail in ("rejected synchronized JitProbe.locked", "executed method JitProbe.caught",
                        "guard idiv GenericProbe$Scale.divide(II)I pc=", "guard iastore HeapProbe.nested",
                        "unsupported invokevirtual", "JitProbe.once(I)V loop="):
             if detail not in stats.stderr:
                 raise SystemExit(f"Missing JIT stats: {detail}")
         final = stats.stderr.split("[jit-stats] final ")[-1]
-        for label, key in [("hot", "executions"), ("opcode", "fallbacks"), ("fallback", "fallbacks")]:
+        for label, key in [("hot", "executions"), ("returned", "returns"),
+                           ("opcode", "fallbacks"), ("fallback", "fallbacks")]:
             values = re.findall(rf"\[jit-stats\] {label} count=(\d+)", final)
             if sum(map(int, values)) != counts[key]:
                 raise SystemExit(f"Incorrect JIT totals for {label}")
@@ -81,7 +96,7 @@ def main():
             if hits.count(("method", name)) != 1:
                 raise SystemExit(f"Expected a single compiled entry for {name}, saw {hits}")
         if ("loop", "once") not in hits or any(
-                ("method", m) in hits for m in ("once", "locked", "caught", "main")):
+                ("method", m) in hits for m in ("once", "locked", "main")):
             raise SystemExit(f"Unexpected loop or fallback behavior: {hits}")
         library = re.findall(r"\[jit\] executed method LibraryProbe\.(\w+)\(", jit.stderr)
         for name in ("sum", "lookup", "append", "scan", "unit"):
@@ -114,6 +129,18 @@ def main():
         if not re.search(r"fallback count=(?:[2-9]|[1-9]\d+) guard newarray AllocationProbe\.pressure", alloc.stderr):
             raise SystemExit("Expected allocation pressure to return to the interpreter before GC")
         print("AllocationProbe passed, class identity, two receiver types, array stores and GC verified")
+
+        subprocess.run(["jar", "cfe", jar, "ArrayTypeProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        for options in (["-Xint"], ["-Xjit"], ["-Xjit-tiered", "-Xjit-sync"], ["-Xjit-tiered"]):
+            result = run(vm, *options, "-Xjit-threshold=3", "-Xmx2m", "-verbose:jit", "-Xjit-stats")
+            if result.stdout != expected:
+                raise SystemExit(f"ArrayTypeProbe mismatch {options}: {result.stdout!r}")
+            if "-Xjit" in options or "-Xjit-sync" in options:
+                for method in ("cast", "replace"):
+                    if not re.search(rf"executed method ArrayTypeProbe\.{method}\(.* exit=return", result.stderr):
+                        raise SystemExit(f"Missing compiled ArrayTypeProbe.{method} {options}")
+        print("ArrayTypeProbe passed, covariant arrays, stores, casts, clone and partial copies verified")
 
         subprocess.run(["jar", "cfe", jar, "BranchProbe", *classes], cwd=temp, check=True)
         for args in [(), ("primed",)]:
@@ -188,10 +215,58 @@ def main():
         optimized = run(*flags)
         if run(vm, "-Xint").stdout != expected or optimized.stdout != expected:
             raise SystemExit("OptimizationProbe output mismatch")
-        for method in ("accumulate", "update", "twice", "move"):
+        for method in ("accumulate", "update", "twice", "move", "cast", "type"):
             if not re.search(rf"executed method OptimizationProbe\.{method}\(.* exit=return", optimized.stderr):
                 raise SystemExit(f"Expected compiled return for OptimizationProbe.{method}")
         print("OptimizationProbe passed, inheritance, mutable statics, bounds and array copies verified")
+
+        subprocess.run(["jar", "cfe", jar, "DirectCallProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        direct = run(*flags)
+        startup = run(vm, "-Xjit-startup", *flags[2:])
+        if any(r.stdout != expected for r in (run(vm, "-Xint"), direct, startup)):
+            raise SystemExit("DirectCallProbe output mismatch")
+        for method in ("DirectCallProbe.read", "DirectCallProbe.element", "DirectCallProbe.lookup",
+                       "DirectCallProbe.update", "DirectCallProbe.narrow",
+                       "DirectCallProbe.identity", "DirectCallProbe.hash",
+                       "DirectCallProbe.accepts", "DirectCallProbe.assignable",
+                       "java/util/concurrent/ConcurrentHashMap.tabAt"):
+            for result in (direct, startup):
+                if not re.search(rf"executed method {re.escape(method)}\(.* exit=return", result.stderr):
+                    raise SystemExit(f"Expected compiled return for {method} in {result.args[1]}")
+        # The first call can come from locale initialization with an unrelated key type.
+        for result in (direct, startup):
+            completed = re.search(r"returned count=(\d+) java/util/concurrent/ConcurrentHashMap\.get\(", result.stderr)
+            if not completed or int(completed.group(1)) < 128:
+                raise SystemExit(f"Expected 128 compiled map reads in {result.args[1]}")
+        if "fallback count=1 guard aastore DirectCallProbe.update(" not in direct.stderr:
+            raise SystemExit("Expected one fallback on the out-of-bounds write")
+        print("DirectCallProbe passed, volatile reads, wide arguments, narrow result and fallback verified")
+
+        subprocess.run(["jar", "cfe", jar, "ExceptionProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        if run(vm, "-Xint").stdout != expected:
+            raise SystemExit("ExceptionProbe interpreter output mismatch")
+        for mode in ("-Xjit", "-Xjit-startup"):
+            probe = run(vm, mode, *flags[2:])
+            if probe.stdout != expected:
+                raise SystemExit(f"ExceptionProbe {mode} lost a local or repeated a write")
+            check_stats(probe.stderr)
+            check_deep_calls(probe.stderr)
+            for name in ("caught", "outer", "rethrow", "read", "byClass", "byInterface"):
+                if not re.search(rf"executed method ExceptionProbe\.{name}\(.* exit=return", probe.stderr):
+                    raise SystemExit(f"Missing compiled return for ExceptionProbe.{name}")
+            for detail in ("count=1 guard ldiv ExceptionProbe$Changed.get(",
+                           "count=2 guard iaload ExceptionProbe.inner(",
+                           "count=1 guard idiv ExceptionProbe.caught(",
+                           "count=1 guard idiv ExceptionProbe.rethrow("):
+                if detail not in probe.stderr:
+                    raise SystemExit(f"Missing exception fallback: {detail}")
+            for method in ("byClass", "byInterface", "read"):
+                misses = re.findall(rf"fallback count=(\d+) guard invoke\w+ ExceptionProbe\.{method}\(", probe.stderr)
+                if not misses or sum(map(int, misses)) > 4:
+                    raise SystemExit(f"Failed to adapt to the new receiver in {method}")
+        print("ExceptionProbe passed, handler locals, nested calls, finally, rethrow and receiver changes verified")
 
         subprocess.run(["jar", "cfe", jar, "InitProbe", *classes], cwd=temp, check=True)
         expected = run("java", "-Xint").stdout
@@ -225,6 +300,87 @@ def main():
         if single.stdout != expected.stdout or counts["evicted"] != counts["compiled"] - 1:
             raise SystemExit("CLOCK failed with a single cache slot")
         print("CacheProbe passed, hot method kept, evicted method and loop recompiled")
+
+        # Reuse the existing probes with both tiers enabled and compare every line.
+        for name in ("JitProbe", "AllocationProbe", "BranchProbe", "RecursionProbe", "CallProbe",
+                     "OptimizationProbe", "DirectCallProbe", "ExceptionProbe", "InitProbe", "CacheProbe"):
+            subprocess.run(["jar", "cfe", jar, name, *classes], cwd=temp, check=True)
+            expected = run("java", "-Xint").stdout
+            extra = ("-Xjit-stats", "-verbose:jit") if name == "ExceptionProbe" else ()
+            candidate = run(vm, "-Xjit-tiered", "-Xjit-sync", "-Xjit-threshold=3", "-Xmx64m", *extra)
+            if candidate.stdout != expected:
+                raise SystemExit(f"Tiered JIT mismatch in {name}")
+            if name == "ExceptionProbe":
+                check_deep_calls(candidate.stderr)
+                if "promoted ExceptionProbe.construct(" not in candidate.stderr:
+                    raise SystemExit("Missing optimized constructor calls")
+                misses = re.findall(r"fallback count=(\d+) \w+ invokespecial ExceptionProbe\$(?:Base|Parent)\.<init>", candidate.stderr)
+                if sum(map(int, misses)) > 2:
+                    raise SystemExit("Repeated fallback on super() with a known receiver")
+        print("Tiered JIT passed all 10 existing Java entry points")
+
+        subprocess.run(["jar", "cfe", jar, "GuardProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        for options in (["-Xjit"], ["-Xjit-tiered", "-Xjit-sync"], ["-Xjit-tiered"]):
+            result = run(vm, *options, "-Xjit-threshold=3", "-Xmx2m", "-verbose:jit", "-verbose:gc")
+            if result.stdout != expected or "[Full GC #" not in result.stderr:
+                raise SystemExit(f"GuardProbe output or GC mismatch {options}: {result.stdout!r}")
+            if "-Xjit-sync" in options:
+                for name in ("repeat", "indexed", "nested", "resume", "walk", "traverse", "scan", "readList", "locate"):
+                    if f"promoted GuardProbe.{name}(" not in result.stderr:
+                        raise SystemExit(f"Missing optimized loop in GuardProbe.{name}")
+                if "continued GuardProbe.resume(" not in result.stderr:
+                    raise SystemExit("Expected loop re-entry after the interpreted call")
+        print("GuardProbe passed, iterators, cursor recovery, dispatch, bounds and GC re-entry verified")
+
+        subprocess.run(["jar", "cfe", jar, "CollectionProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint", "-Xmx16m").stdout
+        for options in (["-Xjit"], ["-Xjit-tiered", "-Xjit-sync"], ["-Xjit-tiered"]):
+            result = run(vm, *options, "-Xjit-threshold=3", "-Xmx8m", "-verbose:jit", "-Xjit-stats")
+            if result.stdout != expected or "Exception in thread" in result.stderr:
+                raise SystemExit(f"CollectionProbe mismatch {options}: {result.stdout!r}")
+            check_stats(result.stderr)
+            if "-Xjit-sync" in options:
+                for entry in ("method CollectionProbe$Counter.add(", "method CollectionProbe$Counter.nested(",
+                              "loop CollectionProbe.loop(", "method CollectionProbe$Parent.apply("):
+                    if "executed " + entry not in result.stderr:
+                        raise SystemExit(f"CollectionProbe missing compiled {entry}")
+                misses = re.findall(r"fallback count=(\d+) \w+ invokevirtual CollectionProbe\$Parent.apply\(", result.stderr)
+                if sum(map(int, misses)) > 8:
+                    raise SystemExit("Cold virtual target repeatedly fell back after resolution")
+        print("CollectionProbe passed, virtual dispatch, synchronized calls, CAS, resize and OSR verified")
+
+        # Use deterministic thresholds for coverage. Also run the real worker.
+        subprocess.run(["jar", "cfe", jar, "TieredProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        tiered = [vm, "-Xjit-tiered", "-Xjit-threshold=3", "-Xmx2m",
+                  "-Xjit-stats", "-verbose:jit", "-verbose:gc"]
+        for extra in (["-Xjit-sync"], [], ["-Xjit-sync", "-Xjit-cache-entries=1"]):
+            result = run(*tiered, *extra)
+            if result.stdout != expected:
+                raise SystemExit(f"Tiered result mismatch {extra}: {result.stdout!r}")
+            check_stats(result.stderr)
+            if "[Full GC #" not in result.stderr:
+                raise SystemExit("Expected GC while a compiled caller is suspended")
+            if extra == ["-Xjit-sync"]:
+                for detail in ("continued TieredProbe.outer(", "executed method TieredProbe.leaf(",
+                               "promoted TieredProbe.aggregate(", "guard ldiv TieredProbe.transform(",
+                               "promoted TieredProbe.sum(",
+                               "count=1 guard monitorenter TieredProbe.lockedDivide(",
+                               "count=1 guard idiv TieredProbe.lockedDivide(",
+                               "continued TieredProbe.descend(", "link-miss depth count=",
+                               "rejected synchronized TieredProbe.middle("):
+                    if detail not in result.stderr:
+                        raise SystemExit(f"Missing tiered path: {detail}")
+                if not re.search(r"executed method TieredProbe\.capture\(.* exit=return", result.stderr):
+                    raise SystemExit("Expected compiled lambda capture")
+                if not re.search(r"tier .*shared=[1-9]", result.stderr):
+                    raise SystemExit("No compiled entry shared across threads")
+                if not re.search(r"bridge continued=[1-9]\d* typed=[1-9]\d*", result.stderr):
+                    raise SystemExit("Expected typed compiled calls and resumed machine code")
+            elif not extra and "promoted " not in result.stderr:
+                raise SystemExit("Background compilation did not publish an optimized method")
+        print("TieredProbe passed, Java calls, typed ABI, GC, exceptions and eviction verified")
 
 
 if __name__ == "__main__":

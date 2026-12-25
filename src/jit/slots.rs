@@ -2,8 +2,8 @@
 use crate::common::value::StackFrameValue as Java;
 use cranelift_codegen::ir::{types::*, Type};
 
-pub(super) const SLOTS: usize = 256;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) const SLOTS: usize = 512;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
     Int,
     Long,
@@ -66,4 +66,26 @@ pub(super) fn pack(v: Java) -> u64 {
         Java::Reference(id) => id as u64,
         _ => v.int_value().unwrap_or(0) as u64,
     }
+}
+
+// Java 栈中 long/double 是一个值，在局部变量表里占两个位置。
+pub(super) fn arguments(args: &[Java], input: &[Kind], slots: &mut [u64]) -> bool {
+    let mut i = 0;
+    for &arg in args {
+        let Some(kind) = Kind::of(arg) else {
+            return false;
+        };
+        if input.get(i) != Some(&kind) {
+            return false;
+        }
+        slots[i] = pack(arg);
+        i += 1;
+        if kind.wide() {
+            if input.get(i) != Some(&Tail) {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    input[i..].iter().all(|&k| k == Empty)
 }

@@ -1,9 +1,10 @@
 // Spring Boot 2 JarLauncher 使用 BOOT-INF/classes 和一组独立的依赖 JAR。
 // 把它们交给现有的类加载器，JDK 也能按相同顺序枚举重名的 Spring 配置文件。
+use crate::classloader::zip_reader::ZipReader;
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{self, BufReader, Read},
+    io::{self, Read},
     path::{Component, Path, PathBuf},
 };
 use zip::ZipArchive;
@@ -51,7 +52,7 @@ fn invalid(message: &str) -> io::Error {
 }
 
 pub(crate) fn unpack(path: &str) -> io::Result<(BootJar, Directory)> {
-    let mut jar = ZipArchive::new(BufReader::new(File::open(path)?))?;
+    let mut jar = ZipArchive::new(ZipReader::new(File::open(path)?))?;
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -113,7 +114,7 @@ pub(crate) fn unpack(path: &str) -> io::Result<(BootJar, Directory)> {
         }
         let dest = dir.0.join(file);
         io::copy(&mut entry, &mut File::create_new(&dest)?)?;
-        let lib = ZipArchive::new(BufReader::new(File::open(&dest)?))?;
+        let lib = ZipArchive::new(ZipReader::new(File::open(&dest)?))?;
         for class in lib.file_names().filter(|n| n.ends_with(".class")) {
             app.classes
                 .entry(class.to_owned())

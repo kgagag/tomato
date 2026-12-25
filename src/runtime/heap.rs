@@ -23,6 +23,8 @@ pub const DEFAULT_HEAP_SIZE: usize = 4 * 1024 * 1024;
 pub(crate) const OBJECT_HEADER_SIZE: u32 = 8;
 pub(crate) const ARRAY_HEADER_SIZE_BASIC: u32 = 8;
 pub(crate) const ARRAY_HEADER_SIZE_REFERENCE: u32 = 12;
+// 类编号从 0 开始。只有分配时元素类还未加载的数组才按名称查找。
+pub(crate) const UNRESOLVED_COMPONENT: u32 = u32::MAX;
 // 标记位定义
 pub(crate) const OBJECT_FLAG: u8 = 0b10000000;
 //引用类型数组
@@ -80,7 +82,9 @@ pub struct SharedHeap {
     pool: Mutex<Pool>,
     pub(crate) fields: Mutex<HashMap<u32, Vec<u32>>>,
     str_pool: Mutex<HashMap<Vec<u16>, u32>>,
-    pub(crate) class_pool: Mutex<HashMap<String, u32>>,
+    pub(crate) class_pool: Mutex<HashMap<Arc<str>, u32>>,
+    // Class 镜像是常驻 GC 根，反射查询可直接按对象编号取内部类名。
+    mirror_names: Mutex<HashMap<u32, Arc<str>>>,
     collector: Mutex<Option<Collector>>,
     pub(crate) collections: AtomicUsize,
     // 仅记录分配数组时尚无 class ID 的引用类型，避免丢失数组元素类型。
@@ -88,6 +92,7 @@ pub struct SharedHeap {
     // 按 FileDescriptor 对象 ID 共享文件位置。堆释放时一并关闭未显式关闭的文件。
     // UnixNativeDispatcher.open 返回整数，构造 FileDescriptor 之前即可使用。
     pub(crate) nio_files: Mutex<HashMap<i32, std::fs::File>>,
+    pub(crate) nio_dirs: Mutex<HashMap<i64, std::fs::ReadDir>>,
     pub(crate) files: Mutex<HashMap<u32, std::fs::File>>,
     pub(crate) archives: Mutex<HashMap<u32, crate::native::native_zipfile::Archive>>,
     pub(crate) zip_streams: Mutex<HashMap<u32, crate::native::native_zip::Stream>>,
@@ -606,8 +611,16 @@ impl Heap {
         }
     }
 
+    #[inline]
     fn header(&self, id: u32) -> u64 {
         self.word64(self.address(id as usize)).load(Acquire)
+    }
+
+    // 对象头的高 32 位在数组中是长度，只有普通对象才返回类编号。
+    #[inline]
+    pub(crate) fn instance_class(&self, id: u32) -> Option<u32> {
+        let header = self.header(id);
+        (header as u8 == OBJECT_FLAG).then_some((header >> 32) as u32)
     }
 
     pub fn is_array(&self, id: usize) -> bool {
@@ -627,6 +640,15 @@ impl Heap {
         let class = (header as u8 == REFERENCE_ARRAY_FLAG)
             .then(|| self.read(self.address(id as usize) + 8, 4) as u32);
         (class, (header >> 16) as u8, (header >> 8) as u8)
+    }
+
+    pub(crate) fn unresolved_component(&self, id: u32) -> Result<String, Throwable> {
+        self.unresolved_components
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| JvmError::class_format("array", "Missing component type", None).into())
     }
 
     pub fn put_basic_array_element(&self, id: u32, index: usize, value: u64) {
@@ -663,7 +685,28 @@ impl Heap {
         }
     }
 
-    pub(crate) fn copy_primitive_array(
+    // 只对整个有效载荷都按 32 位访问的数组建立视图，排除对象头和引用数组的类编号。
+    fn array_words32(&self, id: u32) -> &[AtomicU32] {
+        let entry = self.address_map[id as usize].load(Acquire);
+        let start = entry as u32 as usize / 8;
+        let size = (entry >> 32) as usize / 8;
+        let words = &self.memory[start + 1..start + size];
+        let header = self.memory[start].load(Acquire);
+        let skip = match header as u8 {
+            0 if primitive_width((header >> 16) as u8) <= 4 => 0,
+            REFERENCE_ARRAY_FLAG | REFERENCE_ARRAY_MULTI_FLAG => 1,
+            _ => unreachable!("Expected a narrow array"),
+        };
+        // SAFETY: 分配时已固定为 32 位原子单元，范围来自实际分配大小，起点按 8 字节对齐。
+        // 复制期间没有 GC 安全点，两端都用共享原子引用，允许同一数组重叠。
+        let data = unsafe {
+            std::slice::from_raw_parts(words.as_ptr().cast::<AtomicU32>(), words.len() * 2)
+        };
+        &data[skip..]
+    }
+
+    // 调用者已确认类型和范围。只有同一数组向右重叠时才需要倒序复制。
+    pub(crate) fn copy_array(
         &self,
         src: u32,
         src_pos: usize,
@@ -671,17 +714,60 @@ impl Heap {
         dst_pos: usize,
         len: usize,
     ) {
-        let width = primitive_width((self.header(src) >> 16) as u8) as usize;
-        let from = self.address(src as usize) + 8 + src_pos * width;
-        let to = self.address(dst as usize) + 8 + dst_pos * width;
+        if len == 0 || (src == dst && src_pos == dst_pos) {
+            return;
+        }
+        let reverse = src == dst && src_pos < dst_pos && dst_pos < src_pos + len;
+        let header = self.header(src);
+        let refs = header as u8 != 0;
+        let width = if refs {
+            4
+        } else {
+            primitive_width((header >> 16) as u8) as usize
+        };
+        let from = src_pos * width;
+        let to = dst_pos * width;
+        let bytes = len * width;
+        // 只合并两端对齐的完整字。零散的 byte/char 仍用原来的 CAS 保留相邻元素。
+        if width <= 4 && from.is_multiple_of(4) && to.is_multiple_of(4) && bytes.is_multiple_of(4) {
+            let source = &self.array_words32(src)[from / 4..(from + bytes) / 4];
+            let target = &self.array_words32(dst)[to / 4..(to + bytes) / 4];
+            let pairs = source.iter().zip(target);
+            let copy = |(a, b): (&AtomicU32, &AtomicU32)| {
+                if refs {
+                    b.store(a.load(Acquire), Release);
+                } else {
+                    b.store(a.load(Relaxed), Relaxed);
+                }
+            };
+            if reverse {
+                pairs.rev().for_each(copy);
+            } else {
+                pairs.for_each(copy);
+            }
+            return;
+        }
+        if width == 8 {
+            let a = self.address(src as usize) / 8 + 1 + src_pos;
+            let b = self.address(dst as usize) / 8 + 1 + dst_pos;
+            let source = &self.memory[a..a + len];
+            let target = &self.memory[b..b + len];
+            for i in 0..len {
+                let n = if reverse { len - i - 1 } else { i };
+                target[n].store(source[n].load(Relaxed), Relaxed);
+            }
+            return;
+        }
+        let from = self.address(src as usize) + 8 + from;
+        let to = self.address(dst as usize) + 8 + to;
         for i in 0..len {
-            let n = if to > from { len - i - 1 } else { i };
+            let n = if reverse { len - i - 1 } else { i };
             self.write(to + n * width, width, self.read(from + n * width, width));
         }
     }
 
     pub(crate) fn char_array(&self, id: u32) -> Option<Chars<'_>> {
-        if self.is_array(id as usize) || self.get_array_info(id) != (None, 5, 1) {
+        if !self.is_array(id as usize) || self.get_array_info(id) != (None, 5, 1) {
             return None;
         }
         Some(Chars {
@@ -774,7 +860,19 @@ impl Heap {
         self.class_pool.lock().unwrap().get(name).copied()
     }
     pub fn put_into_class_constant_pool(&self, name: String, id: u32) -> u32 {
-        *self.class_pool.lock().unwrap().entry(name).or_insert(id)
+        let name: Arc<str> = name.into();
+        *self
+            .class_pool
+            .lock()
+            .unwrap()
+            .entry(name.clone())
+            .or_insert_with(|| {
+                self.mirror_names.lock().unwrap().insert(id, name);
+                id
+            })
+    }
+    pub(crate) fn mirror_name(&self, id: u32) -> Option<Arc<str>> {
+        self.mirror_names.lock().unwrap().get(&id).cloned()
     }
     pub fn get_constant_string_pool(&self, units: &[u16]) -> Option<u32> {
         self.str_pool.lock().unwrap().get(units).copied()
@@ -813,6 +911,70 @@ impl Chars<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn array_copy_matches_copy_within_for_every_primitive_layout() {
+        const N: usize = 9;
+        let mut heap = Heap::with_limit(4096);
+        for atype in 4..=11 {
+            let id = heap.create_basic_array(atype, N as u32, 1).unwrap() as u32;
+            let mask = u64::MAX >> (64 - primitive_width(atype) * 8);
+            let values: [u64; N] = std::array::from_fn(|i| {
+                let n = i as u64;
+                if atype == 4 {
+                    n & 1
+                } else {
+                    (n * 0x0102_0304_0506_0708) & mask
+                }
+            });
+            for len in 0..=N {
+                for src in 0..=N - len {
+                    for dst in 0..=N - len {
+                        let mut expected = values;
+                        expected.copy_within(src..src + len, dst);
+                        for (i, value) in values.into_iter().enumerate() {
+                            heap.put_basic_array_element(id, i, value);
+                        }
+                        heap.copy_array(id, src, id, dst, len);
+                        let actual: [u64; N] =
+                            std::array::from_fn(|i| heap.get_basic_array_element(id, i).1.unwrap());
+                        assert_eq!(
+                            expected, actual,
+                            "type={atype} src={src} dst={dst} len={len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_published_class_mirror_has_a_cached_name() {
+        let heap = Heap::with_limit(256);
+        assert_eq!(heap.put_into_class_constant_pool("A".into(), 1), 1);
+        assert_eq!(heap.put_into_class_constant_pool("A".into(), 2), 1);
+        assert_eq!(heap.mirror_name(1).as_deref(), Some("A"));
+        assert!(heap.mirror_name(2).is_none());
+        assert_eq!(heap.get_constant_pool_class("A"), Some(1));
+    }
+
+    #[test]
+    fn string_view_only_accepts_one_dimensional_char_arrays() {
+        let mut heap = Heap::with_limit(512);
+        let id = heap.create_basic_array(5, 3, 1).unwrap() as u32;
+        for (i, unit) in [0x4e2d, 0xd83c, 0xdf45].into_iter().enumerate() {
+            heap.put_basic_array_element(id, i, unit);
+        }
+        let text = heap.char_array(id).unwrap();
+        assert_eq!(text.iter().collect::<Vec<_>>(), [0x4e2d, 0xd83c, 0xdf45]);
+        assert_eq!(text.get(3), None);
+        let bytes = heap.create_basic_array(8, 3, 1).unwrap() as u32;
+        let matrix = heap.create_reference_array(0, 1, 2, 5).unwrap() as u32;
+        let object = heap.create_object(&Class::new()).unwrap() as u32;
+        for other in [bytes, matrix, object] {
+            assert!(heap.char_array(other).is_none());
+        }
+    }
 
     #[test]
     fn jit_allocation_returns_before_filling_the_heap() {

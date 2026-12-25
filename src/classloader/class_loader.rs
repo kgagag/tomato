@@ -6,6 +6,7 @@ use crate::classfile::class::FieldInfo;
 use crate::classfile::class::{AttributeInfo, BootstrapMethod};
 use crate::classfile::class::{Class, InitState};
 use crate::classfile::class::{FieldAccessFlag, MethodAccessFlag, MethodIndex, MethodInfo};
+use crate::classloader::zip_reader::ZipReader;
 use crate::common::error::JvmError;
 use crate::common::error::Throwable;
 use crate::common::param::DataType;
@@ -21,7 +22,6 @@ use linked_hash_map::LinkedHashMap;
 use std::collections::HashMap;
 use std::env;
 use std::io;
-use std::io::BufReader;
 use std::io::Cursor;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -88,12 +88,12 @@ pub(crate) fn parse_field_descriptor(descriptor: &str) -> Result<DataType, Throw
 }
 
 thread_local! {
-    static ARCHIVE_CACHE: Mutex<HashMap<String, ZipArchive<BufReader<std::fs::File>>>> = Mutex::new(HashMap::new());
+    static ARCHIVE_CACHE: Mutex<HashMap<String, ZipArchive<ZipReader>>> = Mutex::new(HashMap::new());
 }
 
 fn with_archive<T>(
     jar_path: &str,
-    read: impl FnOnce(&mut ZipArchive<BufReader<std::fs::File>>) -> Option<T>,
+    read: impl FnOnce(&mut ZipArchive<ZipReader>) -> Option<T>,
 ) -> Option<T> {
     ARCHIVE_CACHE.with(|cache| {
         let mut cache_lock = cache.lock().unwrap();
@@ -103,7 +103,7 @@ fn with_archive<T>(
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let file = std::fs::File::open(jar_path).ok()?;
-                let reader = BufReader::new(file);
+                let reader = ZipReader::new(file);
                 let zip_archive = ZipArchive::new(reader).ok()?;
                 entry.insert(zip_archive)
             }

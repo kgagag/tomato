@@ -18,7 +18,7 @@ pub struct MethodIndex {
     pub method_id: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum InvocationKind {
     Virtual,
     Interface,
@@ -41,6 +41,12 @@ pub(crate) struct ParameterLayout {
 
 #[derive(Debug, Default)]
 pub(crate) struct Resolution {
+    // 声明按常量池解析，分派还必须区分调用种类和实际类型。
+    pub(crate) dispatch: HashMap<(usize, InvocationKind, u32), MethodIndex>,
+    // 只缓存已由解释器成功链接并初始化的 Lambda 类。
+    pub(crate) lambdas: HashMap<(u16, usize), usize>,
+    // 同一常量池项可以被多条字节码复用，优化决策按方法和指令位置统计。
+    pub(crate) profiles: HashMap<(u16, usize), crate::jit::profile::Receivers>,
     // 按调用方的常量池下标，缓存声明方法的位置。
     pub(crate) resolved_methods: Vec<Option<MethodIndex>>,
     pub(crate) parameter_layouts: Vec<Option<Box<ParameterLayout>>>,

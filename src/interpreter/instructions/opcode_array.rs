@@ -6,7 +6,10 @@ use crate::{
         stack_frame::StackFrame,
         value::StackFrameValue,
     },
-    runtime::{heap::Heap, metaspace::Metaspace},
+    runtime::{
+        heap::{Heap, UNRESOLVED_COMPONENT},
+        metaspace::Metaspace,
+    },
 };
 
 pub(crate) fn checked_length(length: i32) -> Result<u32, Throwable> {
@@ -133,14 +136,22 @@ fn allocate_array(
     if depth == 1 && atype != 12 {
         return heap.alloc(stack, space).basic_array(atype, len, depth);
     }
-    let class_id = name.and_then(|n| space.class_map.read().unwrap().get(n).copied());
-    let array = heap.alloc(stack, space).reference_array(
-        class_id.unwrap_or(0) as u32,
-        len,
-        depth,
-        atype,
-    )?;
-    if let (Some(name), None) = (name, class_id) {
+    let Some(name) = name else {
+        return heap
+            .alloc(stack, space)
+            .reference_array(0, len, depth, atype);
+    };
+    let class_id = space
+        .class_map
+        .read()
+        .unwrap()
+        .get(name)
+        .map(|&id| id as u32)
+        .unwrap_or(UNRESOLVED_COMPONENT);
+    let array = heap
+        .alloc(stack, space)
+        .reference_array(class_id, len, depth, atype)?;
+    if class_id == UNRESOLVED_COMPONENT {
         heap.unresolved_components
             .lock()
             .unwrap()

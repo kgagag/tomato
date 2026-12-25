@@ -5,9 +5,9 @@ use super::{
     Cached, MethodIndex, State,
 };
 use crate::{
-    classfile::class::{Class, ConstantPoolInfo as Cp, FieldAccessFlag as Flag},
+    classfile::class::{Class, ConstantPoolInfo as Cp, FieldAccessFlag as Flag, InvocationKind},
     common::param::DataType,
-    interpreter::instructions::opcode_instanceof,
+    interpreter::instructions::{opcode_field, opcode_instanceof},
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 
@@ -17,13 +17,20 @@ pub(super) struct Runtime<'a> {
     pub memory: *const std::sync::atomic::AtomicU64,
     pub map: *const std::sync::atomic::AtomicU64,
     pub count: usize,
+    pub definitions: &'a std::sync::atomic::AtomicUsize,
 
+    pub thread_object: u32,
+    pub resume: u32,
     pub recursion_left: u32,
     pub calls_left: u32,
     pub cache: &'a [Cached],
     pub methods: &'a [Vec<State>],
     pub pending: Vec<Pending<'a>>,
     pub links_left: usize,
+    pub active: [Option<super::calls::Active<'a>>; super::MAX_LINKS],
+    pub typed_calls: u64,
+    pub missed: Option<&'static str>,
+    pub promote: Option<usize>,
     pub space: &'a Metaspace,
     pub operations: &'a [Operation],
 }
@@ -34,41 +41,123 @@ impl<'a> Runtime<'a> {
             memory: heap.jit_memory(),
             map: heap.address_map.as_ptr(),
             count: heap.address_map.len(),
+            definitions: &space.definitions,
 
+            thread_object: 0,
+            resume: 0,
             recursion_left: 0,
             calls_left: 32_768,
             cache: &[],
             methods: &[],
             pending: Vec::new(),
             links_left: 0,
+            active: [None; super::MAX_LINKS],
+            typed_calls: 0,
+            missed: None,
+            promote: None,
             space,
             operations,
         }
     }
 }
 
+// 缓存静态字段的存储位置，每次执行 getstatic 仍读当前值。
+pub(super) type StaticField =
+    std::sync::Arc<std::sync::Mutex<crate::common::value::StackFrameValue>>;
+
+pub(super) enum CallTarget {
+    Fixed(MethodIndex),
+    Dispatch {
+        caller: usize,
+        index: usize,
+        kind: InvocationKind,
+    },
+}
+
+impl CallTarget {
+    fn resolve(&self, space: &Metaspace, heap: &Heap, receiver: u32) -> Option<MethodIndex> {
+        let (caller, index, kind) = match *self {
+            Self::Fixed(target) => return Some(target),
+            Self::Dispatch {
+                caller,
+                index,
+                kind,
+            } => (caller, index, kind),
+        };
+        // 类型检查未通过也可能是 null 或失效引用，读对象头前必须先检查地址表。
+        let entry = heap.address_map.get(receiver as usize)?;
+        if receiver == 0 || entry.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return None;
+        }
+        let class = heap.instance_class(receiver)?;
+        let layout = space
+            .classes
+            .cache(caller)
+            .parameter_layouts
+            .get(index)?
+            .as_ref()?;
+        let matches = |(op, id, target)| (kind == op && id == class).then_some(target);
+        layout
+            .last_call
+            .and_then(matches)
+            .or_else(|| layout.previous_call.and_then(matches))
+            .or_else(|| {
+                space
+                    .classes
+                    .cache(caller)
+                    .dispatch
+                    .get(&(index, kind, class))
+                    .copied()
+            })
+    }
+}
+
 pub(super) enum Operation {
-    Call(MethodIndex, Box<[Kind]>, Option<Kind>),
+    Link(MethodIndex, Box<[Kind]>),
+    Call(CallTarget, Box<[Kind]>, Option<Kind>),
     Object(usize),
+    Lambda(usize),
     BasicArray(u8),
-    ReferenceArray { class: u32, rank: u8, atype: u8 },
+    ReferenceArray {
+        class: u32,
+        rank: u8,
+        atype: u8,
+    },
     ArrayStore,
     Subclass(usize),
     ArrayCopy,
+    GetClass,
+    Monitor {
+        enter: bool,
+    },
+    ReadReference,
+    AtomicWrite {
+        name: Box<str>,
+        kind: Kind,
+        cas: bool,
+    },
+    TypeQuery {
+        instance: bool,
+    },
     Descriptor(String),
+    ArrayDescriptor(u8, u8, Option<Box<str>>),
     Cast(String),
     InstanceOf(String),
-    Static(usize, String),
+    Static(StaticField),
+    WriteStatic(StaticField, Kind, String),
 }
 
 pub(super) enum Field {
-    Static(usize, String),
+    Static(StaticField),
+    WriteStatic(StaticField, String),
     Instance {
         owner: usize,
         instance_size: u32,
         offset: u32,
         ty: DataType,
         reference_write: Option<String>,
+        final_ref: bool,
+        volatile: bool,
     },
 }
 
@@ -93,17 +182,25 @@ impl Field {
         op: u8,
         constructor: bool,
     ) -> Option<(Self, Kind)> {
-        if op == 0xb2 {
+        if matches!(op, 0xb2 | 0xb3) {
             let (id, name) = classes.cache(caller.id).static_fields.get(&index)?;
             let owner = classes.get(*id)?;
             let field = owner.field_info.get(name.as_ref())?;
-            if !owner.init.initialized() || Flag::Volatile.is_set(field.access_flag) {
+            if !owner.init.initialized() {
                 return None;
             }
-            return Some((
-                Self::Static(*id, name.to_string()),
-                Kind::descriptor(&field.descriptor)?,
-            ));
+            let k = Kind::descriptor(&field.descriptor)?;
+            if op == 0xb3 {
+                if Flag::Final.is_set(field.access_flag) || Flag::Volatile.is_set(field.access_flag)
+                {
+                    return None;
+                }
+                return Some((
+                    Self::WriteStatic(field.value.clone(), field.descriptor.clone()),
+                    k,
+                ));
+            }
+            return Some((Self::Static(field.value.clone()), k));
         }
         let Cp::Fieldref(owner, sig) = caller.constant_pool.get(index as usize)? else {
             return None;
@@ -145,6 +242,7 @@ impl Field {
         {
             return None;
         }
+        // 实例字段读写均使用原子指令，窄字段写入用 CAS 保留相邻字节。
         let write = op == 0xb5;
         let flags = field.access_flag;
         let kind = Kind::descriptor(desc)?;
@@ -152,7 +250,8 @@ impl Field {
             constructor && owner == &caller.class_name && caller.field_info.contains_key(name);
         if &field.descriptor != desc
             || Flag::Static.is_set(flags)
-            || Flag::Volatile.is_set(flags)
+            // 等待和阻塞状态由线程表维护，不能只读堆里的字段。
+            || opcode_field::is_thread_status(&declaring.class_name, name)
             || write && Flag::Final.is_set(flags) && !own_init
         {
             return None;
@@ -164,16 +263,46 @@ impl Field {
                 offset: field.offset,
                 ty: field.data_type.clone(),
                 reference_write: (write && kind == Kind::Ref).then(|| desc.clone()),
+                final_ref: kind == Kind::Ref && Flag::Final.is_set(flags),
+                volatile: Flag::Volatile.is_set(flags),
             },
             kind,
         ))
     }
 }
 
+// 首次创建 Class 镜像可能触发类初始化，机器码只复用已有的镜像。
+pub(super) fn cached_class(heap: &Heap, space: &Metaspace, id: u32) -> Option<u32> {
+    if id == 0 {
+        return None;
+    }
+    if let Some(class) = heap.instance_class(id) {
+        return heap.get_constant_pool_class(&space.classes[class as usize].class_name);
+    }
+    let name = opcode_instanceof::reference_name(id, heap, space).ok()?;
+    heap.get_constant_pool_class(&name)
+}
+
 impl Operation {
-    fn apply(&self, heap: &mut Heap, space: &Metaspace, id: u32, slots: &[u64]) -> Option<u64> {
+    fn apply(
+        &self,
+        heap: &mut Heap,
+        space: &Metaspace,
+        id: u32,
+        slots: &[u64],
+        thread: u32,
+    ) -> Option<u64> {
         match self {
-            Self::Call(..) => unreachable!("handled by Runtime::call"),
+            Self::Link(..) | Self::Call(..) => unreachable!("handled by Runtime::call"),
+            Self::Lambda(id) => {
+                let object = heap.jit_alloc(space).object(*id).ok()? as u32;
+                for (field, &bits) in space.classes[*id].field_info.values().zip(slots) {
+                    let value = Kind::descriptor(&field.descriptor)?.unpack(bits);
+                    opcode_field::write_value(heap, object, field.offset, &field.data_type, value)
+                        .ok()?;
+                }
+                Some(object as u64)
+            }
             Self::Object(class) => Some(heap.jit_alloc(space).object(*class).ok()? as u64),
             Self::BasicArray(atype) => {
                 let len = u32::try_from(id as i32).ok()?;
@@ -194,25 +323,52 @@ impl Operation {
                 }
                 Some(0)
             }
+            Self::TypeQuery { instance } => {
+                crate::native::native_class::type_query(id, slots[0] as u32, *instance, heap, space)
+                    .ok()
+                    .map(u64::from)
+            }
+            Self::ReadReference => {
+                crate::native::native_unsafe::read_array_reference(heap, id, slots[0])
+            }
+            Self::AtomicWrite { name, kind, cas } => {
+                let offset = u32::try_from(slots[0]).ok()?;
+                let expected = cas.then(|| kind.unpack(slots[1]));
+                let new = kind.unpack(slots[if *cas { 2 } else { 1 }]);
+                let result = crate::native::native_unsafe::atomic_write(
+                    heap, space, id, offset, name, expected, new,
+                )
+                .ok()?;
+                // CAS 未命中也是正常执行，不能让解释器重试。
+                Some(u64::from(result.unwrap_or(false)))
+            }
+            Self::GetClass => cached_class(heap, space, id).map(u64::from),
+            Self::Monitor { enter } => {
+                if id == 0 || thread == 0 {
+                    return None;
+                }
+                // 无竞争和同线程重入复用解释器的锁表。等待前必须回退，才能交出 GC 根。
+                if *enter {
+                    space.threads.try_enter(thread, id).then_some(0)
+                } else {
+                    space.threads.exit(thread, id).ok().map(|_| 0)
+                }
+            }
             Self::ArrayCopy => {
                 let (src, src_pos) = (slots[0] as u32, slots[1] as i32);
                 let (dst, dst_pos, len) = (slots[2] as u32, slots[3] as i32, slots[4] as i32);
-                // 引用数组可能只写入部分元素就抛异常，必须在写入前交回解释器。
-                if len > 65536
-                    || !crate::native::native_system::check_array_copy(
-                        heap, src, src_pos, dst, dst_pos, len,
-                    )
-                    .ok()?
-                {
+                if len > 65536 {
                     return None;
                 }
-                heap.copy_primitive_array(
-                    src,
-                    src_pos as usize,
-                    dst,
-                    dst_pos as usize,
-                    len as usize,
-                );
+                let direct = crate::native::native_system::check_array_copy(
+                    heap, src, src_pos, dst, dst_pos, len,
+                )
+                .ok()?;
+                // 不同元素类型可能在写入一部分后抛异常，交回原生实现。
+                if !direct {
+                    return None;
+                }
+                heap.copy_array(src, src_pos as usize, dst, dst_pos as usize, len as usize);
                 Some(0)
             }
             Self::Subclass(owner) => {
@@ -224,12 +380,34 @@ impl Operation {
             Self::Descriptor(desc) => (id == 0
                 || opcode_instanceof::matches_descriptor(id, desc, heap, space).ok()?)
             .then_some(0),
+            Self::ArrayDescriptor(rank, atype, base) => {
+                let target = (*rank, *atype, base.as_deref());
+                (id == 0
+                    || heap.is_array(id as usize)
+                        && opcode_instanceof::matches_array(id, target, heap, space).ok()?)
+                .then_some(id as u64)
+            }
             Self::Cast(name) => (id == 0
                 || opcode_instanceof::matches_reference(id, name, heap, space).ok()?)
             .then_some(id as u64),
             Self::InstanceOf(name) => Some(u64::from(
                 id != 0 && opcode_instanceof::matches_reference(id, name, heap, space).ok()?,
             )),
+            Self::WriteStatic(field, k, desc) => {
+                let mut v = k.unpack(slots[0]);
+                if *k == Kind::Int {
+                    v = v.narrow_int(desc.as_bytes()[0])?;
+                }
+                if *k == Kind::Ref
+                    && slots[0] != 0
+                    && !opcode_instanceof::matches_descriptor(slots[0] as u32, desc, heap, space)
+                        .ok()?
+                {
+                    return None;
+                }
+                *field.lock().ok()? = v;
+                Some(0)
+            }
             Self::Static(..) => unreachable!("handled by read_static"),
         }
     }
@@ -237,15 +415,10 @@ impl Operation {
 
 // Field::resolve 已确认字段存在且类已初始化。已加载类的字段表不会删除条目。
 pub(super) extern "C" fn read_static(runtime: &Runtime<'_>, index: u32) -> u64 {
-    let Operation::Static(class, name) = &runtime.operations[index as usize] else {
+    let Operation::Static(field) = &runtime.operations[index as usize] else {
         unreachable!()
     };
-    pack(
-        *runtime.space.classes[*class].field_info[name]
-            .value
-            .lock()
-            .unwrap(),
-    )
+    pack(*field.lock().unwrap())
 }
 
 pub(super) unsafe extern "C" fn access(
@@ -263,9 +436,19 @@ pub(super) unsafe extern "C" fn access(
         return 0;
     };
     if let Operation::Call(target, input, result) = op {
-        return i32::from(runtime.call(heap, slots, *target, input, *result).is_some());
+        let Some(target) = target.resolve(runtime.space, heap, slots[0] as u32) else {
+            runtime.missed = Some("dispatch");
+            return 0;
+        };
+        return i32::from(runtime.call(heap, slots, target, input, *result).is_some());
     }
-    let Some(result) = op.apply(heap, runtime.space, id, &slots[..SLOTS]) else {
+    let Some(result) = op.apply(
+        heap,
+        runtime.space,
+        id,
+        &slots[..SLOTS],
+        runtime.thread_object,
+    ) else {
         return 0;
     };
     slots[0] = result;

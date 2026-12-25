@@ -308,11 +308,7 @@ pub fn query(
     let Reference(owner) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Class").into());
     };
-    let offset = space.classes[space.class_id("java/lang/Class")].field_info["name"].offset;
-    let id = heap
-        .get_field_ptr(owner, offset)
-        .ok_or_else(|| Exception::null_pointer("Class.name"))?;
-    let name = java::convert_to_rust_string(Reference(id), stack, heap, space)?.replace('.', "/");
+    let name = super::native_access::class_name(owner, heap, space)?;
     let array = name.starts_with('[');
     let primitive = matches!(
         name.as_str(),

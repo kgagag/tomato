@@ -36,6 +36,7 @@ pub struct StackFrame {
 
     // 调用指令已推进 pc，异常表匹配仍要用调用指令的起始位置。
     pub instruction_pc: usize,
+    pub(crate) jit_return: Option<crate::jit::ReturnAddress>,
     pub throwable_id: u32,
 }
 
@@ -87,6 +88,7 @@ impl StackFrame {
             pause: None,
             callback: None,
             instruction_pc: 0,
+            jit_return: None,
             throwable_id: 0,
         }
     }

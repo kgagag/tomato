@@ -7,7 +7,10 @@ use crate::{
         stack_frame::StackFrame,
         value::StackFrameValue,
     },
-    runtime::{heap::Heap, metaspace::Metaspace},
+    runtime::{
+        heap::{Heap, UNRESOLVED_COMPONENT},
+        metaspace::Metaspace,
+    },
 };
 
 // 多个类可以实现同一接口。只读一次继承关系，不注册类或执行 <clinit>。
@@ -156,7 +159,7 @@ pub(crate) fn reference_name(id: u32, heap: &Heap, space: &Metaspace) -> Result<
     let (cid, atype, rank) = heap.get_array_info(id);
     let mut name = "[".repeat(rank as usize);
     if let Some(cid) = cid {
-        let base = array_base(id, cid, heap, space);
+        let base = array_base(id, cid, heap, space)?;
         name.push('L');
         name.push_str(&base);
         name.push(';');
@@ -177,17 +180,20 @@ fn array_supertype(name: &str) -> bool {
 }
 
 // 数组可能比元素类先创建，这时数组头里的类 ID 只是占位符。
-fn array_base<'a>(id: u32, cid: u32, heap: &Heap, space: &'a Metaspace) -> Cow<'a, str> {
-    if cid == 0 {
-        if let Some(name) = heap.unresolved_components.lock().unwrap().get(&id) {
-            return Cow::Owned(name.clone());
-        }
+fn array_base<'a>(
+    id: u32,
+    cid: u32,
+    heap: &Heap,
+    space: &'a Metaspace,
+) -> Result<Cow<'a, str>, Throwable> {
+    if cid == UNRESOLVED_COMPONENT {
+        return heap.unresolved_component(id).map(Cow::Owned);
     }
-    Cow::Borrowed(&space.classes[cid as usize].class_name)
+    Ok(Cow::Borrowed(&space.classes[cid as usize].class_name))
 }
 
 // 直接比较数组头中的维数和元素类型，不为每次类型检查拼接数组描述符。
-fn matches_array(
+pub(crate) fn matches_array(
     id: u32,
     (rank, atype, base): (u8, u8, Option<&str>),
     heap: &Heap,
@@ -199,7 +205,7 @@ fn matches_array(
         return Ok(actual_rank > rank && base.is_some_and(array_supertype));
     }
     match (cid, base) {
-        (Some(cid), Some(name)) => assignable(&array_base(id, cid, heap, space), name, space),
+        (Some(cid), Some(name)) => assignable(&array_base(id, cid, heap, space)?, name, space),
         (None, None) => Ok(actual_type == atype),
         _ => Ok(false),
     }
@@ -215,13 +221,13 @@ pub(crate) fn matches_reference(
     if target == "java/lang/Object" {
         return Ok(true);
     }
-    if heap.is_array(id as usize) {
+    let Some(class_id) = heap.instance_class(id) else {
         return match super::opcode_array::array_type(target) {
             Some(array) => matches_array(id, array, heap, space),
             None => Ok(array_supertype(target)),
         };
-    }
-    let class_id = heap.get_object_class_id(id as usize)? as usize;
+    };
+    let class_id = class_id as usize;
     let actual = &space.classes[class_id].class_name;
     if actual == target || space.is_subclass_of(class_id, target) {
         return Ok(true);
@@ -256,7 +262,15 @@ pub(crate) fn check_store(
     space: &Metaspace,
 ) -> Result<(), Throwable> {
     let (cid, atype, rank) = heap.get_array_info(array);
-    let base = cid.map(|cid| array_base(array, cid, heap, space));
+    // 已加载的一维引用数组，精确类型命中时无需查类名和继承关系。
+    if rank == 1
+        && cid.is_some_and(|c| c != UNRESOLVED_COMPONENT && heap.instance_class(value) == Some(c))
+    {
+        return Ok(());
+    }
+    let base = cid
+        .map(|cid| array_base(array, cid, heap, space))
+        .transpose()?;
     let valid = match (rank, base.as_deref()) {
         (1, Some(name)) => matches_reference(value, name, heap, space)?,
         (2.., _) if heap.is_array(value as usize) => {
@@ -318,6 +332,33 @@ pub fn instanceof(
 mod tests {
     use super::*;
     use crate::classfile::class::{Class, ConstantPoolInfo as Cp};
+
+    #[test]
+    fn array_component_zero_is_a_loaded_class() {
+        use crate::interpreter::instructions::opcode_array::new_reference_array;
+        use crate::native::native_system::check_array_copy;
+
+        let mut space = Metaspace::create();
+        let mut heap = Heap::with_limit(4096);
+        let mut first = Class::new();
+        first.class_name = "First".into();
+        crate::classloader::class_loader::register_class(first, &mut heap, &mut space).unwrap();
+        let mut array =
+            |name| new_reference_array(name, &[1], &mut heap, &[], &space).unwrap() as u32;
+        let loaded = array("First");
+        let a = array("A");
+        let b = array("B");
+        let other_a = array("A");
+
+        assert_eq!(heap.get_array_info(loaded).0, Some(0));
+        assert_eq!(heap.get_array_info(a).0, Some(UNRESOLVED_COMPONENT));
+        assert_eq!(reference_name(loaded, &heap, &space).unwrap(), "[LFirst;");
+        assert_eq!(reference_name(a, &heap, &space).unwrap(), "[LA;");
+        assert!(!check_array_copy(&heap, loaded, 0, a, 0, 1).unwrap());
+        assert!(!check_array_copy(&heap, a, 0, b, 0, 1).unwrap());
+        assert!(check_array_copy(&heap, a, 0, other_a, 0, 1).unwrap());
+        assert_eq!(space.classes.len(), 1);
+    }
 
     #[test]
     fn registered_class_replaces_read_only_parent_names() {

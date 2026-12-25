@@ -15,6 +15,7 @@ pub(crate) enum Pause {
         method: std::sync::Arc<MethodInfo>,
         object: u32,
     },
+    MonitorEnter(u32),
     Yield,
     Io(super::native_io::BlockingIo),
     WaitOrSleep {
@@ -77,6 +78,19 @@ pub(super) fn invoke(
             receiver(frame)?;
         }
         "yield" => frame.pause = Some(Pause::Yield),
+        "monitorEnter" | "monitorExit" | "tryMonitorEnter" => {
+            let object = receiver(frame)?;
+            frame.pop_reference()?; // Unsafe
+            if op == "monitorExit" {
+                space.threads.exit(id, object)?;
+            } else if op == "tryMonitorEnter" {
+                frame
+                    .op_stack
+                    .push(Int(space.threads.try_enter(id, object) as i32));
+            } else {
+                frame.pause = Some(Pause::MonitorEnter(object));
+            }
+        }
         "sleep" | "wait" => {
             let millis = frame.pop_long()?;
             let object = if op == "wait" {

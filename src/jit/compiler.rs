@@ -1,18 +1,23 @@
 //! JVM 栈值在编译时变成 SSA 寄存器。分支把当前局部变量和栈值传给目标块，
 //! Cranelift 负责合并来自不同路径的值、分配物理寄存器和生成机器码。
+mod abi;
+mod continuation;
+mod guards;
 mod heap;
 mod liveness;
+mod loops;
 mod recursion;
+mod scalars;
 use super::{
     decode::{decode, Instruction},
-    runtime::Field,
+    runtime::{CallTarget, Field},
     slots::{Kind, SLOTS},
     Compiled, Entry, Exit, Operation, ResumeKind, SavedFrame,
 };
 use crate::{
     classfile::class::{
-        AttributeInfo, Class, ConstantPoolInfo as Cp, InvocationKind, MethodAccessFlag,
-        MethodIndex, ParameterLayout,
+        AttributeInfo, Class, ConstantPoolInfo as Cp, ExceptionTable, InvocationKind,
+        MethodAccessFlag, MethodIndex, ParameterLayout,
     },
     common::stack_frame::StackFrame,
     runtime::heap::Heap,
@@ -111,8 +116,17 @@ fn from_bits(f: &mut FunctionBuilder, raw: Value, k: Kind) -> Reg {
 }
 
 struct Output<'a> {
+    typed: bool,
+    optimized: bool,
     classes: &'a crate::runtime::classes::Classes,
+    optimize_loop: bool,
+    guards: guards::Guards,
+    loops: loops::Loops,
+    scalars: scalars::Scalars,
+    last_field: Option<heap::FieldCheck>,
+    last_cast: Option<(Block, Receiver)>,
     last_array: Option<heap::ArrayCheck>,
+    loop_arrays: HashMap<Value, heap::ArrayHeader>,
     known_types: HashMap<Value, String>,
 
     recursive: Option<recursion::DirectCall>,
@@ -122,11 +136,45 @@ struct Output<'a> {
     operations: Vec<Operation>,
     parents: Vec<Parent>,
     remaining: usize,
+    returns: continuation::Returns,
     exits: Vec<Exit>,
     labels: HashMap<usize, (Block, Registers)>,
 }
 
 impl Output<'_> {
+    // 首次链接和类初始化仍由 invokedynamic 负责。热路径只分配新对象并写入本次捕获值。
+    fn lambda(
+        &mut self,
+        f: &mut FunctionBuilder,
+        r: &mut Registers,
+        body: &Body,
+        pc: usize,
+    ) -> Option<bool> {
+        let Some(&id) = self
+            .classes
+            .cache(body.class.id)
+            .lambdas
+            .get(&(body.method_id, pc))
+        else {
+            return Some(false);
+        };
+        let class = self.classes.get(id)?;
+        let start = r.stack.len().checked_sub(class.field_info.len())?;
+        for (i, (field, &value)) in class.field_info.values().zip(&r.stack[start..]).enumerate() {
+            if Kind::descriptor(&field.descriptor)? != value.0 {
+                return None;
+            }
+            let v = bits(f, value);
+            f.ins()
+                .store(MemFlagsData::new(), v, self.slots, (i * 8) as i32);
+        }
+        let zero = f.ins().iconst(I32, 0);
+        self.access(f, r, pc, Operation::Lambda(id), zero);
+        r.stack.truncate(start);
+        r.stack.push(read(f, self.slots, 0, Ref));
+        Some(true)
+    }
+
     fn known_receiver(&self, id: Value) -> Option<Receiver> {
         self.parents
             .iter()
@@ -205,10 +253,19 @@ impl Output<'_> {
         Some((*block, args))
     }
 
-    fn finish(&mut self, f: &mut FunctionBuilder, exit: Exit) {
+    fn finish(&mut self, f: &mut FunctionBuilder, exit: Exit, value: Option<Value>) {
         let id = f.ins().iconst(I32, self.exits.len() as i64);
         self.exits.push(exit);
-        f.ins().return_(&[id]);
+        if self.typed {
+            let bits =
+                value.unwrap_or_else(|| f.ins().load(I64, MemFlagsData::new(), self.slots, 0));
+            f.ins().return_(&[id, bits]);
+        } else {
+            if let Some(value) = value {
+                f.ins().store(MemFlagsData::new(), value, self.slots, 0);
+            }
+            f.ins().return_(&[id]);
+        }
     }
 
     fn spill(&mut self, f: &mut FunctionBuilder, r: &Registers, pc: usize, kind: ResumeKind) {
@@ -245,7 +302,7 @@ impl Output<'_> {
             self.slots,
             (SLOTS * 8) as i32,
         );
-        self.finish(f, Exit::Resume(frames, kind));
+        self.finish(f, Exit::Resume(frames, kind), None);
     }
 
     // 失败时恢复指令执行前的栈，由原指令精确抛异常，之前的写操作不会重做。
@@ -259,18 +316,44 @@ impl Output<'_> {
         f: &mut FunctionBuilder,
         r: &Registers,
         pc: usize,
-        op: Operation,
+        mut op: Operation,
         id: Value,
     ) {
-        if let Operation::Descriptor(desc) = &op {
-            if self.proven_type(id, desc) {
+        // 只有已知不会写入或发布对象的辅助操作可以沿用字段值。
+        if !matches!(
+            op,
+            Operation::Descriptor(_)
+                | Operation::ArrayDescriptor(..)
+                | Operation::Cast(_)
+                | Operation::InstanceOf(_)
+                | Operation::Subclass(_)
+                | Operation::GetClass
+                | Operation::TypeQuery { .. }
+                | Operation::ReadReference
+                | Operation::Object(_)
+                | Operation::BasicArray(_)
+                | Operation::ReferenceArray { .. }
+        ) {
+            self.scalars.forget(f);
+        }
+        let mut cached = None;
+        // 编译时解析数组描述符，执行时仍按解释器的规则检查实际类型和协变。
+        if let Operation::Descriptor(desc) | Operation::Cast(desc) = &op {
+            let descriptor = matches!(op, Operation::Descriptor(_));
+            if descriptor && self.proven_type(id, desc) {
                 return;
             }
-            if let Some((1, atype, None)) =
+            if let Some((rank, atype, base)) =
                 crate::interpreter::instructions::opcode_array::array_type(desc)
             {
-                self.check_primitive_array(f, r, pc, id, atype);
-                return;
+                if rank == 1 && (base.is_none() || base == Some("java/lang/Object")) {
+                    self.check_array_type(f, r, pc, id, atype);
+                    return;
+                }
+                op = Operation::ArrayDescriptor(rank, atype, base.map(Into::into));
+            }
+            if descriptor {
+                cached = self.guards.descriptor(f, id, self.table);
             }
         }
         let index = f.ins().iconst(I32, self.operations.len() as i64);
@@ -288,6 +371,9 @@ impl Output<'_> {
                 .call_indirect(sig, func, &[self.heap, self.table, index, id, self.slots]);
         let ok = f.inst_results(call)[0];
         self.guard(f, ok, r, pc);
+        if let Some((site, version)) = cached {
+            site.remember(f, id, version);
+        }
     }
 }
 
@@ -539,6 +625,22 @@ fn local_slot(ins: &Instruction) -> (Kind, usize) {
     }
 }
 
+// javac 常在循环前把迭代器存进局部变量。区分“从未写过”和“进入循环后没再写过”。
+fn last_writes(code: &[Instruction], slots: usize) -> Option<Vec<Option<usize>>> {
+    let mut last = vec![None; slots];
+    for ins in code {
+        if matches!(ins.op, 0x36..=0x4e) {
+            let (kind, i) = local_slot(ins);
+            for slot in i..=i + usize::from(kind.wide()) {
+                *last.get_mut(slot)? = Some(ins.pc);
+            }
+        } else if ins.op == 0x84 {
+            *last.get_mut((ins.arg as u32 >> 16) as usize)? = Some(ins.pc);
+        }
+    }
+    Some(last)
+}
+
 fn local(r: &mut Registers, ins: &Instruction) -> Option<()> {
     let (k, i) = local_slot(ins);
     if ins.op >= 0x36 {
@@ -550,6 +652,9 @@ fn local(r: &mut Registers, ins: &Instruction) -> Option<()> {
 
     Some(())
 }
+
+// 有效堆偏移为无符号 32 位数。
+const UNKNOWN_OFFSET: i64 = -1;
 
 // 同一个 SSA 值才可复用调用点的类型检查。只传递堆内偏移，不缓存裸指针。
 #[derive(Clone, Copy)]
@@ -569,6 +674,8 @@ struct Parent {
 
 // 每个方法有独立的跳转目标。内联方法的所有返回点都跳到同一个续接块。
 struct Body<'a> {
+    method_id: u16,
+    handlers: &'a [ExceptionTable],
     class: &'a Class,
     code: &'a [u8],
     max_stack: u16,
@@ -580,12 +687,32 @@ struct Body<'a> {
 }
 
 struct Program<'a> {
-    preserve_locals: bool,
+    osr_live: Option<&'a [liveness::Live]>,
+    compact: bool,
+    optimized: bool,
+    tiered: bool,
+    handlers: &'a [ExceptionTable],
     classes: &'a crate::runtime::classes::Classes,
     heap: &'a Heap,
 }
 
 impl Program<'_> {
+    // 数组没有普通接收者的类编号。Object.getClass 是 final，可直接使用已解析的声明。
+    fn object_get_class(&self, caller: &Class, index: usize) -> bool {
+        let Some(Some(target)) = self.classes.cache(caller.id).resolved_methods.get(index) else {
+            return false;
+        };
+        let method = &self.classes[target.class_id as usize].method_info[target.method_id as usize];
+        method.class_name == "java/lang/Object"
+            && method.method_name == "getClass"
+            && method.descriptor == "()Ljava/lang/Class;"
+            && MethodAccessFlag::Native.is_set(method.access_flag)
+            && MethodAccessFlag::Final.is_set(method.access_flag)
+            && !MethodAccessFlag::Synchronized.is_set(method.access_flag)
+            && matches!(caller.constant_pool.get(index), Some(Cp::Methodref(owner, _))
+                if caller.class_name_at(*owner).is_some_and(|name| name == "java/lang/Object"))
+    }
+
     // 仅查询已经加载且可访问的类型。数组的访问权限取决于最内层元素。
     fn component(&self, caller: &Class, name: &str) -> Option<(u32, u8, u8)> {
         let (rank, atype, element) = if name.starts_with('[') {
@@ -602,6 +729,20 @@ impl Program<'_> {
             0
         };
         Some((id, rank, atype))
+    }
+
+    fn decode_body(
+        &self,
+        code: &[u8],
+        start: usize,
+        end: usize,
+    ) -> Option<(Vec<Instruction>, std::collections::BTreeSet<usize>)> {
+        let body = decode(code, start, end)?;
+        // invokedynamic 首次链接仍依赖分层模式的重入点。
+        if !self.tiered && body.0.iter().any(|i| i.op == 0xba) {
+            return None;
+        }
+        Some(body)
     }
 
     fn allocation(&self, caller: &Class, ins: &Instruction) -> Option<Operation> {
@@ -706,14 +847,28 @@ fn inline(
     let Some(layout) = cached.or(candidate.as_ref()) else {
         return Some(Inline::Unavailable);
     };
+    if op == 0xb6 && program.object_get_class(body.class, index) {
+        let Reg(Ref, id) = *r.stack.last()? else {
+            return None;
+        };
+        out.access(f, r, pc, Operation::GetClass, id);
+        *r.stack.last_mut()? = read(f, out.slots, 0, Ref);
+        return Some(Inline::Continue);
+    }
+    let feedback = program
+        .classes
+        .cache(body.class.id)
+        .profiles
+        .get(&(body.method_id, pc));
     let mut second = None;
-    let (receiver, target) = if op == 0xb8 {
+    let (mut receiver, target) = if op == 0xb8 {
         let Some(target) = layout.static_target else {
             return Some(Inline::Unavailable);
         };
         (None, target)
     } else {
-        let Some((kind, class, target)) = layout.last_call else {
+        let Some((kind, class, target)) = feedback.and_then(|p| p.target(0)).or(layout.last_call)
+        else {
             return Some(Inline::Unavailable);
         };
         if !matches!(
@@ -727,7 +882,9 @@ fn inline(
         if op == 0xb9 && body.code[pc + 3] as usize != layout.slots + 1 {
             return None;
         }
-        if let Some((other_kind, other, method)) = layout.previous_call {
+        if let Some((other_kind, other, method)) =
+            feedback.map_or(layout.previous_call, |p| p.target(1))
+        {
             if other_kind == kind && other != class {
                 second = Some((other, method));
             }
@@ -738,16 +895,31 @@ fn inline(
     let method = class.method_info.get(target.method_id as usize)?;
     if (op == 0xb8 && !class.init.initialized())
         || (method.method_name.starts_with('<') && !(op == 0xb7 && method.method_name == "<init>"))
-        || out.parents.len() >= super::MAX_INLINE_DEPTH
     {
         return Some(Inline::Unavailable);
     }
-    if MethodAccessFlag::Native.is_set(method.access_flag) {
+    // super(...) 的目标固定。外层已验证 this 属于当前类时，沿用它的实际类型。
+    if body.constructor
+        && method.method_name == "<init>"
+        && body.class.super_class_name == class.class_name
+        && body.class.lambda_host.is_none()
+    {
+        let start = r.stack.len().checked_sub(layout.parameters.len() + 1)?;
+        if let Some(this) = out.known_receiver(r.stack[start].1) {
+            if out.inherits(this.class, &body.class.class_name) {
+                receiver = Some(this.class);
+                second = None;
+            }
+        }
+    }
+    // 多态调用可能在 Java 和 native 之间切换。先按实际类型分派，再选择入口。
+    let polymorphic =
+        program.tiered && !out.optimize_loop && receiver.is_some() && second.is_some();
+    if MethodAccessFlag::Native.is_set(method.access_flag) && !polymorphic {
         let Some(call) = crate::native::native::leaf_native(method) else {
             return Some(Inline::Unavailable);
         };
-        if receiver.is_some()
-            || !MethodAccessFlag::Static.is_set(method.access_flag)
+        if MethodAccessFlag::Static.is_set(method.access_flag) != receiver.is_none()
             || MethodAccessFlag::Synchronized.is_set(method.access_flag)
             || layout.parameters.len() != method.param.len()
         {
@@ -761,6 +933,77 @@ fn inline(
         }
         use crate::native::native::LeafNative;
         match call {
+            LeafNative::IsInstance | LeafNative::IsAssignableFrom => {
+                let receiver_slot = start.checked_sub(1)?;
+                let [Reg(Ref, this), Reg(Ref, arg)] = r.stack[receiver_slot..] else {
+                    return None;
+                };
+                out.receiver(f, r, pc, this, receiver?, None);
+                let instance = matches!(call, LeafNative::IsInstance);
+                if !instance {
+                    out.access(
+                        f,
+                        r,
+                        pc,
+                        Operation::Descriptor("Ljava/lang/Class;".into()),
+                        arg,
+                    );
+                }
+                let value = f.ins().uextend(I64, arg);
+                f.ins().store(MemFlagsData::new(), value, out.slots, 0);
+                out.access(f, r, pc, Operation::TypeQuery { instance }, this);
+                r.stack.truncate(receiver_slot);
+                r.stack.push(read(f, out.slots, 0, Int));
+            }
+            LeafNative::IdentityHash => {
+                let Reg(Ref, id) = *r.stack.last()? else {
+                    return None;
+                };
+                // 哈希值就是稳定的对象编号。虚调用仍需排除重写 hashCode 的子类。
+                if let Some(class) = receiver {
+                    out.receiver(f, r, pc, id, class, None);
+                }
+                *r.stack.last_mut()? = Reg(Int, id);
+            }
+            LeafNative::ReadReference => {
+                let receiver_slot = start.checked_sub(1)?;
+                let [Reg(Ref, this), Reg(Ref, array), Reg(Long, offset)] = r.stack[receiver_slot..]
+                else {
+                    return None;
+                };
+                out.receiver(f, r, pc, this, receiver?, None);
+                f.ins().store(MemFlagsData::new(), offset, out.slots, 0);
+                out.access(f, r, pc, Operation::ReadReference, array);
+                r.stack.truncate(receiver_slot);
+                r.stack.push(read(f, out.slots, 0, Ref));
+            }
+            LeafNative::AtomicWrite => {
+                let receiver_slot = start.checked_sub(1)?;
+                let [Reg(Ref, this), Reg(Ref, object), Reg(Long, offset), values @ ..] =
+                    &r.stack[receiver_slot..]
+                else {
+                    return None;
+                };
+                let kind = values.first()?.0;
+                let cas = values.len() == 2;
+                out.receiver(f, r, pc, *this, receiver?, None);
+                f.ins().store(MemFlagsData::new(), *offset, out.slots, 0);
+                for (i, &reg) in values.iter().enumerate() {
+                    let v = bits(f, reg);
+                    f.ins()
+                        .store(MemFlagsData::new(), v, out.slots, ((i + 1) * 8) as i32);
+                }
+                let op = Operation::AtomicWrite {
+                    name: method.method_name.as_str().into(),
+                    kind,
+                    cas,
+                };
+                out.access(f, r, pc, op, *object);
+                r.stack.truncate(receiver_slot);
+                if cas {
+                    r.stack.push(read(f, out.slots, 0, Int));
+                }
+            }
             LeafNative::BitCast(_) => {
                 let k = Kind::descriptor(method.descriptor.rsplit_once(')')?.1)?;
                 let [reg] = &mut r.stack[start..] else {
@@ -786,6 +1029,37 @@ fn inline(
         .stack
         .len()
         .checked_sub(method.param.len() + is_instance)?;
+    // 同一个调用点的所有实现共用参数布局，引用检查只生成一次。
+    if is_instance + layout.slots > SLOTS || method.param.len() != layout.parameters.len() {
+        return None;
+    }
+    let mut args = Registers {
+        locals: vec![Reg(Empty, r.fuel); is_instance + layout.slots],
+        stack: vec![],
+        fuel: r.fuel,
+    };
+    if receiver.is_some() {
+        let this = r.stack[start];
+        if this.0 != Ref {
+            return None;
+        }
+        args.set(0, this)?;
+    }
+    let mut slot = is_instance;
+    for (&arg, range) in r.stack[start + is_instance..]
+        .iter()
+        .zip(&layout.parameters)
+    {
+        let desc = method.descriptor.get(range.clone())?;
+        if Kind::descriptor(desc)? != arg.0 {
+            return None;
+        }
+        if arg.0 == Ref {
+            out.access(f, r, pc, Operation::Descriptor(desc.into()), arg.1);
+        }
+        args.set(slot, arg)?;
+        slot += 1 + usize::from(arg.0.wide());
+    }
     let ret = method.descriptor.rsplit_once(')')?.1;
     let join = f.create_block();
     let fuel = f.append_block_param(join, I32);
@@ -795,11 +1069,42 @@ fn inline(
         let k = Kind::descriptor(ret)?;
         Some(Reg(k, f.append_block_param(join, k.ty())))
     };
+    if polymorphic {
+        let kind = match op {
+            0xb6 => InvocationKind::Virtual,
+            0xb7 => InvocationKind::Special,
+            0xb9 => InvocationKind::Interface,
+            _ => return None,
+        };
+        let dynamic = CallTarget::Dispatch {
+            caller: body.class.id,
+            index,
+            kind,
+        };
+        linked_call(f, out, r, pc, &args, dynamic, (join, ret))?;
+        f.switch_to_block(join);
+        r.stack.truncate(start);
+        r.fuel = fuel;
+        r.stack.extend(value);
+        return Some(Inline::Continue);
+    }
     // 两个已解析的接收者共享返回块。第一种类型不匹配时才检查第二种。
     let alternate = second.map(|_| f.create_block());
+    // 冷分支可能只猜到了父类方法。第一次失配由解释器解析，以后查实际类型的分派缓存。
+    let dispatch = (matches!(op, 0xb6 | 0xb9)
+        && !out.known_receiver(r.stack[start].1).is_some_and(|this| {
+            receiver == Some(this.class) || second.is_some_and(|(id, _)| id == this.class)
+        }))
+    .then(|| f.create_block());
     // 只给入口附近的小包装方法放宽首选目标的限制，避免复制两份大方法。
     // 未执行过的虚调用只尝试短方法，避免为冷分支展开大量代码。
-    let limit = if candidate.is_some() {
+    let limit = if program.tiered && !out.optimize_loop && out.recursive.is_none() {
+        if program.optimized {
+            96
+        } else {
+            32
+        }
+    } else if candidate.is_some() {
         COLD_CALL_LIMIT
     } else if out.parents.len() <= 1 && body.code.len() <= 64 {
         384
@@ -810,10 +1115,10 @@ fn inline(
         limit,
         receiver,
         target,
-        alternate,
+        alternate: alternate.or(dispatch),
         join,
     };
-    let mut returns = match inline_java(f, r, out, program, layout, ins, first)? {
+    let mut returns = match inline_java(f, r, out, program, &args, ins, first)? {
         Inline::Unavailable => return Some(Inline::Unavailable),
         Inline::Continue => true,
         Inline::Exited => false,
@@ -824,13 +1129,37 @@ fn inline(
             limit: 192,
             receiver: Some(class),
             target,
-            alternate: None,
+            alternate: dispatch,
             join,
         };
-        match inline_java(f, r, out, program, layout, ins, other)? {
-            Inline::Unavailable => out.spill(f, r, pc, ResumeKind::Unsupported),
+        match inline_java(f, r, out, program, &args, ins, other)? {
+            Inline::Unavailable => {
+                if let Some(block) = dispatch {
+                    f.ins().jump(block, &[]);
+                } else {
+                    out.spill(f, r, pc, ResumeKind::Unsupported)
+                }
+            }
             Inline::Continue => returns = true,
             Inline::Exited => {}
+        }
+    }
+    if let Some(block) = dispatch {
+        f.switch_to_block(block);
+        if returns {
+            let kind = if op == 0xb6 {
+                InvocationKind::Virtual
+            } else {
+                InvocationKind::Interface
+            };
+            let dynamic = CallTarget::Dispatch {
+                caller: body.class.id,
+                index,
+                kind,
+            };
+            linked_call(f, out, r, pc, &args, dynamic, (join, ret))?;
+        } else {
+            out.spill(f, r, pc, ResumeKind::Guard);
         }
     }
     if !returns {
@@ -847,6 +1176,49 @@ fn inline(
     Some(Inline::Continue)
 }
 
+fn linked_call(
+    f: &mut FunctionBuilder,
+    out: &mut Output,
+    r: &Registers,
+    pc: usize,
+    child: &Registers,
+    target: CallTarget,
+    (join, ret): (Block, &str),
+) -> Option<()> {
+    // 独立的机器码入口也可能修改对象，快速调用不经过下面的运行时分派。
+    out.scalars.forget(f);
+    if out.optimized {
+        if let CallTarget::Fixed(method) = target {
+            out.typed_call(f, r, pc, child, method, join)?;
+        }
+    }
+    // 引用参数的类型检查也会使用临时槽，必须全部通过后再写入参数。
+    for (i, &reg) in child.locals.iter().enumerate() {
+        if !matches!(reg.0, Empty | Tail) {
+            let value = bits(f, reg);
+            f.ins()
+                .store(MemFlagsData::new(), value, out.slots, (i * 8) as i32);
+        }
+    }
+    let zero = f.ins().iconst(I32, 0);
+    let input = child.locals.iter().map(|v| v.0).collect();
+    let result = if ret == "V" {
+        None
+    } else {
+        Some(Kind::descriptor(ret)?)
+    };
+    out.access(f, r, pc, Operation::Call(target, input, result), zero);
+    if let Some(kind) = result {
+        let raw = read(f, out.slots, 0, kind);
+        let value = narrow_return(f, raw.1, ret.as_bytes()[0]);
+        f.ins()
+            .jump(join, &[BlockArg::Value(r.fuel), BlockArg::Value(value)]);
+    } else {
+        f.ins().jump(join, &[BlockArg::Value(r.fuel)]);
+    }
+    Some(())
+}
+
 struct InlineCall {
     limit: usize,
     receiver: Option<u32>,
@@ -860,7 +1232,7 @@ fn inline_java(
     r: &Registers,
     out: &mut Output,
     program: &Program,
-    layout: &ParameterLayout,
+    args: &Registers,
     ins: &Instruction,
     call: InlineCall,
 ) -> Option<Inline> {
@@ -874,9 +1246,10 @@ fn inline_java(
     let (pc, op) = (ins.pc, ins.op);
     let class = program.classes.get(target.class_id as usize)?;
     let method = class.method_info.get(target.method_id as usize)?;
-    if MethodAccessFlag::Synchronized.is_set(method.access_flag)
+    let synchronized = MethodAccessFlag::Synchronized.is_set(method.access_flag);
+    if (synchronized && receiver.is_none())
         || MethodAccessFlag::Static.is_set(method.access_flag) != receiver.is_none()
-        || out.parents.iter().any(|p| p.target == target)
+        || (!program.tiered && out.parents.iter().any(|p| p.target == target))
     {
         return Some(Inline::Unavailable);
     }
@@ -887,13 +1260,27 @@ fn inline_java(
         return Some(Inline::Unavailable);
     };
     let bytes = &code.body.code;
-    // 大方法保留独立的编译入口，避免在同一个调用者里复制多份机器码。
-    let link = bytes.len() > limit || bytes.len() > out.remaining;
+    // 内联到上限时，和大方法一样尝试调用独立的机器码入口。
+    // 同步方法保留独立入口，回退时才能把持有的监视器交给对应的 Java 帧。
+    let link = synchronized
+        || out.parents.len() >= super::MAX_INLINE_DEPTH
+        || bytes.len() > limit
+        || out.parents.iter().any(|p| p.target == target)
+        || (program.tiered
+            && !out.optimize_loop
+            && class.class_name == "java/lang/String"
+            && !method.method_name.starts_with('<'))
+        || bytes.len() > out.remaining
+        || (program.compact
+            && bytes.len() > 8
+            && limit != COLD_CALL_LIMIT
+            && !method.method_name.starts_with('<'));
     let ret = method.descriptor.rsplit_once(')')?.1;
-    if !code.exception_table.is_empty()
-        || bytes.len() > 2048
-        || (link && (limit == COLD_CALL_LIMIT || method.method_name.starts_with('<')))
-        || (!link && decode(bytes, 0, bytes.len()).is_none())
+    if bytes.len() > 2048
+        || (link
+            && !program.tiered
+            && (limit == COLD_CALL_LIMIT || method.method_name.starts_with('<')))
+        || (!link && program.decode_body(bytes, 0, bytes.len()).is_none())
     {
         return Some(Inline::Unavailable);
     }
@@ -912,64 +1299,18 @@ fn inline_java(
     {
         return Some(Inline::Unavailable);
     }
-    let mut child = Registers {
-        locals: vec![Reg(Empty, r.fuel); code.max_locals as usize],
-        stack: vec![],
-        fuel: r.fuel,
-    };
-    let checked = if let Some(class) = receiver {
-        let this = r.stack[start];
-        if this.0 != Ref {
-            return None;
-        }
-        child.set(0, this)?;
-        Some(out.receiver(f, r, pc, this.1, class, alternate))
-    } else {
-        None
-    };
-    let mut slot = is_instance;
-    for (arg, range) in r.stack[start + is_instance..]
-        .iter()
-        .zip(&layout.parameters)
-    {
-        let desc = method.descriptor.get(range.clone())?;
-        if Kind::descriptor(desc)? != arg.0 {
-            return None;
-        }
-        if arg.0 == Ref {
-            out.access(f, r, pc, Operation::Descriptor(desc.into()), arg.1);
-        }
-        child.set(slot, *arg)?;
-        slot += 1 + usize::from(arg.0.wide());
+    if args.locals.len() > code.max_locals as usize {
+        return None;
     }
-
+    let checked = receiver.map(|class| out.receiver(f, r, pc, args.locals[0].1, class, alternate));
     if link {
-        // 引用参数的类型检查也会使用临时槽，必须全部通过后再写入参数。
-        for (i, &reg) in child.locals.iter().enumerate() {
-            if !matches!(reg.0, Empty | Tail) {
-                let value = bits(f, reg);
-                f.ins()
-                    .store(MemFlagsData::new(), value, out.slots, (i * 8) as i32);
-            }
-        }
-        let zero = f.ins().iconst(I32, 0);
-        let input = child.locals.iter().map(|v| v.0).collect();
-        let result = if ret == "V" {
-            None
-        } else {
-            Some(Kind::descriptor(ret)?)
-        };
-        out.access(f, r, pc, Operation::Call(target, input, result), zero);
-        if let Some(kind) = result {
-            let raw = read(f, out.slots, 0, kind);
-            let value = narrow_return(f, raw.1, ret.as_bytes()[0]);
-            f.ins()
-                .jump(join, &[BlockArg::Value(r.fuel), BlockArg::Value(value)]);
-        } else {
-            f.ins().jump(join, &[BlockArg::Value(r.fuel)]);
-        }
+        linked_call(f, out, r, pc, args, CallTarget::Fixed(target), (join, ret))?;
         return Some(Inline::Continue);
     }
+    let mut child = args.clone();
+    child
+        .locals
+        .resize(code.max_locals as usize, Reg(Empty, r.fuel));
     let mut parent = r.clone();
     parent.stack.truncate(start);
     out.parents.push(Parent {
@@ -982,6 +1323,8 @@ fn inline_java(
     out.remaining -= bytes.len();
     let labels = std::mem::take(&mut out.labels);
     let callee = Body {
+        method_id: target.method_id,
+        handlers: &code.exception_table,
         class,
         code: bytes,
         max_stack: code.max_stack,
@@ -991,7 +1334,12 @@ fn inline_java(
         constructor: method.method_name == "<init>",
         join: Some((join, ret)),
     };
+    // 内联方法的循环入口不一定经过，数组检查只在这个方法体内有效。
+    let arrays = std::mem::take(&mut out.loop_arrays);
+    let parent_loop = out.optimize_loop;
     let returns = emit_body(f, out, program, &callee, child)?;
+    out.optimize_loop = parent_loop;
+    out.loop_arrays = arrays;
     out.labels = labels;
     out.parents.pop();
     Some(if returns {
@@ -1048,6 +1396,8 @@ fn inline_return(
     Some(())
 }
 
+type Translation = (Vec<Exit>, Vec<Operation>, Vec<super::continuation::Point>);
+
 fn translate(
     f: &mut FunctionBuilder,
     frame: &StackFrame,
@@ -1056,17 +1406,29 @@ fn translate(
     end: usize,
     osr: bool,
     input: &mut [Kind],
-) -> Result<(Vec<Exit>, Vec<Operation>), &'static str> {
+) -> Result<Translation, &'static str> {
     let class = program.classes.get(frame.class).ok_or("missing-class")?;
     let entry = f.create_block();
     f.append_block_params_for_function_params(entry);
     f.switch_to_block(entry);
     let start = f.create_block();
-    f.ins().jump(start, &[]);
+    let dispatch = f.create_block();
+    f.ins().jump(dispatch, &[]);
     f.switch_to_block(start);
+    let typed = f.func.signature.returns.len() == 2;
+    let optimized = program.tiered && program.optimized;
     let mut out = Output {
+        typed,
+        optimized,
         classes: program.classes,
+        optimize_loop: false,
+        guards: Default::default(),
+        loops: Default::default(),
+        scalars: Default::default(),
+        last_field: None,
+        last_cast: None,
         last_array: None,
+        loop_arrays: HashMap::new(),
         known_types: HashMap::new(),
 
         recursive,
@@ -1075,20 +1437,40 @@ fn translate(
         table: f.block_params(entry)[2],
         operations: vec![],
         parents: vec![],
-        remaining: 1536,
+        remaining: if optimized {
+            512
+        } else if program.tiered {
+            160
+        } else {
+            1536
+        },
+        returns: Default::default(),
         exits: vec![],
         labels: HashMap::new(),
     };
+    let mut parameter = 3;
     let r = Registers {
         locals: input
             .iter()
             .enumerate()
-            .map(|(i, &k)| read(f, out.slots, i, k))
+            .map(|(i, &k)| {
+                if !typed {
+                    return read(f, out.slots, i, k);
+                }
+                if matches!(k, Empty | Tail) {
+                    return Reg(k, out.slots);
+                }
+                let v = f.block_params(entry)[parameter];
+                parameter += 1;
+                Reg(k, v)
+            })
             .collect(),
         stack: vec![],
         fuel: f.ins().iconst(I32, super::LOOP_BUDGET),
     };
     let body = Body {
+        method_id: frame.method_id,
+        handlers: program.handlers,
         class,
         code: &frame.code,
         max_stack: frame.max_stack,
@@ -1108,8 +1490,15 @@ fn translate(
             *kind = reg.0;
         }
     }
+    f.switch_to_block(dispatch);
+    out.guards.initialize(f);
+    out.scalars.initialize(f);
+    out.returns.dispatch(f, start, out.table);
     f.seal_all_blocks();
-    Ok((out.exits, out.operations))
+    if program.optimized {
+        out.loops.optimize(f.func, &out.guards.versions);
+    }
+    Ok((out.exits, out.operations, out.returns.points))
 }
 
 fn emit_body(
@@ -1120,45 +1509,73 @@ fn emit_body(
     mut r: Registers,
 ) -> Option<bool> {
     let (class, osr, end) = (body.class, body.osr, body.end);
-    let (instructions, labels) = decode(body.code, body.start, end)?;
+    let (instructions, labels) = program.decode_body(body.code, body.start, end)?;
+    // 包装方法内联进来的循环沿用循环的调用策略，但不能重置整个方法的内联预算。
+    let loop_start = instructions
+        .iter()
+        .flat_map(|i| {
+            i.dest
+                .into_iter()
+                .chain(i.cases.iter().map(|c| c.1))
+                .filter(|&dest| dest <= i.pc)
+        })
+        .min();
+    let loop_body = program.optimized && (osr || loop_start.is_some());
+    if loop_body {
+        out.optimize_loop = true;
+        if out.optimized && body.join.is_none() {
+            out.remaining = 1536;
+        }
+    }
     if labels.len() > 128 {
         return None;
     }
+    let local_live;
     let needed = if labels.is_empty() {
-        Vec::new()
-    } else if osr && program.preserve_locals {
-        // 异常处理器可能读取普通路径上已经不用的局部变量，包括 monitorexit 的锁对象。
-        vec![liveness::Live::ALL; end - body.start + 1]
+        &[][..]
+    } else if let Some(live) = program.osr_live.filter(|_| osr) {
+        live
     } else {
-        liveness::analyze(body, &instructions)?
+        local_live = liveness::analyze(body, &instructions)?;
+        &local_live
     };
     // 从未被写入的引用参数，在循环头和分支汇合点仍是入口的同一个对象。
     let mut fixed = Vec::new();
-    if !labels.is_empty() {
+    // 重新进入机器码时，方法入口的 SSA 值已不可用。
+    let can_resume = program.tiered && body.join.is_none() && out.recursive.is_none();
+    let has_resume = can_resume
+        && instructions
+            .iter()
+            .any(|i| matches!(i.op, 0xb6..=0xba | 0xc2 | 0xc3));
+    let mut written = Vec::new();
+    if !labels.is_empty() && (!has_resume || loop_body) {
+        written = last_writes(&instructions, r.locals.len())?;
         fixed.extend(
             r.locals
                 .iter()
                 .copied()
                 .enumerate()
-                .filter(|(_, reg)| reg.0 == Ref),
+                .filter(|(slot, reg)| reg.0 == Ref && written[*slot].is_none()),
         );
-        for ins in &instructions {
-            if matches!(ins.op, 0x36..=0x4e) {
-                let (kind, i) = local_slot(ins);
-                fixed.retain(|(slot, _)| !(i..=i + usize::from(kind.wide())).contains(slot));
-            } else if ins.op == 0x84 {
-                fixed.retain(|(slot, _)| *slot != (ins.arg >> 8) as usize);
-            }
-        }
     }
     let mut live = true;
     let mut returns = false;
     let mut backedge = false;
 
-    for ins in instructions {
+    for (pos, ins) in instructions.iter().enumerate() {
         let pc = ins.pc;
         let op = ins.op;
         if labels.contains(&pc) {
+            out.scalars.closed = true;
+            if live
+                && loop_body
+                && !has_resume
+                && labels.first() == Some(&pc)
+                && out.labels.is_empty()
+                && instructions[pos..].iter().any(|i| i.dest == Some(pc))
+            {
+                out.hoist_arrays(f, &r, &instructions[pos..], &written, &mut fixed);
+            }
             if live {
                 let (next, args) = out.edge(f, pc, &r, needed[pc - body.start])?;
                 f.ins().jump(next, &args);
@@ -1169,7 +1586,7 @@ fn emit_body(
             f.switch_to_block(*b);
             r = params.clone();
             for &(slot, reg) in &fixed {
-                if r.locals[slot].0 == Ref {
+                if !has_resume && r.locals[slot].0 == Ref {
                     r.locals[slot] = reg;
                 }
             }
@@ -1187,7 +1604,7 @@ fn emit_body(
         match op {
             0 => {}
             1..=0x14 => {
-                if let Some(reg) = constant(f, &ins, class, program) {
+                if let Some(reg) = constant(f, ins, class, program) {
                     if reg.0 == Ref && matches!(op, 0x12 | 0x13) {
                         let ty = match class.constant_pool.get(ins.arg as usize)? {
                             Cp::String(_) => "Ljava/lang/String;",
@@ -1208,7 +1625,42 @@ fn emit_body(
             {
                 out.call_self(f, &mut r, pc)?;
             }
-            0xb6..=0xb9 => match inline(f, &mut r, out, program, body, &ins)? {
+            0xba if program.tiered && out.lambda(f, &mut r, body, pc)? => {}
+            0xc2 | 0xc3 => {
+                let before = r.clone();
+                let id = r.pop(Ref)?;
+                let enter = op == 0xc2;
+                out.access(f, &before, pc, Operation::Monitor { enter }, id);
+                if enter && can_resume {
+                    out.after_instruction(f, class, ins, &mut r, &before, true)?;
+                    out.last_array = None;
+                }
+            }
+            0xb6..=0xba if can_resume => {
+                let before = r.clone();
+                let exits = out.exits.len();
+                let outcome = if op <= 0xb9 {
+                    inline(f, &mut r, out, program, body, ins)?
+                } else {
+                    // 动态链接仍由解释器执行，成功才从下一条继续。
+                    Inline::Unavailable
+                };
+                if matches!(outcome, Inline::Unavailable) {
+                    out.spill(f, &before, pc, ResumeKind::Unsupported);
+                }
+                if exits != out.exits.len() || !matches!(outcome, Inline::Continue) {
+                    out.after_instruction(
+                        f,
+                        class,
+                        ins,
+                        &mut r,
+                        &before,
+                        matches!(outcome, Inline::Continue),
+                    )?;
+                    out.last_array = None;
+                }
+            }
+            0xb6..=0xb9 => match inline(f, &mut r, out, program, body, ins)? {
                 Inline::Unavailable if out.recursive.is_some() => out.call_self(f, &mut r, pc)?,
                 Inline::Unavailable => {
                     out.spill(f, &r, pc, ResumeKind::Unsupported);
@@ -1217,7 +1669,7 @@ fn emit_body(
                 Inline::Exited => live = false,
                 Inline::Continue => {}
             },
-            0xb2 | 0xb4 | 0xb5 => {
+            0xb2..=0xb5 if op != 0xb3 || program.tiered => {
                 let Some((field, k)) =
                     Field::resolve(program.classes, class, ins.arg as u16, op, body.constructor)
                 else {
@@ -1225,27 +1677,59 @@ fn emit_body(
                     live = false;
                     continue;
                 };
-                out.field(f, &mut r, &ins, field, k)?;
+                out.field(f, &mut r, ins, field, k)?;
             }
             0xc0 | 0xc1 => {
                 let name = class.class_name_at(ins.arg as u16)?;
-                if program.component(class, name).is_none() {
+                let Some((target, rank, _)) = program.component(class, name) else {
                     out.spill(f, &r, pc, ResumeKind::Unsupported);
                     live = false;
                     continue;
-                }
+                };
                 let before = r.clone();
                 let id = r.pop(Ref)?;
-                let (operation, k) = if op == 0xc0 {
-                    (Operation::Cast(name.clone()), Ref)
+                if op == 0xc1 {
+                    out.access(f, &before, pc, Operation::InstanceOf(name.clone()), id);
+                    r.stack.push(read(f, out.slots, 0, Int));
                 } else {
-                    (Operation::InstanceOf(name.clone()), Int)
-                };
-                out.access(f, &before, pc, operation, id);
-                r.stack.push(read(f, out.slots, 0, k));
+                    // 泛型集合返回的对象常和强转目标完全相同。子类、数组和 null 走完整检查。
+                    let cast = Operation::Cast(name.clone());
+                    if program.optimized
+                        && rank == 0
+                        && !program.classes[target as usize].is_interface()
+                    {
+                        let slow = f.create_block();
+                        let done = f.create_block();
+                        let checked = out.receiver(f, &before, pc, id, target, Some(slow));
+                        // 例如 (Integer) value 后紧跟 intValue()。其他强转无需传递偏移。
+                        let reuse = instructions.get(pos + 1).is_some_and(|next| {
+                            matches!(next.op, 0xb6 | 0xb9) && !labels.contains(&next.pc)
+                        });
+                        if reuse {
+                            let offset = f.append_block_param(done, I64);
+                            out.last_cast = Some((done, Receiver { offset, ..checked }));
+                            f.ins().jump(done, &[checked.offset.into()]);
+                        } else {
+                            f.ins().jump(done, &[]);
+                        }
+                        f.switch_to_block(slow);
+                        out.access(f, &before, pc, cast, id);
+                        if reuse {
+                            // 子类也能通过强转，但仍须按实际类型分派。null 在调用处抛异常。
+                            let unknown = f.ins().iconst(I64, UNKNOWN_OFFSET);
+                            f.ins().jump(done, &[unknown.into()]);
+                        } else {
+                            f.ins().jump(done, &[]);
+                        }
+                        f.switch_to_block(done);
+                    } else {
+                        out.access(f, &before, pc, cast, id);
+                    }
+                    r.stack.push(Reg(Ref, id));
+                }
             }
             0xbb..=0xbd => {
-                let Some(operation) = program.allocation(class, &ins) else {
+                let Some(operation) = program.allocation(class, ins) else {
                     out.spill(f, &r, pc, ResumeKind::Unsupported);
                     live = false;
                     continue;
@@ -1256,16 +1740,35 @@ fn emit_body(
                 } else {
                     r.pop(Int)?
                 };
+                let fresh = match operation {
+                    Operation::Object(class) if out.optimize_loop => Some(class),
+                    _ => None,
+                };
                 out.access(f, &before, pc, operation, len);
-                r.stack.push(read(f, out.slots, 0, Ref));
+                let result = read(f, out.slots, 0, Ref);
+                if let Some(class) = fresh {
+                    out.scalars.start(f, &out.classes[class], result.1);
+                }
+                r.stack.push(result);
             }
-            0xb3 | 0xbf => {
+            0xb3 | 0xbf | 0xba => {
                 out.spill(f, &r, pc, ResumeKind::Unsupported);
                 live = false;
             }
-            0x15..=0x2d | 0x36..=0x4e => local(&mut r, &ins)?,
+            0x15..=0x2d | 0x36..=0x4e => {
+                local(&mut r, ins)?;
+                if loop_body && !out.labels.is_empty() && matches!(op, 0x19 | 0x2a..=0x2d) {
+                    let (_, slot) = local_slot(ins);
+                    // 只给检查缓存提供候选，重入和分支合并后仍使用当前的对象编号。
+                    if written[slot].is_none()
+                        || loop_start.is_some_and(|head| pc >= head && written[slot] < Some(head))
+                    {
+                        out.guards.stable.insert(r.stack.last()?.1);
+                    }
+                }
+            }
 
-            0x2e..=0x35 | 0x4f..=0x56 | 0xbe => out.array(f, &mut r, &ins)?,
+            0x2e..=0x35 | 0x4f..=0x56 | 0xbe => out.array(f, &mut r, ins)?,
             0x57 | 0x59 => {
                 let top = *r.stack.last()?;
                 if top.0.wide() {
@@ -1307,10 +1810,10 @@ fn emit_body(
                 }
                 r.stack.swap(n - 1, n - 2);
             }
-            0x60..=0x83 => math(f, &mut r, &ins, out)?,
+            0x60..=0x83 => math(f, &mut r, ins, out)?,
             0x84 => {
-                let i = (ins.arg >> 8) as usize;
-                let v = f.ins().iadd_imm(r.get(i, Int)?, ins.arg as i8 as i64);
+                let i = (ins.arg as u32 >> 16) as usize;
+                let v = f.ins().iadd_imm(r.get(i, Int)?, ins.arg as i16 as i64);
                 r.set(i, Reg(Int, v))?;
             }
             0x85..=0x98 => convert(f, &mut r, op)?,
@@ -1325,7 +1828,7 @@ fn emit_body(
             0xa7 | 0xc8 | 0xaa | 0xab => {
                 if matches!(op, 0xaa | 0xab) {
                     let key = r.pop(Int)?;
-                    for (case, target) in ins.cases {
+                    for &(case, target) in &ins.cases {
                         let eq = f.ins().icmp_imm(IntCC::Equal, key, case as i64);
                         let (taken, args) = out.edge(f, target, &r, needed[target - body.start])?;
                         let next = f.create_block();
@@ -1335,28 +1838,45 @@ fn emit_body(
                 }
                 let target = ins.dest?;
                 let (dest, args) = out.edge(f, target, &r, needed[target - body.start])?;
-                f.ins().jump(dest, &args);
+                let edge = f.ins().jump(dest, &args);
+                if target < pc && matches!(op, 0xa7 | 0xc8) {
+                    out.loops.backedges.push(edge);
+                }
                 live = false;
             }
-            0xac..=0xb1 if !osr => {
+            0xac..=0xb1 if osr => {
+                // 循环可能直接 return。保留返回值，让解释器按原指令弹帧和解锁。
+                out.spill(f, &r, pc, ResumeKind::LoopEnd);
+                live = false;
+            }
+            0xac..=0xb1 => {
                 returns = true;
                 if let Some((join, ret)) = body.join {
-                    inline_return(f, out, &r, &ins, join, ret)?;
+                    inline_return(f, out, &r, ins, join, ret)?;
                     live = false;
                     continue;
                 }
-                let result = if op == 0xb1 {
-                    None
+                let (result, value) = if op == 0xb1 {
+                    (None, None)
                 } else {
                     let k = TYPES[(op - 0xac) as usize];
                     let v = bits(f, Reg(k, r.pop(k)?));
-                    f.ins().store(MemFlagsData::new(), v, out.slots, 0);
-                    Some(k)
+                    (Some(k), Some(v))
                 };
                 if !r.stack.is_empty() {
                     return None;
                 }
-                out.finish(f, Exit::Return(pc, op, result));
+                // 正常返回的短循环也要累计回跳，否则每次只算一次方法调用。
+                if program.tiered && !program.optimized {
+                    let remaining = f.ins().uextend(I64, r.fuel);
+                    f.ins().store(
+                        MemFlagsData::new(),
+                        remaining,
+                        out.slots,
+                        (SLOTS * 8) as i32,
+                    );
+                }
+                out.finish(f, Exit::Return(pc, op, result), value);
                 live = false;
             }
             _ => return None,
@@ -1402,45 +1922,98 @@ impl Drop for CodeMemory {
     }
 }
 
-fn new_module() -> Result<JITModule, String> {
-    JITBuilder::with_flags(
-        &[("opt_level", "speed")],
-        cranelift_module::default_libcall_names(),
-    )
-    .map(JITModule::new)
-    .map_err(|e| format!("JIT initialization failed: {e}"))
-}
-
-pub(super) fn host_call_conv() -> Result<CallConv, String> {
-    Ok(new_module()?.isa().default_call_conv())
-}
-
-pub(super) fn compile(
+#[derive(Clone, Copy)]
+pub(super) struct Backend {
+    tiered: bool,
+    optimized: bool,
     call_conv: CallConv,
+    flags: &'static [(&'static str, &'static str)],
+}
+
+impl Backend {
+    pub fn new(startup: bool, tiered: bool) -> Result<Self, String> {
+        // 快速启动减少每次编译的优化轮数，保留 Cranelift 的 IR 校验。
+        let flags: &'static [_] = if startup {
+            &[("opt_level", "none"), ("regalloc_algorithm", "single_pass")]
+        } else {
+            &[("opt_level", "speed")]
+        };
+        let call_conv = new_module(flags)?.isa().default_call_conv();
+        Ok(Self {
+            call_conv,
+            flags,
+            tiered,
+            optimized: !startup,
+        })
+    }
+}
+
+fn new_module(flags: &[(&str, &str)]) -> Result<JITModule, String> {
+    JITBuilder::with_flags(flags, cranelift_module::default_libcall_names())
+        .map(JITModule::new)
+        .map_err(|e| format!("JIT initialization failed: {e}"))
+}
+
+// 前端仅在 Java 线程中借用堆和解析缓存。排队后只留下有所有权的 IR、编号和元数据。
+pub(super) struct Prepared {
+    memory: CodeMemory,
+    ctx: cranelift_codegen::Context,
+    id: cranelift_module::FuncId,
+    adapter: Option<cranelift_module::FuncId>,
+    lock_receiver: bool,
+    input: Vec<Kind>,
+    preserve_locals: bool,
+    return_type: Box<str>,
+    translation: Translation,
+}
+
+pub(super) fn prepare(
+    backend: Backend,
     frame: &StackFrame,
     classes: &crate::runtime::classes::Classes,
     heap: &Heap,
     end: usize,
     osr: bool,
-) -> Result<Compiled, &'static str> {
+) -> Result<Prepared, &'static str> {
+    let result = compile_method(backend, frame, classes, heap, end, osr, false);
+    // 深层内联可能在到达第一个 return 前耗尽预算。只重试一次，改用独立的方法入口。
+    if matches!(result, Err("no-return")) {
+        return compile_method(backend, frame, classes, heap, end, osr, true);
+    }
+    result
+}
+
+fn compile_method(
+    backend: Backend,
+    frame: &StackFrame,
+    classes: &crate::runtime::classes::Classes,
+    heap: &Heap,
+    end: usize,
+    osr: bool,
+    compact: bool,
+) -> Result<Prepared, &'static str> {
     if end.checked_sub(frame.pc).ok_or("invalid-range")? > 2048
         || frame.local.len() + frame.max_stack as usize > SLOTS
     {
         return Err("size-limit");
     }
-    // 带异常表的方法只编译循环。抛异常前恢复到原指令，仍由解释器查异常表。
-    let preserve_locals = classes
+    let method = classes
         .get(frame.class)
-        .and_then(|class| class.method_info.get(frame.method_id as usize))
-        .is_some_and(|method| {
-            method
-                .attributes
-                .iter()
-                .any(|a| matches!(a, AttributeInfo::Code(c) if !c.exception_table.is_empty()))
-        });
-    if preserve_locals && !osr {
-        return Err("exception-table");
+        .and_then(|class| class.method_info.get(frame.method_id as usize));
+    let synchronized = method.is_some_and(|m| MethodAccessFlag::Synchronized.is_set(m.access_flag));
+    // 静态同步方法需要创建或查找 Class 镜像，仍由解释器负责。
+    if synchronized && method.is_some_and(|m| MethodAccessFlag::Static.is_set(m.access_flag)) {
+        return Err("synchronized");
     }
+    let lock_receiver = synchronized && !osr;
+    let handlers = method
+        .and_then(|method| {
+            method.attributes.iter().find_map(|a| match a {
+                AttributeInfo::Code(c) => Some(c.exception_table.as_slice()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default();
     let mut input = frame
         .local
         .iter()
@@ -1448,35 +2021,55 @@ pub(super) fn compile(
         .collect::<Option<Vec<_>>>()
         .ok_or("local-type")?;
     let mut ctx = cranelift_codegen::Context::new();
-    ctx.func.signature.call_conv = call_conv;
+    ctx.func.signature.call_conv = backend.call_conv;
     ctx.func
         .signature
         .params
         .extend([I64, I64, I64].map(AbiParam::new));
     ctx.func.signature.returns.push(AbiParam::new(I32));
     let mut memory = CodeMemory(std::sync::Mutex::new(Some(
-        new_module().map_err(|_| "backend")?,
+        new_module(backend.flags).map_err(|_| "backend")?,
     )));
     let module = memory.0.get_mut().unwrap().as_mut().ok_or("backend")?;
     let id = module
         .declare_anonymous_function(&ctx.func.signature)
         .map_err(|_| "backend")?;
-    let recursive = if !osr && frame.pc == 0 && frame.code.len() == end {
+    let recursive = if handlers.is_empty() && !osr && frame.pc == 0 && frame.code.len() == end {
         recursion::DirectCall::detect(frame, classes, &input, || {
             module.declare_func_in_func(id, &mut ctx.func)
         })
     } else {
         None
     };
+    // 递归专用入口仍使用原签名。其余方法在解释器和编译代码之间共用一个方法体。
+    let (id, adapter) =
+        if backend.tiered && !osr && !lock_receiver && recursive.is_none() && input.len() <= 64 {
+            ctx.func.signature = abi::signature(backend.call_conv, input.iter().copied());
+            let typed = module
+                .declare_anonymous_function(&ctx.func.signature)
+                .map_err(|_| "signature")?;
+            (typed, Some(id))
+        } else {
+            (id, None)
+        };
     let mut builder = FunctionBuilderContext::new();
     let mut f = FunctionBuilder::new(&mut ctx.func, &mut builder);
-    let (exits, operations) = translate(
+    let osr_live = if osr {
+        liveness::whole_method(&frame.code, frame.pc, end, handlers)
+    } else {
+        None
+    };
+    let (exits, operations, continuations) = translate(
         &mut f,
         frame,
         &Program {
+            osr_live: osr_live.as_deref(),
+            compact,
+            tiered: backend.tiered,
+            optimized: backend.optimized,
             classes,
             heap,
-            preserve_locals,
+            handlers,
         },
         recursive,
         end,
@@ -1492,22 +2085,78 @@ pub(super) fn compile(
         end,
         ctx.func.display()
     );
-    module
-        .define_function(id, &mut ctx)
-        .map_err(|_| "backend")?;
-    let size = ctx.compiled_code().ok_or("backend")?.code_buffer().len();
-    module.finalize_definitions().map_err(|_| "backend")?;
-    // SAFETY: 上述唯一签名是 (slots 指针, Heap 指针, 调用表指针) -> i32，两种目标平台均为 64 位。
-    let entry =
-        unsafe { std::mem::transmute::<*const u8, Entry>(module.get_finalized_function(id)) };
-    Ok(Compiled {
-        reported: false.into(),
-        _memory: memory,
-        entry,
-        operations,
+    Ok(Prepared {
+        memory,
+        ctx,
+        id,
+        adapter,
+        lock_receiver,
         input,
-        preserve_locals,
-        exits,
-        size,
+        preserve_locals: osr_live.is_none() && !handlers.is_empty(),
+        return_type: frame
+            .descriptor
+            .rsplit_once(')')
+            .map_or("", |(_, ret)| ret)
+            .into(),
+        translation: (exits, operations, continuations),
     })
+}
+
+impl Prepared {
+    pub(super) fn finish(self) -> Result<Compiled, &'static str> {
+        let Prepared {
+            mut memory,
+            mut ctx,
+            id,
+            adapter,
+            lock_receiver,
+            input,
+            preserve_locals,
+            return_type,
+            translation: (exits, operations, continuations),
+        } = self;
+        let module = memory.0.get_mut().unwrap().as_mut().ok_or("backend")?;
+        module
+            .define_function(id, &mut ctx)
+            .map_err(|_| "backend")?;
+        let mut size = ctx.compiled_code().ok_or("backend")?.code_buffer().len();
+        if let Some(entry) = adapter {
+            size += abi::adapter(module, id, entry, &input)?;
+        }
+        module.finalize_definitions().map_err(|_| "backend")?;
+        // SAFETY: 上述唯一签名是 (slots 指针, Heap 指针, 调用表指针) -> i32，两种目标平台均为 64 位。
+        let entry = unsafe {
+            std::mem::transmute::<*const u8, Entry>(
+                module.get_finalized_function(adapter.unwrap_or(id)),
+            )
+        };
+        let typed = adapter.map(|_| module.get_finalized_function(id) as usize);
+        Ok(Compiled {
+            reported: false.into(),
+            resumed: false.into(),
+            continuations,
+            _memory: memory,
+            entry,
+            typed,
+            lock_receiver,
+            operations,
+            input,
+            preserve_locals,
+            return_type,
+            exits,
+            size,
+            lease: None,
+        })
+    }
+}
+
+pub(super) fn compile(
+    backend: Backend,
+    frame: &StackFrame,
+    classes: &crate::runtime::classes::Classes,
+    heap: &Heap,
+    end: usize,
+    osr: bool,
+) -> Result<Compiled, &'static str> {
+    prepare(backend, frame, classes, heap, end, osr)?.finish()
 }

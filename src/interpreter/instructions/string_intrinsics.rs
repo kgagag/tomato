@@ -6,7 +6,7 @@ use crate::{
     runtime::heap::Heap,
 };
 
-pub(super) fn evaluate(
+pub(crate) fn evaluate(
     method: &MethodInfo,
     args: &[Value],
     class: &Class,
@@ -21,7 +21,7 @@ pub(super) fn evaluate(
     let text = chars(id)?;
     let other = || {
         let Reference(obj) = args[1] else { return None };
-        if heap.is_array(obj as usize) || heap.get_class(obj) != method.class_id {
+        if heap.instance_class(obj) != Some(method.class_id) {
             return None;
         }
         chars(obj)

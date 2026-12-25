@@ -19,6 +19,6 @@ mod native_socket;
 pub mod native_system;
 pub(crate) mod native_thread;
 pub mod native_throwable;
-mod native_unsafe;
+pub(crate) mod native_unsafe;
 pub(crate) mod native_zip;
 pub(crate) mod native_zipfile;

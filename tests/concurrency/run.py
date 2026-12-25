@@ -30,7 +30,7 @@ def main():
         for n in ("1", "2", "4", "8"):
             if not args.benchmark_only:
                 expected, _ = run("java", "-jar", jar, n)
-                for mode in ("-Xint", "-Xjit"):
+                for mode in ("-Xint", "-Xjit", "-Xjit-tiered"):
                     actual, log = run(vm, mode, "-Xjit-threshold=32", "-Xmx512k",
                                       "-verbose:gc", "-verbose:jit", "-jar", jar, n)
                     if actual != expected or not expected or "[Full GC #" not in log:

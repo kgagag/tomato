@@ -1,6 +1,9 @@
 package tomato.test;
 
 import java.net.*;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.List;
 
 public class NetworkProbe {
     private static void emit(String key, Object value) {
@@ -13,6 +16,20 @@ public class NetworkProbe {
         emit("ipv6", InetAddress.getByName("::1").isLoopbackAddress());
         emit("wildcard", InetAddress.getByName("0.0.0.0").isAnyLocalAddress());
         emit("loop", InetAddress.getByName("localhost").isLoopbackAddress());
+        boolean foundLoopback = false;
+        Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+        while (interfaces.hasMoreElements()) {
+            NetworkInterface nic = interfaces.nextElement();
+            if (nic.getName().isEmpty() || nic.getIndex() <= 0) throw new AssertionError("interface");
+            byte[] mac = nic.getHardwareAddress();
+            if (mac != null && mac.length == 0) throw new AssertionError("hardware address");
+            List<InetAddress> addresses = Collections.list(nic.getInetAddresses());
+            for (InterfaceAddress binding : nic.getInterfaceAddresses()) {
+                if (!addresses.contains(binding.getAddress())) throw new AssertionError("binding");
+                foundLoopback |= binding.getAddress().isLoopbackAddress();
+            }
+        }
+        emit("interfaces", foundLoopback);
         emit("literal", loop.equals(InetAddress.getByAddress(new byte[]{127, 0, 0, 1})));
         emit("unresolved", InetSocketAddress.createUnresolved("example.invalid", 443).isUnresolved());
         emit("library", System.mapLibraryName("net"));

@@ -95,6 +95,11 @@ pub(crate) fn run_native_body(
 
 // 这些 Native 不分配 Java 对象、不阻塞、不会回调 Java。解释器和 JIT 共用绑定。
 pub(crate) enum LeafNative {
+    IdentityHash,
+    IsInstance,
+    IsAssignableFrom,
+    ReadReference,
+    AtomicWrite,
     ArrayCopy,
     BitCast(fn(&mut StackFrame) -> Result<(), Throwable>),
 }
@@ -107,6 +112,37 @@ pub(crate) fn leaf_native(method: &MethodInfo) -> Option<LeafNative> {
             method.method_name.as_str(),
             method.descriptor.as_str(),
         ) {
+            ("java/lang/Class", "isInstance", "(Ljava/lang/Object;)Z") => IsInstance,
+            ("java/lang/Class", "isAssignableFrom", "(Ljava/lang/Class;)Z") => IsAssignableFrom,
+            ("java/lang/Object", "hashCode", "()I")
+            | ("java/lang/System", "identityHashCode", "(Ljava/lang/Object;)I") => IdentityHash,
+            (
+                "sun/misc/Unsafe",
+                "getObject" | "getObjectVolatile",
+                "(Ljava/lang/Object;J)Ljava/lang/Object;",
+            ) => ReadReference,
+            ("sun/misc/Unsafe", "compareAndSwapInt", "(Ljava/lang/Object;JII)Z")
+            | ("sun/misc/Unsafe", "compareAndSwapLong", "(Ljava/lang/Object;JJJ)Z")
+            | (
+                "sun/misc/Unsafe",
+                "compareAndSwapObject",
+                "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z",
+            )
+            | (
+                "sun/misc/Unsafe",
+                "putInt" | "putIntVolatile" | "putOrderedInt",
+                "(Ljava/lang/Object;JI)V",
+            )
+            | (
+                "sun/misc/Unsafe",
+                "putLong" | "putLongVolatile" | "putOrderedLong",
+                "(Ljava/lang/Object;JJ)V",
+            )
+            | (
+                "sun/misc/Unsafe",
+                "putObject" | "putObjectVolatile" | "putOrderedObject",
+                "(Ljava/lang/Object;JLjava/lang/Object;)V",
+            ) => AtomicWrite,
             ("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V") => {
                 ArrayCopy
             }
@@ -128,6 +164,13 @@ fn invoke_native(
     if let Some(call) = leaf_native(method) {
         let frame = vm_stack.last_mut().unwrap();
         return match call {
+            LeafNative::IsInstance | LeafNative::IsAssignableFrom => {
+                super::native_class::test_type(frame, heap, metaspace, &method.method_name)
+            }
+            LeafNative::IdentityHash => hash_code(frame),
+            LeafNative::ReadReference | LeafNative::AtomicWrite => {
+                super::native_unsafe::atomic(frame, heap, metaspace, &method.method_name)
+            }
             LeafNative::ArrayCopy => array_copy(frame, heap, metaspace),
             LeafNative::BitCast(convert) => convert(frame),
         };
@@ -176,7 +219,13 @@ fn invoke_native(
         | ("java/lang/ClassLoader$NativeLibrary", "load", "(Ljava/lang/String;Z)V") => {
             native_system::library(vm_stack, heap, metaspace, key.1)
         }
-        ("java/net/InetAddress" | "java/net/Inet4Address" | "java/net/Inet6Address", "init", "()V") => Ok(()),
+        ("java/net/InetAddress" | "java/net/Inet4Address" | "java/net/Inet6Address" | "java/net/NetworkInterface", "init", "()V") => Ok(()),
+        ("java/net/NetworkInterface", "getAll", "()[Ljava/net/NetworkInterface;") => {
+            native_socket::network_interfaces(vm_stack, heap, metaspace)
+        }
+        ("java/net/NetworkInterface", "getMacAddr0", "([BLjava/lang/String;I)[B") => {
+            native_socket::hardware_address(vm_stack, heap, metaspace)
+        }
         ("java/net/InetAddressImplFactory", "isIPv6Supported", "()Z") => {
             vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Int(1));
             Ok(())
@@ -212,7 +261,10 @@ fn invoke_native(
         | ("java/io/UnixFileSystem" | "java/io/WinNTFileSystem", "list", "(Ljava/io/File;)[Ljava/lang/String;") => {
             native_io::file_op(vm_stack, heap, metaspace, key.1)
         }
-        ("sun/nio/fs/UnixNativeDispatcher", "getcwd" | "open0" | "close" | "access0" | "mkdir0"
+        ("sun/nio/fs/UnixNativeDispatcher", "opendir0", "(J)J")
+        | ("sun/nio/fs/UnixNativeDispatcher", "readdir", "(J)[B")
+        | ("sun/nio/fs/UnixNativeDispatcher", "closedir", "(J)V")
+        | ("sun/nio/fs/UnixNativeDispatcher", "getcwd" | "open0" | "close" | "access0" | "mkdir0"
             | "rmdir0" | "unlink0" | "stat0" | "lstat0" | "fstat" | "utimes0" | "strerror" | "fchmod" | "fchown", _)
         | ("sun/nio/fs/UnixCopyFile", "transfer", "(IIJ)V") => {
             super::native_nio::unix(vm_stack, heap, metaspace, key.1)
@@ -266,8 +318,7 @@ fn invoke_native(
             Ok(())
         }
         ("sun/misc/Unsafe", "copyMemory", "(Ljava/lang/Object;JLjava/lang/Object;JJ)V")
-        | ("sun/misc/Unsafe", "setMemory", "(Ljava/lang/Object;JJB)V")
-        | ("sun/misc/Unsafe", "putByte", "(JB)V") => {
+        | ("sun/misc/Unsafe", "setMemory", "(Ljava/lang/Object;JJB)V") => {
             super::native_unsafe::copy_memory(vm_stack.last_mut().unwrap(), heap, key.1)
         }
         ("java/io/FileDescriptor", "sync", "()V") => {
@@ -375,22 +426,53 @@ fn invoke_native(
                 _ => Err(Exception::null_pointer("throwException").into()),
             }
         }
+        ("sun/misc/Unsafe", "loadFence" | "storeFence" | "fullFence", "()V") => {
+            use std::sync::atomic::{fence, Ordering};
+            vm_stack.last_mut().unwrap().pop_reference()?;
+            fence(match key.1 {
+                "loadFence" => Ordering::Acquire,
+                "storeFence" => Ordering::Release,
+                _ => Ordering::SeqCst,
+            });
+            Ok(())
+        }
+        ("sun/misc/Unsafe", "getLoadAverage", "([DI)I") => {
+            super::native_unsafe::load_average(vm_stack.last_mut().unwrap(), heap)
+        }
         ("sun/misc/Unsafe", "allocateMemory", "(J)J")
+        | ("sun/misc/Unsafe", "reallocateMemory", "(JJ)J")
         | ("sun/misc/Unsafe", "freeMemory", "(J)V")
         | ("sun/misc/Unsafe", "getByte", "(J)B")
+        | ("sun/misc/Unsafe", "putByte", "(JB)V")
+        | ("sun/misc/Unsafe", "getShort", "(J)S")
+        | ("sun/misc/Unsafe", "putShort", "(JS)V")
+        | ("sun/misc/Unsafe", "getChar", "(J)C")
+        | ("sun/misc/Unsafe", "putChar", "(JC)V")
         | ("sun/misc/Unsafe", "getInt", "(J)I")
         | ("sun/misc/Unsafe", "putInt", "(JI)V")
-        | ("sun/misc/Unsafe", "putLong", "(JJ)V") => {
+        | ("sun/misc/Unsafe", "getLong" | "getAddress", "(J)J")
+        | ("sun/misc/Unsafe", "putLong" | "putAddress", "(JJ)V")
+        | ("sun/misc/Unsafe", "getFloat", "(J)F")
+        | ("sun/misc/Unsafe", "putFloat", "(JF)V")
+        | ("sun/misc/Unsafe", "getDouble", "(J)D")
+        | ("sun/misc/Unsafe", "putDouble", "(JD)V") => {
             super::native_unsafe::memory(vm_stack.last_mut().unwrap(), heap, key.1)
         }
         ("sun/misc/Unsafe", "allocateInstance", "(Ljava/lang/Class;)Ljava/lang/Object;")
+        | ("sun/misc/Unsafe", "shouldBeInitialized", "(Ljava/lang/Class;)Z")
         | ("sun/misc/Unsafe", "ensureClassInitialized", "(Ljava/lang/Class;)V") => {
             let frame = vm_stack.last_mut().unwrap();
             let mirror = native_io::pop_ref(frame)?;
             frame.pop_reference()?;
             let name = super::native_access::class_name(mirror, heap, metaspace)?;
             let allocate = key.1 == "allocateInstance";
-            if name.starts_with('[') || crate::interpreter::instructions::opcode_instanceof::primitive(&name) {
+            let simple = name.starts_with('[') || crate::interpreter::instructions::opcode_instanceof::primitive(&name);
+            if key.1 == "shouldBeInitialized" {
+                let needed = !simple && !crate::classloader::class_loader::find_class(&name, vm_stack, heap, metaspace)?.init.initialized();
+                vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Int(needed as i32));
+                return Ok(());
+            }
+            if simple {
                 if allocate {
                     return Err(Exception::InstantiationException(name).into());
                 }
@@ -412,15 +494,12 @@ fn invoke_native(
             let frame = vm_stack.last_mut().unwrap();
             let field = native_io::pop_ref(frame)?;
             frame.pop_reference()?;
-            let (owner, _) = super::native_access::member(field, heap, metaspace)?;
+            let (owner, _) = super::native_unsafe::field_layout(field, heap, metaspace, true)?;
             let id = crate::utils::java::create_class_object(&owner, vm_stack, heap, metaspace)?;
             vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id));
             Ok(())
         }
-        ("sun/misc/Unsafe", "compareAndSwapInt", "(Ljava/lang/Object;JII)Z")
-        | ("sun/misc/Unsafe", "compareAndSwapLong", "(Ljava/lang/Object;JJJ)Z")
-        | ("sun/misc/Unsafe", "compareAndSwapObject", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z")
-        | ("sun/misc/Unsafe", "putFloat" | "putFloatVolatile", "(Ljava/lang/Object;JF)V")
+        ("sun/misc/Unsafe", "putFloat" | "putFloatVolatile", "(Ljava/lang/Object;JF)V")
         | ("sun/misc/Unsafe", "getFloat" | "getFloatVolatile", "(Ljava/lang/Object;J)F")
         | ("sun/misc/Unsafe", "putDouble" | "putDoubleVolatile", "(Ljava/lang/Object;JD)V")
         | ("sun/misc/Unsafe", "getDouble" | "getDoubleVolatile", "(Ljava/lang/Object;J)D")
@@ -433,11 +512,7 @@ fn invoke_native(
         | ("sun/misc/Unsafe", "putBoolean" | "putBooleanVolatile", "(Ljava/lang/Object;JZ)V")
         | ("sun/misc/Unsafe", "getBoolean" | "getBooleanVolatile", "(Ljava/lang/Object;J)Z")
         | ("sun/misc/Unsafe", "getInt" | "getIntVolatile", "(Ljava/lang/Object;J)I")
-        | ("sun/misc/Unsafe", "getLong" | "getLongVolatile", "(Ljava/lang/Object;J)J")
-        | ("sun/misc/Unsafe", "getObject" | "getObjectVolatile", "(Ljava/lang/Object;J)Ljava/lang/Object;")
-        | ("sun/misc/Unsafe", "putInt" | "putIntVolatile" | "putOrderedInt", "(Ljava/lang/Object;JI)V")
-        | ("sun/misc/Unsafe", "putLong" | "putLongVolatile" | "putOrderedLong", "(Ljava/lang/Object;JJ)V")
-        | ("sun/misc/Unsafe", "putObject" | "putObjectVolatile" | "putOrderedObject", "(Ljava/lang/Object;JLjava/lang/Object;)V") => {
+        | ("sun/misc/Unsafe", "getLong" | "getLongVolatile", "(Ljava/lang/Object;J)J") => {
             super::native_unsafe::atomic(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
         }
         ("sun/misc/Unsafe", "arrayBaseOffset" | "arrayIndexScale", "(Ljava/lang/Class;)I")
@@ -564,10 +639,6 @@ fn invoke_native(
         ("sun/reflect/Reflection", "getCallerClass", "()Ljava/lang/Class;") => {
             native_reflect::caller_class(vm_stack, heap, metaspace)
         }
-        ("java/lang/Class", "isInstance", "(Ljava/lang/Object;)Z")
-        | ("java/lang/Class", "isAssignableFrom", "(Ljava/lang/Class;)Z") => {
-            super::native_class::test_type(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
-        }
         ("java/io/ObjectStreamClass", "hasStaticInitializer", "(Ljava/lang/Class;)Z")
         | ("sun/reflect/Reflection", "getClassAccessFlags", "(Ljava/lang/Class;)I")
         | ("java/lang/Class", "getEnclosingMethod0", "()[Ljava/lang/Object;")
@@ -662,6 +733,8 @@ fn invoke_native(
         }
         ("sun/misc/Unsafe", "park", "(ZJ)V")
         | ("sun/misc/Unsafe", "unpark", "(Ljava/lang/Object;)V")
+        | ("sun/misc/Unsafe", "monitorEnter" | "monitorExit", "(Ljava/lang/Object;)V")
+        | ("sun/misc/Unsafe", "tryMonitorEnter", "(Ljava/lang/Object;)Z")
         | ("java/lang/Thread", "start0", "()V")
         | ("java/lang/Thread", "isAlive", "()Z")
         | ("java/lang/Thread", "setPriority0", "(I)V")
@@ -676,10 +749,6 @@ fn invoke_native(
         }
         ("java/lang/Object", "clone", "()Ljava/lang/Object;") => {
             clone_object(vm_stack, heap, metaspace)
-        }
-        ("java/lang/Object", "hashCode", "()I")
-        | ("java/lang/System", "identityHashCode", "(Ljava/lang/Object;)I") => {
-            hash_code(vm_stack.last_mut().unwrap())
         }
         ("java/lang/Object", "getClass", "()Ljava/lang/Class;") => {
             get_class(vm_stack, heap, metaspace)

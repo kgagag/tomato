@@ -242,6 +242,10 @@ pub fn putfield(
     Ok(())
 }
 
+pub(crate) fn is_thread_status(declaring: &str, name: &str) -> bool {
+    name == "threadStatus" && declaring == "java/lang/Thread"
+}
+
 pub fn getfield(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -251,7 +255,7 @@ pub fn getfield(
     let frame = vm_stack.last_mut().unwrap();
     let (id, field) = instance_field(frame, heap, metaspace, resolved, false)?;
     // 读取时以线程表中的实时状态为准。
-    let value = if field.field_name == "threadStatus" && field.declaring == "java/lang/Thread" {
+    let value = if is_thread_status(&field.declaring, &field.field_name) {
         let state = metaspace.threads.state(id);
         StackFrameValue::Int(if state == 0 {
             heap.get_field_i32(id, field.offset)

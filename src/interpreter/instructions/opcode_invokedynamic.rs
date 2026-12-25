@@ -73,6 +73,13 @@ pub fn invokedynamic(
     }
     frame.op_stack.truncate(start);
     frame.op_stack.push(StackFrameValue::Reference(object));
+    if space.jit.as_ref().is_some_and(|j| j.tiered) && class.init.initialized() {
+        space
+            .classes
+            .cache_mut(frame.class)
+            .lambdas
+            .insert((frame.method_id, frame.pc), id);
+    }
     frame.pc += 5;
     Ok(())
 }

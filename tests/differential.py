@@ -77,8 +77,8 @@ public class WideProbe {
 def compile_tests(work, gson, spring=None):
     suites = {"ComparisonMatrixTest": 328, "RegexMatrixTest": 196,
               "TypeMatrixTest": 196, "ReflectArrayMatrixTest": 400,
-              "NetworkProbe": 14, "AnnotationProbe": 12, "NioProbe": 414, "ZipProbe": 31,
-              "ObjectStreamProbe": 5, "ArithmeticProbe": 220, "RuntimeApiProbe": 33,
+              "NetworkProbe": 15, "AnnotationProbe": 12, "NioProbe": 417, "ZipProbe": 31,
+              "ObjectStreamProbe": 5, "ArithmeticProbe": 220, "RuntimeApiProbe": 34,
               "StringProbe": 34, "InvokeProbe": 10,
               "RegressionProbe": regression_probe(work), "WideProbe": wide_probe(work)}
     classes = work / "classes"

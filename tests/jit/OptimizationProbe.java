@@ -38,6 +38,47 @@ public final class OptimizationProbe {
         System.arraycopy(from, i, to, j, n);
     }
 
+    static Class<?> type(Object x) { return x.getClass(); }
+
+    static Base cast(Object x) { return (Base) x; }
+
+    static void arrays() {
+        Object[] data = {new int[0], new Base[1], new int[1][2], new Counter()};
+        Class<?>[] types = {int[].class, Base[].class, int[][].class, Counter.class};
+        for (int i = 0; i < 400; i++) {
+            if (type(data[i & 3]) != types[i & 3]) throw new AssertionError("wrong class");
+            Base b = (i & 1) == 0 ? new Base() : new Counter();
+            if (cast(b) != b || cast(null) != null) throw new AssertionError("wrong cast");
+        }
+        try { type(null); throw new AssertionError("null getClass"); }
+        catch (NullPointerException expected) {}
+        try { cast(data); throw new AssertionError("invalid cast"); }
+        catch (ClassCastException expected) {}
+
+        int[] ints = {1, 2, 3, 4, 5, 6};
+        move(ints, 0, ints, 2, 4);
+        move(ints, 2, ints, 1, 4);
+        if (!java.util.Arrays.equals(ints, new int[]{1, 1, 2, 3, 4, 4}))
+            throw new AssertionError("overlapping ints");
+        char[] chars = "abcdefgh".toCharArray();
+        move(chars, 0, chars, 2, 6);
+        move(chars, 3, chars, 1, 3);
+        if (!new String(chars).equals("abcdcdef"))
+            throw new AssertionError("packed chars");
+        long[] longs = {1L << 42, 2, 3};
+        move(longs, 0, longs, 1, 2);
+        if (longs[1] != 1L << 42 || longs[2] != 2) throw new AssertionError("long copy");
+        Object[] refs = java.util.Arrays.copyOf(data, 6);
+        move(refs, 0, refs, 1, 4);
+        if (refs[1] != data[0] || refs[4] != data[3] || refs[5] != null)
+            throw new AssertionError("reference copy");
+        int[][] rows = {{1}, {2}, null};
+        int[][] clone = rows.clone();
+        move(rows, 1, clone, 0, 2);
+        if (clone[0] != rows[1] || clone[1] != null || rows[0][0] != 1)
+            throw new AssertionError("array of arrays");
+    }
+
     public static void main(String[] args) {
         Base a = new Counter();
         Counter b = new Counter();
@@ -77,5 +118,6 @@ public final class OptimizationProbe {
         Base[] dest = new Base[2];
         try { move(new Object[] {a, table}, 0, dest, 0, 2); }
         catch (ArrayStoreException expected) { System.out.println(dest[0] == a && dest[1] == null); }
+        arrays();
     }
 }

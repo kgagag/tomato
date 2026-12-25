@@ -88,29 +88,43 @@ pub fn test_type(
     space: &Metaspace,
     op: &str,
 ) -> Result<(), Throwable> {
-    use crate::interpreter::instructions::opcode_instanceof::{assignable, matches_reference};
-    let mirror = |id| -> Result<String, Throwable> {
-        let fields = &space.classes[space.class_id("java/lang/Class")].field_info;
-        let name = heap
-            .get_field_ptr(id, fields["name"].offset)
-            .ok_or_else(|| Exception::null_pointer("Class.name"))?;
-        Ok(String::from_utf16_lossy(&java::string_units(name, heap, space)?).replace('.', "/"))
-    };
     let arg = frame.pop_reference()?;
     let StackFrameValue::Reference(owner) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Class").into());
     };
-    let target = mirror(owner)?;
-    let result = match arg {
-        StackFrameValue::Reference(id) if op == "isInstance" => {
-            matches_reference(id, &target, heap, space)?
-        }
-        StackFrameValue::Reference(id) => assignable(&mirror(id)?, &target, space)?,
-        StackFrameValue::Null if op == "isInstance" => false,
-        _ => return Err(Exception::null_pointer("Class.isAssignableFrom").into()),
+    let id = match arg {
+        StackFrameValue::Reference(id) => id,
+        _ => 0,
     };
+    let result = type_query(owner, id, op == "isInstance", heap, space)?;
     frame.op_stack.push(StackFrameValue::Int(result as i32));
     Ok(())
+}
+
+pub(crate) fn type_query(
+    owner: u32,
+    arg: u32,
+    instance: bool,
+    heap: &Heap,
+    space: &Metaspace,
+) -> Result<bool, Throwable> {
+    use crate::interpreter::instructions::opcode_instanceof::{assignable, matches_reference};
+    let mirror = |id| match heap.mirror_name(id) {
+        Some(name) => Ok(name),
+        None => super::native_access::class_name(id, heap, space).map(Into::into),
+    };
+    let target = mirror(owner)?;
+    if arg == 0 {
+        if instance {
+            return Ok(false);
+        }
+        return Err(Exception::null_pointer("Class.isAssignableFrom").into());
+    }
+    if instance {
+        matches_reference(arg, &target, heap, space)
+    } else {
+        assignable(&mirror(arg)?, &target, space)
+    }
 }
 
 pub fn lookup(

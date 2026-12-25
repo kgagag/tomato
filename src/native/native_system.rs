@@ -6,7 +6,10 @@ use crate::{
         stack_frame::StackFrame,
         value::StackFrameValue,
     },
-    runtime::{heap::Heap, metaspace::Metaspace},
+    runtime::{
+        heap::{Heap, UNRESOLVED_COMPONENT},
+        metaspace::Metaspace,
+    },
     utils::java,
 };
 
@@ -187,7 +190,7 @@ pub fn time_zone_id(
     Ok(())
 }
 
-// 两条执行路径共用完整校验，返回 true 代表可以直接复制基本类型数组。
+// 两条执行路径共用完整校验，返回 true 代表无需逐个检查引用类型。
 pub(crate) fn check_array_copy(
     heap: &Heap,
     src: u32,
@@ -204,12 +207,10 @@ pub(crate) fn check_array_copy(
     }
 
     // 多维数组的直接元素是引用，只有一维基本类型数组要求元素类型完全一致。
-    let primitive = |id| {
-        let (_, atype, depth) = heap.get_array_info(id);
-        (depth == 1 && atype != 12).then_some(atype)
-    };
-    let src_type = primitive(src);
-    if src_type != primitive(dst) {
+    let source = heap.get_array_info(src);
+    let target = heap.get_array_info(dst);
+    let primitive = |(_, atype, depth)| (depth == 1 && atype != 12).then_some(atype);
+    if primitive(source) != primitive(target) {
         return Err(Exception::ArrayStoreException("Incompatible array types".into()).into());
     }
 
@@ -226,7 +227,14 @@ pub(crate) fn check_array_copy(
         }
     }
 
-    Ok(src_type.is_some())
+    // 未加载的元素类共用占位符，需要比较两端的实际名称。
+    if src != dst && source == target && source.0 == Some(UNRESOLVED_COMPONENT) {
+        let names = heap.unresolved_components.lock().unwrap();
+        return Ok(names
+            .get(&src)
+            .is_some_and(|name| Some(name) == names.get(&dst)));
+    }
+    Ok(src == dst || source == target)
 }
 
 pub fn array_copy(
@@ -244,23 +252,19 @@ pub fn array_copy(
         return Err(Exception::null_pointer("arraycopy on null").into());
     };
     if check_array_copy(heap, src, src_pos, dst, dst_pos, len)? {
-        heap.copy_primitive_array(src, src_pos as usize, dst, dst_pos as usize, len as usize);
+        heap.copy_array(src, src_pos as usize, dst, dst_pos as usize, len as usize);
         return Ok(());
     }
 
-    let backwards = src == dst && src_pos < dst_pos && dst_pos - src_pos < len;
     for i in 0..len {
-        let offset = if backwards { len - 1 - i } else { i };
-        let (_, value) = heap.get_array_element(src, (src_pos + offset) as usize);
         // 按顺序逐个检查。失败时，之前已经写入的前缀必须保留。
-        if src != dst {
-            if let Some(id) = value.filter(|&v| v != 0) {
-                crate::interpreter::instructions::opcode_instanceof::check_store(
-                    dst, id as u32, heap, space,
-                )?;
-            }
+        let value = heap.get_reference_array_element(src, (src_pos + i) as usize);
+        if let Some(id) = value {
+            crate::interpreter::instructions::opcode_instanceof::check_store(
+                dst, id as u32, heap, space,
+            )?;
         }
-        heap.put_array_element(dst, (dst_pos + offset) as usize, value.unwrap_or(0));
+        heap.put_reference_array_element(dst, (dst_pos + i) as usize, value.unwrap_or(0));
     }
     Ok(())
 }

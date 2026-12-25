@@ -30,22 +30,35 @@ pub(super) fn decode(
             pc += n;
             Some(slice)
         };
-        let op = take(1)?[0];
+        let mut op = take(1)?[0];
         let mut dest = None;
         let mut cases = vec![];
         let arg = match op {
             0x10 => take(1)?[0] as i8 as i32,
             0x11 => i16::from_be_bytes(take(2)?.try_into().ok()?) as i32,
             0x12 | 0x15..=0x19 | 0x36..=0x3a | 0xbc => take(1)?[0] as i32,
-            0xb9 => {
+            0xb9 | 0xba => {
                 let index = u16::from_be_bytes(take(2)?.try_into().ok()?);
                 let tail = take(2)?;
-                if tail[0] == 0 || tail[1] != 0 {
+                if (tail[0] == 0) != (op == 0xba) || tail[1] != 0 {
                     return None;
                 }
                 index as i32
             }
-            0x13 | 0x14 | 0x84 | 0xb2..=0xb8 | 0xbb | 0xbd | 0xc0 | 0xc1 => {
+            // 将普通和 wide 的 iinc 都规范成高 16 位槽号、低 16 位有符号增量。
+            0x84 => (i32::from(take(1)?[0]) << 16) | i32::from(take(1)?[0] as i8 as u16),
+            0xc4 => {
+                op = take(1)?[0];
+                let index = i32::from(u16::from_be_bytes(take(2)?.try_into().ok()?));
+                match op {
+                    0x15..=0x19 | 0x36..=0x3a => index,
+                    0x84 => {
+                        (index << 16) | i32::from(u16::from_be_bytes(take(2)?.try_into().ok()?))
+                    }
+                    _ => return None,
+                }
+            }
+            0x13 | 0x14 | 0xb2..=0xb8 | 0xbb | 0xbd | 0xc0 | 0xc1 => {
                 u16::from_be_bytes(take(2)?.try_into().ok()?) as i32
             }
             0x99..=0xa7 | 0xc6..=0xc8 => {
@@ -85,7 +98,15 @@ pub(super) fn decode(
                 }
                 0
             }
-            0x00..=0x0f | 0x1a..=0x35 | 0x3b..=0x83 | 0x85..=0x98 | 0xac..=0xb1 | 0xbe | 0xbf => 0,
+            0x00..=0x0f
+            | 0x1a..=0x35
+            | 0x3b..=0x83
+            | 0x85..=0x98
+            | 0xac..=0xb1
+            | 0xbe
+            | 0xbf
+            | 0xc2
+            | 0xc3 => 0,
             _ => return None,
         };
         labels.extend(dest);
@@ -103,4 +124,25 @@ pub(super) fn decode(
         }
     }
     Some((ops, labels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_preserves_index_and_signed_increment() {
+        let code = [0xc4, 0x15, 1, 4, 0xc4, 0x84, 1, 4, 0xfc, 0x18, 0xac];
+        let (ops, _) = decode(&code, 0, code.len()).unwrap();
+        assert_eq!((ops[0].op, ops[0].arg), (0x15, 260));
+        assert_eq!(
+            (ops[1].op, ops[1].arg >> 16, ops[1].arg as i16),
+            (0x84, 260, -1000)
+        );
+        assert_eq!(ops[2].pc, 10);
+        let bad = [0xa7, 0, 4, 0xc4, 0x15, 1, 4];
+        assert!(decode(&bad, 0, bad.len()).is_none());
+        assert!(decode(&[0xba, 0, 1, 1, 0], 0, 5).is_none());
+        assert!(decode(&[0xb9, 0, 1, 0, 0], 0, 5).is_none());
+    }
 }

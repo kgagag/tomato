@@ -5,7 +5,10 @@ use crate::{
         value::StackFrameValue,
     },
     interpreter::instructions::opcode_instanceof::{assignable, reference_name},
-    runtime::{heap::Heap, metaspace::Metaspace},
+    runtime::{
+        heap::{Heap, UNRESOLVED_COMPONENT},
+        metaspace::Metaspace,
+    },
     utils::java,
 };
 
@@ -20,10 +23,8 @@ pub fn clone_object(
     let copy = if heap.is_array(id as usize) {
         let (component, atype, rank) = heap.get_array_info(id);
         let len = heap.get_array_length(id);
-        if rank == 1 && atype != 12 {
-            let copy = heap.alloc(stack, metaspace).basic_array(atype, len, rank)?;
-            heap.copy_primitive_array(id, 0, copy as u32, 0, len as usize);
-            copy
+        let copy = if rank == 1 && atype != 12 {
+            heap.alloc(stack, metaspace).basic_array(atype, len, rank)?
         } else {
             let copy = heap.alloc(stack, metaspace).reference_array(
                 component.unwrap_or(0),
@@ -31,19 +32,17 @@ pub fn clone_object(
                 rank,
                 atype,
             )?;
-            let name = heap.unresolved_components.lock().unwrap().get(&id).cloned();
-            if let Some(name) = name {
+            if component == Some(UNRESOLVED_COMPONENT) {
+                let name = heap.unresolved_component(id)?;
                 heap.unresolved_components
                     .lock()
                     .unwrap()
                     .insert(copy as u32, name);
             }
-            for i in 0..len as usize {
-                let (_, value) = heap.get_array_element(id, i);
-                heap.put_array_element(copy as u32, i, value.unwrap_or(0));
-            }
             copy
-        }
+        };
+        heap.copy_array(id, 0, copy as u32, 0, len as usize);
+        copy
     } else {
         let class_id = heap.get_object_class_id(id as usize)? as usize;
         let class = &metaspace.classes[class_id];

@@ -47,11 +47,10 @@ pub(super) fn invoke(
             let child = receiver(frame)?;
             let fields = &space.classes[space.class_id("java/lang/Thread")].field_info;
             let daemon = heap.get_field_i8(child, fields["daemon"].offset) != 0;
-            let owner =
-                &space.classes[heap.get_object_class_id(child as usize)? as usize].class_name;
+            let owner = heap.get_object_class_id(child as usize)? as usize;
             let mut entry = space
-                .get_method_from_root(owner, "run", "()V")
-                .0
+                .lookup_method(owner, "run", "()V")
+                .map(|index| space.method_at(index))
                 .and_then(create_stack_frame)
                 .ok_or_else(|| Exception::IllegalStateException("Missing Thread.run".into()))?;
             entry.store_local(0, Reference(child))?;

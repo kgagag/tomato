@@ -82,7 +82,14 @@ pub fn new_array(
         _ => 12,
     };
     let id = if atype == 12 {
-        new_reference_array(&name.replace('.', "/"), lengths, heap, vm_stack, metaspace)?
+        new_reference_array(
+            heap.mirror_loader(component),
+            &name.replace('.', "/"),
+            lengths,
+            heap,
+            vm_stack,
+            metaspace,
+        )?
     } else {
         allocate_dimensions(
             heap,

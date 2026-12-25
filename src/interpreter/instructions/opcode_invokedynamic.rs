@@ -30,14 +30,16 @@ pub fn invokedynamic(
     // 同一个常量池项可以被多个不同的调用点引用。
     let site = (frame.class, frame.method_id, frame.pc);
     let sites = space.dynamic_sites.clone();
-    let mut sites = sites.lock().unwrap();
-    let id = if let Some(result) = sites.get(&site) {
-        result.clone()?
+    let linked = sites.lock().unwrap().get(&site).cloned();
+    let id = if let Some(result) = linked {
+        result?
     } else {
-        let result = lambda::link(&space.classes[frame.class], index, space).and_then(|class| {
+        // 自定义加载器本身也可能使用 lambda，不能持有调用点锁回调 Java。
+        let linked = lambda::link(&space.classes[frame.class], index, space).and_then(|class| {
             for name in class.interface_names() {
-                let interface = class_loader::find_class(&name, stack, heap, space)?;
-                if !interface.is_interface() {
+                let id =
+                    crate::classloader::loader::resolve(class.loader, &name, stack, heap, space)?;
+                if !space.classes[id].is_interface() {
                     return Err(JvmError::BootstrapMethodError {
                         method_name: "invokedynamic".into(),
                         cause: None,
@@ -46,16 +48,22 @@ pub fn invokedynamic(
                     .into());
                 }
             }
-            class_loader::register_class(class, heap, space)
+            Ok(class)
         });
-        sites.insert(site, result.clone());
-        result?
+        // Java 异常对象由当前线程持有，不能将裸对象编号长期留在共享缓存中。
+        if let Err(Throwable::JavaObject(id)) = &linked {
+            return Err(Throwable::JavaObject(*id));
+        }
+        let mut sites = sites.lock().unwrap();
+        sites
+            .entry(site)
+            .or_insert_with(|| {
+                linked.and_then(|class| class_loader::register_class(class, heap, space))
+            })
+            .clone()?
     };
-
-    drop(sites);
     if !space.classes[id].init.initialized() {
-        let name = space.classes[id].class_name.clone();
-        class_loader::init_class(&name, stack, heap, space)?;
+        class_loader::init_class_id(id, stack, heap, space)?;
     }
     let class = &space.classes[id];
     let frame = stack.last().unwrap();

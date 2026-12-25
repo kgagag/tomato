@@ -64,7 +64,21 @@ public class NioProbe {
                 check("positioned", ch.read(b, 2) == 2 && b.get(0) == 3 && in.read() == 2);
                 check("eof", ch.position(5).read(ByteBuffer.allocate(1)) == -1);
             }
-            try (FileChannel ch = FileChannel.open(src, StandardOpenOption.WRITE)) {
+            try (FileChannel ch = FileChannel.open(src, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                ByteBuffer head = ByteBuffer.wrap(new byte[]{0, 1, 2}, 1, 2);
+                ByteBuffer tail = ByteBuffer.allocateDirect(4);
+                tail.putInt(0x03040506).flip();
+                check("gather", ch.write(new ByteBuffer[]{head, tail}) == 6 && ch.position() == 6
+                        && !head.hasRemaining() && !tail.hasRemaining());
+                ch.position(0);
+                tail.clear();
+                ByteBuffer rest = ByteBuffer.allocate(4);
+                rest.put(2, (byte) 99);
+                ByteBuffer[] dest = {tail, rest};
+                check("scatter", ch.read(dest) == 6 && tail.position() == 4 && rest.position() == 2);
+                check("scatter-data", tail.getInt(0) == 0x01020304 && rest.getShort(0) == 0x0506
+                        && rest.get(2) == 99);
+                check("scatter-eof", ch.read(dest) == -1 && rest.position() == 2);
                 ch.position(4);
                 ch.truncate(2);
                 check("truncate", ch.size() == 2 && ch.position() == 2);

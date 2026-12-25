@@ -45,6 +45,7 @@ def main():
                         SOURCE.with_name("AllocationProbe.java"), SOURCE.with_name("BranchProbe.java"),
                         SOURCE.with_name("RecursionProbe.java"), SOURCE.with_name("CallProbe.java"),
                         SOURCE.with_name("OptimizationProbe.java"), SOURCE.with_name("InitProbe.java"),
+                        SOURCE.with_name("RetryProbe.java"),
                         SOURCE.with_name("DirectCallProbe.java"), SOURCE.with_name("ExceptionProbe.java"),
                         SOURCE.with_name("TieredProbe.java"), SOURCE.with_name("GuardProbe.java"),
                         SOURCE.with_name("CollectionProbe.java"), SOURCE.with_name("ArrayTypeProbe.java")], check=True)
@@ -282,6 +283,30 @@ def main():
             if f"fallback count=1 guard idiv {name}(" not in init.stderr:
                 raise SystemExit(f"Missing division fallback in {name}")
         print("InitProbe passed, static initialization, failed initialization, catch and finally verified")
+
+        subprocess.run(["jar", "cfe", jar, "RetryProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        for options in (("-Xjit",), ("-Xjit-tiered", "-Xjit-sync"), ("-Xjit-tiered",)):
+            retry = run(vm, *options, "-Xjit-threshold=16", "-verbose:jit", "-Xjit-stats")
+            if retry.stdout != expected:
+                raise SystemExit(f"RetryProbe {options} output mismatch: {retry.stdout!r}")
+            for kind, name in (("method", "read"), ("loop", "sum")):
+                site = "RetryProbe$Helper." + name + "("
+                if (retry.stderr.count("rejected class-not-ready " + site) != 1
+                        or f"executed {kind} {site}" not in retry.stderr):
+                    raise SystemExit(f"RetryProbe {options}: expected a single wait then compiled {site}")
+            if retry.stderr.count("rejected synchronized RetryProbe$Helper.locked(") != 1:
+                raise SystemExit(f"RetryProbe {options}: permanent rejection should not be retried")
+        for mode in ("-Xjit", "-Xjit-tiered"):
+            cold = run(vm, mode, "-Xjit-sync", "-Xjit-threshold=1", "-verbose:jit", "-Xjit-stats")
+            if cold.stdout != expected:
+                raise SystemExit(f"RetryProbe {mode} output mismatch: {cold.stdout!r}")
+            for name in ("choose", "text", "array", "type", "create", "inherited"):
+                site = "RetryProbe." + name + "("
+                if (cold.stderr.count("rejected unresolved " + site) != 1
+                        or "executed method " + site not in cold.stderr):
+                    raise SystemExit(f"RetryProbe {mode}: expected compilation after resolving {site}")
+        print("RetryProbe passed, class initialization retry, OSR and permanent rejection verified")
 
         subprocess.run(["jar", "cfe", jar, "CacheProbe", *classes], cwd=temp, check=True)
         expected = run("java", "-Xint")

@@ -51,6 +51,8 @@ pub(crate) struct Resolution {
     pub(crate) resolved_methods: Vec<Option<MethodIndex>>,
     pub(crate) parameter_layouts: Vec<Option<Box<ParameterLayout>>>,
     // 按调用类的常量池下标缓存 new 的目标类，以及静态字段的声明类和字段名。
+    // 用户加载器可能委派给任意父加载器，JIT 只使用已完成访问检查的解析结果。
+    pub(crate) resolved_types: HashMap<String, usize>,
     pub(crate) new_classes: HashMap<u16, usize>,
     pub(crate) static_fields: HashMap<u16, (usize, Arc<str>)>,
     // Fieldref 下标 -> 引用的类和解析到的实例字段（可能声明在父类）。
@@ -59,6 +61,8 @@ pub(crate) struct Resolution {
 
 #[derive(Debug, Clone)]
 pub struct Class {
+    pub(crate) loader: crate::classloader::loader::Loader,
+    pub(crate) protection_domain: Option<u32>,
     pub init: Arc<Initialization>,
     pub(crate) lambda_host: Option<usize>,
     pub(crate) serialization_accessor: bool,
@@ -151,6 +155,8 @@ impl Class {
 
     pub fn new() -> Self {
         Self {
+            loader: Default::default(),
+            protection_domain: None,
             init: Arc::default(),
             lambda_host: None,
             serialization_accessor: false,
@@ -243,7 +249,7 @@ pub struct MethodInfo {
 #[derive(Debug, Clone)]
 pub(crate) struct InstanceField {
     pub owner_id: usize,
-    pub declaring: String,
+    pub declaring: usize,
     pub field_name: String,
     pub descriptor: String,
     pub access_flag: u16,
@@ -300,6 +306,7 @@ pub struct CodeAttribute {
     pub body: Arc<MethodBody>,
     pub exception_table_length: u16,
     pub exception_table: Vec<ExceptionTable>,
+    pub(crate) stack_map: Option<Vec<u8>>,
     pub line_numbers: Vec<(u16, u16)>,
 }
 
@@ -322,6 +329,7 @@ impl CodeAttribute {
             }),
             exception_table_length,
             exception_table,
+            stack_map: None,
             line_numbers: Vec::new(),
         }
     }

@@ -199,8 +199,14 @@ impl Runtime<'_> {
         }
         let method = self.space.method_at(target);
         method.descriptor.rsplit_once(')').is_some_and(|(_, ty)| {
-            opcode_instanceof::matches_descriptor(value as u32, ty, heap, self.space)
-                .unwrap_or(false)
+            opcode_instanceof::descriptor_in(
+                value as u32,
+                ty,
+                self.space.classes[target.class_id as usize].loader,
+                heap,
+                self.space,
+            )
+            .unwrap_or(false)
         })
     }
 }
@@ -296,8 +302,14 @@ pub(super) fn return_to_caller(
     }
     if kind == Kind::Ref
         && bits != 0
-        && !opcode_instanceof::matches_descriptor(bits as u32, descriptor, heap, space)
-            .unwrap_or(false)
+        && !opcode_instanceof::descriptor_in(
+            bits as u32,
+            descriptor,
+            space.classes[caller.class].loader,
+            heap,
+            space,
+        )
+        .unwrap_or(false)
     {
         return false;
     }

@@ -1,6 +1,6 @@
 use crate::{
     classfile::class::MethodAccessFlag,
-    classloader::class_loader::{find_class, init_class},
+    classloader::class_loader::{init_class, init_class_id},
     common::{
         error::{Exception, JvmError, Throwable},
         stack_frame::{push_stack_frame, StackFrame},
@@ -33,18 +33,31 @@ pub(super) fn class_name(mirror: u32, heap: &Heap, space: &Metaspace) -> Result<
     Ok(String::from_utf16_lossy(&java::string_units(name, heap, space)?).replace('.', "/"))
 }
 
+pub(super) fn resolve_mirror(
+    mirror: u32,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<usize, Throwable> {
+    if let Some(id) = space.mirror_class(mirror, heap) {
+        return Ok(id);
+    }
+    let name = class_name(mirror, heap, space)?;
+    let loader = heap.mirror_loader(mirror);
+    crate::classloader::loader::resolve(loader, &name, stack, heap, space)
+}
+
 // slot 是声明类中原始字段表或方法表的序号，不能按接收者的同名字段查找。
-pub(super) fn member(
-    id: u32,
-    heap: &Heap,
-    space: &Metaspace,
-) -> Result<(String, usize), Throwable> {
+pub(super) fn member(id: u32, heap: &Heap, space: &Metaspace) -> Result<(usize, usize), Throwable> {
     let fields = &space.classes[heap.get_object_class_id(id as usize)? as usize].field_info;
     let owner = heap
         .get_field_ptr(id, fields["clazz"].offset)
         .ok_or_else(invalid)?;
     let slot = heap.get_field_i32(id, fields["slot"].offset);
-    Ok((class_name(owner, heap, space)?, slot as usize))
+    Ok((
+        space.mirror_class(owner, heap).ok_or_else(invalid)?,
+        slot as usize,
+    ))
 }
 
 // 反射和 AccessController 都在原 Java 栈上调用目标，允许回调正常阻塞、抛异常。
@@ -65,12 +78,12 @@ impl Callback {
         let (owner, field) = match self {
             Self::Reflect(_) => ("java/lang/reflect/InvocationTargetException", "target"),
             Self::Privileged => {
-                let name =
-                    &space.classes[heap.get_object_class_id(cause as usize)? as usize].class_name;
+                let class = heap.get_object_class_id(cause as usize)? as usize;
+                let name = &space.classes[class].class_name;
                 if name == "java/lang/RuntimeException"
-                    || space.is_subclass(name, "java/lang/RuntimeException")
+                    || space.is_subclass_of(class, "java/lang/RuntimeException")
                     || (name != "java/lang/Exception"
-                        && !space.is_subclass(name, "java/lang/Exception"))
+                        && !space.is_subclass_of(class, "java/lang/Exception"))
                 {
                     return Ok(cause);
                 }
@@ -170,7 +183,7 @@ pub fn call(
     space: &mut Metaspace,
     constructor: bool,
 ) -> Result<(), Throwable> {
-    use crate::interpreter::instructions::opcode_instanceof::matches_reference;
+    use crate::interpreter::instructions::opcode_instanceof::matches_in;
     let frame = stack.last_mut().unwrap();
     let args = frame.pop_reference()?;
     let mut receiver = if constructor {
@@ -178,24 +191,25 @@ pub fn call(
     } else {
         frame.pop_reference()?
     };
-    let (name, slot) = member(reference(frame.pop_reference()?)?, heap, space)?;
-    let class = find_class(&name, stack, heap, space)?;
+    let (owner, slot) = member(reference(frame.pop_reference()?)?, heap, space)?;
+    let class = &space.classes[owner];
+    let name = class.class_name.clone();
     let mut method = class.method_info.get(slot).ok_or_else(invalid)?.clone();
     let is_static = MethodAccessFlag::Static.is_set(method.access_flag);
     if constructor || is_static {
-        let class = init_class(&name, stack, heap, space)?.id;
+        init_class_id(owner, stack, heap, space)?;
         if constructor {
-            receiver = Reference(heap.alloc(stack, space).object(class)? as u32);
+            receiver = Reference(heap.alloc(stack, space).object(owner)? as u32);
         }
     } else {
         let Reference(id) = receiver else {
             return Err(Exception::null_pointer("Null receiver").into());
         };
-        if !matches_reference(id, &name, heap, space)? {
+        if !matches_in(id, &name, space.classes[owner].loader, heap, space)? {
             return Err(invalid().into());
         }
         if !heap.is_array(id as usize) {
-            let actual = &space.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
+            let actual = heap.get_object_class_id(id as usize)? as usize;
             method = select_override(space, actual, &method).clone();
         }
     }
@@ -233,7 +247,7 @@ pub fn call(
             unbox(arg, code, heap, space)?
         } else {
             if let Reference(id) = arg {
-                if !matches_reference(id, ty, heap, space)? {
+                if !matches_in(id, ty, space.classes[owner].loader, heap, space)? {
                     return Err(invalid().into());
                 }
             }
@@ -278,7 +292,8 @@ pub(super) fn resolve_handle(
             heap.get_field_ptr(member, fields[key].offset)
                 .ok_or_else(invalid)
         };
-        let owner = class_name(field("clazz")?, heap, space)?;
+        let mirror = field("clazz")?;
+        let owner = class_name(mirror, heap, space)?;
         let name = String::from_utf16_lossy(&java::string_units(field("name")?, heap, space)?);
         let ty = field("type")?;
         let class = &space.classes[heap.get_object_class_id(ty as usize)? as usize];
@@ -299,8 +314,9 @@ pub(super) fn resolve_handle(
             }
             descriptor.push(')');
             descriptor.push_str(&mirror_descriptor(result, heap, space)?);
+            let owner = resolve_mirror(mirror, stack, heap, space)?;
             crate::interpreter::instructions::opcode_invoke::resolve_interface_method(
-                &owner,
+                owner,
                 &name,
                 &descriptor,
                 stack,

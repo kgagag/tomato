@@ -41,6 +41,15 @@ public class ConcurrentProbe {
         public void run() { result = Slow.value; }
     }
 
+    static boolean contains(StackTraceElement[] trace, Class<?> type, String method) {
+        if (trace == null) return false;
+        for (StackTraceElement frame : trace) {
+            if (frame.getClassName().equals(type.getName()) && frame.getMethodName().equals(method))
+                return true;
+        }
+        return false;
+    }
+
     static class Broken {
         static final int value = fail();
         static int fail() { throw new RuntimeException(); }
@@ -66,12 +75,22 @@ public class ConcurrentProbe {
         int[] other = new int[10];
         other[0] = 13;
         System.gc();
-        synchronized (gate) {
-            release = true;
-            gate.notifyAll();
+        try {
+            StackTraceElement[] trace = first.getStackTrace();
+            require(contains(trace, Slow.class, "init") && contains(trace, Reader.class, "run"));
+            java.util.Map<Thread, StackTraceElement[]> all = Thread.getAllStackTraces();
+            require(contains(all.get(first), Slow.class, "init"));
+            require(contains(all.get(Thread.currentThread()), ConcurrentProbe.class, "initialization"));
+        } finally {
+            synchronized (gate) {
+                release = true;
+                gate.notifyAll();
+            }
         }
         first.join();
         second.join();
+        require(first.getStackTrace().length == 0);
+        System.out.println("tomato/test/ConcurrentThreadTrace passed");
         require(first.result == 42 && second.result == 42 && initializations == 1 && other[0] == 13);
         FailureReader a = new FailureReader(), b = new FailureReader();
         a.start();

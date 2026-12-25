@@ -11,6 +11,7 @@ use crate::{
 
 #[derive(Debug)]
 pub struct Metaspace {
+    pub(crate) linking: Vec<(crate::classloader::loader::Loader, String)>,
     pub(crate) jit: Option<Box<crate::jit::Jit>>,
     pub(crate) shared: Arc<SharedMetadata>,
     pub threads: Arc<super::threads::Threads>,
@@ -40,6 +41,8 @@ type DynamicSites = HashMap<(usize, u16, usize), Result<usize, Throwable>>;
 pub struct SharedMetadata {
     pub(crate) definitions: AtomicUsize,
     pub(crate) code: crate::jit::CodeCache,
+    // 内置路径由启动加载器优先查找。用户加载器各自记录定义和委派成功的类。
+    pub(crate) loaders: RwLock<crate::classloader::loader::LoaderTable>,
     pub class_map: RwLock<HashMap<String, usize>>,
     // 每条 invokedynamic 指令首次链接后，缓存目标类或链接错误。
     pub(crate) dynamic_sites: Arc<Mutex<DynamicSites>>,
@@ -50,6 +53,7 @@ impl Metaspace {
     //创建元空间
     pub fn create() -> Metaspace {
         Metaspace {
+            linking: Vec::new(),
             jit: None,
             threads: Arc::default(),
             start_time: std::time::SystemTime::now(),
@@ -143,11 +147,11 @@ impl Metaspace {
 
     pub(crate) fn declared_method(
         &self,
-        class_name: &str,
+        class_id: usize,
         method_name: &str,
         descriptor: &str,
     ) -> Option<MethodIndex> {
-        let key = format!("{class_name}.{method_name}.{descriptor}");
+        let key = format!("{class_id}.{method_name}.{descriptor}");
         self.method_area.read().unwrap().get(&key).copied()
     }
 
@@ -159,7 +163,7 @@ impl Metaspace {
     ) -> Option<MethodIndex> {
         loop {
             let class = &self.classes[class_id];
-            if let Some(index) = self.declared_method(&class.class_name, method_name, descriptor) {
+            if let Some(index) = self.declared_method(class_id, method_name, descriptor) {
                 return Some(index);
             }
             if class.super_class_name.is_empty() {
@@ -175,8 +179,12 @@ impl Metaspace {
         method_name: &str,
         descriptor: &str,
     ) -> Option<&MethodInfo> {
-        self.declared_method(class_name, method_name, descriptor)
-            .map(|index| self.method_at(index))
+        self.declared_method(
+            *self.class_map.read().unwrap().get(class_name)?,
+            method_name,
+            descriptor,
+        )
+        .map(|index| self.method_at(index))
     }
 
     pub fn get_method_from_root(
@@ -265,6 +273,17 @@ impl Metaspace {
                 message: "NoSuchFieldError".to_string(),
             },
         ))
+    }
+
+    pub(crate) fn extends(&self, mut id: usize, parent: usize) -> bool {
+        while id != parent {
+            let class = &self.classes[id];
+            if class.super_class_name.is_empty() {
+                return false;
+            }
+            id = class.super_class_id;
+        }
+        true
     }
 
     pub fn is_subclass(&self, class_name: &str, parent: &str) -> bool {

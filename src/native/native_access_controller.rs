@@ -21,7 +21,9 @@ pub fn do_privileged(
     };
     let class_id = heap.get_object_class_id(id as usize)?;
     let owner = metaspace.classes[class_id as usize].class_name.clone();
-    let (method, _) = metaspace.get_method_from_root(&owner, "run", "()Ljava/lang/Object;");
+    let method = metaspace
+        .lookup_method(class_id as usize, "run", "()Ljava/lang/Object;")
+        .map(|index| metaspace.method_at(index));
     let method = method
         .filter(|m| !MethodAccessFlag::Abstract.is_set(m.access_flag))
         .ok_or_else(|| JvmError::AbstractMethodError {

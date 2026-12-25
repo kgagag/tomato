@@ -8,27 +8,16 @@ use crate::{
 };
 
 pub fn invoke(
-    class_name: &String,
+    id: usize,
     method_name: String,
     thread_object: u32,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let method = if method_name == "<clinit>" {
-        metaspace.get_method_from_pool(class_name, &method_name, "()V")
-    } else {
-        let id = metaspace
-            .class_map
-            .read()
-            .unwrap()
-            .get(class_name)
-            .copied()
-            .ok_or_else(|| JvmError::no_class_def_found(class_name, "Class not loaded", None))?;
-        metaspace.classes[id]
-            .method_info
-            .iter()
-            .find(|m| m.method_name == method_name)
-    };
+    let class_name = &metaspace.classes[id].class_name;
+    let method = metaspace
+        .declared_method(id, &method_name, "()V")
+        .map(|index| metaspace.method_at(index));
     let Some(method) = method else {
         return Ok(());
     };

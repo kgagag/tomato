@@ -185,6 +185,8 @@ pub enum JvmError {
     // 这些错误继承自 java.lang.LinkageError
     /// 类定义未找到错误
     /// 当 JVM 或 ClassLoader 实例试图加载类定义但未找到时抛出
+    LinkageError(String),
+    ClassCircularityError(String),
     NoClassDefFoundError {
         class_name: String,
         cause: Option<String>,
@@ -643,7 +645,10 @@ impl JvmError {
                 format!("{} (at {}:{})", message, file_name, line_number)
             }
 
-            JvmError::UnknownError(msg) | JvmError::ThreadDeath(msg) => msg.clone(),
+            JvmError::LinkageError(msg)
+            | JvmError::ClassCircularityError(msg)
+            | JvmError::UnknownError(msg)
+            | JvmError::ThreadDeath(msg) => msg.clone(),
 
             JvmError::NoClassDefFoundError {
                 class_name,
@@ -728,10 +733,11 @@ impl JvmError {
                 member_type,
                 message,
             } => {
-                format!(
-                    "{} (class={}, {}={})",
-                    message, class_name, member_type, member_name
-                )
+                if member_name.is_empty() {
+                    format!("{message} (class={class_name})")
+                } else {
+                    format!("{message} (class={class_name}, {member_type}={member_name})")
+                }
             }
 
             JvmError::InstantiationError {
@@ -836,6 +842,8 @@ impl JvmError {
             JvmError::OutOfMemoryError { .. } => "OutOfMemoryError",
             JvmError::StackOverflowError { .. } => "StackOverflowError",
             JvmError::InternalError { .. } => "InternalError",
+            JvmError::LinkageError(_) => "LinkageError",
+            JvmError::ClassCircularityError(_) => "ClassCircularityError",
             JvmError::UnknownError(_) => "UnknownError",
             JvmError::NoClassDefFoundError { .. } => "NoClassDefFoundError",
             JvmError::ClassFormatError { .. } => "ClassFormatError",
@@ -860,7 +868,9 @@ impl JvmError {
     pub fn is_linkage_error(&self) -> bool {
         matches!(
             self,
-            JvmError::NoClassDefFoundError { .. }
+            JvmError::LinkageError(_)
+                | JvmError::ClassCircularityError(_)
+                | JvmError::NoClassDefFoundError { .. }
                 | JvmError::ClassFormatError { .. }
                 | JvmError::UnsupportedClassVersionError { .. }
                 | JvmError::NoSuchFieldError { .. }

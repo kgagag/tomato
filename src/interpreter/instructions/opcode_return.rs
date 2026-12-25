@@ -1,4 +1,4 @@
-use super::opcode_instanceof::matches_descriptor;
+use super::opcode_instanceof::descriptor_in;
 use crate::common::{
     error::{JvmError, Throwable},
     stack_frame::StackFrame,
@@ -31,7 +31,7 @@ pub(crate) fn areturn(
             .descriptor
             .rsplit_once(')')
             .ok_or_else(|| frame.verify_error("Invalid return descriptor"))?;
-        if !matches_descriptor(*id, target, heap, space)? {
+        if !descriptor_in(*id, target, space.classes[frame.class].loader, heap, space)? {
             return Err(frame.verify_error("Wrong reference return type"));
         }
     }

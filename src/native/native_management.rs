@@ -34,7 +34,14 @@ pub(super) fn memory_beans(
         )
     };
     let class = init_class(&owner.to_owned(), stack, heap, space)?.id;
-    let array = new_reference_array(interface, &[1], heap, stack, space)? as u32;
+    let array = new_reference_array(
+        crate::classloader::loader::Loader::Bootstrap,
+        interface,
+        &[1],
+        heap,
+        stack,
+        space,
+    )? as u32;
     let bean = heap.alloc(stack, space).object(class)? as u32;
     let label = java::create_string_object(name.into(), stack, heap, space)?;
     heap.put_array_element(array, 0, bean.into());

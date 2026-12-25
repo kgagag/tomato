@@ -31,15 +31,14 @@ fn malformed(code: &[u8], values: &[StackFrameValue]) -> Throwable {
     );
     frame.op_stack.extend_from_slice(values);
     let mut stack = vec![frame];
-    let instruction = match code[0] {
-        0xbc => newarray,
-        0xbd => anewarray,
-        0xc5 => multianewarray,
-        0x2e => iaload,
-        0x4f => iastore,
+    let result = match code[0] {
+        0xbc => newarray(&mut stack, &mut vm.heap, &mut vm.metaspace),
+        0xbd => anewarray(&mut stack, &mut vm.heap, &mut vm.metaspace),
+        0xc5 => multianewarray(&mut stack, &mut vm.heap, &mut vm.metaspace),
+        0x2e => iaload(&mut stack, &mut vm.heap, &mut vm.metaspace),
+        0x4f => iastore(&mut stack, &mut vm.heap, &mut vm.metaspace),
         _ => unreachable!(),
     };
-    let result = instruction(&mut stack, &mut vm.heap, &mut vm.metaspace);
     assert_eq!(stack[0].pc, 0);
     result.unwrap_err()
 }

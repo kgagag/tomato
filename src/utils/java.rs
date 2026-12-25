@@ -1,3 +1,4 @@
+use crate::classloader::loader::{self, Loader};
 use crate::{
     classloader::class_loader,
     common::{
@@ -14,7 +15,55 @@ pub fn create_class_object(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<u32, Throwable> {
-    if let Some(id) = heap.get_constant_pool_class(class_name) {
+    let loader = match loader::element(class_name) {
+        Some(name) if class_loader::bootstrap_jar(name).is_none() => Loader::Application,
+        _ => Loader::Bootstrap,
+    };
+    mirror_in(loader, class_name, vm_stack, heap, metaspace)
+}
+
+pub(crate) fn class_mirror(
+    id: usize,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<u32, Throwable> {
+    let class = &space.classes[id];
+    if let Some(mirror) = heap.class_mirror(class.loader, &class.class_name) {
+        return Ok(mirror);
+    }
+    mirror_in(class.loader, &class.class_name.clone(), stack, heap, space)
+}
+
+// 描述符中的类名由声明方解析。数组和最内层引用元素使用同一加载器。
+pub(crate) fn resolved_mirror(
+    loader: Loader,
+    name: &str,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<u32, Throwable> {
+    let Some(base) = loader::element(name) else {
+        return mirror_in(Loader::Bootstrap, name, stack, heap, space);
+    };
+    if let Some(id) = space.loaded(loader, base) {
+        return mirror_in(space.classes[id].loader, name, stack, heap, space);
+    }
+    if matches!(loader, Loader::User(_)) {
+        let id = loader::resolve(loader, &base.to_owned(), stack, heap, space)?;
+        return mirror_in(space.classes[id].loader, name, stack, heap, space);
+    }
+    create_class_object(name, stack, heap, space)
+}
+
+pub(crate) fn mirror_in(
+    loader: Loader,
+    class_name: &str,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<u32, Throwable> {
+    if let Some(id) = heap.class_mirror(loader, class_name) {
         return Ok(id);
     }
     // Class.getName 和字节码中的同名字符串常量共享驻留对象。
@@ -38,35 +87,14 @@ pub fn create_class_object(
             heap.put_field_reference(obj_id, field.offset, id);
         }
         // JDK 8 从 Class.classLoader 读取定义加载器。数组沿用最内层元素的加载器。
-        let element = class_name.trim_start_matches('[');
-        let element = element
-            .strip_prefix('L')
-            .and_then(|s| s.strip_suffix(';'))
-            .unwrap_or(element);
-        let primitive = (class_name.starts_with('[') && element.len() == 1)
-            || crate::interpreter::instructions::opcode_instanceof::primitive(element);
-        if !primitive && class_loader::bootstrap_jar(element).is_none() {
-            if let Some(&loader) = metaspace
-                .class_map
-                .read()
-                .unwrap()
-                .get("java/lang/ClassLoader")
-            {
-                if let StackFrameValue::Reference(scl) = *metaspace.classes[loader].field_info
-                    ["scl"]
-                    .value
-                    .lock()
-                    .unwrap()
-                {
-                    heap.put_field_reference(
-                        obj_id,
-                        metaspace.classes[class_id].field_info["classLoader"].offset,
-                        scl,
-                    );
-                }
-            }
+        if let StackFrameValue::Reference(object) = loader.object(metaspace) {
+            heap.put_field_reference(
+                obj_id,
+                metaspace.classes[class_id].field_info["classLoader"].offset,
+                object,
+            );
         }
-        Ok(heap.put_into_class_constant_pool(class_name.to_owned(), obj_id))
+        Ok(heap.publish_mirror(loader, class_name.to_owned(), obj_id))
     })();
     heap.roots.leave(base);
     result

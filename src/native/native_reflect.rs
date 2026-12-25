@@ -1,6 +1,7 @@
+use crate::classloader::loader::Loader;
 use crate::{
     classfile::class::{AttributeInfo, Class, ConstantPoolInfo, FieldAccessFlag, MethodAccessFlag},
-    classloader::class_loader::{find_class, init_class},
+    classloader::class_loader::init_class,
     common::{
         error::{Exception, JvmError, Throwable},
         stack_frame::StackFrame,
@@ -24,8 +25,9 @@ pub fn constant(
         return Err(Exception::null_pointer("constantPoolOop").into());
     };
     frame.pop_reference()?;
-    let name = super::native_access::class_name(owner, heap, space)?;
-    let class = find_class(&name, stack, heap, space)?;
+    let id = super::native_access::resolve_mirror(owner, stack, heap, space)?;
+    let class = &space.classes[id];
+    let name = class.class_name.clone();
     let entry = class.constant_pool.get(index).filter(|_| index != 0);
     let value = match (op, entry) {
         ("getUTF8At0", Some(ConstantPoolInfo::Utf8(s))) => {
@@ -52,35 +54,75 @@ pub fn define_class(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     space: &mut Metaspace,
+    owner: &str,
     op: &str,
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
-    if op == "defineClass1" || op == "defineClass" {
-        // ClassLoader 传入 source 和保护域，Unsafe 传入保护域和类加载器。
-        frame.pop_reference()?;
-        frame.pop_reference()?;
+    if matches!(op, "defineClass1" | "defineClass2") {
+        frame.pop_reference()?; // source
     }
-    let (id, range) = super::native_io::byte_range(frame, heap)?;
-    let bytes = range
-        .map(|i| heap.get_basic_array_element(id, i).1.unwrap() as u8)
-        .collect();
+    let protection_domain = if owner == "java/lang/reflect/Proxy" {
+        None
+    } else if let Reference(id) = frame.pop_reference()? {
+        Some(id)
+    } else {
+        None
+    };
+    let unsafe_loader = if op == "defineClass" {
+        Some(frame.pop_reference()?)
+    } else {
+        None
+    };
+    let bytes = if op == "defineClass2" {
+        let len = frame.pop_int()?;
+        let off = frame.pop_int()?;
+        let buffer = super::native_io::pop_ref(frame)?;
+        let fields = &space.classes[space.class_id("java/nio/Buffer")].field_info;
+        let address = heap.get_field_i64(buffer, fields["address"].offset);
+        let capacity = heap.get_field_i32(buffer, fields["capacity"].offset);
+        let invalid = || Exception::IllegalArgumentException("Invalid class buffer".into());
+        if off < 0 || len < 0 || off.checked_add(len).is_none_or(|end| end > capacity) {
+            return Err(invalid().into());
+        }
+        super::native_unsafe::buffer(
+            &mut heap.buffers.lock().unwrap(),
+            address.checked_add(off as i64).ok_or_else(invalid)?,
+        )?
+        .get(..len as usize)
+        .ok_or_else(invalid)?
+        .to_vec()
+    } else {
+        let (id, range) = super::native_io::byte_range(frame, heap)?;
+        range
+            .map(|i| heap.get_basic_array_element(id, i).1.unwrap() as u8)
+            .collect()
+    };
     let name = frame.pop_reference()?;
-    frame.pop_reference()?; // Tomato 共用一张类表。
-    let name = java::convert_to_rust_string(name, stack, heap, space)?.replace('.', "/");
+    let receiver = frame.pop_reference()?;
+    let loader = Loader::from_object(unsafe_loader.unwrap_or(receiver), space);
+    let name = if name == Null {
+        String::new()
+    } else {
+        java::convert_to_rust_string(name, stack, heap, space)?.replace('.', "/")
+    };
     // 只信任 JDK 自己生成的序列化构造器，普通应用类即使同名也不享有权限。
     let serialization = op == "defineClass"
         && stack.len() >= 2
         && stack[stack.len() - 1].class_name == "sun/reflect/ClassDefiner"
         && stack[stack.len() - 2].class_name == "sun/reflect/MethodAccessorGenerator$1";
-    crate::classloader::class_loader::define_class(
+    let id = crate::classloader::class_loader::define_class(
         &name,
         bytes,
-        serialization,
+        crate::classloader::class_loader::Definition {
+            loader,
+            protection_domain,
+            serialization,
+        },
         stack,
         heap,
         space,
     )?;
-    let mirror = java::create_class_object(&name, stack, heap, space)?;
+    let mirror = java::class_mirror(id, stack, heap, space)?;
     stack.last_mut().unwrap().op_stack.push(Reference(mirror));
     Ok(())
 }
@@ -91,9 +133,9 @@ pub fn caller_class(
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
     // Native 调用不另建栈帧，栈顶是发起查询的 Java 方法。
-    let caller = stack.iter().rev().nth(1).map(|s| s.class_name.clone());
+    let caller = stack.iter().rev().nth(1).map(|s| s.class);
     let value = match caller {
-        Some(name) => Reference(java::create_class_object(&name, stack, heap, space)?),
+        Some(id) => Reference(java::class_mirror(id, stack, heap, space)?),
         None => Null,
     };
     stack.last_mut().unwrap().op_stack.push(value);
@@ -275,6 +317,7 @@ fn members(class: &Class, kind: &str, public_only: bool) -> Result<Vec<Member>, 
 }
 
 fn mirrors(
+    loader: Loader,
     names: &[String],
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -285,7 +328,7 @@ fn mirrors(
         .alloc(stack, space)
         .reference_array(class as u32, names.len() as u32, 1, 12)? as u32;
     for (i, name) in names.iter().enumerate() {
-        let id = java::create_class_object(name, stack, heap, space)?;
+        let id = java::resolved_mirror(loader, name, stack, heap, space)?;
         heap.put_array_element(array, i, id.into());
     }
     Ok(array)
@@ -309,6 +352,7 @@ pub fn query(
         return Err(Exception::null_pointer("Class").into());
     };
     let name = super::native_access::class_name(owner, heap, space)?;
+    let loader = heap.mirror_loader(owner);
     let array = name.starts_with('[');
     let primitive = matches!(
         name.as_str(),
@@ -317,7 +361,7 @@ pub fn query(
     let class: Option<&Class> = if array || primitive {
         None
     } else {
-        let id = find_class(&name, stack, heap, space)?.id;
+        let id = super::native_access::resolve_mirror(owner, stack, heap, space)?;
         Some(&space.classes[id])
     };
     let interface = class.is_some_and(Class::is_interface);
@@ -335,8 +379,9 @@ pub fn query(
             Some(text) => Reference(java::create_string_object(text, stack, heap, space)?),
             None => Null,
         },
-        // 当前类表没有独立的保护域，Class.getProtectionDomain 使用 JDK 的缺省域。
-        "getProtectionDomain0" => Null,
+        "getProtectionDomain0" => class
+            .and_then(|c| c.protection_domain)
+            .map_or(Null, Reference),
         "getConstantPool" => {
             let cp = init_class(&"sun/reflect/ConstantPool".into(), stack, heap, space)?.id;
             let id = heap.alloc(stack, space).object(cp)? as u32;
@@ -373,10 +418,10 @@ pub fn query(
                     }
                 }
             }
-            Reference(mirrors(&names, stack, heap, space)?)
+            Reference(mirrors(loader, &names, stack, heap, space)?)
         }
         "getDeclaringClass0" => match class.and_then(|c| c.class_name_at(inner(c)?.0)).cloned() {
-            Some(name) => Reference(java::create_class_object(&name, stack, heap, space)?),
+            Some(name) => Reference(java::resolved_mirror(loader, &name, stack, heap, space)?),
             None => Null,
         },
         "getEnclosingMethod0" => match class.and_then(enclosing) {
@@ -388,7 +433,7 @@ pub fn query(
                     1,
                     12,
                 )? as u32;
-                let declaring = java::create_class_object(&owner, stack, heap, space)?;
+                let declaring = java::resolved_mirror(loader, &owner, stack, heap, space)?;
                 heap.put_array_element(a, 0, declaring.into());
                 if let Some((name, desc)) = method {
                     for (idx, text) in [name, desc].into_iter().enumerate() {
@@ -402,7 +447,8 @@ pub fn query(
         "isArray" => Int(array as i32),
         "isPrimitive" => Int(primitive as i32),
         "getComponentType" => match name.strip_prefix('[') {
-            Some(component) => Reference(java::create_class_object(
+            Some(component) => Reference(java::resolved_mirror(
+                loader,
                 &type_name(component)?,
                 stack,
                 heap,
@@ -420,7 +466,9 @@ pub fn query(
                 class.and_then(|c| c.class_name_at(c.super_class)).cloned()
             };
             match parent {
-                Some(parent) => Reference(java::create_class_object(&parent, stack, heap, space)?),
+                Some(parent) => {
+                    Reference(java::resolved_mirror(loader, &parent, stack, heap, space)?)
+                }
                 None => Null,
             }
         }
@@ -439,7 +487,7 @@ pub fn query(
                     );
                 }
             }
-            Reference(mirrors(&names, stack, heap, space)?)
+            Reference(mirrors(loader, &names, stack, heap, space)?)
         }
         "getDeclaredFields0" | "getDeclaredMethods0" | "getDeclaredConstructors0" => {
             let kind = match op {
@@ -500,7 +548,8 @@ pub fn query(
                 if kind == "Field" {
                     refs.push((
                         "type",
-                        java::create_class_object(
+                        java::resolved_mirror(
+                            loader,
                             &type_name(&item.descriptor)?,
                             stack,
                             heap,
@@ -509,15 +558,18 @@ pub fn query(
                     ));
                 } else {
                     let (params, ret) = signature(&item.descriptor)?;
-                    refs.push(("parameterTypes", mirrors(&params, stack, heap, space)?));
+                    refs.push((
+                        "parameterTypes",
+                        mirrors(loader, &params, stack, heap, space)?,
+                    ));
                     refs.push((
                         "exceptionTypes",
-                        mirrors(&item.exceptions, stack, heap, space)?,
+                        mirrors(loader, &item.exceptions, stack, heap, space)?,
                     ));
                     if kind == "Method" {
                         refs.push((
                             "returnType",
-                            java::create_class_object(&ret, stack, heap, space)?,
+                            java::resolved_mirror(loader, &ret, stack, heap, space)?,
                         ));
                     }
                 }
@@ -549,7 +601,7 @@ pub(super) fn type_annotations(
         return Err(Exception::null_pointer("Missing member").into());
     };
     let (owner, slot) = super::native_access::member(id, heap, space)?;
-    let class = &space.classes[space.class_id(&owner)];
+    let class = &space.classes[owner];
     let attrs = if field {
         class.field_info.values().nth(slot).map(|f| &f.attributes)
     } else {
@@ -576,7 +628,7 @@ pub fn parameters(
     };
     let (owner, slot) = super::native_access::member(executable, heap, space)?;
     let invalid = || Exception::IllegalArgumentException("Invalid MethodParameters".into());
-    let class = &space.classes[space.class_id(&owner)];
+    let class = &space.classes[owner];
     let method = class.method_info.get(slot).ok_or_else(invalid)?;
     let Some(data) = attribute(&method.attributes, "MethodParameters") else {
         frame.op_stack.push(Null);

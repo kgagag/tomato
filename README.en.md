@@ -84,7 +84,7 @@ The launcher reads the main section of the manifest, including continuation line
 
 **Spring Boot 2 nested JARs.** For `org.springframework.boot.loader.JarLauncher`, Tomato reads `Start-Class` and calls the application's `main` directly. The [launcher](src/classloader/boot_jar.rs) extracts `BOOT-INF/classes` and each dependency JAR to a private temporary directory. It follows `BOOT-INF/classpath.idx` when present and archive order otherwise. The original archive and the individual libraries stay intact. A normal exit removes the temporary directory. Forced termination can leave temporary files.
 
-An optional sibling directory named `<jar>.d/` takes precedence on the class path and can override classes and resources. Only use trusted directories. Tomato sets `spring.backgroundpreinitializer.ignore=true` for nested launches to avoid contention on JAR locks during class initialization. This uses Tomato's shared class table without Boot's class loader isolation or nested URL protocol.
+An optional sibling directory named `<jar>.d/` takes precedence on the class path and can override classes and resources. Only use trusted directories. Tomato sets `spring.backgroundpreinitializer.ignore=true` for nested launches to avoid contention on JAR locks during class initialization. This launch path gives the extracted classes and dependencies to the system loader. Boot's own loader and nested URL protocol remain outside this path.
 
 After changing Rust code, use `cargo run --locked -- tomato/test/Test` to compile and run the latest version. After changing Java code, run `./build.sh` again to rebuild `tomato-tests.jar`.
 
@@ -149,6 +149,8 @@ cargo run --locked -- tomato/test/ThreadCounterDemo
 Tomato executes bytecode from the Java 8 standard library. For example, the JDK checks for repeated calls to `Thread.start()`, manages thread groups, and implements `join()`. When execution reaches a native method such as `start0()`, the interpreter calls [Rust code](src/native/native_thread.rs) to create the OS thread.
 
 The [class loader](src/classloader/class_loader.rs) looks in the working directory, `bin/`, and the directory containing the executable. It searches the standard library first, then selects one application JAR based on how you started Tomato. The old `rt-mod.jar` is no longer loaded.
+
+Applications can load plugins through a [custom ClassLoader](src/classloader/loader.rs) or a `URLClassLoader`. Two loaders defining the same binary name have separate types, static fields and initialization states. Delegating to a common parent lets them share interfaces. Run `./test.sh --only classloader` to compare with OpenJDK. Class unloading is still unsupported.
 
 | File | Purpose |
 | --- | --- |
@@ -225,9 +227,10 @@ Install `redis-server` and run the following command to start an isolated Redis 
 
 ```sh
 python3 -B tests/frameworks/boot.py --redis --download
+./test.sh --only lettuce redisson boot-nested-lettuce --download
 ```
 
-The script starts both Spring Boot instances with the `redis` profile. Spring Boot configures Jedis and Spring Data Redis 2.7.18. [RedisOrderStore](tests/frameworks/RedisOrderStore.java) uses `StringRedisTemplate` to allocate IDs and `RedisTemplate` to store serializable orders. Each instance runs 13 checks. Another 12 checks verify bidirectional order exchange, shared cache hits and eviction across the two processes. The script shuts down all three services on exit.
+The script starts both Spring Boot instances with the `redis` profile. The first command uses Jedis. The second runs both standalone client suites and tests a nested Spring Boot JAR with Lettuce. Both Boot configurations use Spring Data Redis 2.7.18. [RedisOrderStore](tests/frameworks/RedisOrderStore.java) uses `StringRedisTemplate` to allocate IDs and `RedisTemplate` to store serializable orders. Each instance runs 13 checks. Another 12 checks verify bidirectional order exchange, shared cache hits and eviction across the two processes. The script shuts down all three services on exit.
 
 ### Trying it in a browser or with curl
 
@@ -340,21 +343,24 @@ python3 tests/concurrency/run.py --tomato bin/tomato --rounds 0
 git status --short
 ```
 
-The local run passed 100 Rust tests and 1,565 checks in the Java `Test` runner. The [reporting script](tests/test_reports.py) also verified 148 checks in `Test0` and 207 standalone programs. These results overlap.
+The local run passed 102 Rust tests and 1,565 checks in the Java `Test` runner. The [reporting script](tests/test_reports.py) also verified 148 checks in `Test0` and 207 standalone programs. These results overlap.
 
-[The JIT suite](tests/jit.py) compares 227 lines of JitProbe output across OpenJDK, the Tomato interpreter and Tomato JIT. [TieredProbe](tests/jit/TieredProbe.java) checks calls between methods, GC, exceptions and cache eviction. [CollectionProbe](tests/jit/CollectionProbe.java) covers virtual dispatch, synchronized calls, resizing and on-stack replacement. The separate [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,312 results with OpenJDK and needs the full Java 8 libraries.
+[The JIT suite](tests/jit.py) compares 227 lines of JitProbe output across OpenJDK, the Tomato interpreter and Tomato JIT. [TieredProbe](tests/jit/TieredProbe.java) checks calls between methods, GC, exceptions and cache eviction. [CollectionProbe](tests/jit/CollectionProbe.java) covers virtual dispatch, synchronized calls, resizing and on-stack replacement. The separate [differential suite](docs/testing.en.md#differential-testing-with-openjdk) compares 2,374 results with OpenJDK and needs the full Java 8 libraries.
 
 ## Tested frameworks and libraries
 
-These checks ran on macOS with the Linux Amazon Corretto 8 class libraries on Tomato and OpenJDK 17 as the reference. Spring Boot Web, Spring IoC, MySQL, and Redis checks run separately. One script covers the remaining five groups and their 25 checks. Each scenario links to its test code.
+These checks ran on macOS with the Linux Amazon Corretto 8 class libraries on Tomato and OpenJDK 17 as the reference. Spring Boot Web, Spring IoC, MySQL, Netty and Redis checks run separately. One script covers the remaining five groups and their 25 checks. Each scenario links to its test code.
 
 | Scenario | Tested versions | Coverage | Passed |
 | --- | --- | --- | ---: |
 | [Spring Boot Web](tests/frameworks/BootChecks.java) | Spring Boot 2.7.18, Spring MVC 5.3.39, Tomcat 9.0.83, Jackson 2.17.2 | HTTP, JSON orders, error handling, caching and shutdown. See [how to run](#spring-boot-web). | 13/13 per VM |
-| [Spring Boot with Redis](tests/frameworks/RedisOrderStore.java) | Spring Data Redis 2.7.18, Jedis 3.9.0 | Both instances run the web checks and share serialized orders and cached results. | 38/38 combined |
+| [Spring Boot with Redis](tests/frameworks/RedisOrderStore.java) | Spring Data Redis 2.7.18 with Jedis 3.9.0 or Lettuce 6.3.2.RELEASE | Both instances run the web checks and share serialized orders and cached results. | 38/38 per configuration |
 | [Spring IoC](tests/spring/SpringProbe.java) | Spring Framework 5.3.39 | Constructor injection, `@Autowired`, `@Configuration`, `@Bean`, singleton and prototype scopes, initialization, and destruction | 13/13 |
 | [MySQL JDBC](tests/frameworks/JdbcChecks.java) | MySQL Connector/J 8.3.0 | TLS, Chinese text, prepared statement parameters, monetary values, dates, nulls, SQL error recovery, connection close, batching and transactions in a temporary table | 13/13 |
 | [MyBatis](tests/frameworks/ItemMapper.xml) | MyBatis 3.5.16 | Mapper proxies, annotation queries, XML `resultMap`, and both branches of `<choose>` | 3/3 |
+| [Netty](tests/frameworks/NettyChecks.java) | Netty 4.1.109.Final | Buffers, codecs, scheduling, multiple connections, client and server echo | 9/9 per mode |
+| [Lettuce](tests/frameworks/LettuceChecks.java) | Lettuce 6.3.2.RELEASE | Strings, hashes, transactions, async commands and reactive reads | 8/8 per mode |
+| [Redisson](tests/frameworks/RedissonChecks.java) | Redisson 3.27.2 | Default codec, maps, atomic counters, lock reentry and contention | 9/9 per mode |
 | [Redis](docs/testing.en.md#redis-and-jedis) | Jedis 3.9.0, Redis 8.8.0 | Strings, expiration, hashes, transactions, WATCH, pooling, reconnection and Java object exchange | 16/16 |
 | [JSON](tests/frameworks/JsonChecks.java) | Gson 2.9.0, Jackson 2.17.2, Fastjson2 2.0.53, Hutool 5.8.38 | Serialization and deserialization of objects containing Chinese text, newlines, and integer arrays, plus Jackson streaming | 5/5 |
 | [HTTP](tests/frameworks/NetChecks.java) | Apache HttpClient 4.5.13, HttpCore 4.4.13, OkHttp 3.14.9, Okio 1.17.5, Hutool 5.8.38 | Local GET requests, response parsing, and Chinese response bodies | 5/5 |
@@ -423,7 +429,8 @@ Tomato is a learning project for experimenting with Java 8 bytecode. You can lau
 ### Bytecode and exceptions
 
 - Unbound native methods throw `UnsatisfiedLinkError`. Legacy `jsr` and `ret` subroutines are unsupported.
-- The class loader reports `ClassFormatError` if a file ends partway through the constant pool, a method body, or an exception table. The interpreter reports `VerifyError` with the method name and bytecode offset for unknown opcodes, arithmetic on an empty stack, and reads of uninitialized locals. It checks selected instructions at execution time. A complete bytecode verifier is still missing.
+- Before publishing a class, the [verifier](src/classloader/verifier/mod.rs) checks every method body, including methods that never run. It validates instruction boundaries, operand and local types, constructor calls, exception handlers and Java 8 `StackMapTable` entries. A malformed class file can raise `ClassFormatError`. Type or control flow errors raise `VerifyError` with the method and bytecode offset.
+- Some reference types are unresolved during verification, especially with custom class loaders. Use trusted programs for experiments. The verifier does not provide a security boundary for untrusted classes.
 - [Stack traces](src/native/native_throwable.rs) include Java frames, source files, and line numbers. Uncaught exceptions go to standard error. Native calls have no separate Java frame.
 - Each [interpreter stack](docs/runtime.en.md#recovering-from-a-stack-overflow) has a fixed limit of 1,024 Java frames. Nested stacks for class initialization count separately. The `-Xmx` option controls only the Java heap. There is no `-Xss` option yet.
 
@@ -439,7 +446,7 @@ The JDK manages `ThreadLocal` and `InheritableThreadLocal`. [AccessController.do
 
 [Unsafe](src/native/native_unsafe.rs) supports field and array access for all eight primitive types and references. Plain reads and writes can span primitive array elements in native byte order, such as reading a `short` from a `byte[]`. CAS supports aligned `int`, `long`, and reference slots. Off-heap buffers use 32-bit virtual addresses, support allocation, resizing, copying and release, and have a separate capacity limit equal to `-Xmx`. The monitor methods share locks with `synchronized`. Java 8's `defineAnonymousClass` remains unsupported. See the [native inventory and Unsafe tests](docs/testing.en.md#native-inventory-and-unsafe-tests).
 
-Full GC collects only the Java heap. Classes stay loaded. The stack scanner follows references in slots, so an unused local can keep an object alive until the slot is overwritten or the method returns. Weak references still keep their targets alive. Reference queues support explicit operations only. Finalization is unsupported.
+Full GC collects only the Java heap. Classes stay loaded. The stack scanner follows references in slots, so an unused local can keep an object alive until the slot is overwritten or the method returns. The [collector](docs/runtime.en.md#full-gc) processes weak and phantom references, retains soft references during explicit GC and clears eligible soft references under heap pressure. The Java 8 `ReferenceHandler` enqueues references and runs `Cleaner` callbacks to release unreachable direct buffers. Finalization is unsupported.
 
 The same [assignability check](src/interpreter/instructions/opcode_instanceof.rs) handles `instanceof`, `checkcast`, reflective type checks, and reference array stores. Querying an unloaded interface only reads its class file. Creating a reference array leaves the element class uninitialized. `Array.newInstance` accepts multiple lengths. Dimensions already present in the element type count toward the 255-dimension limit. [ArrayDescriptorTest](jre/src/tomato/test/ArrayDescriptorTest.java) checks the boundary and verifies that `Class.forName` throws `ClassNotFoundException` for invalid array descriptors.
 
@@ -448,8 +455,8 @@ The same [assignability check](src/interpreter/instructions/opcode_instanceof.rs
 ### Standard library coverage
 
 - [File I/O](src/native/native_io.rs) supports ordinary files, directories, shared descriptors, reading, writing, and appending. The JDK creates standard streams and handles encoding through `Charset`, `StreamDecoder`, and `StreamEncoder`. On Unix, `File` and NIO both use the host's `access` permission checks.
-- [NIO networking](src/native/native_channel.rs) supports TCP loopback listeners and server-side channel reads and writes. Java 8's `EPollArrayWrapper` uses the host's `poll` to wait for events. Client-side `SocketChannel.connect`, UDP, and scatter/gather I/O are unsupported.
-- [Unix NIO](src/native/native_nio.rs) supports local paths, regular file copies, and timestamps. The JDK's `FileChannel` shares descriptors with file streams and supports reading, writing, seeking, appending, and truncation. Windows NIO, file locks, memory mapping, extended attributes, directory watching, and scatter/gather I/O remain unsupported.
+- [NIO networking](src/native/native_channel.rs) supports TCP loopback listeners, blocking and nonblocking client connections, and scatter/gather I/O. Java 8's `EPollArrayWrapper` uses the host's `poll` to wait for events. [Netty tests](tests/frameworks/NettyChecks.java) cover both endpoints in the same VM. UDP channels support unicast, including nonblocking receive and selector events. Multicast and UDP scatter/gather I/O remain unsupported.
+- [Unix NIO](src/native/native_nio.rs) supports local paths, regular file copies, and timestamps. The JDK's `FileChannel` shares descriptors with file streams and supports scatter/gather I/O, seeking, appending, and truncation. Windows NIO, file locks, memory mapping, extended attributes, and directory watching remain unsupported.
 - [Compression](src/native/native_zip.rs) covers common DEFLATE streams. [ZipFile](src/native/native_zipfile.rs) supports read-only access. Tests cover UTF-8 names and both stored and compressed entries. The Excel examples use the JDK's `java.awt.Color`. Only headless execution is supported.
 - [Sockets](src/native/native_socket.rs) support hostname resolution, TCP connection and read timeouts, common socket options, endpoint queries, and half-close. Threads publish live references for GC before blocking on resolution, connect, accept, read or write. `ServerSocket(int)` still binds only to `127.0.0.1`. Reverse DNS is unsupported. Local HTTPS tests cover both acceptance and rejection of a certificate. Coverage of certificate types, protocols, and cipher suites is incomplete.
 - [Reflection](src/native/native_reflect.rs) exposes superclasses, direct interfaces, declared fields, methods, constructors, and declared exceptions. Read-only queries leave the target class uninitialized. [Reflective operations](src/native/native_access.rs) cover field and array access, method calls, constructors, primitive widening, and wrapping target exceptions. Nested class information and signature attributes are available. Annotation parsing and generic reflection are incomplete. [Startup properties](src/native/native_system.rs) set `sun.reflect.inflationThreshold` to `Integer.MAX_VALUE` so the JDK keeps using native reflection entry points without relying on privileged accessors generated by HotSpot.

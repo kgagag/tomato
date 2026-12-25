@@ -9,7 +9,7 @@ from run import ROOT, LOGS, compile_group, dependency
 
 VERSION = "4.1.109.Final"
 MODULES = ("common", "buffer", "resolver", "transport", "codec")
-CASES = ("heap", "direct", "pooled", "codec", "loop", "server", "multi", "client")
+CASES = ("heap", "direct", "pooled", "codec", "loop", "server", "multi", "client", "duplex")
 
 
 def run(vm, command, jar, case, timeout):

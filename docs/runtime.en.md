@@ -106,7 +106,7 @@ Field address = object start + 8-byte header + field offset
 
 ### Does every call look up a method by name?
 
-Consider `invokestatic #7`. The index `#7` refers to the caller's constant pool. On first resolution, the [interpreter](../src/interpreter/instructions/opcode_invoke.rs) looks up the declared method by class name, method name, and descriptor. It saves the class and method indices in the caller's `resolved_methods[7]`. The next call can read `classes[class_id].method_info[method_id]` directly. The [cache test](../tests/method_cache.rs) clears the string lookup table after the first call and verifies that the second still finds the method.
+Consider `invokestatic #7`. The index `#7` refers to the caller's constant pool. On first resolution, the [interpreter](../src/interpreter/instructions/opcode_invoke.rs) resolves the owner with the caller's loader and looks up the declared method by class ID, method name, and descriptor. It saves the class and method indices in the caller's `resolved_methods[7]`. The next call can read `classes[class_id].method_info[method_id]` directly. The [cache test](../tests/method_cache.rs) clears the string lookup table after the first call and verifies that the second still finds the method.
 
 For `invokevirtual` and `invokeinterface`, the receiver's actual class determines the implementation. If the same `list.add(x)` call sees two `ArrayList` instances in a row, it can reuse the first selection. Passing a `LinkedList` requires a new lookup. Each method reference in a calling class caches at most one receiver type. The cache stores indices only and keeps no Java objects alive. Argument checks still run. Null receivers, arrays, and `super` calls bypass this cache.
 
@@ -126,13 +126,29 @@ If `a.age` and `b.age` use the same constant pool entry, the [instance field ins
 
 If `Child.count` is inherited from `Parent`, the [static field instructions](../src/interpreter/instructions/opcode_static.rs) cache the class index of `Parent` and the field name. Each `getstatic` reads the current value, and each `putstatic` checks permission to write a `final` field. A cache hit after failed class initialization still throws `NoClassDefFoundError`.
 
-[Type checks](../src/interpreter/instructions/opcode_instanceof.rs) read the existing class name or the dimensions and element type in the array header. For instance, each element of an `int[][]` is an `int[]` object. An `int[][]` can be cast to `Object[]` but cannot be cast to `Object[][]`.
+[Type checks](../src/interpreter/instructions/opcode_instanceof.rs) use the defining loader and class hierarchy or the dimensions and component type in the array header. For instance, each element of an `int[][]` is an `int[]` object. An `int[][]` can be cast to `Object[]` but cannot be cast to `Object[][]`.
+
+### When does Tomato verify bytecode?
+
+Before a class enters the shared class and method tables, the [verifier](../src/classloader/verifier/mod.rs) follows the control flow of every method using types in place of values. For example, `fconst_1` pushes a float and `ireturn` requires an int. These instructions fail verification even in a method that nobody calls. The class's static initializer and main method never run.
+
+The [decoder](../src/classfile/bytecode.rs) marks instruction boundaries. At a branch target, the incoming stack and local variables must agree with the [stack map](../src/classloader/verifier/stack_map.rs). An exception handler starts with one exception on the stack. For older classes without maps, Tomato infers entry types by merging incoming paths. The verifier discards its temporary frames after linking.
 
 ### Does loading a class run its static initializer?
 
 The [class loader](../src/classloader/class_loader.rs) uses `find_class` to load and cache metadata. The first active use triggers `init_class`, which runs `<clinit>`. Reading `Child.value` inherited from `Parent` initializes only `Parent`. A subsequent `new Child()` initializes `Child`.
 
-[ClassInitializationTest](../jre/src/tomato/test/ClassInitializationTest.java) covers static field reads and writes, static calls, the initialization flag of `Class.forName`, initialization order for superclasses and interfaces with default methods, and access after a static initializer throws. Tomato currently shares a single class cache across all loaders. Custom class loader isolation is unsupported.
+[ClassInitializationTest](../jre/src/tomato/test/ClassInitializationTest.java) covers static field reads and writes, static calls, the initialization flag of `Class.forName`, initialization order for superclasses and interfaces with default methods, and access after a static initializer throws.
+
+### Why can two classes with the same name fail a cast?
+
+[LoaderProbe](../tests/classloader/LoaderProbe.java) loads `probe.Plugin` from the application and two plugins. The application starts with `counter = 1` and each plugin starts at 7. After reflection sets plugin A's counter to 41, calling `value()` on the three objects returns 2, 42 and 8 respectively.
+
+1. The [loader](../src/classloader/loader.rs) checks for a previous binding of the name to the initiating loader. On a miss, Tomato calls the custom loader's Java `loadClass(String)` method. The JDK delegates to the parent first. A plugin can override this order.
+2. Delegation records the parent's class ID. Independent calls to `defineClass` in two loaders create separate IDs. Each mirror reports its defining loader. The registry write lock is released before Java callbacks.
+3. [Reflection](../src/native/native_reflect.rs), fields, calls, type checks and compiled code preserve this distinction. Both plugins can implement a shared `Service`, but A's `Plugin[]` rejects B's `Plugin`. Conflicting resolutions of a type required to match across method signatures cause a `LinkageError`.
+
+Full GC retains class mirrors, protection domains and registered loaders. Repeatedly creating new loaders accumulates metadata until class unloading is implemented.
 
 ## Tracing a lambda call
 
@@ -188,18 +204,26 @@ The [thread and monitor tables](../src/runtime/threads.rs) track state by Java o
 
 A `synchronized native` instance method locks its receiver. A static method locks the declaring class's `Class` object. A thread publishes live references before blocking on the monitor. On return or exception, Tomato releases exactly the level acquired by that call. [SynchronizedNativeTest](../jre/src/tomato/test/SynchronizedNativeTest.java) uses two competing threads to check instance monitors, class monitors, and exception handling during reentry.
 
+`Thread.getStackTrace()` and `Thread.getAllStackTraces()` reuse GC safepoints. A parked thread publishes a compact record of the class, method and bytecode position for each Java frame. A dump copies the records while threads are paused and builds the `StackTraceElement` arrays after they resume. The snapshot does not trigger a collection by itself.
+
 ## Local HTTP server
 
-All four tests require loopback connections. The NIO test also requires a Unix host and the Linux Java 8 class libraries.
+All six tests require loopback connections. The NIO tests also require a Unix host and the Linux Java 8 class libraries.
 
 - [LoopbackHttpTest](../jre/src/tomato/test/LoopbackHttpTest.java) opens a TCP connection on an ephemeral port, sends a request, receives a response, and closes the connection within one interpreter.
 - [ThreadSocketTest](../jre/src/tomato/test/ThreadSocketTest.java) exchanges data between two Java threads.
 - [SocketLifecycleTest](../jre/src/tomato/test/SocketLifecycleTest.java) reuses a connection after a read timeout and reads a response after shutting down output.
 - [NioSocketTest](../jre/src/tomato/test/NioSocketTest.java) checks nonblocking accept, selector wakeup, switching between read and write events, direct buffers, half-close, and deregistration.
+- [NioClientTest](../jre/src/tomato/test/NioClientTest.java) checks blocking and nonblocking connections, refused connections, read timeouts, scatter/gather I/O, asynchronous close and thread interruption.
+- [NioDatagramTest](../jre/src/tomato/test/NioDatagramTest.java) checks UDP unicast, sender addresses, datagram truncation, nonblocking receive, selector events and disconnect.
+
+[Channel handling](../src/native/native_channel.rs) checks the socket error after a connect event because a refused connection can also be writable. While a thread waits in a blocking connect or accept, it monitors a wakeup socket alongside the TCP socket. Closing the wakeup peer lets Java handle cancellation even if no network data arrives.
 
 ```sh
 cargo run --locked -- tomato/test/LoopbackHttpTest
 cargo run --locked -- tomato/test/NioSocketTest
+cargo run --locked -- tomato/test/NioClientTest
+cargo run --locked -- tomato/test/NioDatagramTest
 cargo run --locked -- tomato/test/ThreadSocketTest
 cargo run --locked -- tomato/test/SocketLifecycleTest
 ```
@@ -244,7 +268,10 @@ There were 5,088 bytes free, too little for the next allocation. The collector r
 2. **Publish roots.** The requesting thread [scans](../src/memory/gc.rs) its local variables, operand stacks, temporary references and outer callers of class initializers. Threads publish the same information before blocking on monitors, class initialization, sleep or network I/O.
 3. **Wait for safepoints.** The interpreter checks for a pause request every 256 bytecodes. Compiled loops periodically return control to the interpreter. Once all workers have stopped, the collector combines their references with static fields and other roots.
 4. **Mark breadth-first.** The [collector](../src/memory/gc.rs) enqueues root references. For each object it dequeues, it follows references in instance fields and arrays. It marks objects when they first enter the queue, so cycles never cause repeated traversal.
-5. **Compact and resume.** In address order, the collector moves live objects toward the start of the heap, updates `address_map`, keeps object IDs stable, zeroes the freed space, and invalidates all allocation buffers. Execution resumes. An allocation that still cannot fit throws `OutOfMemoryError`. An object larger than the entire heap fails immediately. Tomato reserves an error instance at startup so it can throw even when the heap is full.
+5. **Process references.** The traversal skips `Reference.referent` on weak and phantom references while following their other fields. An explicit `System.gc()` retains soft targets. When the heap fills or allocation fails, the traversal also skips soft targets. After marking, the collector clears unmarked targets and links references registered with a queue via `discovered` for delivery to `Reference.pending`.
+6. **Compact and resume.** In address order, the collector moves live objects toward the start of the heap, updates `address_map`, keeps object IDs stable, zeroes the freed space, and invalidates all allocation buffers. Execution resumes. An allocation that still cannot fit throws `OutOfMemoryError`. An object larger than the entire heap fails immediately. Tomato reserves an error instance at startup so it can throw even when the heap is full.
+
+Once execution resumes, the JDK's `ReferenceHandler` enqueues references or calls `Cleaner.clean()`. If the handler holds `Reference.lock` or the previous list is still pending, the [thread table](../src/runtime/threads.rs) retains subsequent list heads as GC roots. The JDK cleanup callback releases direct buffers. The direct memory limit equals the heap limit, with separate accounting. Callers remain responsible for freeing raw `Unsafe.allocateMemory` allocations.
 
 ### What keeps an object alive?
 

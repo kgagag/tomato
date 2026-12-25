@@ -23,7 +23,7 @@ impl Drop for Lease {
     }
 }
 
-type Product = Result<Arc<Compiled>, &'static str>;
+type Product = Result<Arc<Compiled>, CompileError>;
 #[derive(Default)]
 pub(super) struct Ticket {
     result: OnceLock<(Product, Duration)>,
@@ -32,6 +32,7 @@ pub(super) struct Ticket {
 pub(super) struct Tier {
     current: Arc<Ticket>,
     pending: Option<Arc<Ticket>>,
+    waiting: Option<Arc<[Dependency]>>,
     count: Cell<u32>,
     threshold: u32,
     done: bool,
@@ -60,18 +61,22 @@ struct Task {
 impl Task {
     fn finish(self, live: &Arc<AtomicUsize>) {
         let start = Instant::now();
-        let result = self.ir.finish().and_then(|mut code| {
-            let bytes = code.size;
-            live.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                n.checked_add(bytes).filter(|&n| n <= CODE_LIMIT)
-            })
-            .map_err(|_| "code-limit")?;
-            code.lease = Some(Lease {
-                live: live.clone(),
-                bytes,
+        let result = self
+            .ir
+            .finish()
+            .map_err(CompileError::from)
+            .and_then(|mut code| {
+                let bytes = code.size;
+                live.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    n.checked_add(bytes).filter(|&n| n <= CODE_LIMIT)
+                })
+                .map_err(|_| CompileError::CodeLimit)?;
+                code.lease = Some(Lease {
+                    live: live.clone(),
+                    bytes,
+                });
+                Ok(Arc::new(code))
             });
-            Ok(Arc::new(code))
-        });
         let _ = self
             .ticket
             .result
@@ -161,7 +166,7 @@ impl Worker {
             Site::Method(_) => frame.code.len(),
         };
         let mode = if optimized {
-            compiler::Backend::new(false, true).map_err(|_| "backend")
+            compiler::Backend::new(false, true).map_err(|_| CompileError::Unsupported("backend"))
         } else {
             Ok(jit.backend)
         };
@@ -194,7 +199,9 @@ impl Worker {
                     .try_send(Box::new(task))
                     .is_err()
                 {
-                    let _ = ticket.result.set((Err("queue-full"), start.elapsed()));
+                    let _ = ticket
+                        .result
+                        .set((Err(CompileError::QueueFull), start.elapsed()));
                 }
             }
         }
@@ -222,7 +229,7 @@ impl Ticket {
                 let mut stats = stats.lock().unwrap();
                 stats.compilation(
                     site,
-                    result.as_ref().err().copied(),
+                    result.as_ref().err().map(CompileError::reason),
                     *time,
                     space,
                     jit.verbose,
@@ -248,16 +255,7 @@ impl Jit {
         space: &Metaspace,
         heap: &Heap,
     ) -> Option<usize> {
-        let threshold = self.threshold;
-        if let State::Counting(count) = self.state_mut(site) {
-            *count = count.saturating_add(if matches!(site, Site::Loop(_)) {
-                u32::from(SAMPLE_INTERVAL)
-            } else {
-                1
-            });
-            if *count < threshold {
-                return None;
-            }
+        if matches!(self.state_mut(site), State::Counting(_)) {
             let ticket = worker(space).request(self, site, false, frame, space, heap);
             *self.state_mut(site) = State::Queued(ticket);
         }
@@ -272,18 +270,15 @@ impl Jit {
                 self.cache[slot].tier = Some(Tier {
                     current,
                     pending: None,
+                    waiting: None,
                     count: Cell::new(0),
                     threshold: self.upgrade,
                     done: false,
                 });
                 Some(slot)
             }
-            Err(reason) => {
-                *self.state_mut(site) = if matches!(reason, "queue-full" | "code-limit") {
-                    State::Counting(0)
-                } else {
-                    State::Interpreted
-                };
+            Err(error) => {
+                *self.state_mut(site) = error.next_state();
                 None
             }
         }
@@ -298,6 +293,15 @@ impl Jit {
         if !tier.hot(1) {
             return;
         }
+        if tier
+            .waiting
+            .as_ref()
+            .is_some_and(|deps| !deps.iter().any(|d| d.ready(&space.classes, heap)))
+        {
+            tier.count.set(0);
+            return;
+        }
+        tier.waiting = None;
         if tier.pending.is_none() {
             let Some(mut frame) = create_stack_frame(space.method_at(site.method())) else {
                 return;
@@ -334,7 +338,13 @@ impl Jit {
                     stats.lock().unwrap().promoted += 1;
                 }
             }
-            Err("queue-full") => {
+            Err(error) => {
+                // 优化版暂时不可用时，仍保留正在使用的基础版。
+                match error {
+                    CompileError::Unsupported(_) => return,
+                    CompileError::Waiting(deps) => tier.waiting = Some(deps),
+                    CompileError::CodeLimit | CompileError::QueueFull => {}
+                }
                 tier.done = false;
                 tier.count.set(0);
             }

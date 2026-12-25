@@ -44,7 +44,8 @@ def main():
         name = source.stem
         if name in ("Test", "Test0"):
             continue
-        if not args.loopback and name in ("LoopbackHttpTest", "ThreadSocketTest", "SocketLifecycleTest", "NioSocketTest"):
+        if not args.loopback and name in ("LoopbackHttpTest", "ThreadSocketTest", "SocketLifecycleTest",
+                                          "NioSocketTest", "NioClientTest", "NioDatagramTest"):
             continue
         code = source.read_text(encoding="utf-8")
         if "Result." not in code or not re.search(r"public\s+static\s+void\s+main\s*\(", code):

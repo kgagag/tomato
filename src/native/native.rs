@@ -50,7 +50,7 @@ pub(crate) fn run_shared_native(
         })?;
         let args = caller.arguments(&method)?;
         let object = if MethodAccessFlag::Static.is_set(method.access_flag) {
-            crate::utils::java::create_class_object(&method.class_name, vm_stack, heap, metaspace)?
+            crate::utils::java::class_mirror(method.class_id as usize, vm_stack, heap, metaspace)?
         } else {
             match args.first() {
                 Some(StackFrameValue::Reference(id)) => *id,
@@ -270,7 +270,7 @@ fn invoke_native(
             super::native_nio::unix(vm_stack, heap, metaspace, key.1)
         }
         #[cfg(unix)]
-        ("sun/nio/ch/ServerSocketChannelImpl" | "sun/nio/ch/Net", "initIDs", "()V")
+        ("sun/nio/ch/ServerSocketChannelImpl" | "sun/nio/ch/DatagramChannelImpl" | "sun/nio/ch/Net", "initIDs", "()V")
         | ("sun/nio/ch/EPollArrayWrapper" | "sun/net/ExtendedOptionsImpl", "init", "()V") => Ok(()),
         #[cfg(unix)]
         ("sun/net/ExtendedOptionsImpl", "flowSupported" | "keepAliveOptionsSupported", "()Z") => {
@@ -282,13 +282,22 @@ fn invoke_native(
             | "isExclusiveBindAvailable" | "localPort" | "localInetAddress" | "getIntOption0"
             | "setIntOption0" | "pollinValue" | "polloutValue" | "pollconnValue" | "pollerrValue"
             | "pollhupValue" | "pollnvalValue", _)
+        | ("sun/nio/ch/Net", "connect0", "(ZLjava/io/FileDescriptor;Ljava/net/InetAddress;I)I")
+        | ("sun/nio/ch/Net", "poll", "(Ljava/io/FileDescriptor;IJ)I")
+        | ("sun/nio/ch/DatagramChannelImpl", "receive0", "(Ljava/io/FileDescriptor;JIZ)I")
+        | ("sun/nio/ch/DatagramChannelImpl", "send0", "(ZLjava/io/FileDescriptor;JILjava/net/InetAddress;I)I")
+        | ("sun/nio/ch/DatagramChannelImpl", "disconnect0", "(Ljava/io/FileDescriptor;Z)V")
+        | ("sun/nio/ch/DatagramDispatcher", "read0" | "write0", "(Ljava/io/FileDescriptor;JI)I")
+        | ("sun/nio/ch/NativeThread", "signal", "(J)V")
+        | ("sun/nio/ch/SocketChannelImpl", "checkConnect", "(Ljava/io/FileDescriptor;ZZ)I")
         | ("sun/nio/ch/ServerSocketChannelImpl", "accept0", "(Ljava/io/FileDescriptor;Ljava/io/FileDescriptor;[Ljava/net/InetSocketAddress;)I")
         | ("sun/nio/ch/IOUtil", "fdVal" | "setfdVal" | "configureBlocking" | "makePipe" | "drain" | "fdLimit", _)
         | ("sun/nio/ch/FileDispatcherImpl", "preClose0" | "closeIntFD", _)
         | ("sun/nio/ch/EPollArrayWrapper", "epollCreate" | "epollCtl" | "epollWait" | "interrupt" | "sizeofEPollEvent" | "offsetofData", _) => {
             super::native_channel::invoke(vm_stack, heap, metaspace, key.1)
         }
-        ("sun/nio/ch/FileDispatcherImpl", "read0" | "write0" | "pread0" | "pwrite0" | "seek0" | "size0" | "close0" | "truncate0" | "force0", _) => {
+        ("sun/nio/ch/FileDispatcherImpl", "readv0" | "writev0", "(Ljava/io/FileDescriptor;JI)J")
+        | ("sun/nio/ch/FileDispatcherImpl", "read0" | "write0" | "pread0" | "pwrite0" | "seek0" | "size0" | "close0" | "truncate0" | "force0", _) => {
             super::native_nio::file(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
         }
         ("sun/nio/fs/LinuxNativeDispatcher", "flistxattr", "(IJI)I") => {
@@ -302,7 +311,8 @@ fn invoke_native(
         ("sun/nio/ch/NativeThread" | "sun/nio/ch/FileDispatcherImpl" | "sun/nio/fs/LinuxNativeDispatcher", "init", "()V")
         | ("sun/nio/ch/IOUtil", "initIDs", "()V") => Ok(()),
         ("sun/nio/ch/NativeThread", "current", "()J") => {
-            vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Long(-1));
+            let frame = vm_stack.last_mut().unwrap();
+            frame.op_stack.push(StackFrameValue::Long(frame.thread_object.into()));
             Ok(())
         }
         ("sun/nio/ch/FileChannelImpl", "initIDs", "()J") => {
@@ -314,7 +324,7 @@ fn invoke_native(
             if key.1 == "pageSize" {
                 frame.pop_reference()?;
             }
-            frame.op_stack.push(StackFrameValue::Int(if key.1 == "iovMax" { 1024 } else { 4096 }));
+            frame.op_stack.push(StackFrameValue::Int(if key.1 == "iovMax" { super::native_nio::IOV_MAX as i32 } else { 4096 }));
             Ok(())
         }
         ("sun/misc/Unsafe", "copyMemory", "(Ljava/lang/Object;JLjava/lang/Object;JJ)V")
@@ -371,14 +381,8 @@ fn invoke_native(
             super::native_access::resolve_handle(vm_stack, heap, metaspace)
         }
         ("sun/misc/VM", "latestUserDefinedLoader" | "latestUserDefinedLoader0", "()Ljava/lang/ClassLoader;") => {
-            // Tomato 目前只有一个应用类加载器。
-            let loader = if vm_stack.iter().rev().any(|frame| {
-                crate::classloader::class_loader::bootstrap_jar(&frame.class_name).is_none()
-            }) {
-                *metaspace.classes[metaspace.class_id("java/lang/ClassLoader")].field_info["scl"].value.lock().unwrap()
-            } else {
-                StackFrameValue::Null
-            };
+            let loader = vm_stack.iter().rev().map(|frame| metaspace.classes[frame.class].loader.object(metaspace))
+                .find(|value| matches!(value, StackFrameValue::Reference(_))).unwrap_or(StackFrameValue::Null);
             vm_stack.last_mut().unwrap().op_stack.push(loader);
             Ok(())
         }
@@ -408,8 +412,11 @@ fn invoke_native(
         }
         ("java/lang/ClassLoader", "resolveClass0", "(Ljava/lang/Class;)V") => {
             let frame = vm_stack.last_mut().unwrap();
+            let mirror = native_io::pop_ref(frame)?;
             frame.pop_reference()?;
-            frame.pop_reference()?;
+            if let Some(id) = metaspace.mirror_class(mirror,heap) {
+                crate::classloader::loader::link_overrides(id,vm_stack,heap,metaspace)?;
+            }
             Ok(())
         }
         ("java/util/concurrent/atomic/AtomicLong", "VMSupportsCS8", "()Z") => {
@@ -468,7 +475,7 @@ fn invoke_native(
             let allocate = key.1 == "allocateInstance";
             let simple = name.starts_with('[') || crate::interpreter::instructions::opcode_instanceof::primitive(&name);
             if key.1 == "shouldBeInitialized" {
-                let needed = !simple && !crate::classloader::class_loader::find_class(&name, vm_stack, heap, metaspace)?.init.initialized();
+                let needed = if simple { false } else { let id = super::native_access::resolve_mirror(mirror, vm_stack, heap, metaspace)?; !metaspace.classes[id].init.initialized() };
                 vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Int(needed as i32));
                 return Ok(());
             }
@@ -478,7 +485,9 @@ fn invoke_native(
                 }
                 return Ok(());
             }
-            let class = crate::classloader::class_loader::init_class(&name, vm_stack, heap, metaspace)?;
+            let class_id = super::native_access::resolve_mirror(mirror, vm_stack, heap, metaspace)?;
+            crate::classloader::class_loader::init_class_id(class_id, vm_stack, heap, metaspace)?;
+            let class = &metaspace.classes[class_id];
             if allocate {
                 // Unsafe 只分配对象，不调用实例构造器。
                 if class.is_interface() || MethodAccessFlag::Abstract.is_set(class.access_flags) {
@@ -495,7 +504,7 @@ fn invoke_native(
             let field = native_io::pop_ref(frame)?;
             frame.pop_reference()?;
             let (owner, _) = super::native_unsafe::field_layout(field, heap, metaspace, true)?;
-            let id = crate::utils::java::create_class_object(&owner, vm_stack, heap, metaspace)?;
+            let id = crate::utils::java::class_mirror(owner, vm_stack, heap, metaspace)?;
             vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(id));
             Ok(())
         }
@@ -519,6 +528,20 @@ fn invoke_native(
         | ("sun/misc/Unsafe", "addressSize", "()I")
         | ("sun/misc/Unsafe", "objectFieldOffset" | "staticFieldOffset", "(Ljava/lang/reflect/Field;)J") => {
             super::native_unsafe::layout(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
+        }
+        ("java/lang/Thread", "dumpThreads", "([Ljava/lang/Thread;)[[Ljava/lang/StackTraceElement;") => {
+            super::native_throwable::dump_threads(vm_stack, heap, metaspace)
+        }
+        ("java/lang/Thread", "getThreads", "()[Ljava/lang/Thread;") => {
+            let ids = metaspace.threads.live_ids();
+            heap.roots.temporary.extend_from_slice(&ids);
+            let class = metaspace.class_id("java/lang/Thread") as u32;
+            let array = heap.alloc(vm_stack, metaspace).reference_array(class, ids.len() as u32, 1, 12)? as u32;
+            for (i, id) in ids.into_iter().enumerate() {
+                heap.put_reference_array_element(array, i, id.into());
+            }
+            vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(array));
+            Ok(())
         }
         ("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;") => {
             let frame = vm_stack.last_mut().unwrap();
@@ -577,8 +600,10 @@ fn invoke_native(
         }
         ("sun/misc/Unsafe", "defineClass", "(Ljava/lang/String;[BIILjava/lang/ClassLoader;Ljava/security/ProtectionDomain;)Ljava/lang/Class;")
         | ("java/lang/reflect/Proxy", "defineClass0", "(Ljava/lang/ClassLoader;Ljava/lang/String;[BII)Ljava/lang/Class;")
-        | ("java/lang/ClassLoader", "defineClass1", "(Ljava/lang/String;[BIILjava/security/ProtectionDomain;Ljava/lang/String;)Ljava/lang/Class;") => {
-            super::native_reflect::define_class(vm_stack, heap, metaspace, key.1)
+        | ("java/lang/ClassLoader", "defineClass0", "(Ljava/lang/String;[BIILjava/security/ProtectionDomain;)Ljava/lang/Class;")
+        | ("java/lang/ClassLoader", "defineClass1", "(Ljava/lang/String;[BIILjava/security/ProtectionDomain;Ljava/lang/String;)Ljava/lang/Class;")
+        | ("java/lang/ClassLoader", "defineClass2", "(Ljava/lang/String;Ljava/nio/ByteBuffer;IILjava/security/ProtectionDomain;Ljava/lang/String;)Ljava/lang/Class;") => {
+            super::native_reflect::define_class(vm_stack, heap, metaspace, key.0, key.1)
         }
         ("sun/reflect/ConstantPool", "getUTF8At0", "(Ljava/lang/Object;I)Ljava/lang/String;")
         | ("sun/reflect/ConstantPool", "getIntAt0", "(Ljava/lang/Object;I)I")
@@ -664,9 +689,9 @@ fn invoke_native(
         ("java/lang/Class", "forName0", "(Ljava/lang/String;ZLjava/lang/ClassLoader;Ljava/lang/Class;)Ljava/lang/Class;") => {
             let frame = vm_stack.last_mut().unwrap();
             frame.pop_reference()?; // caller
-            frame.pop_reference()?; // Tomato 仍共用一张类表
+            let loader = crate::classloader::loader::Loader::from_object(frame.pop_reference()?, metaspace);
             let initialize = frame.pop_int()? != 0;
-            for_name(vm_stack, heap, metaspace, initialize)
+            for_name(vm_stack, heap, metaspace, initialize, loader)
         }
         ("java/lang/Class", "getPrimitiveClass", "(Ljava/lang/String;)Ljava/lang/Class;") => {
             get_primitive_class(vm_stack, heap, metaspace)

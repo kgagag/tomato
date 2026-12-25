@@ -40,6 +40,7 @@ def suites(args):
         "rust-release": ["cargo", "test", "--locked", "--release", "--no-fail-fast"],
         "java": probe("test_reports", "--loopback"),
         "diff": probe("differential", "--timeout", "90"),
+        "classloader": probe("classloader/run"),
         "threads": probe("thread_demos"),
         "concurrency": probe("concurrency/run", "--rounds", "0"),
         "jit": probe("jit"),
@@ -49,10 +50,13 @@ def suites(args):
         **{group.lower(): framework("run", "--group", group) for group in GROUPS},
         "netty": framework("netty_check"),
         "redis": framework("redis_check"),
+        "lettuce": framework("redis_netty", "--client", "lettuce"),
+        "redisson": framework("redis_netty", "--client", "redisson"),
         "boot": framework("boot"),
         "boot-nested": framework("boot", "--nested"),
         "boot-redis": framework("boot", "--redis"),
         "boot-nested-redis": framework("boot", "--nested", "--redis"),
+        "boot-nested-lettuce": framework("boot", "--nested", "--lettuce"),
         "jdbc": framework("jdbc"),
         "jdbc-transactions": framework("jdbc", "--transactions"),
         "ruoyi": [*PYTHON, "tests/frameworks/ruoyi/check.py", "--port", str(args.ruoyi_port or 8090)],
@@ -81,7 +85,8 @@ def disabled(name, args):
 
 
 def missing(name):
-    if name in ("redis", "boot-redis", "boot-nested-redis") and not shutil.which("redis-server"):
+    if name in ("redis", "lettuce", "redisson", "boot-redis", "boot-nested-redis",
+                "boot-nested-lettuce") and not shutil.which("redis-server"):
         return "redis-server"
     if name.startswith("jdbc"):
         return ", ".join(key for key in DB_KEYS if not os.getenv(key))
@@ -89,7 +94,7 @@ def missing(name):
         for tool in ("openssl", "keytool"):
             if not shutil.which(tool):
                 return tool
-    if name in ("https", "crypto", "netty") or name.startswith("boot"):
+    if name in ("https", "crypto", "netty", "lettuce", "redisson") or name.startswith("boot"):
         if not (ROOT / "bin/lib/rt.jar").is_file():
             return "full Java 8 runtime (TOMATO_JAVA8_HOME)"
     if name == "ruoyi-startup" and not (ROOT / "ruoyi-admin.jar").is_file():
@@ -163,7 +168,9 @@ def describe(name, lines, code):
         passed = sum(int(m[1]) for line in lines if (m := re.match(r"test result: ok\. (\d+) passed", line)))
         return f"{passed} passed"
     if name == "concurrency":
-        return f"{sum(' collections' in line for line in lines)} thread-count / VM combinations passed"
+        threads = sum(' collections' in line for line in lines)
+        refs = sum(line.startswith("ReferenceProbe ") for line in lines)
+        return f"{threads} thread-count / VM combinations and {refs} reference runs passed"
     if name.startswith("boot"):
         return f"{sum(line.startswith('tomato/test/') for line in lines)} checks passed across both VMs"
     if name == "jit":

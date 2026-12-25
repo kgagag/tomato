@@ -57,6 +57,8 @@ pub fn init_properties(
         ("java.class.path", &app.to_string_lossy()),
         ("java.library.path", ""), // 只使用内建 Native，不搜索宿主机的 JNI 库。
         ("sun.boot.class.path", &boot_path.to_string_lossy()),
+        // Java 8 的 Bits 在达到直接内存上限时会触发 GC，并协助处理待清理的引用。
+        ("sun.nio.MaxDirectMemorySize", "-1"),
         // 保持 JDK 的 Native 反射路径，Tomato 不支持 HotSpot 特权访问器字节码。
         ("sun.reflect.inflationThreshold", "2147483647"),
         ("java.io.tmpdir", &tmp),

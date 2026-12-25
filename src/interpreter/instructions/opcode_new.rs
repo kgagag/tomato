@@ -30,10 +30,16 @@ pub fn _new(
             .class_name_at(index)
             .ok_or_else(|| frame.verify_error("Invalid type reference"))?
             .clone();
-        let id = class_loader::find_class(&name, vm_stack, heap, metaspace)?.id;
+        let id = crate::classloader::loader::resolve(
+            metaspace.classes[caller].loader,
+            &name,
+            vm_stack,
+            heap,
+            metaspace,
+        )?;
         let class = &metaspace.classes[id];
         if !metaspace.classes[caller].serialization_accessor {
-            super::access::check_class(&vm_stack[frame_index].class_name, class)?;
+            super::access::check_class(&metaspace.classes[caller], class)?;
         }
         // 先检查访问权限，再拒绝不可实例化的类，不能触发它的 <clinit>。
         const ACC_ABSTRACT: u16 = 0x0400;
@@ -54,8 +60,7 @@ pub fn _new(
     };
     // 解析成功不代表初始化成功，尤其是 <clinit> 递归执行 new 时。
     if !metaspace.classes[target].init.initialized() {
-        let name = metaspace.classes[target].class_name.clone();
-        class_loader::init_class(&name, vm_stack, heap, metaspace)?;
+        class_loader::init_class_id(target, vm_stack, heap, metaspace)?;
     }
     let id = heap.alloc(vm_stack, metaspace).object(target)? as u32;
     vm_stack[frame_index]

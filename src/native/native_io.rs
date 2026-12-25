@@ -320,9 +320,12 @@ pub(crate) enum IoResult {
     Connected(u32, socket2::Socket),
     #[cfg(unix)]
     Accepted(u32, u32, socket2::Socket),
+    #[cfg(unix)]
+    Datagram(u32, std::net::SocketAddr, i64, Vec<u8>),
     Addresses(u32, Vec<std::net::IpAddr>),
     Bytes(u32, usize, Vec<u8>),
     DirectBuffer(i64, Vec<u8>, i32),
+    Vectors(Vec<(i64, Vec<u8>)>, i64),
     Byte(i32),
     Written,
 }
@@ -384,6 +387,14 @@ impl IoResult {
             Self::Accepted(fd, addresses, socket) => {
                 super::native_channel::accepted(stack, heap, space, fd, addresses, socket)?
             }
+            #[cfg(unix)]
+            Self::Datagram(id, peer, offset, bytes) => {
+                let sender = super::native_channel::socket_address(stack, heap, space, peer)?;
+                let class = &space.classes[space.class_id("sun/nio/ch/DatagramChannelImpl")];
+                heap.put_field_reference(id, class.field_info["sender"].offset, sender);
+                let count = bytes.len() as i32;
+                Self::DirectBuffer(offset, bytes, count).apply(stack, heap, space)?;
+            }
             Self::Connected(id, stream) => {
                 super::native_socket::connected(stack, heap, space, id, stream)?
             }
@@ -409,6 +420,25 @@ impl IoResult {
                     })?;
                 dst.copy_from_slice(&bytes);
                 frame.op_stack.push(Int(count));
+            }
+            Self::Vectors(parts, count) => {
+                // readv 可能只读满前几个缓冲区，未读到的区域保持原样。
+                let mut remaining = count.max(0) as usize;
+                let mut buffers = heap.buffers.lock().unwrap();
+                for (offset, bytes) in parts {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let n = remaining.min(bytes.len());
+                    let dst = super::native_unsafe::buffer(&mut buffers, offset)?
+                        .get_mut(..n)
+                        .ok_or_else(|| {
+                            Exception::IllegalArgumentException("Invalid NIO buffer".into())
+                        })?;
+                    dst.copy_from_slice(&bytes[..n]);
+                    remaining -= n;
+                }
+                frame.op_stack.push(Long(count));
             }
             Self::Byte(value) => frame.op_stack.push(Int(value)),
             Self::Written => {}

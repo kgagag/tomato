@@ -1,4 +1,7 @@
-use super::boot_jar;
+use super::{
+    boot_jar,
+    loader::{self, Loader},
+};
 use crate::classfile::class::CodeAttribute;
 use crate::classfile::class::ConstantPoolInfo;
 use crate::classfile::class::ExceptionTable;
@@ -12,6 +15,7 @@ use crate::common::error::Throwable;
 use crate::common::param::DataType;
 use crate::common::stack_frame::*;
 use crate::common::value::StackFrameValue;
+use crate::interpreter::instructions::access::check_class;
 use crate::runtime::heap::Heap;
 use crate::runtime::metaspace::Metaspace;
 use crate::utils::invoke;
@@ -29,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 use zip::read::ZipArchive;
 
 // 读一个字段或形参类型，返回尚未消费的描述符。维数在转换为 u8 之前检查。
-fn read_type(desc: &str) -> Option<(DataType, &str)> {
+pub(super) fn read_type(desc: &str) -> Option<(DataType, &str)> {
     let base = desc.trim_start_matches('[');
     let depth = u8::try_from(desc.len() - base.len()).ok()?;
     let (ty, rest) = if let Some(object) = base.strip_prefix('L') {
@@ -256,9 +260,15 @@ pub(crate) fn package_source(package: &str) -> Option<String> {
     None
 }
 
-fn get_class_from_disk(name: &str) -> Result<Vec<u8>, Throwable> {
+fn get_class_from_disk(name: &str) -> Result<(Vec<u8>, Loader), Throwable> {
     let entry = format!("{name}.class");
-    let bytes = if let Some(path) = bootstrap_jar(name) {
+    let boot = bootstrap_jar(name);
+    let loader = if boot.is_some() {
+        Loader::Bootstrap
+    } else {
+        Loader::Application
+    };
+    let bytes = if let Some(path) = boot {
         read_jar_entry(&path.to_string_lossy(), &entry)
     } else if name.starts_with("java/") {
         None
@@ -274,14 +284,17 @@ fn get_class_from_disk(name: &str) -> Result<Vec<u8>, Throwable> {
             }),
         }
     };
-    bytes.ok_or_else(|| {
+    bytes.map(|bytes| (bytes, loader)).ok_or_else(|| {
         JvmError::no_class_def_found(name, format!("Class {name} not found"), None).into()
     })
 }
 
 // 只读 class 文件，不注册类或执行静态初始化。
 pub(crate) fn read_class_file(name: &String) -> Result<Class, Throwable> {
-    parse_class(name, get_class_from_disk(name)?)
+    let (bytes, loader) = get_class_from_disk(name)?;
+    let mut class = parse_class(name, bytes)?;
+    class.loader = loader;
+    Ok(class)
 }
 
 fn parse_class(name: &String, buffer: Vec<u8>) -> Result<Class, Throwable> {
@@ -316,11 +329,18 @@ fn read_class(name: &String, cursor: &mut Cursor<Vec<u8>>) -> Result<Class, Thro
     let owner = class
         .class_name_at(class.this_class)
         .ok_or_else(|| JvmError::class_format(name, "Invalid this_class", None))?;
+    // defineClass(null, ...) 可以省略请求名。其余入口都必须与 this_class 一致。
+    if !name.is_empty() && name != owner {
+        return Err(
+            JvmError::no_class_def_found(name, format!("Wrong name: {owner}"), None).into(),
+        );
+    }
+    class.class_name = owner.clone();
     if class.super_class != 0 {
         let parent = class
             .class_name_at(class.super_class)
             .ok_or_else(|| JvmError::class_format(name, "Invalid superclass", None))?;
-        if parent == owner || parent == name {
+        if parent == &class.class_name {
             return Err(JvmError::class_format(name, "Class extends itself", None).into());
         }
     }
@@ -333,7 +353,12 @@ fn read_class(name: &String, cursor: &mut Cursor<Vec<u8>>) -> Result<Class, Thro
         class.interfaces.push(index);
     }
     class.fields_count = read_u16(cursor, name)?;
-    class.field_info = get_field(&class.constant_pool, class.fields_count, cursor, name)?;
+    class.field_info = get_field(
+        &class.constant_pool,
+        class.fields_count,
+        cursor,
+        &class.class_name,
+    )?;
     class.methods_count = read_u16(cursor, name)?;
     class.method_info = get_method(&class.constant_pool, class.methods_count, cursor, name)?;
     class.attributes_count = read_u16(cursor, name)?;
@@ -346,7 +371,6 @@ fn read_class(name: &String, cursor: &mut Cursor<Vec<u8>>) -> Result<Class, Thro
         )
         .into());
     }
-    class.class_name = name.clone();
     Ok(class)
 }
 
@@ -359,31 +383,65 @@ pub fn load_class(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<Class, Throwable> {
-    link_parent(read_class_file(name)?, vm_stack, heap, metaspace)
+    link_class(read_class_file(name)?, vm_stack, heap, metaspace)
+}
+
+pub(crate) struct Definition {
+    pub loader: Loader,
+    pub protection_domain: Option<u32>,
+    pub serialization: bool,
 }
 
 // 运行时生成的类与 JAR 中的类共用解析、父类布局和注册过程。
 pub(crate) fn define_class(
     name: &String,
     bytes: Vec<u8>,
-    serialization: bool,
+    definition: Definition,
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     space: &mut Metaspace,
-) -> Result<(), Throwable> {
-    if space.class_map.read().unwrap().contains_key(name) {
-        return Err(JvmError::class_format(name, "Invalid or duplicate class", None).into());
+) -> Result<usize, Throwable> {
+    let Definition {
+        loader,
+        protection_domain,
+        serialization,
+    } = definition;
+    let mut class = parse_class(name, bytes)?;
+    class.protection_domain = protection_domain;
+    let actual = &class.class_name;
+    if loader != Loader::Bootstrap && actual.starts_with("java/") {
+        return Err(crate::common::error::Exception::SecurityException(format!(
+            "Prohibited package: {actual}"
+        ))
+        .into());
     }
-    let class = parse_class(name, bytes)?;
-    if class.class_name_at(class.this_class) != Some(name) || class.super_class == class.this_class
-    {
-        return Err(JvmError::class_format(name, "Invalid class name or superclass", None).into());
+    if space.loaded(loader, actual).is_some() {
+        return Err(JvmError::LinkageError(format!("Duplicate definition of {actual}")).into());
     }
-    let mut class = link_parent(class, stack, heap, space)?;
+    class.loader = loader;
     class.serialization_accessor = serialization
-        && class.super_class_name == "sun/reflect/SerializationConstructorAccessorImpl";
-    publish_class(class, heap, space, true)?;
-    Ok(())
+        && class
+            .class_name_at(class.super_class)
+            .is_some_and(|name| name == "sun/reflect/SerializationConstructorAccessorImpl");
+    let class = link_class(class, stack, heap, space)?;
+    publish_class(class, heap, space, true)
+}
+
+// 父类和接口都可能递归加载，普通 JAR 和自定义加载器共用循环检测。
+fn link_class(
+    class: Class,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<Class, Throwable> {
+    let key = (class.loader, class.class_name.clone());
+    if space.linking.contains(&key) {
+        return Err(JvmError::ClassCircularityError(key.1).into());
+    }
+    space.linking.push(key);
+    let linked = link_parent(class, stack, heap, space);
+    space.linking.pop();
+    linked
 }
 
 fn link_parent(
@@ -398,12 +456,20 @@ fn link_parent(
             .class_name_at(class.super_class)
             .ok_or_else(|| JvmError::class_format(name, "Invalid superclass", None))?
             .clone();
-        let super_class = find_class(&parent, vm_stack, heap, metaspace)?;
+        let id = loader::resolve(class.loader, &parent, vm_stack, heap, metaspace)?;
+        let super_class = &metaspace.classes[id];
+        if !class.serialization_accessor {
+            check_class(&class, super_class)?;
+        }
         class.super_class_id = super_class.id;
         // 子类必须为父类的实例字段预留空间，包括 Throwable 的私有字段。
         class.instance_size = super_class.instance_size;
         class.wide_offsets.clone_from(&super_class.wide_offsets);
         class.super_class_name = parent;
+    }
+    for name in class.interface_names() {
+        let id = loader::resolve(class.loader, &name, vm_stack, heap, metaspace)?;
+        check_class(&class, &metaspace.classes[id])?;
     }
     Ok(class)
 }
@@ -491,10 +557,7 @@ pub fn parse_method_field(
     }
     class.instance_size = field_offset;
     for method in &class.method_info {
-        let key = format!(
-            "{}.{}.{}",
-            class.class_name, method.method_name, method.descriptor
-        );
+        let key = format!("{}.{}.{}", class.id, method.method_name, method.descriptor);
         let index = MethodIndex {
             class_id: method.class_id,
             method_id: method.method_id,
@@ -510,7 +573,11 @@ fn read_u16(cursor: &mut Cursor<Vec<u8>>, name: &str) -> Result<u16, JvmError> {
     })
 }
 
-fn utf8<'a>(pool: &'a [ConstantPoolInfo], index: u16, name: &str) -> Result<&'a str, JvmError> {
+pub(super) fn utf8<'a>(
+    pool: &'a [ConstantPoolInfo],
+    index: u16,
+    name: &str,
+) -> Result<&'a str, JvmError> {
     match pool.get(index as usize) {
         Some(ConstantPoolInfo::Utf8(text)) if index != 0 => Ok(text),
         _ => Err(JvmError::class_format(
@@ -633,20 +700,30 @@ fn read_code(mut data: &[u8], pool: &[ConstantPoolInfo]) -> Result<CodeAttribute
         count,
         handlers,
     );
-    code.line_numbers = line_numbers(data, pool)?;
+    code_attributes(data, pool, &mut code)?;
     Ok(code)
 }
 
-fn line_numbers(mut data: &[u8], pool: &[ConstantPoolInfo]) -> Result<Vec<(u16, u16)>, Throwable> {
+fn code_attributes(
+    mut data: &[u8],
+    pool: &[ConstantPoolInfo],
+    code: &mut CodeAttribute,
+) -> Result<(), Throwable> {
     let invalid = || JvmError::class_format("class", "Invalid Code attribute", None);
     let count = data.read_u16::<BigEndian>().map_err(|_| invalid())?;
-    let mut lines = Vec::new();
+    let lines = &mut code.line_numbers;
     for _ in 0..count {
         let index = data.read_u16::<BigEndian>().map_err(|_| invalid())? as usize;
         let len = data.read_u32::<BigEndian>().map_err(|_| invalid())? as usize;
         let mut body = data.get(..len).ok_or_else(invalid)?;
         data = &data[len..];
-        if utf8(pool, index as u16, "class")? == "LineNumberTable" {
+        let attr = utf8(pool, index as u16, "class")?;
+        if attr == "StackMapTable" {
+            if code.stack_map.is_some() {
+                return Err(invalid().into());
+            }
+            code.stack_map = Some(body.to_vec());
+        } else if attr == "LineNumberTable" {
             let n = body.read_u16::<BigEndian>().map_err(|_| invalid())?;
             for _ in 0..n {
                 let pc = body.read_u16::<BigEndian>().map_err(|_| invalid())?;
@@ -662,7 +739,7 @@ fn line_numbers(mut data: &[u8], pool: &[ConstantPoolInfo]) -> Result<Vec<(u16, 
         return Err(invalid().into());
     }
     lines.sort_unstable_by_key(|&(pc, _)| pc);
-    Ok(lines)
+    Ok(())
 }
 
 // 每一项包含引导方法的 MethodHandle 索引及其静态参数的常量池索引。
@@ -909,15 +986,29 @@ fn publish_class(
     metaspace: &mut Metaspace,
     explicit: bool,
 ) -> Result<usize, Throwable> {
+    // 验证整个类后再发布，失败时不能留下可被其他线程或 JIT 看到的方法。
+    super::verifier::verify(&mut class, metaspace)?;
     let registry = &metaspace.shared;
-    let mut names = registry.class_map.write().unwrap();
+    let mut builtins = registry.class_map.write().unwrap();
+    let mut loaders = registry.loaders.write().unwrap();
+    let id = metaspace.classes.len();
+    let namespace = class.loader.namespace();
+    let names = if let Loader::User(object) = class.loader {
+        loaders.initiated.entry(object).or_default()
+    } else {
+        &mut *builtins
+    };
     if let Some(&id) = names.get(&class.class_name) {
         if explicit {
-            return Err(JvmError::class_format(&class.class_name, "Duplicate class", None).into());
+            return Err(JvmError::LinkageError(format!(
+                "Duplicate definition of {}",
+                class.class_name
+            ))
+            .into());
         }
         return Ok(id);
     }
-    let id = metaspace.classes.len();
+    loaders.check(&builtins, namespace, &class.class_name, id)?;
     class.id = id;
     let mut methods = registry.method_area.write().unwrap();
     parse_method_field(&mut class, &mut methods)?;
@@ -926,7 +1017,20 @@ fn publish_class(
         .unloaded_parents
         .get_mut()
         .remove(&class.class_name);
-    names.insert(class.class_name.clone(), id);
+    if let Loader::User(object) = class.loader {
+        heap.class_pool
+            .lock()
+            .unwrap()
+            .entry(class.loader)
+            .or_default();
+        loaders
+            .initiated
+            .get_mut(&object)
+            .unwrap()
+            .insert(class.class_name.clone(), id);
+    } else {
+        builtins.insert(class.class_name.clone(), id);
+    }
     metaspace.classes.push(class);
     if explicit {
         registry
@@ -943,18 +1047,29 @@ pub fn init_class<'a>(
     heap: &mut Heap,
     metaspace: &'a mut Metaspace,
 ) -> Result<&'a Class, Throwable> {
-    let class = find_class(class_name, vm_stack, heap, metaspace)?;
-    let id = class.id;
+    let id = find_class(class_name, vm_stack, heap, metaspace)?.id;
+    init_class_id(id, vm_stack, heap, metaspace)?;
+    Ok(&metaspace.classes[id])
+}
+
+pub(crate) fn init_class_id(
+    id: usize,
+    vm_stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let class = &metaspace.classes[id];
+    let class_name = &class.class_name;
     if class.init.initialized() {
-        return Ok(&metaspace.classes[id]);
+        return Ok(());
     }
     let init = class.init.clone();
     let owner = std::thread::current().id();
     loop {
         let mut state = init.state.lock().unwrap();
         match *state {
-            InitState::Initialized => return Ok(&metaspace.classes[id]),
-            InitState::Initializing(thread) if thread == owner => return Ok(&metaspace.classes[id]),
+            InitState::Initialized => return Ok(()),
+            InitState::Initializing(thread) if thread == owner => return Ok(()),
             InitState::Failed => {
                 return Err(JvmError::no_class_def_found(
                     class_name,
@@ -983,28 +1098,26 @@ pub fn init_class<'a>(
     }
 
     // 先标记再初始化父类，父类的静态代码也可能访问当前类。
-    let result = run_clinit(class_name, vm_stack, heap, metaspace);
+    let result = run_clinit(id, vm_stack, heap, metaspace);
     if let Err(error) = result {
         metaspace.classes[id].init.finish(InitState::Failed);
         return Err(error);
     }
     metaspace.classes[id].init.finish(InitState::Initialized);
-    Ok(&metaspace.classes[id])
+    Ok(())
 }
 
 fn run_clinit(
-    class_name: &String,
+    id: usize,
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let id = metaspace.class_id(class_name);
+    loader::link_overrides(id, vm_stack, heap, metaspace)?;
     init_constants(id, vm_stack, heap, metaspace)?;
     let class = &metaspace.classes[id];
     if !class.is_interface() && !class.super_class_name.is_empty() {
-        let parent = class.super_class_name.clone();
-        let id = class.id;
-        init_class(&parent, vm_stack, heap, metaspace)?;
+        init_class_id(class.super_class_id, vm_stack, heap, metaspace)?;
         init_default_interfaces(id, vm_stack, heap, metaspace)?;
     }
 
@@ -1013,13 +1126,7 @@ fn run_clinit(
         .map_or_else(|| metaspace.threads.main_id(), |frame| frame.thread_object);
     // <clinit> 使用单独的栈。GC 也要能遍历暂停的调用者。
     heap.roots.callers.push(std::mem::take(vm_stack));
-    let result = invoke::invoke(
-        class_name,
-        "<clinit>".into(),
-        thread_object,
-        heap,
-        metaspace,
-    );
+    let result = invoke::invoke(id, "<clinit>".into(), thread_object, heap, metaspace);
     *vm_stack = heap.roots.callers.pop().unwrap();
     match result {
         Err(Throwable::JavaObject(id)) => {
@@ -1082,8 +1189,8 @@ fn init_default_interfaces(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    for name in metaspace.classes[id].interface_names() {
-        let interface = find_class(&name, vm_stack, heap, metaspace)?;
+    for parent in loader::interfaces(id, vm_stack, heap, metaspace)? {
+        let interface = &metaspace.classes[parent];
         let has_default = interface.method_info.iter().any(|method| {
             !MethodAccessFlag::Static.is_set(method.access_flag)
                 && !MethodAccessFlag::Abstract.is_set(method.access_flag)
@@ -1091,7 +1198,7 @@ fn init_default_interfaces(
         });
         init_default_interfaces(interface.id, vm_stack, heap, metaspace)?;
         if has_default {
-            init_class(&name, vm_stack, heap, metaspace)?;
+            init_class_id(parent, vm_stack, heap, metaspace)?;
         }
     }
     Ok(())

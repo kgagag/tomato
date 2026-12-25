@@ -2,7 +2,7 @@
 use super::{
     calls::Pending,
     slots::{pack, Kind, SLOTS},
-    Cached, MethodIndex, State,
+    Cached, Dependency, MethodIndex, State,
 };
 use crate::{
     classfile::class::{Class, ConstantPoolInfo as Cp, FieldAccessFlag as Flag, InvocationKind},
@@ -139,17 +139,22 @@ pub(super) enum Operation {
     TypeQuery {
         instance: bool,
     },
-    Descriptor(String),
+    Descriptor(String, crate::classloader::loader::Loader),
     ArrayDescriptor(u8, u8, Option<Box<str>>),
-    Cast(String),
-    InstanceOf(String),
+    Cast(String, crate::classloader::loader::Loader),
+    InstanceOf(String, crate::classloader::loader::Loader),
     Static(StaticField),
-    WriteStatic(StaticField, Kind, String),
+    WriteStatic(
+        StaticField,
+        Kind,
+        String,
+        crate::classloader::loader::Loader,
+    ),
 }
 
 pub(super) enum Field {
     Static(StaticField),
-    WriteStatic(StaticField, String),
+    WriteStatic(StaticField, String, crate::classloader::loader::Loader),
     Instance {
         owner: usize,
         instance_size: u32,
@@ -181,12 +186,20 @@ impl Field {
         index: u16,
         op: u8,
         constructor: bool,
+        waiting: &mut Vec<Dependency>,
     ) -> Option<(Self, Kind)> {
+        let Cp::Fieldref(owner, sig) = caller.constant_pool.get(index as usize)? else {
+            return None;
+        };
         if matches!(op, 0xb2 | 0xb3) {
-            let (id, name) = classes.cache(caller.id).static_fields.get(&index)?;
+            let Some((id, name)) = classes.cache(caller.id).static_fields.get(&index) else {
+                waiting.push(Dependency::StaticField(caller.id, index));
+                return None;
+            };
             let owner = classes.get(*id)?;
             let field = owner.field_info.get(name.as_ref())?;
             if !owner.init.initialized() {
+                waiting.push(Dependency::Initialization(*id));
                 return None;
             }
             let k = Kind::descriptor(&field.descriptor)?;
@@ -196,15 +209,12 @@ impl Field {
                     return None;
                 }
                 return Some((
-                    Self::WriteStatic(field.value.clone(), field.descriptor.clone()),
+                    Self::WriteStatic(field.value.clone(), field.descriptor.clone(), owner.loader),
                     k,
                 ));
             }
             return Some((Self::Static(field.value.clone()), k));
         }
-        let Cp::Fieldref(owner, sig) = caller.constant_pool.get(index as usize)? else {
-            return None;
-        };
         let Cp::NameAndType(name, desc) = caller.constant_pool.get(*sig as usize)? else {
             return None;
         };
@@ -222,14 +232,22 @@ impl Field {
             } else if let Some(Some(resolved)) =
                 classes.cache(caller.id).instance_fields.get(index as usize)
             {
-                let declaring = classes
-                    .iter()
-                    .find(|c| c.class_name == resolved.declaring)?;
+                let declaring = &classes[resolved.declaring];
                 (resolved.owner_id, declaring)
             } else {
-                let class = classes.iter().find(|c| c.class_name == *owner)?;
-                crate::interpreter::instructions::access::check_class(&caller.class_name, class)
-                    .ok()?;
+                if caller.loader.namespace() != 0 {
+                    waiting.push(Dependency::InstanceField(caller.id, index));
+                    return None;
+                }
+                let Some(class) = classes
+                    .iter()
+                    .find(|c| c.loader.namespace() == 0 && c.class_name == *owner)
+                    .filter(|c| c.field_info.contains_key(name))
+                else {
+                    waiting.push(Dependency::InstanceField(caller.id, index));
+                    return None;
+                };
+                crate::interpreter::instructions::access::check_class(caller, class).ok()?;
                 (class.id, class)
             };
         let field = declaring.field_info.get(name)?;
@@ -237,6 +255,7 @@ impl Field {
         if declaring.id != caller.id
             && !Flag::Public.is_set(field.access_flag)
             && (Flag::Private.is_set(field.access_flag)
+                || declaring.loader != caller.loader
                 || declaring.class_name.rsplit_once('/').map(|p| p.0)
                     != caller.class_name.rsplit_once('/').map(|p| p.0))
         {
@@ -277,10 +296,11 @@ pub(super) fn cached_class(heap: &Heap, space: &Metaspace, id: u32) -> Option<u3
         return None;
     }
     if let Some(class) = heap.instance_class(id) {
-        return heap.get_constant_pool_class(&space.classes[class as usize].class_name);
+        let class = &space.classes[class as usize];
+        return heap.class_mirror(class.loader, &class.class_name);
     }
     let name = opcode_instanceof::reference_name(id, heap, space).ok()?;
-    heap.get_constant_pool_class(&name)
+    heap.class_mirror(opcode_instanceof::reference_loader(id, heap, space), &name)
 }
 
 impl Operation {
@@ -373,12 +393,10 @@ impl Operation {
             }
             Self::Subclass(owner) => {
                 space.classes.get(id as usize)?;
-                space
-                    .is_subclass_of(id as usize, &space.classes[*owner].class_name)
-                    .then_some(0)
+                space.extends(id as usize, *owner).then_some(0)
             }
-            Self::Descriptor(desc) => (id == 0
-                || opcode_instanceof::matches_descriptor(id, desc, heap, space).ok()?)
+            Self::Descriptor(desc, loader) => (id == 0
+                || opcode_instanceof::descriptor_in(id, desc, *loader, heap, space).ok()?)
             .then_some(0),
             Self::ArrayDescriptor(rank, atype, base) => {
                 let target = (*rank, *atype, base.as_deref());
@@ -387,21 +405,27 @@ impl Operation {
                         && opcode_instanceof::matches_array(id, target, heap, space).ok()?)
                 .then_some(id as u64)
             }
-            Self::Cast(name) => (id == 0
-                || opcode_instanceof::matches_reference(id, name, heap, space).ok()?)
+            Self::Cast(name, loader) => (id == 0
+                || opcode_instanceof::matches_in(id, name, *loader, heap, space).ok()?)
             .then_some(id as u64),
-            Self::InstanceOf(name) => Some(u64::from(
-                id != 0 && opcode_instanceof::matches_reference(id, name, heap, space).ok()?,
+            Self::InstanceOf(name, loader) => Some(u64::from(
+                id != 0 && opcode_instanceof::matches_in(id, name, *loader, heap, space).ok()?,
             )),
-            Self::WriteStatic(field, k, desc) => {
+            Self::WriteStatic(field, k, desc, loader) => {
                 let mut v = k.unpack(slots[0]);
                 if *k == Kind::Int {
                     v = v.narrow_int(desc.as_bytes()[0])?;
                 }
                 if *k == Kind::Ref
                     && slots[0] != 0
-                    && !opcode_instanceof::matches_descriptor(slots[0] as u32, desc, heap, space)
-                        .ok()?
+                    && !opcode_instanceof::descriptor_in(
+                        slots[0] as u32,
+                        desc,
+                        *loader,
+                        heap,
+                        space,
+                    )
+                    .ok()?
                 {
                     return None;
                 }

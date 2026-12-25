@@ -211,15 +211,11 @@ pub(crate) fn link(caller: &Class, index: u16, space: &Metaspace) -> Result<Clas
         .get("java/lang/Object")
         .ok_or_else(invalid)?];
     let mut class = Class::new();
+    class.loader = caller.loader;
     let mut suffix = space.classes.len();
     loop {
         class.class_name = format!("{}$$Lambda${suffix}", caller.class_name);
-        if !space
-            .class_map
-            .read()
-            .unwrap()
-            .contains_key(&class.class_name)
-        {
+        if space.loaded(class.loader, &class.class_name).is_none() {
             break;
         }
         suffix += 1;

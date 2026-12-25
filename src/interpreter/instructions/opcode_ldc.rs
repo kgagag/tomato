@@ -41,12 +41,19 @@ pub fn ldc(
         (false, Some(Cp::Float(n))) => Value::Float(*n),
         (false, Some(Cp::Integer(n))) => Value::Int(*n),
         (false, Some(Cp::Class(_))) => {
-            super::access::resolve_type(frame, index, heap, metaspace)?;
-            let name = metaspace.classes[frame.class]
+            let caller = frame.class;
+            super::access::resolve_type(stack, index, heap, metaspace)?;
+            let name = metaspace.classes[caller]
                 .class_name_at(index)
                 .unwrap()
                 .clone();
-            Value::Reference(java::create_class_object(&name, stack, heap, metaspace)?)
+            Value::Reference(java::resolved_mirror(
+                metaspace.classes[caller].loader,
+                &name,
+                stack,
+                heap,
+                metaspace,
+            )?)
         }
         (false, Some(Cp::String(index))) => {
             let Some(Cp::Utf8(text)) = pool.get(*index as usize) else {

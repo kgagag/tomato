@@ -1,7 +1,7 @@
 use super::access;
 use crate::{
     classfile::class::{Class, ConstantPoolInfo, FieldAccessFlag, InstanceField},
-    classloader::class_loader,
+    classloader::loader,
     common::{
         error::{ClassChangeType, Exception, JvmError, Throwable},
         param::DataType,
@@ -50,29 +50,38 @@ pub(super) fn lookup_field(
     let (owner, name, descriptor) = (owner.clone(), name.clone(), descriptor.clone());
 
     // JVMS 5.4.3.2 依次查当前类、直接父接口（递归）、父类。查找时不执行静态初始化。
-    let mut pending = vec![owner.clone()];
+    let caller = frame.class;
+    let owner_id = loader::resolve(
+        metaspace.classes[caller].loader,
+        &owner,
+        vm_stack,
+        heap,
+        metaspace,
+    )?;
+    access::check_class(&metaspace.classes[caller], &metaspace.classes[owner_id])?;
+    let mut pending = vec![owner_id];
     let mut visited = std::collections::HashSet::new();
-    while let Some(candidate) = pending.pop() {
-        let class = class_loader::find_class(&candidate, vm_stack, heap, metaspace)?;
-        let frame = vm_stack.last().unwrap();
-        if candidate == owner {
-            access::check_class(&frame.class_name, class)?;
-        }
+    while let Some(id) = pending.pop() {
+        let class = &metaspace.classes[id];
         if class
             .field_info
             .get(&name)
             .is_some_and(|f| f.descriptor == descriptor)
         {
-            let declaring = class.id;
-            return Ok((metaspace.class_id(&owner), declaring, name));
+            metaspace.constrain(caller, id, &descriptor)?;
+            return Ok((owner_id, id, name));
         }
-        if !visited.insert(class.id) {
+        if !visited.insert(id) {
             continue;
         }
         if !class.super_class_name.is_empty() && !class.is_interface() {
-            pending.push(class.super_class_name.clone());
+            pending.push(class.super_class_id);
         }
-        pending.extend(class.interface_names().into_iter().rev());
+        pending.extend(
+            loader::interfaces(id, vm_stack, heap, metaspace)?
+                .into_iter()
+                .rev(),
+        );
     }
     Err(JvmError::NoSuchFieldError {
         class_name: owner,
@@ -103,7 +112,7 @@ pub(super) fn check_field_kind(
 pub(super) fn check_write(
     frame: &StackFrame,
     space: &Metaspace,
-    declaring: &str,
+    declaring: usize,
     name: &str,
     flags: u16,
 ) -> Result<(), Throwable> {
@@ -116,11 +125,11 @@ pub(super) fn check_write(
     } else {
         "<init>"
     };
-    if frame.class_name != declaring
+    if frame.class != declaring
         || (space.classes[frame.class].major_version >= 53 && frame.method_name != init)
     {
         return Err(access::denied(
-            declaring,
+            &space.classes[declaring].class_name,
             name,
             "final field",
             &frame.class_name,
@@ -143,7 +152,13 @@ pub(super) fn field_value(
         (b"J", Long(_)) | (b"F", Float(_)) | (b"D", Double(_)) => Ok(value),
         ([b'L' | b'[', ..], Null) => Ok(Null),
         ([b'L' | b'[', ..], Reference(id)) => {
-            if !super::opcode_instanceof::matches_descriptor(id, descriptor, heap, space)? {
+            if !super::opcode_instanceof::descriptor_in(
+                id,
+                descriptor,
+                space.classes[frame.class].loader,
+                heap,
+                space,
+            )? {
                 return Err(invalid());
             }
             Ok(value)
@@ -157,23 +172,22 @@ fn resolve_instance_field(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     space: &mut Metaspace,
-) -> Result<(StackFrameValue, usize), Throwable> {
-    let frame = stack.last_mut().unwrap();
-    let receiver = frame.pop_operand()?;
+) -> Result<usize, Throwable> {
+    let frame = stack.last().unwrap();
     let caller = frame.class;
     let Some(&[_, hi, lo, ..]) = frame.code.get(frame.pc..) else {
         return Err(frame.verify_error("Truncated field instruction"));
     };
     let index = u16::from_be_bytes([hi, lo]) as usize;
     if let Some(Some(_)) = space.classes.cache(caller).instance_fields.get(index) {
-        return Ok((receiver, index));
+        return Ok(index);
     }
 
     let (owner_id, declaring, name) = lookup_field(stack, heap, space)?;
     let field = &space.classes[declaring].field_info[&name];
     let resolved = Box::new(InstanceField {
         owner_id,
-        declaring: field.class_name.clone(),
+        declaring,
         field_name: name,
         descriptor: field.descriptor.clone(),
         access_flag: field.access_flag,
@@ -186,7 +200,7 @@ fn resolve_instance_field(
         class.instance_fields.resize_with(pool_len, || None);
     }
     class.instance_fields[index] = Some(resolved);
-    Ok((receiver, index))
+    Ok(index)
 }
 
 // 同一个 Fieldref 会用于不同对象和读写指令，每次都要检查接收者和写权限。
@@ -194,7 +208,8 @@ fn instance_field<'a>(
     frame: &StackFrame,
     heap: &Heap,
     metaspace: &'a Metaspace,
-    (receiver, index): (StackFrameValue, usize),
+    receiver: StackFrameValue,
+    index: usize,
     write: bool,
 ) -> Result<(u32, &'a InstanceField), Throwable> {
     let field = metaspace.classes.cache(frame.class).instance_fields[index]
@@ -203,13 +218,11 @@ fn instance_field<'a>(
     let owner = &metaspace.classes[field.owner_id].class_name;
     let name = &field.field_name;
     let flags = field.access_flag;
-    let declaring = &field.declaring;
+    let declaring = field.declaring;
     let actual = match receiver {
-        StackFrameValue::Reference(id) if !heap.is_array(id as usize) => Some(
-            metaspace.classes[heap.get_object_class_id(id as usize)? as usize]
-                .class_name
-                .as_str(),
-        ),
+        StackFrameValue::Reference(id) if !heap.is_array(id as usize) => {
+            Some(heap.get_object_class_id(id as usize)? as usize)
+        }
         StackFrameValue::Null => None,
         _ => return Err(frame.verify_error("Expected object field receiver")),
     };
@@ -221,7 +234,7 @@ fn instance_field<'a>(
     let (StackFrameValue::Reference(id), Some(actual)) = (receiver, actual) else {
         return Err(Exception::null_pointer("Null field receiver").into());
     };
-    if actual != owner && !metaspace.is_subclass(actual, owner) {
+    if !metaspace.extends(actual, field.owner_id) {
         return Err(frame.verify_error("Wrong field receiver class"));
     }
     Ok((id, field))
@@ -232,10 +245,12 @@ pub fn putfield(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let value = vm_stack.last_mut().unwrap().pop_operand()?;
+    // 解析期间可能回调 Java 并触发 GC，接收者和值先留在栈上。
     let resolved = resolve_instance_field(vm_stack, heap, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
-    let (id, field) = instance_field(frame, heap, metaspace, resolved, true)?;
+    let value = frame.pop_operand()?;
+    let receiver = frame.pop_operand()?;
+    let (id, field) = instance_field(frame, heap, metaspace, receiver, resolved, true)?;
     let value = field_value(frame, &field.descriptor, value, heap, metaspace)?;
     write_value(heap, id, field.offset, &field.data_type, value)?;
     frame.pc += 3;
@@ -253,9 +268,13 @@ pub fn getfield(
 ) -> Result<(), Throwable> {
     let resolved = resolve_instance_field(vm_stack, heap, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
-    let (id, field) = instance_field(frame, heap, metaspace, resolved, false)?;
+    let receiver = frame.pop_operand()?;
+    let (id, field) = instance_field(frame, heap, metaspace, receiver, resolved, false)?;
     // 读取时以线程表中的实时状态为准。
-    let value = if is_thread_status(&field.declaring, &field.field_name) {
+    let value = if is_thread_status(
+        &metaspace.classes[field.declaring].class_name,
+        &field.field_name,
+    ) {
         let state = metaspace.threads.state(id);
         StackFrameValue::Int(if state == 0 {
             heap.get_field_i32(id, field.offset)

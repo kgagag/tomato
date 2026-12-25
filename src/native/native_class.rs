@@ -1,5 +1,8 @@
 use crate::{
-    classloader::class_loader::{find_class, init_class},
+    classloader::{
+        class_loader::{find_class, init_class_id},
+        loader::{self, Loader},
+    },
     common::{
         error::{Exception, JvmError, Throwable},
         stack_frame::StackFrame,
@@ -16,11 +19,12 @@ pub fn desired_assertion_status0(frame: &mut StackFrame) -> Result<(), Throwable
     Ok(())
 }
 
-pub fn for_name(
+pub(super) fn for_name(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
     initialize: bool,
+    loader: Loader,
 ) -> Result<(), Throwable> {
     let frame_index = vm_stack.len() - 1;
     let sfv = vm_stack[frame_index].pop_reference()?;
@@ -39,23 +43,24 @@ pub fn for_name(
     } else {
         Some(name.as_str())
     };
-    if let Some(target) = target {
+    let defining = if let Some(target) = target {
         let target = target.to_owned();
-        match find_class(&target, vm_stack, heap, metaspace) {
+        let id = match loader::load(loader, &target, vm_stack, heap, metaspace) {
             Err(Throwable::Error(JvmError::NoClassDefFoundError { class_name, .. }))
                 if class_name == target =>
             {
                 return Err(not_found().into());
             }
-            result => {
-                result?;
-            }
-        }
+            result => result?,
+        };
         if initialize && !name.starts_with('[') {
-            init_class(&target, vm_stack, heap, metaspace)?;
+            init_class_id(id, vm_stack, heap, metaspace)?;
         }
-    }
-    let class_reference_id = java::create_class_object(&name, vm_stack, heap, metaspace)?;
+        metaspace.classes[id].loader
+    } else {
+        Loader::Bootstrap
+    };
+    let class_reference_id = java::mirror_in(defining, &name, vm_stack, heap, metaspace)?;
     vm_stack[frame_index]
         .op_stack
         .push(StackFrameValue::Reference(class_reference_id));
@@ -108,7 +113,7 @@ pub(crate) fn type_query(
     heap: &Heap,
     space: &Metaspace,
 ) -> Result<bool, Throwable> {
-    use crate::interpreter::instructions::opcode_instanceof::{assignable, matches_reference};
+    use crate::interpreter::instructions::opcode_instanceof::{assignable_in, matches_in};
     let mirror = |id| match heap.mirror_name(id) {
         Some(name) => Ok(name),
         None => super::native_access::class_name(id, heap, space).map(Into::into),
@@ -121,9 +126,15 @@ pub(crate) fn type_query(
         return Err(Exception::null_pointer("Class.isAssignableFrom").into());
     }
     if instance {
-        matches_reference(arg, &target, heap, space)
+        matches_in(arg, &target, heap.mirror_loader(owner), heap, space)
     } else {
-        assignable(&mirror(arg)?, &target, space)
+        assignable_in(
+            &mirror(arg)?,
+            heap.mirror_loader(arg),
+            &target,
+            heap.mirror_loader(owner),
+            space,
+        )
     }
 }
 
@@ -135,19 +146,18 @@ pub fn lookup(
 ) -> Result<(), Throwable> {
     let frame = stack.last_mut().unwrap();
     let arg = frame.pop_reference()?;
-    frame.pop_reference()?;
+    let loader = Loader::from_object(frame.pop_reference()?, space);
     let name = java::convert_to_rust_string(arg, stack, heap, space)?.replace('.', "/");
     let found = if loaded {
-        space.class_map.read().unwrap().contains_key(&name)
-            || heap.get_constant_pool_class(&name).is_some()
+        space.loaded(loader, &name)
+    } else if crate::classloader::class_loader::bootstrap_jar(&name).is_some() {
+        Some(find_class(&name, stack, heap, space)?.id)
     } else {
-        crate::classloader::class_loader::bootstrap_jar(&name).is_some()
+        None
     };
-    let result = if found {
-        find_class(&name, stack, heap, space)?;
-        StackFrameValue::Reference(java::create_class_object(&name, stack, heap, space)?)
-    } else {
-        StackFrameValue::Null
+    let result = match found {
+        Some(id) => StackFrameValue::Reference(java::class_mirror(id, stack, heap, space)?),
+        None => StackFrameValue::Null,
     };
     stack.last_mut().unwrap().op_stack.push(result);
     Ok(())

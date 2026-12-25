@@ -12,6 +12,7 @@ import time
 from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
 import redis_check
+from redis_netty import LETTUCE
 from run import HERE, ROOT, dependency
 
 JARS = [
@@ -28,7 +29,6 @@ JARS = [
 
 
 REDIS_JARS = [
-    *redis_check.JARS,
     *["org.springframework.data:spring-data-" + part + ":2.7.18"
       for part in ("commons", "keyvalue", "redis")],
     *["org.springframework:spring-" + part + ":5.3.39"
@@ -83,14 +83,14 @@ def build(work, jars, redis=False, loader=None):
 
 
 @contextmanager
-def application(vm, jar, redis_port=None):
+def application(vm, jar, redis_port=None, client="jedis"):
     name = "java" if vm == "java" else "tomato"
     print(name, flush=True)
     args = [vm, "-Xmx128m", "-jar", jar]
     if redis_port:
         args.extend(["--spring.profiles.active=redis", "--spring.cache.type=redis",
                      "--spring.redis.url=redis://127.0.0.1:" + redis_port,
-                     "--spring.redis.client-type=jedis"])
+                     "--spring.redis.client-type=" + client])
     log = jar.parent / (name + ".log")
     with log.open("w") as output, subprocess.Popen(
             args, cwd=ROOT, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT) as proc:
@@ -187,19 +187,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tomato", type=Path, default=ROOT / "target/release/tomato")
     parser.add_argument("--download", action="store_true")
-    parser.add_argument("--redis", action="store_true", help="Test Spring Data against a temporary Redis")
+    clients = parser.add_mutually_exclusive_group()
+    clients.add_argument("--redis", dest="client", action="store_const", const="jedis",
+                         help="Test Spring Data with Jedis against a temporary Redis")
+    clients.add_argument("--lettuce", dest="client", action="store_const", const="lettuce",
+                         help="Test Spring Data with Lettuce against a temporary Redis")
     parser.add_argument("--nested", action="store_true", help="Run a Spring Boot 2 JarLauncher archive")
     args = parser.parse_args()
     binary = args.tomato.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="tomato-boot-") as folder:
         work = Path(folder)
-        jars = JARS + REDIS_JARS if args.redis else JARS
+        jars = JARS.copy()
+        if args.client:
+            jars += REDIS_JARS
+            jars += redis_check.JARS if args.client == "jedis" else LETTUCE + redis_check.SLF4J
         loader = dependency("org.springframework.boot:spring-boot-loader:2.7.18", args.download) if args.nested else None
-        jar = build(work, [dependency(j, args.download) for j in jars], args.redis, loader)
-        if args.redis:
-            with redis_check.server(work) as port, application("java", jar, port) as java:
+        jar = build(work, [dependency(j, args.download) for j in jars], bool(args.client), loader)
+        if args.client:
+            with redis_check.server(work) as port, application("java", jar, port, args.client) as java:
                 test(java)
-                with application(binary, jar, port) as tomato:
+                with application(binary, jar, port, args.client) as tomato:
                     test(tomato, 2)
                     exchange(java, tomato)
         else:

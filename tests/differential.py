@@ -77,7 +77,7 @@ public class WideProbe {
 def compile_tests(work, gson, spring=None):
     suites = {"ComparisonMatrixTest": 328, "RegexMatrixTest": 196,
               "TypeMatrixTest": 196, "ReflectArrayMatrixTest": 400,
-              "NetworkProbe": 15, "AnnotationProbe": 12, "NioProbe": 417, "ZipProbe": 31,
+              "NetworkProbe": 15, "AnnotationProbe": 12, "NioProbe": 421, "ZipProbe": 31,
               "ObjectStreamProbe": 5, "ArithmeticProbe": 220, "RuntimeApiProbe": 34,
               "StringProbe": 34, "InvokeProbe": 10,
               "RegressionProbe": regression_probe(work), "WideProbe": wide_probe(work)}
@@ -194,6 +194,150 @@ def compare_jar(work, binary, timeout):
     return 14
 
 
+def compare_verifier(work, binary, timeout):
+    # Replace a method that is never called. Neither <clinit> nor main may run on failure.
+    source = work / "VerifyProbe.java"
+    cases = "".join(f"case {i}: return {i};" for i in range(140))
+    source.write_text("""
+import java.nio.file.Files;
+import java.nio.file.Paths;
+
+public class VerifyProbe {
+    static { System.out.println("static ran"); }
+    static int unused(int x) { return 1; }
+    static int choose(boolean b) { return b ? 1 : 2; }
+    static int largeSwitch(int x) { switch (x) {
+""" + cases + """
+        default: return -1;
+    }}
+    public static void main(String[] args) {
+        if (largeSwitch(139) != 139 || choose(false) != 2) throw new AssertionError();
+        System.out.println("main ran");
+    }
+}
+
+class VerifyLoader extends ClassLoader {
+    void define(byte[] bytes) {
+        defineClass(null, bytes, 0, bytes.length).getDeclaredMethods();
+    }
+    public static void main(String[] args) throws Exception {
+        byte[] broken = Files.readAllBytes(Paths.get("broken.class"));
+        try {
+            new VerifyLoader().define(broken);
+            throw new AssertionError("missing VerifyError");
+        } catch (VerifyError expected) {
+            new VerifyLoader().define(Files.readAllBytes(Paths.get("valid.class")));
+            System.out.println("tomato/test/VerifyLoader passed");
+        }
+    }
+}
+""")
+    subprocess.run(["javac", "--release", "8", "-g:none", source], check=True)
+    original = source.with_suffix(".class").read_bytes()
+    unused = bytes.fromhex("0000000e 0001 0001 00000002 04ac 0000 0000")
+    choose = bytes.fromhex("1a 990007 04 a70004 05 ac 0000 0001")
+    if original.count(unused) != 1 or original.count(choose) != 1:
+        raise RuntimeError("Cannot locate verifier fixture")
+    start = original.index(choose) + len(choose)
+    map_index = original[start:start + 2]
+    count = 0
+
+    def check(label, contents, error="VerifyError", main="VerifyProbe"):
+        nonlocal count
+        with ZipFile(work / "verifier.jar", "w") as jar:
+            jar.writestr("META-INF/MANIFEST.MF", f"Manifest-Version: 1.0\nMain-Class: {main}\n\n")
+            jar.writestr(main + ".class", contents)
+        for command in (["java"], [binary, "-Xint"], [binary, "-Xjit"], [binary, "-Xjit-tiered"]):
+            p = subprocess.run([*command, "-jar", "verifier.jar"], cwd=work,
+                               capture_output=True, timeout=timeout)
+            if error:
+                ok = (p.returncode == 1 and not p.stdout and ("java.lang." + error).encode() in p.stderr)
+            elif main == "VerifyLoader":
+                ok = p.returncode == 0 and p.stdout.splitlines() == [b"tomato/test/VerifyLoader passed"]
+            else:
+                ok = p.returncode == 0 and p.stdout.splitlines() == [b"static ran", b"main ran"]
+            if not ok or b"panicked" in p.stderr:
+                raise RuntimeError(f"VerifyProbe {label}: {command} returned {p.returncode}, "
+                                   f"stdout={p.stdout!r}, stderr={p.stderr[:450]!r}")
+        count += 1
+
+    def method(body, frames=None, handlers="", stack=2, locals_=2, version=52):
+        code = bytes.fromhex(body)
+        table = bytes.fromhex(handlers)
+        data = struct.pack(">HHI", stack, locals_, len(code)) + code
+        data += struct.pack(">H", len(table) // 8) + table + struct.pack(">H", frames is not None)
+        if frames is not None:
+            maps = bytes.fromhex(frames)
+            data += map_index + struct.pack(">I", len(maps)) + maps
+        modified = original.replace(unused, struct.pack(">I", len(data)) + data)
+        return modified[:6] + struct.pack(">H", version) + modified[8:]
+
+    check("valid switch with 140 cases", original, None)
+    check("unused float returned as int", method("0c ac"))
+    check("jump into operand", method("a70001 04ac", "0001 03"))
+    check("jump past end", method("a70003"))
+    check("jump before start", method("c8 ffffffff"))
+    check("truncated wide", method("c4 15 00"))
+    check("fall through", method("04"))
+    check("stack overflow", method("09 58 04 ac", stack=1))
+    check("split long", method("09 57 ac"))
+    check("wide local tail", method("09 3f 1b ac"))
+    check("out of bounds local", method("04 3d 04 ac"))
+    check("dead block needs frame", method("04 ac 05 ac"))
+    check("missing map", method("1a 990004 04 ac"))
+    check("branch to entry without frame", method("a70000"))
+    check("loop with explicit entry", method("a70000", "0001 00"), None)
+    check("bad tableswitch target", method("1a aa 0000 00000013 00000000 00000000 00000001 04ac", "0001 14"))
+    check("unordered lookupswitch", method("1a ab 0000 0000001b 00000002 00000002 0000001b 00000001 0000001b 04ac", "0001 1c"))
+    check("wrong ldc category", method("14 0002 58 04ac"))
+    check("invalid constant kind", method("b20001 57 04ac"))
+    # javac's first Methodref and Class here are Object.<init> and Object.
+    if original[10:15] != bytes.fromhex("0a00020003"):
+        raise RuntimeError("Unexpected verifier constant pool layout")
+    check("cast before construction", method("bb0002 c00002 57 04ac"))
+    check("identity before construction", method("bb0002 c60003 04ac", "0001 06"), None)
+    check("monitor before construction", method("bb0002 c2 04ac"), None)
+    check("constructor on initialized object", method("bb0002 59 b70001 b70001 04 ac"))
+    check("constructor initializes local alias", method("bb0002 59 4c b70001 2b c0 0002 57 04ac"), None)
+    check("uninitialized alias at merge", method("bb0002 a70003 b70001 04ac", "0001 46 08 0000"), None)
+    check("exception from constructor leaves unusable alias", method(
+        "bb0002 59 4c b70001 04 ac 57 2b b70001 05 ac",
+        "0001 ff000a 0002 01 08 0000 0001 07 0002", "0005 0008 000a 0000"))
+    check("only Throwable can be thrown", method("bb0002 59 b70001 bf"))
+    check("handler catches non Throwable", method("04 ac 57 05 ac", "0001 42 07 0002", "0000 0001 0002 0002"))
+    check("handler receives Throwable", method("04 ac 57 05 ac", "0001 42 07 0002", "0000 0001 0002 0000"), None)
+    check("stack map local limit", method("a70003 04ac", "0001 fc0003 04"), "ClassFormatError")
+    check("stack map stack limit", method("a70003 04ac", "0001 43 04", stack=1), "ClassFormatError")
+    both = "1a 990007 04 a70004 05 ac"
+    frames = "0002 08 40 01"
+    check("two paths", method(both, frames), None)
+    check("legacy inferred frames", method(both, version=49), None)
+    check("legacy bad merge", method(both.replace("05", "0b"), version=49))
+    check("different stack height", method(both.replace("05", "00"), frames))
+    check("different stack type", method(both.replace("05", "0b"), frames))
+    check("wrong frame type", method(both, "0002 08 40 02"))
+    check("map inside operand", method(both, "0002 07 41 01"))
+    check("missing local on one path", method("1a 990005 04 3c 1b ac", "0001 fc0006 01"))
+    check("truncated frame", method(both, "0002 08 40"), "ClassFormatError")
+    check("invalid frame tag", method(both, "0001 80"), "ClassFormatError")
+    check("extra frame bytes", method(both, frames + " 00"), "ClassFormatError")
+    check("bad uninitialized offset", method(both, "0002 08 40 08 0000"), "ClassFormatError")
+    check("handler without exception", method("04 ac 05 ac", "0001 02", "0000 0001 0002 0000"))
+    check("handler in operand", method("10 01 ac", "0000", "0000 0002 0001 0000"), "ClassFormatError")
+    check("chop wide local", method("09 40 a70003 a70003 04ac", "0002 fc0005 04 fa0002", locals_=3), None)
+    check("extended frames", method(both, "0002 fb0008 f70000 01"), None)
+    check("full frame", method(both, "0002 08 ff0000 0001 01 0001 01"), None)
+    ctor = bytes.fromhex("00000005 2a b70001 b1")
+    if original.count(ctor) != 1:
+        raise RuntimeError("Cannot locate Object constructor call")
+    check("constructor skips super", original.replace(ctor, bytes.fromhex("00000005 00 000000 b1")))
+    (work / "broken.class").write_bytes(method("0c ac"))
+    (work / "valid.class").write_bytes(original)
+    check("catch VerifyError in Java", (work / "VerifyLoader.class").read_bytes(), None, "VerifyLoader")
+    print(f"VerifyProbe: {count} matched in 3 modes")
+    return count
+
+
 def compare_invalid_bytecode(work, binary, timeout):
     # With -g:none, empty main has one instruction and no nested Code attributes.
     source = work / "Broken.java"
@@ -262,6 +406,71 @@ def compare_invalid_bytecode(work, binary, timeout):
     count = len(cases) + len(broken_classes) + 2
     print(f"InvalidBytecode: {count} matched")
     return count
+
+
+def compare_linkage(work, binary, timeout):
+    # Compile against a public API. Only replace the library in the runtime JAR.
+    base = work / "linkage"
+    base.mkdir()
+    main = 'public static void main(String[] args) { System.out.println("main ran"); }'
+
+    def compile_sources(folder, sources):
+        folder.mkdir()
+        files = []
+        for name, source in sources.items():
+            path = folder / (name + ".java")
+            path.write_text(source)
+            files.append(path)
+        subprocess.run(["javac", "--release", "8", "-d", folder, *files], check=True)
+        return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*.class")}
+
+    original = compile_sources(base / "before", {
+        "Parent": "package api; public class Parent {}",
+        "Face": "package api; public interface Face {}",
+        "Child": "package app; public class Child extends api.Parent {" + main + "}",
+        "Impl": "package app; public class Impl implements api.Face {" + main + "}",
+        "Local": "package api; public class Local extends Parent implements Face {" + main + "}",
+        "Cycle": "package api; public interface Cycle extends Face {}",
+    })
+    updated = compile_sources(base / "after", {
+        "Parent": "package api; class Parent {}",
+        "Face": "package api; interface Face {}",
+        "Other": "package api; public class Other {}",
+    })
+    hidden = {**original, **updated}
+    circular = compile_sources(base / "cycle", {
+        "Cycle": "package api; public interface Cycle {}",
+        "Face": "package api; public interface Face extends Cycle {}",
+    })
+    cases = [
+        ("app.Child", original, None),
+        ("app.Impl", original, None),
+        ("api.Local", hidden, None),
+        ("app.Fake", {**original, "app/Fake.class": original["app/Child.class"]},
+         "NoClassDefFoundError"),
+        ("app.Child", {**original, "api/Parent.class": updated["api/Other.class"]},
+         "NoClassDefFoundError"),
+        ("app.Child", hidden, "IllegalAccessError"),
+        ("app.Impl", hidden, "IllegalAccessError"),
+        ("app.Impl", {**original, "api/Face.class": circular["api/Face.class"]},
+         "ClassCircularityError"),
+    ]
+    for entry, classes, error in cases:
+        with ZipFile(work / "linkage.jar", "w") as jar:
+            jar.writestr("META-INF/MANIFEST.MF", f"Manifest-Version: 1.0\nMain-Class: {entry}\n\n")
+            for name, data in classes.items():
+                jar.writestr(name, data)
+        for cmd in (["java"], [binary, "-Xint"], [binary, "-Xjit"], [binary, "-Xjit-tiered"]):
+            p = subprocess.run([*cmd, "-jar", "linkage.jar"], cwd=work,
+                               timeout=timeout, capture_output=True)
+            if error:
+                ok = p.returncode == 1 and not p.stdout and ("java.lang." + error).encode() in p.stderr
+            else:
+                ok = p.returncode == 0 and p.stdout.strip() == b"main ran"
+            if not ok or b"panicked" in p.stderr or b", class=)" in p.stderr:
+                raise RuntimeError(f"LinkageProbe {entry} expected {error or 'success'}: {p!r}")
+    print(f"LinkageProbe: {len(cases)} matched in 3 modes")
+    return len(cases)
 
 
 def compare_access(work, binary, timeout):
@@ -410,11 +619,14 @@ def main():
             compare(work, binary, suite, count, args.timeout)
         jar = compare_jar(work, binary, args.timeout)
         invalid = compare_invalid_bytecode(work, binary, args.timeout)
+        verifier = compare_verifier(work, binary, args.timeout)
+        linkage = compare_linkage(work, binary, args.timeout)
         access = compare_access(work, binary, args.timeout)
         operands = compare_operands(work, binary, args.timeout)
         streams = compare_streams(work, binary, args.timeout)
         uncaught = compare_uncaught(work, binary, args.timeout)
-        print(f"Total: {sum(suites.values()) + streams + uncaught + jar + invalid + access + operands} matched")
+        total = sum(suites.values()) + streams + uncaught + jar + invalid + verifier + linkage + access + operands
+        print(f"Total: {total} matched")
 
 
 if __name__ == "__main__":

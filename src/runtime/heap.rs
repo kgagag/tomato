@@ -1,12 +1,13 @@
 //! Heap 是线程自己的分配器和临时根。所有线程通过 SharedHeap 访问同一块对象内存。
 use crate::{
     classfile::class::{Class, FieldAccessFlag},
+    classloader::loader::Loader,
     common::{
         error::{JvmError, Throwable},
         param::DataType,
         stack_frame::StackFrame,
     },
-    memory::gc::{Collector, Roots},
+    memory::gc::{Collector, GcFields, ReferenceKind, Roots},
     runtime::{classes::Classes, metaspace::Metaspace},
 };
 use std::{
@@ -53,6 +54,7 @@ struct Tlab {
 #[derive(Default)]
 struct Pool {
     used: usize,
+    free_after_gc: usize,
     highest: usize,
     free: Vec<u32>,
 }
@@ -80,11 +82,11 @@ pub struct SharedHeap {
     pub(crate) address_map: Box<[AtomicU64]>,
     limit: usize,
     pool: Mutex<Pool>,
-    pub(crate) fields: Mutex<HashMap<u32, Vec<u32>>>,
+    pub(crate) fields: Mutex<HashMap<u32, GcFields>>,
     str_pool: Mutex<HashMap<Vec<u16>, u32>>,
-    pub(crate) class_pool: Mutex<HashMap<Arc<str>, u32>>,
+    pub(crate) class_pool: Mutex<HashMap<Loader, HashMap<Arc<str>, u32>>>,
     // Class 镜像是常驻 GC 根，反射查询可直接按对象编号取内部类名。
-    mirror_names: Mutex<HashMap<u32, Arc<str>>>,
+    mirror_names: Mutex<HashMap<u32, (Loader, Arc<str>)>>,
     collector: Mutex<Option<Collector>>,
     pub(crate) collections: AtomicUsize,
     // 仅记录分配数组时尚无 class ID 的引用类型，避免丢失数组元素类型。
@@ -213,13 +215,20 @@ impl Heap {
 
     pub(crate) fn register_class(&self, class: &Class) {
         let mut fields = self.fields.lock().unwrap();
-        let mut offsets = if class.super_class_name.is_empty() {
-            Vec::new()
+        let mut layout = if class.super_class_name.is_empty() {
+            GcFields::default()
         } else {
             fields
                 .get(&(class.super_class_id as u32))
                 .cloned()
                 .unwrap_or_default()
+        };
+        // 子类继承引用语义，例如 sun.misc.Cleaner 也是 PhantomReference。
+        layout.kind = match class.class_name.as_str() {
+            "java/lang/ref/WeakReference" => ReferenceKind::Weak,
+            "java/lang/ref/SoftReference" => ReferenceKind::Soft,
+            "java/lang/ref/PhantomReference" => ReferenceKind::Phantom,
+            _ => layout.kind,
         };
         for field in class.field_info.values() {
             if !FieldAccessFlag::Static.is_set(field.access_flag)
@@ -228,10 +237,10 @@ impl Heap {
                     DataType::Reference(_) | DataType::Array { .. }
                 )
             {
-                offsets.push(field.offset);
+                layout.offsets.push(field.offset);
             }
         }
-        fields.insert(class.id as u32, offsets);
+        fields.insert(class.id as u32, layout);
     }
 
     // STW 期间按物理地址向前移动。TLAB 的尾部空隙不属于任何对象。
@@ -271,6 +280,7 @@ impl Heap {
             flag.store(false, Relaxed);
         }
         pool.used = dest;
+        pool.free_after_gc = self.limit - dest;
         self.str_pool
             .lock()
             .unwrap()
@@ -339,14 +349,22 @@ impl Heap {
 
 impl Allocator<'_> {
     pub(crate) fn collect(&mut self) -> Result<(), Throwable> {
+        self.full_gc(None)
+    }
+
+    // None 表示显式 GC，Some 表示堆已满或有分配在等待空间。
+    fn full_gc(&mut self, allocation: Option<usize>) -> Result<(), Throwable> {
         let heap = self.heap.fork();
         let epoch = heap.collection_count();
         let shared = heap.shared.clone();
         let classes = self.classes.map(Classes::share);
         self.heap.roots.pause(self.stack, || {
-            // 多个线程同时耗尽分配区，只让第一个请求触发回收。
             let mut worker = shared.collector.lock().unwrap();
-            if heap.collection_count() == epoch {
+            // 其他线程已完成一轮 GC 时复用结果。但若它只执行了 System.gc()，
+            // 保留的软引用仍可能挡住这次分配，必须按内存压力再收一次。
+            if heap.collection_count() == epoch
+                || allocation.is_some_and(|bytes| heap.free_bytes() < bytes)
+            {
                 if worker.is_none() {
                     *worker = Some(Collector::start().map_err(|e| {
                         JvmError::out_of_memory(
@@ -356,7 +374,10 @@ impl Allocator<'_> {
                         )
                     })?);
                 }
-                worker.as_ref().unwrap().collect(heap, classes);
+                worker
+                    .as_ref()
+                    .unwrap()
+                    .collect(heap, classes, allocation.is_some());
             }
             Ok(())
         })
@@ -427,10 +448,15 @@ impl Allocator<'_> {
         if let Some(id) = self.reserve(bytes) {
             return Ok(id);
         }
-        if self.allow_gc && bytes <= self.heap.capacity() {
-            self.collect()?;
+        while self.allow_gc && bytes <= self.heap.capacity() {
+            self.full_gc(Some(bytes))?;
             if let Some(id) = self.reserve(bytes) {
                 return Ok(id);
+            }
+            // GC 后空间够，但本线程恢复前被别的线程用完了。只有压缩完
+            // 仍放不下时，才能确定这次分配确实超出了堆上限。
+            if self.heap.pool.lock().unwrap().free_after_gc < bytes {
+                break;
             }
         }
         Err(
@@ -448,7 +474,7 @@ impl Allocator<'_> {
         }
         if self.full {
             self.full = false;
-            let result = self.collect();
+            let result = self.full_gc(Some(0));
             if self.heap.roots.depth == 0 {
                 self.heap.roots.temporary.pop();
             }
@@ -857,22 +883,47 @@ impl Heap {
     }
 
     pub fn get_constant_pool_class(&self, name: &str) -> Option<u32> {
-        self.class_pool.lock().unwrap().get(name).copied()
+        self.class_mirror(Loader::Bootstrap, name)
+            .or_else(|| self.class_mirror(Loader::Application, name))
+    }
+    pub(crate) fn class_mirror(&self, loader: Loader, name: &str) -> Option<u32> {
+        self.class_pool
+            .lock()
+            .unwrap()
+            .get(&loader)?
+            .get(name)
+            .copied()
     }
     pub fn put_into_class_constant_pool(&self, name: String, id: u32) -> u32 {
+        self.publish_mirror(Loader::Bootstrap, name, id)
+    }
+    pub(crate) fn publish_mirror(&self, loader: Loader, name: String, id: u32) -> u32 {
         let name: Arc<str> = name.into();
         *self
             .class_pool
             .lock()
             .unwrap()
+            .entry(loader)
+            .or_default()
             .entry(name.clone())
             .or_insert_with(|| {
-                self.mirror_names.lock().unwrap().insert(id, name);
+                self.mirror_names.lock().unwrap().insert(id, (loader, name));
                 id
             })
     }
     pub(crate) fn mirror_name(&self, id: u32) -> Option<Arc<str>> {
-        self.mirror_names.lock().unwrap().get(&id).cloned()
+        self.mirror_names
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|(_, name)| name.clone())
+    }
+    pub(crate) fn mirror_loader(&self, id: u32) -> Loader {
+        self.mirror_names
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map_or(Loader::Bootstrap, |(loader, _)| *loader)
     }
     pub fn get_constant_string_pool(&self, units: &[u16]) -> Option<u32> {
         self.str_pool.lock().unwrap().get(units).copied()

@@ -22,4 +22,4 @@ cranelift-module = "0.133"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "event"] }
+rustix = { version = "1", features = ["fs", "event", "net"] }

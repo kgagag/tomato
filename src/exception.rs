@@ -11,8 +11,10 @@ use crate::{
     utils::java,
 };
 
-fn code<'a>(frame: &StackFrame, metaspace: &'a Metaspace) -> Option<&'a CodeAttribute> {
-    let class = &metaspace.classes[frame.class];
+fn code<'a>(
+    frame: &StackFrame,
+    class: &'a crate::classfile::class::Class,
+) -> Option<&'a CodeAttribute> {
     class
         .method_info
         .iter()
@@ -68,7 +70,9 @@ pub(crate) fn initialization_error(
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let name = &metaspace.classes[heap.get_class(cause) as usize].class_name;
-    if name == "java/lang/Error" || metaspace.is_subclass(name, "java/lang/Error") {
+    if name == "java/lang/Error"
+        || metaspace.is_subclass_of(heap.get_class(cause) as usize, "java/lang/Error")
+    {
         return Err(Throwable::JavaObject(cause));
     }
 
@@ -89,6 +93,29 @@ pub(crate) fn initialization_error(
         crate::native::native_throwable::capture(id, stack, heap, metaspace, false)?;
         Err(Throwable::JavaObject(id))
     })();
+    heap.roots.leave(base);
+    result
+}
+
+// loadClass 抛出的 ClassNotFoundException 是字节码链接错误的原始原因。
+pub(crate) fn missing_dependency(
+    name: &str,
+    cause: u32,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Throwable {
+    let base = heap.roots.enter();
+    heap.roots.temporary.push(cause);
+    let error = JvmError::no_class_def_found(name, "Class not found", None).into();
+    let result = match materialize(error, stack, heap, space) {
+        Ok(id) => {
+            let fields = &space.classes[space.class_id("java/lang/Throwable")].field_info;
+            heap.put_field_reference(id, fields["cause"].offset, cause);
+            Throwable::JavaObject(id)
+        }
+        Err(error) => error,
+    };
     heap.roots.leave(base);
     result
 }
@@ -120,24 +147,35 @@ fn materialize(
 }
 
 fn handler(
-    frame: &StackFrame,
-    thrown: &str,
-    metaspace: &Metaspace,
+    stack: &mut Vec<StackFrame>,
+    thrown: usize,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
 ) -> Result<Option<usize>, Throwable> {
-    let Some(code) = code(frame, metaspace) else {
+    let classes = metaspace.classes.share();
+    let frame = stack.last().unwrap();
+    let class = &classes[frame.class];
+    let pc = frame.instruction_pc;
+    let Some(code) = code(frame, class) else {
         return Ok(None);
     };
-    let class = &metaspace.classes[frame.class];
     for entry in &code.exception_table {
-        if !(entry.start_pc as usize..entry.end_pc as usize).contains(&frame.instruction_pc) {
+        if !(entry.start_pc as usize..entry.end_pc as usize).contains(&pc) {
             continue;
         }
         // catch_type == 0 is the catch-all used for finally and synchronized blocks.
         if entry.catch_type != 0 {
             let name = class.class_name_at(entry.catch_type).ok_or_else(|| {
-                JvmError::class_format(&frame.class_name, "Invalid catch type", None)
+                JvmError::class_format(&class.class_name, "Invalid catch type", None)
             })?;
-            if name != thrown && !metaspace.is_subclass(thrown, name) {
+            let target = match metaspace.loaded(class.loader, name) {
+                Some(id) => id,
+                None if class.loader.namespace() != 0 => {
+                    crate::classloader::loader::resolve(class.loader, name, stack, heap, metaspace)?
+                }
+                None => continue,
+            };
+            if !metaspace.extends(thrown, target) {
                 continue;
             }
         }
@@ -164,9 +202,13 @@ pub fn dispatch(
         if let Some(callback) = stack.last_mut().unwrap().callback.take() {
             id = callback.wrap(id, stack, heap, metaspace)?;
         }
-        let thrown = &metaspace.classes[heap.get_object_class_id(id as usize)? as usize].class_name;
-        let frame = stack.last_mut().unwrap();
-        if let Some(pc) = handler(frame, thrown, metaspace)? {
+        let thrown = heap.get_object_class_id(id as usize)? as usize;
+        // 解析 catch 类型会调用用户加载器，此时异常对象可能已从操作数栈弹出。
+        heap.roots.temporary.push(id);
+        let handler_pc = handler(stack, thrown, heap, metaspace);
+        heap.roots.temporary.pop();
+        if let Some(pc) = handler_pc? {
+            let frame = stack.last_mut().unwrap();
             // 异常进入处理器，不能再走原调用的正常返回入口。
             frame.jit_return = None;
             frame.op_stack.clear();

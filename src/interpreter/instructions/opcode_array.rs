@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use crate::{
+    classloader::loader::Loader,
     common::{
         error::{Exception, JvmError, Throwable},
         stack_frame::StackFrame,
@@ -24,10 +25,11 @@ fn invalid(frame: &StackFrame, message: &str) -> JvmError {
 }
 
 fn array_class_index(
-    frame: &StackFrame,
+    stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<u16, Throwable> {
+    let frame = stack.last().unwrap();
     let Some([_, hi, lo, ..]) = frame.code.get(frame.pc..) else {
         return Err(invalid(frame, "Truncated array instruction").into());
     };
@@ -37,7 +39,7 @@ fn array_class_index(
         .get(frame.class)
         .and_then(|class| class.class_name_at(index))
         .ok_or_else(|| invalid(frame, "Invalid array class constant"))?;
-    super::access::resolve_type(frame, index, heap, space)?;
+    super::access::resolve_type(stack, index, heap, space)?;
     Ok(index)
 }
 
@@ -88,15 +90,22 @@ pub(crate) fn array_type(descriptor: &str) -> Option<(u8, u8, Option<&str>)> {
 }
 
 pub fn anewarray(
-    vm_stack: &mut [StackFrame],
+    vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
+    let index = array_class_index(vm_stack, heap, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
-    let index = array_class_index(frame, heap, metaspace)?;
     let name = metaspace.classes[frame.class].class_name_at(index).unwrap();
     let len = checked_length(frame.pop_int()?)?;
-    let reference = new_reference_array(name, &[len], heap, vm_stack, metaspace)?;
+    let reference = new_reference_array(
+        metaspace.classes[frame.class].loader,
+        name,
+        &[len],
+        heap,
+        vm_stack,
+        metaspace,
+    )?;
     let frame = vm_stack.last_mut().unwrap();
     frame
         .op_stack
@@ -106,6 +115,7 @@ pub fn anewarray(
 }
 
 pub(crate) fn new_reference_array(
+    loader: Loader,
     class_name: &str,
     lengths: &[u32],
     heap: &mut Heap,
@@ -121,14 +131,22 @@ pub(crate) fn new_reference_array(
     };
     let total = u8::try_from(rank as usize + lengths.len())
         .map_err(|_| Exception::IllegalArgumentException("Too many array dimensions".into()))?;
-    allocate_dimensions(heap, stack, metaspace, name, total, atype, lengths)
+    allocate_dimensions(
+        heap,
+        stack,
+        metaspace,
+        name.map(|n| (loader, n)),
+        total,
+        atype,
+        lengths,
+    )
 }
 
 fn allocate_array(
     heap: &mut Heap,
     stack: &[StackFrame],
     space: &Metaspace,
-    name: Option<&str>,
+    name: Option<(Loader, &str)>,
     len: u32,
     depth: u8,
     atype: u8,
@@ -136,17 +154,14 @@ fn allocate_array(
     if depth == 1 && atype != 12 {
         return heap.alloc(stack, space).basic_array(atype, len, depth);
     }
-    let Some(name) = name else {
+    let Some((loader, name)) = name else {
         return heap
             .alloc(stack, space)
             .reference_array(0, len, depth, atype);
     };
     let class_id = space
-        .class_map
-        .read()
-        .unwrap()
-        .get(name)
-        .map(|&id| id as u32)
+        .loaded(loader, name)
+        .map(|id| id as u32)
         .unwrap_or(UNRESOLVED_COMPONENT);
     let array = heap
         .alloc(stack, space)
@@ -161,12 +176,12 @@ fn allocate_array(
 }
 
 pub fn multianewarray(
-    vm_stack: &mut [StackFrame],
+    vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
+    let index = array_class_index(vm_stack, heap, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
-    let index = array_class_index(frame, heap, metaspace)?;
     let descriptor = metaspace.classes[frame.class].class_name_at(index).unwrap();
     let (rank, atype, name) = array_type(descriptor)
         .ok_or_else(|| invalid(frame, "Invalid multianewarray descriptor"))?;
@@ -186,7 +201,16 @@ pub fn multianewarray(
         lengths.push(checked_length(n)?);
     }
     frame.op_stack.truncate(first);
-    let root = allocate_dimensions(heap, vm_stack, metaspace, name, rank, atype, &lengths)?;
+    let loader = metaspace.classes[frame.class].loader;
+    let root = allocate_dimensions(
+        heap,
+        vm_stack,
+        metaspace,
+        name.map(|n| (loader, n)),
+        rank,
+        atype,
+        &lengths,
+    )?;
     let frame = vm_stack.last_mut().unwrap();
     frame.op_stack.push(StackFrameValue::Reference(root as u32));
     frame.pc += 4;
@@ -198,7 +222,7 @@ pub(crate) fn allocate_dimensions(
     heap: &mut Heap,
     stack: &[StackFrame],
     metaspace: &Metaspace,
-    name: Option<&str>,
+    name: Option<(Loader, &str)>,
     rank: u8,
     atype: u8,
     lengths: &[u32],

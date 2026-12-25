@@ -29,9 +29,9 @@ pub(super) fn field_layout(
     heap: &Heap,
     space: &Metaspace,
     is_static: bool,
-) -> Result<(String, u32), Throwable> {
+) -> Result<(usize, u32), Throwable> {
     let (owner, slot) = member(arg, heap, space)?;
-    let field = space.classes[space.class_id(&owner)]
+    let field = space.classes[owner]
         .field_info
         .values()
         .nth(slot)
@@ -340,13 +340,7 @@ pub(super) fn atomic(
         {
             return Err(invalid().into());
         }
-        let name = class_name(id, heap, space)?;
-        let index = *space
-            .class_map
-            .read()
-            .unwrap()
-            .get(&name)
-            .ok_or_else(invalid)?;
+        let index = space.mirror_class(id, heap).ok_or_else(invalid)?;
         let field = space.classes[index]
             .field_info
             .iter()

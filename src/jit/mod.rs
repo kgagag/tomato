@@ -154,9 +154,87 @@ impl LoopProfile {
 
 enum State {
     Counting(u32),
+    Waiting(u32, Arc<[Dependency]>),
     Queued(Arc<tiered::Ticket>),
     Compiled(usize),
     Interpreted,
+}
+
+// 编译时只读解释器已有的解析结果，不能为了编译提前触发类初始化。
+#[derive(Clone, Copy, Debug)]
+enum Dependency {
+    Initialization(usize),
+    StaticField(usize, u16),
+    InstanceField(usize, u16),
+    Allocation(usize, u16),
+    Call(usize, u16),
+    Type(usize, u16),
+    Literal(usize, u16),
+}
+
+impl Dependency {
+    fn ready(self, classes: &crate::runtime::classes::Classes, heap: &Heap) -> bool {
+        match self {
+            Self::Literal(id, index) => {
+                compiler::literal(classes, heap, &classes[id], index).is_some()
+            }
+            Self::Type(id, index) => compiler::component(classes, &classes[id], index).is_some(),
+            Self::Initialization(id) => classes[id].init.initialized(),
+            Self::StaticField(id, index) => classes.cache(id).static_fields.contains_key(&index),
+            Self::InstanceField(id, index) => classes
+                .cache(id)
+                .instance_fields
+                .get(index as usize)
+                .is_some_and(Option::is_some),
+            Self::Allocation(id, index) => classes.cache(id).new_classes.contains_key(&index),
+            Self::Call(id, index) => classes
+                .cache(id)
+                .parameter_layouts
+                .get(index as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|layout| layout.static_target.is_some() || layout.last_call.is_some()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CompileError {
+    Unsupported(&'static str),
+    Waiting(Arc<[Dependency]>),
+    QueueFull,
+    CodeLimit,
+}
+
+impl From<&'static str> for CompileError {
+    fn from(reason: &'static str) -> Self {
+        Self::Unsupported(reason)
+    }
+}
+
+impl CompileError {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Unsupported(reason) => reason,
+            Self::Waiting(deps)
+                if deps
+                    .iter()
+                    .any(|d| matches!(d, Dependency::Initialization(_))) =>
+            {
+                "class-not-ready"
+            }
+            Self::Waiting(_) => "unresolved",
+            Self::QueueFull => "queue-full",
+            Self::CodeLimit => "code-limit",
+        }
+    }
+
+    fn next_state(self) -> State {
+        match self {
+            Self::Unsupported(_) => State::Interpreted,
+            Self::Waiting(deps) => State::Waiting(0, deps),
+            Self::QueueFull | Self::CodeLimit => State::Counting(0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
@@ -424,20 +502,9 @@ fn execute(
         }
         &mut methods[frame.method_id as usize]
     };
-    let first = matches!(state, State::Counting(_) | State::Queued(_));
-    let slot = if jit.tiered && first {
-        let site = loop_site.map_or(
-            Site::Method(MethodIndex {
-                class_id: frame.class as u32,
-                method_id: frame.method_id,
-            }),
-            Site::Loop,
-        );
-        let Some(slot) = jit.baseline(site, frame, space, heap) else {
-            return Ok(());
-        };
-        slot
-    } else if let State::Counting(count) = state {
+    // 普通和分层编译共用热度计数。只在再次达到阈值时检查依赖，
+    // 任一分支就绪即可重试，不必等未走过的分支也完成解析。
+    if let State::Counting(count) | State::Waiting(count, _) = state {
         *count = count.saturating_add(if loop_end.is_some() {
             SAMPLE_INTERVAL.into()
         } else {
@@ -446,15 +513,29 @@ fn execute(
         if *count < jit.threshold {
             return Ok(());
         }
-        let end = loop_end.unwrap_or(frame.code.len());
-        *state = State::Interpreted;
-        let site = match loop_site {
-            Some(site) => Site::Loop(site),
-            None => Site::Method(MethodIndex {
-                class_id: frame.class as u32,
-                method_id: frame.method_id,
-            }),
+        if let State::Waiting(count, deps) = state {
+            if !deps.iter().any(|d| d.ready(&space.classes, heap)) {
+                *count = 0;
+                return Ok(());
+            }
+            *state = State::Counting(0);
+        }
+    }
+    let site = loop_site.map_or(
+        Site::Method(MethodIndex {
+            class_id: frame.class as u32,
+            method_id: frame.method_id,
+        }),
+        Site::Loop,
+    );
+    let first = matches!(state, State::Counting(_) | State::Queued(_));
+    let slot = if jit.tiered && first {
+        let Some(slot) = jit.baseline(site, frame, space, heap) else {
+            return Ok(());
         };
+        slot
+    } else if let State::Counting(_) = state {
+        let end = loop_end.unwrap_or(frame.code.len());
         let shared = space
             .shared
             .code
@@ -478,14 +559,18 @@ fn execute(
             if let (Some(stats), Some(start)) = (&mut jit.stats, start) {
                 stats.lock().unwrap().compilation(
                     site,
-                    result.as_ref().err().copied(),
+                    result.as_ref().err().map(CompileError::reason),
                     start.elapsed(),
                     space,
                     jit.verbose,
                 );
             }
-            let Ok(c) = result else {
-                return Ok(());
+            let c = match result {
+                Ok(code) => code,
+                Err(error) => {
+                    *state = error.next_state();
+                    return Ok(());
+                }
             };
             let mut cache = space.shared.code.entries.lock().unwrap();
             let code = cache.get(&site).and_then(Weak::upgrade).unwrap_or_else(|| {

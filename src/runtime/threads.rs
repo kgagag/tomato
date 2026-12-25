@@ -1,7 +1,7 @@
 //! Java 监视器和线程状态共用一把短时锁。等待条件时释放它，
 //! 唤醒后重新检查各自的条件。
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Condvar, Mutex, OnceLock, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -10,6 +10,7 @@ use super::vm::{JavaThread, Runtime, SharedRuntime};
 use crate::common::{
     error::{Exception, JvmError, Throwable},
     stack_frame::StackFrame,
+    value::StackFrameValue,
 };
 
 #[derive(Default, Debug)]
@@ -24,6 +25,15 @@ pub struct Threads {
 struct Table {
     live: HashMap<u32, Thread>,
     monitors: HashMap<u32, Monitor>,
+    references: Option<PendingReferences>,
+}
+
+// 每次 GC 只交接一个链头。ReferenceHandler 正持锁取链时，等它释放锁再交接。
+#[derive(Debug)]
+struct PendingReferences {
+    lock: u32,
+    pending: Arc<Mutex<StackFrameValue>>,
+    heads: VecDeque<u32>,
 }
 
 #[derive(Debug)]
@@ -54,6 +64,26 @@ struct Monitor {
 }
 
 impl Table {
+    fn publish_references(&mut self, object: u32) -> bool {
+        let Some(refs) = &mut self.references else {
+            return false;
+        };
+        if object != refs.lock || self.monitors.contains_key(&object) {
+            return false;
+        }
+        let mut pending = refs.pending.lock().unwrap();
+        if !matches!(*pending, StackFrameValue::Null) {
+            return false;
+        }
+        *pending = StackFrameValue::Reference(refs.heads.pop_front().unwrap());
+        drop(pending);
+        if refs.heads.is_empty() {
+            self.references = None;
+        }
+        self.notify(object, true);
+        true
+    }
+
     fn try_enter(&mut self, id: u32, object: u32) -> bool {
         if let Some(lock) = self.monitors.get_mut(&object) {
             if lock.owner != id {
@@ -106,8 +136,29 @@ impl Table {
 }
 
 impl Threads {
+    pub(crate) fn pending_references(
+        &self,
+        lock: u32,
+        pending: Arc<Mutex<StackFrameValue>>,
+        head: u32,
+    ) {
+        let mut table = self.table.lock().unwrap();
+        let refs = table.references.get_or_insert_with(|| PendingReferences {
+            lock,
+            pending,
+            heads: VecDeque::new(),
+        });
+        refs.heads.push_back(head);
+        if table.publish_references(lock) {
+            self.changed.notify_all();
+        }
+    }
+
     pub(crate) fn gc_roots(&self, roots: &mut Vec<u32>) {
         let table = self.table.lock().unwrap();
+        if let Some(refs) = &table.references {
+            roots.extend(&refs.heads);
+        }
         roots.extend(table.live.keys().copied());
         roots.extend(table.monitors.keys().copied());
         for thread in table.live.values() {
@@ -137,6 +188,10 @@ impl Threads {
 
     pub(crate) fn main_id(&self) -> u32 {
         self.main.get().copied().unwrap_or(0)
+    }
+
+    pub(crate) fn live_ids(&self) -> Vec<u32> {
+        self.table.lock().unwrap().live.keys().copied().collect()
     }
 
     fn register(&self, id: u32, daemon: bool) {
@@ -190,6 +245,9 @@ impl Threads {
         // 等待该锁可用，否则可能恰好发生在这两个操作之间。
         let mut table = self.table.lock().unwrap();
         table.monitors.retain(|_, lock| lock.owner != id);
+        if let Some(key) = table.references.as_ref().map(|refs| refs.lock) {
+            table.publish_references(key);
+        }
         self.changed.notify_all();
         while let Some(lock) = table.monitors.get_mut(&id) {
             lock.contended = true;
@@ -266,7 +324,7 @@ impl Threads {
         if lock.depth == 0 {
             let contended = lock.contended;
             table.monitors.remove(&object);
-            if contended {
+            if table.publish_references(object) || contended {
                 self.changed.notify_all();
             }
         }
@@ -357,7 +415,8 @@ impl Threads {
                 timed: millis != 0,
             };
             let mut lock = table.monitors.remove(&key).unwrap();
-            if lock.contended {
+            // 处理线程刚检查完 pending 就遇到 GC 时，先加入等待集再通知，避免丢唤醒。
+            if table.publish_references(key) || lock.contended {
                 self.changed.notify_all();
                 lock.contended = false;
             }
@@ -410,6 +469,43 @@ impl Drop for OnExit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use StackFrameValue::{Null, Reference};
+
+    #[test]
+    fn reference_batches_wait_for_the_handler_and_survive_another_gc() {
+        let threads = Threads::default();
+        let pending = Arc::new(Mutex::new(Reference(10)));
+        assert!(threads.try_enter(1, 2));
+        threads.pending_references(2, pending.clone(), 20);
+        threads.pending_references(2, pending.clone(), 30);
+        let mut roots = Vec::new();
+        threads.gc_roots(&mut roots);
+        assert!(roots.contains(&20) && roots.contains(&30));
+        threads.exit(1, 2).unwrap();
+        assert_eq!(*pending.lock().unwrap(), Reference(10));
+
+        for expected in [Reference(20), Reference(30), Null] {
+            assert!(threads.try_enter(1, 2));
+            *pending.lock().unwrap() = Null;
+            threads.exit(1, 2).unwrap();
+            assert_eq!(*pending.lock().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn gc_between_pending_check_and_wait_wakes_the_handler() {
+        let threads = Threads::default();
+        threads.register(1, true);
+        let pending = Arc::new(Mutex::new(Null));
+        assert!(threads.try_enter(1, 2));
+        threads.pending_references(2, pending.clone(), 10);
+        assert_eq!(*pending.lock().unwrap(), Null);
+        let start = Instant::now();
+        threads.wait_or_sleep(1, Some(2), 5000).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_eq!(*pending.lock().unwrap(), Reference(10));
+        threads.exit(1, 2).unwrap();
+    }
 
     #[test]
     fn thread_exit_waits_for_last_unlock_of_thread_object() {

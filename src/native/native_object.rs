@@ -4,7 +4,9 @@ use crate::{
         stack_frame::StackFrame,
         value::StackFrameValue,
     },
-    interpreter::instructions::opcode_instanceof::{assignable, reference_name},
+    interpreter::instructions::opcode_instanceof::{
+        matches_reference, reference_loader, reference_name,
+    },
     runtime::{
         heap::{Heap, UNRESOLVED_COMPONENT},
         metaspace::Metaspace,
@@ -46,7 +48,7 @@ pub fn clone_object(
     } else {
         let class_id = heap.get_object_class_id(id as usize)? as usize;
         let class = &metaspace.classes[class_id];
-        if !assignable(&class.class_name, "java/lang/Cloneable", metaspace)? {
+        if !matches_reference(id, "java/lang/Cloneable", heap, metaspace)? {
             let name = class.class_name.replace('/', ".");
             return Err(Exception::CloneNotSupportedException(name).into());
         }
@@ -79,7 +81,13 @@ pub fn get_class(
         return Err(Exception::null_pointer("Object.getClass").into());
     };
     let name = reference_name(id, heap, metaspace)?;
-    let class = java::create_class_object(&name, vm_stack, heap, metaspace)?;
+    let class = java::resolved_mirror(
+        reference_loader(id, heap, metaspace),
+        &name,
+        vm_stack,
+        heap,
+        metaspace,
+    )?;
     vm_stack
         .last_mut()
         .unwrap()

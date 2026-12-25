@@ -1,5 +1,5 @@
 use super::access;
-use super::opcode_instanceof::{matches_descriptor, matches_reference};
+use super::opcode_instanceof::{descriptor_in, matches_in};
 use std::collections::{HashMap, HashSet};
 
 use crate::{
@@ -7,7 +7,7 @@ use crate::{
         ConstantPoolInfo as Cp, InvocationKind as Kind, MethodAccessFlag, MethodIndex, MethodInfo,
         ParameterLayout,
     },
-    classloader::class_loader,
+    classloader::{class_loader, loader},
     common::{
         error::{ClassChangeType, Exception, JvmError, Throwable},
         stack_frame::{push_stack_frame, StackFrame},
@@ -59,21 +59,22 @@ fn method_ref<'a>(
 
 // 只有类及其父类都没有实现时才搜索接口。子接口的声明会遮蔽父接口的声明。
 fn default_owner(
-    receiver: &str,
+    receiver: usize,
     name: &str,
     descriptor: &str,
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
-) -> Result<Option<String>, Throwable> {
+) -> Result<Option<usize>, Throwable> {
     let mut pending = Vec::new();
-    let mut class = &metaspace.classes[metaspace.class_id(receiver)];
+    let mut id = receiver;
     loop {
-        pending.extend(class.interface_names());
+        pending.extend(loader::interfaces(id, stack, heap, metaspace)?);
+        let class = &metaspace.classes[id];
         if class.super_class_name.is_empty() {
             break;
         }
-        class = &metaspace.classes[class.super_class_id];
+        id = class.super_class_id;
     }
 
     let mut parents = HashMap::new();
@@ -83,8 +84,8 @@ fn default_owner(
         if parents.contains_key(&owner) {
             continue;
         }
-        let interface = class_loader::find_class(&owner, stack, heap, metaspace)?;
-        let supers = interface.interface_names();
+        let supers = loader::interfaces(owner, stack, heap, metaspace)?;
+        let interface = &metaspace.classes[owner];
         let pool = &interface.constant_pool;
         if let Some(method) = interface.method_info.iter().find(|m| {
             !MethodAccessFlag::Private.is_set(m.access_flag)
@@ -94,7 +95,7 @@ fn default_owner(
         }) {
             shadowed.extend(supers.iter().cloned());
             if !MethodAccessFlag::Abstract.is_set(method.access_flag) {
-                defaults.push(owner.clone());
+                defaults.push(owner);
             }
         }
         pending.extend(supers.iter().cloned());
@@ -103,14 +104,14 @@ fn default_owner(
 
     let mut hidden = HashSet::new();
     while let Some(owner) = shadowed.pop() {
-        if hidden.insert(owner.clone()) {
+        if hidden.insert(owner) {
             shadowed.extend(parents[&owner].iter().cloned());
         }
     }
     defaults.retain(|owner| !hidden.contains(owner));
     if defaults.len() > 1 {
         return Err(JvmError::IncompatibleClassChangeError {
-            class_name: receiver.to_owned(),
+            class_name: metaspace.classes[receiver].class_name.clone(),
             change_type: ClassChangeType::InterfaceChanged,
             message: format!("Conflicting defaults for {name}{descriptor}"),
         }
@@ -121,17 +122,17 @@ fn default_owner(
 
 // 先解析接口声明，再去实际接收者上选择实现。实现类的同名方法不能代替接口声明。
 pub(crate) fn resolve_interface_method(
-    owner: &String,
+    owner: usize,
     name: &str,
     descriptor: &str,
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
-    let mut pending = vec![owner.clone()];
+    let mut pending = vec![owner];
     let mut visited = HashSet::new();
     while let Some(current) = pending.pop() {
-        let class = class_loader::find_class(&current, stack, heap, space)?;
+        let class = &space.classes[current];
         if !visited.insert(class.id) {
             continue;
         }
@@ -143,19 +144,19 @@ pub(crate) fn resolve_interface_method(
             if !MethodAccessFlag::Static.is_set(method.access_flag) {
                 return Ok(());
             }
-            if &current == owner {
+            if current == owner {
                 return Err(JvmError::IncompatibleClassChangeError {
-                    class_name: owner.clone(),
+                    class_name: space.classes[owner].class_name.clone(),
                     change_type: ClassChangeType::StaticNonStaticChanged,
                     message: name.into(),
                 }
                 .into());
             }
         }
-        pending.extend(class.interface_names());
         if !class.is_interface() && !class.super_class_name.is_empty() {
-            pending.push(class.super_class_name.clone());
+            pending.push(class.super_class_id);
         }
+        pending.extend(loader::interfaces(current, stack, heap, space)?);
     }
     // 接口也能调用 Object 声明的 public 实例方法。
     let object = class_loader::find_class(&"java/lang/Object".into(), stack, heap, space)?;
@@ -168,7 +169,7 @@ pub(crate) fn resolve_interface_method(
         return Ok(());
     }
     Err(JvmError::NoSuchMethodError {
-        class_name: owner.clone(),
+        class_name: space.classes[owner].class_name.clone(),
         method_name: name.into(),
         method_descriptor: Some(descriptor.into()),
         message: "Interface method not found".into(),
@@ -179,25 +180,31 @@ pub(crate) fn resolve_interface_method(
 // 从指定类向上查找同名、同描述符的实例方法。
 fn instance_methods<'a: 'b, 'b>(
     space: &'a Metaspace,
-    receiver: &str,
+    receiver: usize,
     name: &'b str,
     descriptor: &'b str,
 ) -> impl Iterator<Item = &'a MethodInfo> + 'b {
-    let class = &space.classes[space.class_id(receiver)];
+    let class = &space.classes[receiver];
     std::iter::successors(Some(class), |c| {
         (!c.super_class_name.is_empty()).then(|| &space.classes[c.super_class_id])
     })
-    .filter_map(move |c| space.get_method_from_pool(&c.class_name, name, descriptor))
+    .filter_map(move |c| {
+        space
+            .declared_method(c.id, name, descriptor)
+            .map(|index| space.method_at(index))
+    })
     .filter(|m| !MethodAccessFlag::Static.is_set(m.access_flag))
 }
 
 // 反射调用和 invokevirtual 都从原声明出发。
 pub(crate) fn select_override<'a>(
     space: &'a Metaspace,
-    receiver: &str,
+    receiver: usize,
     resolved: &'a MethodInfo,
 ) -> &'a MethodInfo {
-    if receiver == resolved.class_name || MethodAccessFlag::Private.is_set(resolved.access_flag) {
+    if receiver == resolved.class_id as usize
+        || MethodAccessFlag::Private.is_set(resolved.access_flag)
+    {
         return resolved;
     }
     let visible = |m: &MethodInfo| {
@@ -217,7 +224,12 @@ pub(crate) fn select_override<'a>(
         .collect();
     let mut selected = resolved;
     for method in candidates.into_iter().rev() {
-        if visible(selected) || access::same_package(&selected.class_name, &method.class_name) {
+        if visible(selected)
+            || access::same_package(
+                &space.classes[selected.class_id as usize],
+                &space.classes[method.class_id as usize],
+            )
+        {
             selected = method;
         }
     }
@@ -361,7 +373,13 @@ fn check_reference_arguments(
     let start = frame.op_stack.len() - layout.parameters.len();
     for (arg, range) in frame.op_stack[start..].iter().zip(&layout.parameters) {
         if let StackFrameValue::Reference(id) = arg {
-            if !matches_descriptor(*id, &descriptor[range.clone()], heap, metaspace)? {
+            if !descriptor_in(
+                *id,
+                &descriptor[range.clone()],
+                metaspace.classes[frame.class].loader,
+                heap,
+                metaspace,
+            )? {
                 return Err(frame.verify_error("Wrong reference argument type"));
             }
         }
@@ -411,9 +429,16 @@ fn resolve_target(
         } else {
             owner
         };
-        let class = class_loader::find_class(target, stack, heap, metaspace)?;
+        let class_id = loader::resolve(
+            metaspace.classes[caller].loader,
+            target,
+            stack,
+            heap,
+            metaspace,
+        )?;
+        let class = &metaspace.classes[class_id];
         if !serialization_init {
-            access::check_class(&stack.last().unwrap().class_name, class)?;
+            access::check_class(&metaspace.classes[caller], class)?;
         }
         if class.is_interface() != interface {
             return Err(JvmError::IncompatibleClassChangeError {
@@ -427,13 +452,13 @@ fn resolve_target(
         let index = if kind == Kind::Interface {
             None
         } else if name == "<init>" || (is_static && interface) {
-            metaspace.declared_method(target, name, descriptor)
+            metaspace.declared_method(class_id, name, descriptor)
         } else {
             metaspace.lookup_method(class_id, name, descriptor)
         };
         // 类也可能从接口继承方法。先确认声明存在，再判断接收者是否为 null。
         if index.is_none() && !is_static && name != "<init>" {
-            resolve_interface_method(target, name, descriptor, stack, heap, metaspace)?;
+            resolve_interface_method(class_id, name, descriptor, stack, heap, metaspace)?;
             if kind == Kind::Interface {
                 metaspace.classes.cache_mut(caller).parameter_layouts[cp_index]
                     .as_mut()
@@ -441,6 +466,11 @@ fn resolve_target(
                     .interface_resolved = true;
             }
         }
+        metaspace.constrain(
+            caller,
+            index.map_or(class_id, |m| m.class_id as usize),
+            descriptor,
+        )?;
         // 普通 Methodref 缓存声明位置，重写方法仍按接收者选择。
         if !interface && index.is_some() {
             let pool_len = metaspace.classes[caller].constant_pool.len();
@@ -453,7 +483,7 @@ fn resolve_target(
         (owner, name, descriptor, index)
     };
     let actual = if let Some(id) = receiver {
-        if !matches_reference(id, owner, heap, metaspace)? {
+        if !matches_in(id, owner, metaspace.classes[caller].loader, heap, metaspace)? {
             if kind == Kind::Interface {
                 return Err(JvmError::IncompatibleClassChangeError {
                     class_name: owner.clone(),
@@ -468,9 +498,9 @@ fn resolve_target(
                 .verify_error("Wrong method receiver class"));
         }
         if let Some(class_id) = receiver_class {
-            Some(metaspace.classes[class_id as usize].class_name.as_str())
+            Some(class_id as usize)
         } else {
-            Some("java/lang/Object")
+            Some(metaspace.class_id("java/lang/Object"))
         }
     } else {
         None
@@ -483,8 +513,10 @@ fn resolve_target(
         && name != "<init>"
         && !interface
         && &current.super_class_name != owner
-        && metaspace.is_subclass(&current.class_name, owner))
-    .then_some(&current.super_class_name);
+        && metaspace
+            .loaded(current.loader, owner)
+            .is_some_and(|id| id != caller && metaspace.extends(caller, id)))
+    .then_some(current.super_class_id);
 
     let missing = || JvmError::NoSuchMethodError {
         class_name: owner.clone(),
@@ -500,7 +532,7 @@ fn resolve_target(
             access::check_member(
                 stack.last().unwrap(),
                 metaspace,
-                &method.class_name,
+                method.class_id as usize,
                 name,
                 method.access_flag,
                 "method",
@@ -522,8 +554,7 @@ fn resolve_target(
             {
                 method
             } else {
-                let declaring = method.class_name.clone();
-                class_loader::init_class(&declaring, stack, heap, metaspace)?;
+                class_loader::init_class_id(index.class_id as usize, stack, heap, metaspace)?;
                 metaspace.method_at(index)
             }
         } else {
@@ -543,7 +574,9 @@ fn resolve_target(
     } else {
         let receiver = actual.ok_or_else(null)?;
         let lookup = if kind == Kind::Special {
-            super_start.unwrap_or(owner).as_str()
+            super_start
+                .or_else(|| metaspace.loaded(current.loader, owner))
+                .ok_or_else(missing)?
         } else {
             receiver
         };
@@ -553,14 +586,18 @@ fn resolve_target(
             method
         } else {
             // 只有搜索默认方法时才可能加载新接口，需要先复制元空间里的名字。
-            let lookup = lookup.to_owned();
+            let lookup_name = metaspace.classes[lookup].class_name.clone();
             let name = name.clone();
             let descriptor = descriptor.clone();
-            let default = default_owner(&lookup, &name, &descriptor, stack, heap, metaspace)?;
+            let default = default_owner(lookup, &name, &descriptor, stack, heap, metaspace)?;
             default
-                .and_then(|owner| metaspace.get_method_from_pool(&owner, &name, &descriptor))
+                .and_then(|owner| {
+                    metaspace
+                        .declared_method(owner, &name, &descriptor)
+                        .map(|index| metaspace.method_at(index))
+                })
                 .ok_or(JvmError::AbstractMethodError {
-                    class_name: lookup,
+                    class_name: lookup_name,
                     method_name: name,
                     message: descriptor,
                 })?
@@ -583,6 +620,9 @@ fn resolve_target(
         .into());
     }
 
+    if !is_static {
+        metaspace.constrain(caller, method.class_id as usize, &method.descriptor)?;
+    }
     Ok(MethodIndex {
         class_id: method.class_id,
         method_id: method.method_id,

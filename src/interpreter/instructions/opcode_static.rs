@@ -27,15 +27,7 @@ fn resolve_static_field(
             let frame = vm_stack.last().unwrap();
             let class = &metaspace.classes[id];
             let flags = class.field_info[&name].access_flag;
-            access::check_member(
-                frame,
-                metaspace,
-                &class.class_name,
-                &name,
-                flags,
-                "field",
-                None,
-            )?;
+            access::check_member(frame, metaspace, id, &name, flags, "field", None)?;
             check_field_kind(&class.class_name, &name, flags, true)?;
             let name: Arc<str> = name.into();
             metaspace
@@ -52,17 +44,10 @@ fn resolve_static_field(
     // 同一个 Fieldref 可被读写指令共用，final 字段每次写入都要检查当前方法。
     if write {
         let field = &class.field_info[name.as_ref()];
-        check_write(
-            frame,
-            metaspace,
-            &class.class_name,
-            &name,
-            field.access_flag,
-        )?;
+        check_write(frame, metaspace, id, &name, field.access_flag)?;
     }
     if !class.init.initialized() {
-        let declaring = class.class_name.clone();
-        class_loader::init_class(&declaring, vm_stack, heap, metaspace)?;
+        class_loader::init_class_id(id, vm_stack, heap, metaspace)?;
     }
     Ok((id, name))
 }

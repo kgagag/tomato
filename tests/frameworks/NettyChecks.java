@@ -24,6 +24,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.Arrays;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -80,7 +81,7 @@ public class NettyChecks {
         }
     }
 
-    // Each Netty endpoint talks to a plain JDK socket so failures stay independent.
+    // Check each endpoint against a plain JDK socket before testing both together.
     private static void exchange(Socket socket) throws Exception {
         socket.setSoTimeout(15000);
         DataInputStream in = new DataInputStream(socket.getInputStream());
@@ -110,6 +111,38 @@ public class NettyChecks {
         }
     }
 
+    private static void duplex(NioEventLoopGroup group, Channel server) throws Exception {
+        byte[] expected = "hello, 番茄".getBytes(UTF_8);
+        CompletableFuture<byte[]> reply = new CompletableFuture<>();
+        Channel client = new Bootstrap().group(group).channel(NioSocketChannel.class)
+                .handler(new ChannelInboundHandlerAdapter() {
+                    final byte[] received = new byte[expected.length];
+                    int offset;
+                    @Override public void channelRead(ChannelHandlerContext ctx, Object message) {
+                        ByteBuf data = (ByteBuf) message;
+                        try {
+                            int n = data.readableBytes();
+                            data.readBytes(received, offset, n);
+                            offset += n;
+                            if (offset == received.length) reply.complete(received);
+                        } finally {
+                            data.release();
+                        }
+                    }
+                    @Override public void exceptionCaught(ChannelHandlerContext ctx, Throwable error) {
+                        reply.completeExceptionally(error);
+                    }
+                }).connect(server.localAddress()).sync().channel();
+        try {
+            // Queue both buffers before flushing so Netty can gather them in one write.
+            client.write(Unpooled.copiedBuffer("hello, ", UTF_8));
+            client.writeAndFlush(Unpooled.copiedBuffer("番茄", UTF_8)).sync();
+            check(Arrays.equals(expected, reply.get(10, TimeUnit.SECONDS)), "duplex echo");
+        } finally {
+            client.close().sync();
+        }
+    }
+
     private static void network(String scenario) throws Exception {
         InetAddress host = InetAddress.getByName("127.0.0.1");
         NioEventLoopGroup group = new NioEventLoopGroup(scenario.equals("multi") ? 2 : 1);
@@ -117,11 +150,13 @@ public class NettyChecks {
             if (scenario.equals("loop")) {
                 int result = group.next().schedule(() -> 42, 5, TimeUnit.MILLISECONDS).sync().getNow();
                 check(result == 42, "scheduled task");
-            } else if (scenario.equals("server") || scenario.equals("multi")) {
+            } else if (scenario.equals("server") || scenario.equals("multi") || scenario.equals("duplex")) {
                 Channel server = new ServerBootstrap().group(group).channel(NioServerSocketChannel.class)
                         .childHandler(new Echo()).bind(host, 0).sync().channel();
                 try {
-                    if (scenario.equals("multi")) {
+                    if (scenario.equals("duplex")) {
+                        duplex(group, server);
+                    } else if (scenario.equals("multi")) {
                         multipleConnections(server);
                     } else {
                         try (Socket peer = new Socket()) {

@@ -14,7 +14,7 @@ use crate::{
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -309,6 +309,73 @@ pub(super) fn unix(
     Ok(())
 }
 
+pub(super) const IOV_MAX: usize = 1024;
+
+// Java 8 的 IOVecWrapper 按 Unsafe.addressSize() 排列地址和长度。
+// Tomato 两者都是 4 字节。阻塞期间只持有副本，不持有缓冲区锁或宿主指针。
+fn vectors(
+    heap: &Heap,
+    address: i64,
+    count: usize,
+    read: bool,
+) -> Result<Vec<(i64, Vec<u8>)>, Throwable> {
+    if count > IOV_MAX {
+        return Err(invalid());
+    }
+    let mut buffers = heap.buffers.lock().unwrap();
+    let table = buffer(&mut buffers, address)?
+        .get(..count * 8)
+        .ok_or_else(invalid)?
+        .to_vec();
+    let mut parts = Vec::with_capacity(count);
+    // 同一块直接内存可能在表里重复出现，限制一次系统调用的副本大小。
+    let mut remaining = heap.capacity();
+    for entry in table.chunks_exact(8) {
+        if remaining == 0 {
+            break;
+        }
+        let offset = i64::from(u32::from_ne_bytes(entry[..4].try_into().unwrap()));
+        let len = u32::from_ne_bytes(entry[4..].try_into().unwrap()) as usize;
+        if len == 0 {
+            continue;
+        }
+        let src = buffer(&mut buffers, offset)?
+            .get(..len)
+            .ok_or_else(invalid)?;
+        let n = len.min(remaining);
+        parts.push((offset, if read { vec![0; n] } else { src[..n].to_vec() }));
+        remaining -= n;
+    }
+    Ok(parts)
+}
+
+fn transfer_vectors(
+    mut stream: impl Read + Write,
+    mut parts: Vec<(i64, Vec<u8>)>,
+    read: bool,
+) -> io::Result<IoResult> {
+    let result = if parts.is_empty() {
+        Ok(0)
+    } else if read {
+        let mut slices: Vec<_> = parts.iter_mut().map(|(_, b)| IoSliceMut::new(b)).collect();
+        stream.read_vectored(&mut slices)
+    } else {
+        let slices: Vec<_> = parts.iter().map(|(_, b)| IoSlice::new(b)).collect();
+        stream.write_vectored(&slices)
+    };
+    let count = match result {
+        Ok(0) if read && !parts.is_empty() => -1,
+        Ok(n) => n as i64,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => -2,
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => -3,
+        Err(e) => return Err(e),
+    };
+    Ok(IoResult::Vectors(
+        if read { parts } else { Vec::new() },
+        count,
+    ))
+}
+
 pub(super) fn file(
     frame: &mut StackFrame,
     heap: &mut Heap,
@@ -320,15 +387,17 @@ pub(super) fn file(
     } else {
         0
     };
-    let len = if matches!(op, "read0" | "write0" | "pread0" | "pwrite0" | "force0") {
+    let vectored = matches!(op, "readv0" | "writev0");
+    let len = if vectored || matches!(op, "read0" | "write0" | "pread0" | "pwrite0" | "force0") {
         usize::try_from(frame.pop_int()?).map_err(|_| invalid())?
     } else {
         0
     };
-    let offset = if matches!(
-        op,
-        "read0" | "write0" | "pread0" | "pwrite0" | "seek0" | "truncate0"
-    ) {
+    let offset = if vectored
+        || matches!(
+            op,
+            "read0" | "write0" | "pread0" | "pwrite0" | "seek0" | "truncate0"
+        ) {
         frame.pop_long()?
     } else {
         0
@@ -339,13 +408,26 @@ pub(super) fn file(
         space.classes[space.class_id("java/io/FileDescriptor")].field_info["fd"].offset,
     );
     #[cfg(unix)]
-    if heap.channels.lock().unwrap().owns(fd, id) {
-        if op == "close0" {
-            heap.channels.lock().unwrap().close(fd);
-            set_fd(heap, space, id, false);
-            return Ok(());
+    {
+        let mut channels = heap.channels.lock().unwrap();
+        if let Some(socket) = channels.owned_socket(fd, id) {
+            if op == "close0" {
+                channels.close(fd);
+                drop(channels);
+                set_fd(heap, space, id, false);
+                return Ok(());
+            }
+            drop(channels);
+            if vectored {
+                let read = op == "readv0";
+                let parts = vectors(heap, offset, len, read)?;
+                BlockingIo::defer_socket(frame, move || {
+                    transfer_vectors(socket.as_ref(), parts, read)
+                });
+                return Ok(());
+            }
+            return super::native_channel::transfer(frame, heap, socket, op, offset, len);
         }
-        return super::native_channel::transfer(frame, heap, fd, op, offset, len);
     }
     if op == "close0" {
         if heap.files.lock().unwrap().remove(&id).is_none() {
@@ -381,6 +463,13 @@ pub(super) fn file(
         "force0" => {
             file.sync_all().map_err(io_error)?;
             Int(0)
+        }
+        "readv0" | "writev0" => {
+            let read = op == "readv0";
+            let parts = vectors(heap, offset, len, read)?;
+            let file = file.try_clone().map_err(io_error)?;
+            BlockingIo::defer(frame, move || transfer_vectors(file, parts, read));
+            return Ok(());
         }
         "read0" | "write0" | "pread0" | "pwrite0" => {
             let mut f = file.try_clone().map_err(io_error)?;

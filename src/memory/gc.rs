@@ -1,7 +1,7 @@
 //! 只有进入、退出解释器或阻塞时才更新运行线程数。GC 线程等所有运行线程
 //! 公布自己的引用后再读取静态字段、标记并移动对象。
 use crate::{
-    classfile::class::FieldAccessFlag,
+    classfile::class::{Class, FieldAccessFlag},
     common::{stack_frame::StackFrame, value::StackFrameValue},
     runtime::{classes::Classes, heap::Heap, threads::Threads},
 };
@@ -14,10 +14,90 @@ use std::{
     thread,
 };
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ReferenceKind {
+    #[default]
+    Strong,
+    Soft,
+    Weak,
+    Phantom,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct GcFields {
+    pub offsets: Vec<u32>,
+    pub kind: ReferenceKind,
+}
+
+fn static_reference(class: &Class, name: &str) -> Option<u32> {
+    match *class.field_info.get(name)?.value.lock().unwrap() {
+        StackFrameValue::Reference(id) => Some(id),
+        _ => None,
+    }
+}
+
+// 只用 Reference 自己声明的字段。子类可能有同名字段，例如 Cleaner.next。
+struct References<'a> {
+    class: &'a Class,
+    lock: u32,
+    referent: u32,
+    candidates: Vec<u32>,
+}
+
+impl<'a> References<'a> {
+    fn new(class: &'a Class) -> Option<Self> {
+        Some(Self {
+            class,
+            lock: static_reference(class, "lock")?,
+            referent: class.field_info.get("referent")?.offset,
+            candidates: Vec::new(),
+        })
+    }
+
+    // 强引用图已遍历完毕。清空不再可达的目标，把需要通知的 Reference 串成链。
+    fn process(self, heap: &Heap, marked: &[bool], null_queue: Option<u32>) {
+        let fields = &self.class.field_info;
+        let mut head = 0;
+        for id in self.candidates {
+            let Some(target) = heap.get_field_ptr(id, self.referent) else {
+                continue;
+            };
+            if marked[target as usize] {
+                continue;
+            }
+            heap.put_field_reference(id, self.referent, 0);
+            let queue = heap.get_field_ptr(id, fields["queue"].offset);
+            if queue.is_none()
+                || queue == null_queue
+                || heap.get_field_ptr(id, fields["next"].offset).is_some()
+            {
+                continue;
+            }
+            heap.put_field_reference(id, fields["next"].offset, id);
+            heap.put_field_reference(id, fields["discovered"].offset, head);
+            head = id;
+        }
+        if head != 0 {
+            heap.roots.world.threads.pending_references(
+                self.lock,
+                fields["pending"].value.clone(),
+                head,
+            );
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Parked {
+    thread: u32,
+    refs: Vec<u32>,
+    trace: Vec<u64>,
+}
+
 #[derive(Default, Debug)]
 struct State {
     running: usize,
-    parked: HashMap<thread::ThreadId, Vec<u32>>,
+    parked: HashMap<thread::ThreadId, Parked>,
 }
 
 #[derive(Default, Debug)]
@@ -40,30 +120,53 @@ impl World {
         state.running += usize::from(active);
     }
 
-    fn stop(&self, heap: &Heap, classes: Option<&Classes>) {
+    // GC 和 Thread.dumpThreads 共享安全点，一次只允许一个请求暂停所有线程。
+    fn with_parked<T>(&self, action: impl FnOnce(&State) -> T) -> T {
         let mut state = self.state.lock().unwrap();
+        while self.requested.load(Ordering::Acquire) {
+            state = self.changed.wait(state).unwrap();
+        }
         self.requested.store(true, Ordering::Release);
         while state.running != 0 {
             state = self.changed.wait(state).unwrap();
         }
-        let mut refs = Vec::new();
-        for roots in state.parked.values() {
-            refs.extend_from_slice(roots);
-        }
-        if let Some(classes) = classes {
-            for class in classes.iter() {
-                for field in class.field_info.values() {
-                    if FieldAccessFlag::Static.is_set(field.access_flag) {
-                        if let StackFrameValue::Reference(id) = *field.value.lock().unwrap() {
-                            refs.push(id);
+        let result = action(&state);
+        self.requested.store(false, Ordering::Release);
+        self.changed.notify_all();
+        result
+    }
+
+    fn stop(&self, heap: &Heap, classes: Option<&Classes>, clear_soft: bool) {
+        self.with_parked(|state| {
+            let mut refs = Vec::new();
+            for parked in state.parked.values() {
+                refs.extend_from_slice(&parked.refs);
+            }
+            // 等待中的线程可能把暂存的引用链交给 Reference.pending，先读线程根。
+            self.threads.gc_roots(&mut refs);
+            let mut references = None;
+            let mut null_queue = None;
+            if let Some(classes) = classes {
+                for class in classes.iter() {
+                    refs.extend(class.protection_domain);
+                    match class.class_name.as_str() {
+                        "java/lang/ref/Reference" => references = References::new(class),
+                        "java/lang/ref/ReferenceQueue" => {
+                            null_queue = static_reference(class, "NULL")
+                        }
+                        _ => {}
+                    }
+                    for field in class.field_info.values() {
+                        if FieldAccessFlag::Static.is_set(field.access_flag) {
+                            if let StackFrameValue::Reference(id) = *field.value.lock().unwrap() {
+                                refs.push(id);
+                            }
                         }
                     }
                 }
             }
-        }
-        full_gc(heap, refs);
-        self.requested.store(false, Ordering::Release);
-        self.changed.notify_all();
+            full_gc(heap, refs, references, null_queue, clear_soft);
+        });
     }
 }
 
@@ -116,15 +219,50 @@ impl Roots {
         }
     }
 
+    pub(crate) fn thread_traces(&self, stack: &[StackFrame], ids: &[u32]) -> Vec<Option<Vec<u64>>> {
+        self.pause(stack, || {
+            self.world.with_parked(|state| {
+                ids.iter()
+                    .map(|id| {
+                        state
+                            .parked
+                            .values()
+                            .find(|p| p.thread == *id)
+                            .map(|p| p.trace.clone())
+                    })
+                    .collect()
+            })
+        })
+    }
+
     pub fn pause<T>(&self, stack: &[StackFrame], wait: impl FnOnce() -> T) -> T {
         let mut refs = self.temporary.clone();
         scan(stack, &mut refs);
         for caller in &self.callers {
             scan(caller, &mut refs);
         }
+        // 已经阻塞的线程不能再响应采样请求，只保留每帧的类、方法和调用位置。
+        let thread = stack.last().map_or(0, |f| f.thread_object);
+        let trace = stack
+            .iter()
+            .rev()
+            .chain(self.callers.iter().rev().flat_map(|s| s.iter().rev()))
+            .map(|f| {
+                ((f.class as u64) << 32)
+                    | ((f.method_id as u64) << 16)
+                    | f.instruction_pc as u16 as u64
+            })
+            .collect();
         {
             let mut state = self.world.state.lock().unwrap();
-            state.parked.insert(thread::current().id(), refs);
+            state.parked.insert(
+                thread::current().id(),
+                Parked {
+                    thread,
+                    refs,
+                    trace,
+                },
+            );
             state.running -= usize::from(self.active);
             self.world.changed.notify_all();
         }
@@ -155,7 +293,7 @@ impl Drop for Roots {
     }
 }
 
-type Job = (Box<Heap>, Option<Classes>, mpsc::SyncSender<()>);
+type Job = (Box<Heap>, Option<Classes>, bool, mpsc::SyncSender<()>);
 
 pub(crate) struct Collector {
     sender: Option<mpsc::SyncSender<Job>>,
@@ -167,8 +305,8 @@ impl Collector {
         let worker = thread::Builder::new()
             .name("tomato-full-gc".into())
             .spawn(move || {
-                while let Ok((heap, classes, reply)) = jobs.recv() {
-                    heap.roots.world.stop(&heap, classes.as_ref());
+                while let Ok((heap, classes, clear_soft, reply)) = jobs.recv() {
+                    heap.roots.world.stop(&heap, classes.as_ref(), clear_soft);
                     drop(classes);
                     drop(heap);
                     if reply.send(()).is_err() {
@@ -181,12 +319,12 @@ impl Collector {
             worker: Some(worker),
         })
     }
-    pub fn collect(&self, heap: Heap, classes: Option<Classes>) {
+    pub fn collect(&self, heap: Heap, classes: Option<Classes>, clear_soft: bool) {
         let (reply, done) = mpsc::sync_channel(0);
         self.sender
             .as_ref()
             .unwrap()
-            .send((Box::new(heap), classes, reply))
+            .send((Box::new(heap), classes, clear_soft, reply))
             .expect("GC thread exited");
         done.recv().expect("GC thread failed");
     }
@@ -200,7 +338,13 @@ impl Drop for Collector {
     }
 }
 
-fn full_gc(heap: &Heap, mut roots: Vec<u32>) {
+fn full_gc(
+    heap: &Heap,
+    mut roots: Vec<u32>,
+    mut references: Option<References<'_>>,
+    null_queue: Option<u32>,
+    clear_soft: bool,
+) {
     let before = heap.capacity() - heap.free_bytes();
     let mut queue = VecDeque::new();
     let mut marked = vec![false; heap.id_limit()];
@@ -210,9 +354,14 @@ fn full_gc(heap: &Heap, mut roots: Vec<u32>) {
             queue.push_back(id);
         }
     };
-    heap.roots.world.threads.gc_roots(&mut roots);
     roots.extend(heap.roots.world.emergency.get().copied());
-    roots.extend(heap.class_pool.lock().unwrap().values().copied());
+    // 在支持类卸载前，类镜像及发起过解析的加载器都保活。
+    for (&loader, mirrors) in heap.class_pool.lock().unwrap().iter() {
+        if let crate::classloader::loader::Loader::User(id) = loader {
+            roots.push(id);
+        }
+        roots.extend(mirrors.values().copied());
+    }
     roots.extend(heap.roots.world.literals.lock().unwrap().iter().copied());
     let fields = heap.fields.lock().unwrap();
     for root in roots {
@@ -230,12 +379,31 @@ fn full_gc(heap: &Heap, mut roots: Vec<u32>) {
                 }
             }
         } else {
-            for &offset in &fields[&heap.get_class(id)] {
+            let layout = &fields[&heap.get_class(id)];
+            let defer = match layout.kind {
+                ReferenceKind::Strong => false,
+                ReferenceKind::Soft => clear_soft,
+                ReferenceKind::Weak | ReferenceKind::Phantom => true,
+            };
+            let mut skip = None;
+            if defer {
+                if let Some(refs) = &mut references {
+                    skip = Some(refs.referent);
+                    refs.candidates.push(id);
+                }
+            }
+            for &offset in &layout.offsets {
+                if Some(offset) == skip {
+                    continue;
+                }
                 if let Some(child) = heap.get_field_ptr(id, offset) {
                     enqueue(child, &mut queue, &mut marked);
                 }
             }
         }
+    }
+    if let Some(refs) = references {
+        refs.process(heap, &marked, null_queue);
     }
     heap.compact(&marked);
     if heap.trace_gc {

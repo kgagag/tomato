@@ -6,7 +6,9 @@
 
 [Redis 和 Jedis](../../docs/testing.md#redis-和-jedis) 的 16 项测试由 [redis_check.py](redis_check.py) 启动独立的临时 Redis，包含连接池和两个虚拟机互读 Java 序列化对象。
 
-[Spring Boot Web 测试](../../README.md#运行-spring-boot-web) 由 [boot.py](boot.py) 单独运行。默认每个虚拟机各跑 13 项，覆盖 JSON 订单、异常处理、缓存与应用关闭。用 `--nested` 测试 Spring Boot 2 的原始嵌套 JAR 布局。加 `--redis` 后用 Spring Data Redis 验证两端互读订单、缓存命中和失效，共 38 项。
+[Spring Boot Web 测试](../../README.md#运行-spring-boot-web) 由 [boot.py](boot.py) 单独运行。默认每个虚拟机各跑 13 项，覆盖 JSON 订单、异常处理、缓存与应用关闭。用 `--nested` 测试 Spring Boot 2 的原始嵌套 JAR 布局。加 `--redis` 使用 Jedis，加 `--lettuce` 使用 Lettuce。两种配置都通过 Spring Data Redis 验证两端互读订单、缓存命中和失效，共 38 项。
+
+[Redis 客户端测试](redis_netty.py) 分别打包 [Lettuce](LettuceChecks.java) 和 [Redisson](RedissonChecks.java)，使用独立的临时 Redis。执行 `./test.sh --only lettuce redisson boot-nested-lettuce` 可同时复查客户端和 Spring Boot 集成。
 
 ## Netty 4.1.109.Final
 
@@ -24,7 +26,7 @@ python3 tests/frameworks/netty_check.py --case server multi
 | 堆缓冲区、直接缓冲区、池化直接缓冲区 | 3/3 | 3/3 |
 | UTF-8 拆包与多帧编解码、NIO 定时任务 | 2/2 | 2/2 |
 | TCP 服务端回显、双连接和 65,537 字节二进制回显 | 2/2 | 2/2 |
-| NIO 客户端主动连接 | 通过 | 缺少 `sun.nio.ch.Net.connect0` |
+| NIO 客户端主动连接、Netty 双端收发 | 2/2 | 2/2 |
 
 ## 复现
 

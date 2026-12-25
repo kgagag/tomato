@@ -1,5 +1,6 @@
 //! JVM 栈值在编译时变成 SSA 寄存器。分支把当前局部变量和栈值传给目标块，
 //! Cranelift 负责合并来自不同路径的值、分配物理寄存器和生成机器码。
+use crate::classloader::loader::Loader;
 mod abi;
 mod continuation;
 mod guards;
@@ -12,7 +13,7 @@ use super::{
     decode::{decode, Instruction},
     runtime::{CallTarget, Field},
     slots::{Kind, SLOTS},
-    Compiled, Entry, Exit, Operation, ResumeKind, SavedFrame,
+    CompileError, Compiled, Dependency, Entry, Exit, Operation, ResumeKind, SavedFrame,
 };
 use crate::{
     classfile::class::{
@@ -116,6 +117,8 @@ fn from_bits(f: &mut FunctionBuilder, raw: Value, k: Kind) -> Reg {
 }
 
 struct Output<'a> {
+    // 只有整个方法没有返回路径或循环没有回跳时，才使用这条依赖安排重试。
+    waiting: Vec<Dependency>,
     typed: bool,
     optimized: bool,
     classes: &'a crate::runtime::classes::Classes,
@@ -184,13 +187,13 @@ impl Output<'_> {
     }
 
     // 只用已通过接收者检查的实际类。接口和未知类型仍走运行时检查。
-    fn inherits(&self, actual: u32, target: &str) -> bool {
+    fn inherits(&self, actual: u32, target: usize) -> bool {
         let mut id = actual as usize;
         for _ in 0..self.classes.len() {
             let Some(class) = self.classes.get(id) else {
                 break;
             };
-            if class.class_name == target {
+            if id == target {
                 return true;
             }
             if class.super_class_name.is_empty() {
@@ -208,8 +211,13 @@ impl Output<'_> {
         let Some(name) = desc.strip_prefix('L').and_then(|s| s.strip_suffix(';')) else {
             return false;
         };
-        self.known_receiver(id)
-            .is_some_and(|this| self.inherits(this.class, name))
+        self.known_receiver(id).is_some_and(|this| {
+            let class = &self.classes[this.class as usize];
+            std::iter::successors(Some(class), |c| {
+                (!c.super_class_name.is_empty()).then(|| &self.classes[c.super_class_id])
+            })
+            .any(|c| c.loader.namespace() == 0 && c.class_name == name)
+        })
     }
 
     fn edge(
@@ -322,10 +330,10 @@ impl Output<'_> {
         // 只有已知不会写入或发布对象的辅助操作可以沿用字段值。
         if !matches!(
             op,
-            Operation::Descriptor(_)
+            Operation::Descriptor(..)
                 | Operation::ArrayDescriptor(..)
-                | Operation::Cast(_)
-                | Operation::InstanceOf(_)
+                | Operation::Cast(..)
+                | Operation::InstanceOf(..)
                 | Operation::Subclass(_)
                 | Operation::GetClass
                 | Operation::TypeQuery { .. }
@@ -338,22 +346,24 @@ impl Output<'_> {
         }
         let mut cached = None;
         // 编译时解析数组描述符，执行时仍按解释器的规则检查实际类型和协变。
-        if let Operation::Descriptor(desc) | Operation::Cast(desc) = &op {
-            let descriptor = matches!(op, Operation::Descriptor(_));
-            if descriptor && self.proven_type(id, desc) {
-                return;
-            }
-            if let Some((rank, atype, base)) =
-                crate::interpreter::instructions::opcode_array::array_type(desc)
-            {
-                if rank == 1 && (base.is_none() || base == Some("java/lang/Object")) {
-                    self.check_array_type(f, r, pc, id, atype);
+        if let Operation::Descriptor(desc, loader) | Operation::Cast(desc, loader) = &op {
+            if loader.namespace() == 0 {
+                let descriptor = matches!(op, Operation::Descriptor(..));
+                if descriptor && self.proven_type(id, desc) {
                     return;
                 }
-                op = Operation::ArrayDescriptor(rank, atype, base.map(Into::into));
-            }
-            if descriptor {
-                cached = self.guards.descriptor(f, id, self.table);
+                if let Some((rank, atype, base)) =
+                    crate::interpreter::instructions::opcode_array::array_type(desc)
+                {
+                    if rank == 1 && (base.is_none() || base == Some("java/lang/Object")) {
+                        self.check_array_type(f, r, pc, id, atype);
+                        return;
+                    }
+                    op = Operation::ArrayDescriptor(rank, atype, base.map(Into::into));
+                }
+                if descriptor {
+                    cached = self.guards.descriptor(f, id, self.table);
+                }
             }
         }
         let index = f.ins().iconst(I32, self.operations.len() as i64);
@@ -543,6 +553,69 @@ fn convert(f: &mut FunctionBuilder, r: &mut Registers, op: u8) -> Option<()> {
     Some(())
 }
 
+// 仅查询已经加载且可访问的类型。数组的访问权限取决于最内层元素。
+pub(super) fn component(
+    classes: &crate::runtime::classes::Classes,
+    caller: &Class,
+    index: u16,
+) -> Option<(u32, u8, u8)> {
+    let name = caller.class_name_at(index)?;
+    let (rank, atype, element) = if name.starts_with('[') {
+        crate::interpreter::instructions::opcode_array::array_type(name)?
+    } else {
+        (0, 12, Some(name.as_str()))
+    };
+    let id = if let Some(element) = element {
+        let class = if matches!(caller.loader, Loader::User(_)) {
+            &classes[*classes.cache(caller.id).resolved_types.get(element)?]
+        } else {
+            classes
+                .iter()
+                .find(|c| c.loader.namespace() == 0 && c.class_name == element)?
+        };
+        crate::interpreter::instructions::access::check_class(caller, class).ok()?;
+        class.id as u32
+    } else {
+        0
+    };
+    Some((id, rank, atype))
+}
+
+// 只嵌入 GC 保活的类镜像和字面量。查询依赖和真正编译使用同一套检查。
+pub(super) fn literal(
+    classes: &crate::runtime::classes::Classes,
+    heap: &Heap,
+    caller: &Class,
+    index: u16,
+) -> Option<u32> {
+    match caller.constant_pool.get(index as usize)? {
+        Cp::Class(_) => {
+            let name = caller.class_name_at(index)?;
+            let (id, _, atype) = component(classes, caller, index)?;
+            let loader = if atype == 12 {
+                classes[id as usize].loader
+            } else {
+                Loader::Bootstrap
+            };
+            heap.class_mirror(loader, name)
+        }
+        Cp::String(text) => {
+            let Cp::Utf8(text) = caller.constant_pool.get(*text as usize)? else {
+                return None;
+            };
+            let id = heap.get_constant_string_pool(&text.encode_utf16().collect::<Vec<_>>())?;
+            heap.roots
+                .world
+                .literals
+                .lock()
+                .unwrap()
+                .contains(&id)
+                .then_some(id)
+        }
+        _ => None,
+    }
+}
+
 fn constant(
     f: &mut FunctionBuilder,
     ins: &Instruction,
@@ -574,23 +647,8 @@ fn constant(
         0x10 | 0x11 => f.ins().iconst(I32, ins.arg as i64),
         _ => match (op, pool.get(ins.arg as usize)?) {
             (0x12 | 0x13, Cp::Integer(x)) => f.ins().iconst(I32, *x as i64),
-            (0x12 | 0x13, Cp::Class(_)) => {
-                let name = caller.class_name_at(ins.arg as u16)?;
-                // class_pool 是 GC 根。未解析、未授权、还没有镜像的常量交回 ldc。
-                let id = heap.get_constant_pool_class(name)?;
-                program.component(caller, name)?;
-                k = Ref;
-                f.ins().iconst(I32, id as i64)
-            }
-            (0x12 | 0x13, Cp::String(index)) => {
-                let Cp::Utf8(text) = pool.get(*index as usize)? else {
-                    return None;
-                };
-                let id = heap.get_constant_string_pool(&text.encode_utf16().collect::<Vec<_>>())?;
-                // 只嵌入已由 ldc 保活的字面量编号。动态 intern 的编号可能被 GC 回收。
-                if !heap.roots.world.literals.lock().unwrap().contains(&id) {
-                    return None;
-                }
+            (0x12 | 0x13, Cp::Class(_) | Cp::String(_)) => {
+                let id = literal(program.classes, heap, caller, ins.arg as u16)?;
                 k = Ref;
                 f.ins().iconst(I32, id as i64)
             }
@@ -713,24 +771,6 @@ impl Program<'_> {
                 if caller.class_name_at(*owner).is_some_and(|name| name == "java/lang/Object"))
     }
 
-    // 仅查询已经加载且可访问的类型。数组的访问权限取决于最内层元素。
-    fn component(&self, caller: &Class, name: &str) -> Option<(u32, u8, u8)> {
-        let (rank, atype, element) = if name.starts_with('[') {
-            crate::interpreter::instructions::opcode_array::array_type(name)?
-        } else {
-            (0, 12, Some(name))
-        };
-        let id = if let Some(element) = element {
-            let class = self.classes.iter().find(|c| c.class_name == element)?;
-            crate::interpreter::instructions::access::check_class(&caller.class_name, class)
-                .ok()?;
-            class.id as u32
-        } else {
-            0
-        };
-        Some((id, rank, atype))
-    }
-
     fn decode_body(
         &self,
         code: &[u8],
@@ -745,17 +785,32 @@ impl Program<'_> {
         Some(body)
     }
 
-    fn allocation(&self, caller: &Class, ins: &Instruction) -> Option<Operation> {
+    fn allocation(
+        &self,
+        caller: &Class,
+        ins: &Instruction,
+        waiting: &mut Vec<Dependency>,
+    ) -> Option<Operation> {
         let index = ins.arg as u16;
         match ins.op {
             0xbb => {
                 // 复用解释器做过访问检查和可实例化检查的结果。初始化失败或仍在进行时不可使用。
-                let id = *self.classes.cache(caller.id).new_classes.get(&index)?;
-                (self.classes.get(id)?.init.initialized()).then_some(Operation::Object(id))
+                let Some(&id) = self.classes.cache(caller.id).new_classes.get(&index) else {
+                    waiting.push(Dependency::Allocation(caller.id, index));
+                    return None;
+                };
+                if !self.classes.get(id)?.init.initialized() {
+                    waiting.push(Dependency::Initialization(id));
+                    return None;
+                }
+                Some(Operation::Object(id))
             }
             0xbc if (4..=11).contains(&index) => Some(Operation::BasicArray(index as u8)),
             0xbd => {
-                let (class, rank, atype) = self.component(caller, caller.class_name_at(index)?)?;
+                let Some((class, rank, atype)) = component(self.classes, caller, index) else {
+                    waiting.push(Dependency::Type(caller.id, index));
+                    return None;
+                };
                 Some(Operation::ReferenceArray {
                     class,
                     rank: rank.checked_add(1)?,
@@ -845,6 +900,8 @@ fn inline(
         None
     };
     let Some(layout) = cached.or(candidate.as_ref()) else {
+        out.waiting
+            .push(Dependency::Call(body.class.id, index as u16));
         return Some(Inline::Unavailable);
     };
     if op == 0xb6 && program.object_get_class(body.class, index) {
@@ -863,12 +920,16 @@ fn inline(
     let mut second = None;
     let (mut receiver, target) = if op == 0xb8 {
         let Some(target) = layout.static_target else {
+            out.waiting
+                .push(Dependency::Call(body.class.id, index as u16));
             return Some(Inline::Unavailable);
         };
         (None, target)
     } else {
         let Some((kind, class, target)) = feedback.and_then(|p| p.target(0)).or(layout.last_call)
         else {
+            out.waiting
+                .push(Dependency::Call(body.class.id, index as u16));
             return Some(Inline::Unavailable);
         };
         if !matches!(
@@ -893,20 +954,23 @@ fn inline(
     };
     let class = program.classes.get(target.class_id as usize)?;
     let method = class.method_info.get(target.method_id as usize)?;
-    if (op == 0xb8 && !class.init.initialized())
-        || (method.method_name.starts_with('<') && !(op == 0xb7 && method.method_name == "<init>"))
-    {
+    if op == 0xb8 && !class.init.initialized() {
+        out.waiting.push(Dependency::Initialization(class.id));
+        return Some(Inline::Unavailable);
+    }
+    if method.method_name.starts_with('<') && !(op == 0xb7 && method.method_name == "<init>") {
         return Some(Inline::Unavailable);
     }
     // super(...) 的目标固定。外层已验证 this 属于当前类时，沿用它的实际类型。
     if body.constructor
         && method.method_name == "<init>"
-        && body.class.super_class_name == class.class_name
+        && body.class.super_class_id == class.id
+        && !body.class.super_class_name.is_empty()
         && body.class.lambda_host.is_none()
     {
         let start = r.stack.len().checked_sub(layout.parameters.len() + 1)?;
         if let Some(this) = out.known_receiver(r.stack[start].1) {
-            if out.inherits(this.class, &body.class.class_name) {
+            if out.inherits(this.class, body.class.id) {
                 receiver = Some(this.class);
                 second = None;
             }
@@ -945,7 +1009,7 @@ fn inline(
                         f,
                         r,
                         pc,
-                        Operation::Descriptor("Ljava/lang/Class;".into()),
+                        Operation::Descriptor("Ljava/lang/Class;".into(), Loader::Bootstrap),
                         arg,
                     );
                 }
@@ -1055,7 +1119,13 @@ fn inline(
             return None;
         }
         if arg.0 == Ref {
-            out.access(f, r, pc, Operation::Descriptor(desc.into()), arg.1);
+            out.access(
+                f,
+                r,
+                pc,
+                Operation::Descriptor(desc.into(), class.loader),
+                arg.1,
+            );
         }
         args.set(slot, arg)?;
         slot += 1 + usize::from(arg.0.wide());
@@ -1372,6 +1442,7 @@ fn inline_return(
     ins: &Instruction,
     join: Block,
     ret: &str,
+    loader: Loader,
 ) -> Option<()> {
     let mut args = vec![BlockArg::Value(r.fuel)];
     if ret == "V" {
@@ -1387,7 +1458,13 @@ fn inline_return(
             return None;
         }
         if k == Ref {
-            out.access(f, r, ins.pc, Operation::Descriptor(ret.into()), *value);
+            out.access(
+                f,
+                r,
+                ins.pc,
+                Operation::Descriptor(ret.into(), loader),
+                *value,
+            );
         }
         let value = narrow_return(f, *value, ret.as_bytes()[0]);
         args.push(BlockArg::Value(value));
@@ -1406,7 +1483,7 @@ fn translate(
     end: usize,
     osr: bool,
     input: &mut [Kind],
-) -> Result<Translation, &'static str> {
+) -> Result<Translation, CompileError> {
     let class = program.classes.get(frame.class).ok_or("missing-class")?;
     let entry = f.create_block();
     f.append_block_params_for_function_params(entry);
@@ -1418,6 +1495,7 @@ fn translate(
     let typed = f.func.signature.returns.len() == 2;
     let optimized = program.tiered && program.optimized;
     let mut out = Output {
+        waiting: Vec::new(),
         typed,
         optimized,
         classes: program.classes,
@@ -1481,7 +1559,14 @@ fn translate(
         join: None,
     };
     if !emit_body(f, &mut out, program, &body, r).ok_or("translation")? {
-        return Err(if osr { "no-backedge" } else { "no-return" });
+        if !out.waiting.is_empty() {
+            return Err(CompileError::Waiting(out.waiting.into()));
+        }
+        return Err(CompileError::Unsupported(if osr {
+            "no-backedge"
+        } else {
+            "no-return"
+        }));
     }
     // OSR 每次都从循环头进入，入口类型检查只需要覆盖循环头实际接收的值。
     if osr {
@@ -1615,6 +1700,15 @@ fn emit_body(
                     }
                     r.stack.push(reg);
                 } else {
+                    if matches!(op, 0x12 | 0x13)
+                        && matches!(
+                            class.constant_pool.get(ins.arg as usize),
+                            Some(Cp::String(_) | Cp::Class(_))
+                        )
+                    {
+                        out.waiting
+                            .push(Dependency::Literal(class.id, ins.arg as u16));
+                    }
                     out.spill(f, &r, pc, ResumeKind::Unsupported);
                     live = false;
                 }
@@ -1670,9 +1764,14 @@ fn emit_body(
                 Inline::Continue => {}
             },
             0xb2..=0xb5 if op != 0xb3 || program.tiered => {
-                let Some((field, k)) =
-                    Field::resolve(program.classes, class, ins.arg as u16, op, body.constructor)
-                else {
+                let Some((field, k)) = Field::resolve(
+                    program.classes,
+                    class,
+                    ins.arg as u16,
+                    op,
+                    body.constructor,
+                    &mut out.waiting,
+                ) else {
                     out.spill(f, &r, pc, ResumeKind::Unsupported);
                     live = false;
                     continue;
@@ -1681,7 +1780,9 @@ fn emit_body(
             }
             0xc0 | 0xc1 => {
                 let name = class.class_name_at(ins.arg as u16)?;
-                let Some((target, rank, _)) = program.component(class, name) else {
+                let Some((target, rank, _)) = component(program.classes, class, ins.arg as u16)
+                else {
+                    out.waiting.push(Dependency::Type(class.id, ins.arg as u16));
                     out.spill(f, &r, pc, ResumeKind::Unsupported);
                     live = false;
                     continue;
@@ -1689,11 +1790,17 @@ fn emit_body(
                 let before = r.clone();
                 let id = r.pop(Ref)?;
                 if op == 0xc1 {
-                    out.access(f, &before, pc, Operation::InstanceOf(name.clone()), id);
+                    out.access(
+                        f,
+                        &before,
+                        pc,
+                        Operation::InstanceOf(name.clone(), class.loader),
+                        id,
+                    );
                     r.stack.push(read(f, out.slots, 0, Int));
                 } else {
                     // 泛型集合返回的对象常和强转目标完全相同。子类、数组和 null 走完整检查。
-                    let cast = Operation::Cast(name.clone());
+                    let cast = Operation::Cast(name.clone(), class.loader);
                     if program.optimized
                         && rank == 0
                         && !program.classes[target as usize].is_interface()
@@ -1729,7 +1836,7 @@ fn emit_body(
                 }
             }
             0xbb..=0xbd => {
-                let Some(operation) = program.allocation(class, ins) else {
+                let Some(operation) = program.allocation(class, ins, &mut out.waiting) else {
                     out.spill(f, &r, pc, ResumeKind::Unsupported);
                     live = false;
                     continue;
@@ -1852,7 +1959,7 @@ fn emit_body(
             0xac..=0xb1 => {
                 returns = true;
                 if let Some((join, ret)) = body.join {
-                    inline_return(f, out, &r, ins, join, ret)?;
+                    inline_return(f, out, &r, ins, join, ret, class.loader)?;
                     live = false;
                     continue;
                 }
@@ -1974,10 +2081,10 @@ pub(super) fn prepare(
     heap: &Heap,
     end: usize,
     osr: bool,
-) -> Result<Prepared, &'static str> {
+) -> Result<Prepared, CompileError> {
     let result = compile_method(backend, frame, classes, heap, end, osr, false);
     // 深层内联可能在到达第一个 return 前耗尽预算。只重试一次，改用独立的方法入口。
-    if matches!(result, Err("no-return")) {
+    if matches!(result, Err(CompileError::Unsupported("no-return"))) {
         return compile_method(backend, frame, classes, heap, end, osr, true);
     }
     result
@@ -1991,11 +2098,11 @@ fn compile_method(
     end: usize,
     osr: bool,
     compact: bool,
-) -> Result<Prepared, &'static str> {
+) -> Result<Prepared, CompileError> {
     if end.checked_sub(frame.pc).ok_or("invalid-range")? > 2048
         || frame.local.len() + frame.max_stack as usize > SLOTS
     {
-        return Err("size-limit");
+        return Err("size-limit".into());
     }
     let method = classes
         .get(frame.class)
@@ -2003,7 +2110,7 @@ fn compile_method(
     let synchronized = method.is_some_and(|m| MethodAccessFlag::Synchronized.is_set(m.access_flag));
     // 静态同步方法需要创建或查找 Class 镜像，仍由解释器负责。
     if synchronized && method.is_some_and(|m| MethodAccessFlag::Static.is_set(m.access_flag)) {
-        return Err("synchronized");
+        return Err("synchronized".into());
     }
     let lock_receiver = synchronized && !osr;
     let handlers = method
@@ -2157,6 +2264,6 @@ pub(super) fn compile(
     heap: &Heap,
     end: usize,
     osr: bool,
-) -> Result<Compiled, &'static str> {
-    prepare(backend, frame, classes, heap, end, osr)?.finish()
+) -> Result<Compiled, CompileError> {
+    Ok(prepare(backend, frame, classes, heap, end, osr)?.finish()?)
 }

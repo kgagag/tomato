@@ -23,14 +23,29 @@ pub(crate) fn do_opcode(
 ) -> Result<(), Throwable> {
     // 静态初始化通常只执行一次，长循环仍需要按回跳次数触发 JIT。
     let jit = metaspace.jit.is_some();
-    interpret(stack, RuntimeAccess(heap, metaspace), jit)
+    interpret(stack, RuntimeAccess(heap, metaspace), jit, false).map(|_| ())
+}
+
+// VM 回调 ClassLoader.loadClass，返回值交给发起解析的 Rust 代码。
+pub(crate) fn call_loader(
+    frame: StackFrame,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<Option<u32>, Throwable> {
+    heap.roots.callers.push(std::mem::take(stack));
+    let jit = space.jit.is_some();
+    let result = interpret(&mut vec![frame], RuntimeAccess(heap, space), jit, true);
+    *stack = heap.roots.callers.pop().unwrap();
+    result
 }
 
 fn interpret(
     vm_stack: &mut Vec<StackFrame>,
     mut runtime: RuntimeAccess<'_>,
     jit: bool,
-) -> Result<(), Throwable> {
+    return_mirror: bool,
+) -> Result<Option<u32>, Throwable> {
     let mut budget = 0u8;
     let mut loops = crate::jit::LoopProfile::new();
     while !vm_stack.is_empty() {
@@ -189,6 +204,12 @@ fn interpret(
             0xaa => tableswitch(&mut vm_stack[frame_index]),
             0xab => lookupswitch(&mut vm_stack[frame_index]),
             0xac..=0xaf => return_value(vm_stack, code),
+            0xb0 if frame_index == 0 && return_mirror => {
+                return match vm_stack[0].pop_reference()? {
+                    Reference(id) => Ok(Some(id)),
+                    _ => Ok(None),
+                };
+            }
             0xb0 => runtime.execute(vm_stack, areturn),
             0xb1 => _return(vm_stack),
             0xb2 => runtime.execute(vm_stack, getstatic),
@@ -202,20 +223,14 @@ fn interpret(
             0xba => runtime.execute(vm_stack, invokedynamic),
             0xbb => runtime.execute(vm_stack, _new),
             0xbc => runtime.execute(vm_stack, |stack, heap, space| newarray(stack, heap, space)),
-            0xbd => runtime.execute(vm_stack, |stack, heap, space| anewarray(stack, heap, space)),
+            0xbd => runtime.execute(vm_stack, anewarray),
             0xbe => runtime.execute(vm_stack, |stack, heap, _| arraylength(stack, heap)),
             0xbf => athrow(&mut vm_stack[frame_index]),
-            0xc0 => runtime.execute(vm_stack, |stack, heap, space| {
-                checkcast(&mut stack[frame_index], heap, space)
-            }),
-            0xc1 => runtime.execute(vm_stack, |stack, heap, space| {
-                instanceof(stack, heap, space)
-            }),
+            0xc0 => runtime.execute(vm_stack, checkcast),
+            0xc1 => runtime.execute(vm_stack, instanceof),
             0xc2 | 0xc3 => runtime.monitor(vm_stack, code == 0xc2),
             0xc4 => opcode_wide::wide(&mut vm_stack[frame_index]),
-            0xc5 => runtime.execute(vm_stack, |stack, heap, space| {
-                multianewarray(stack, heap, space)
-            }),
+            0xc5 => runtime.execute(vm_stack, multianewarray),
             0xc6 => ifnull(&mut vm_stack[frame_index]),
             0xc7 => ifnonnull(&mut vm_stack[frame_index]),
             0xc8 => goto_w(&mut vm_stack[frame_index]),
@@ -244,7 +259,7 @@ fn interpret(
             runtime.dispatch(error, vm_stack)?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 struct RuntimeAccess<'a>(&'a mut Heap, &'a mut Metaspace);
@@ -331,9 +346,9 @@ impl RuntimeAccess<'_> {
                 _ => return Err(Exception::null_pointer("Null receiver").into()),
             },
             MethodLock::Static => {
-                let name = frame.class_name.clone();
+                let id = frame.class;
                 self.execute(stack, |stack, heap, space| {
-                    crate::utils::java::create_class_object(&name, stack, heap, space)
+                    crate::utils::java::class_mirror(id, stack, heap, space)
                 })?
             }
             _ => return Ok(()),
@@ -493,6 +508,9 @@ mod tests {
         let mut vm = Vm::create();
         let threads = vm.metaspace.threads.clone();
         let object = vm.heap.create_basic_array(10, 1, 1).unwrap() as u32;
+        let mut class = crate::classfile::class::Class::new();
+        class.class_name = "java/lang/Thread".into();
+        vm.metaspace.classes.push(class);
         vm.heap
             .put_into_class_constant_pool("java/lang/Thread".into(), object);
         let mut frame =

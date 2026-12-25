@@ -108,7 +108,7 @@ JavaThread B → 栈 B、Vm B ─┘
 
 ### 每次调用方法都要用方法名查表吗？
 
-以 `invokestatic #7` 为例，`#7` 指向调用方的常量池。首次解析普通方法引用时，[解释器](../src/interpreter/instructions/opcode_invoke.rs) 用类名、方法名和描述符查找声明方法，把类下标和方法下标存入调用方的 `resolved_methods[7]`。下次可以直接读取 `classes[class_id].method_info[method_id]`。[缓存测试](../tests/method_cache.rs) 在第一次调用后清空字符串查找表，验证第二次调用仍能找到方法。
+以 `invokestatic #7` 为例，`#7` 指向调用方的常量池。首次解析普通方法引用时，[解释器](../src/interpreter/instructions/opcode_invoke.rs) 先通过调用方的加载器得到类编号，再用类编号、方法名和描述符查找声明方法，把类下标和方法下标存入调用方的 `resolved_methods[7]`。下次可以直接读取 `classes[class_id].method_info[method_id]`。[缓存测试](../tests/method_cache.rs) 在第一次调用后清空字符串查找表，验证第二次调用仍能找到方法。
 
 `invokevirtual` 和 `invokeinterface` 还要根据实际对象选择实现。例如同一行 `list.add(x)` 先后传入两个 `ArrayList`，第二次可直接复用第一次选中的方法。换成 `LinkedList` 就要重新查找。每个调用类的每个方法引用最多缓存一种接收者类型，缓存中只存下标，不持有 Java 对象。参数检查照常执行，`null`、数组和 `super` 调用不走这个缓存。
 
@@ -128,13 +128,29 @@ JavaThread B → 栈 B、Vm B ─┘
 
 假如 `Child.count` 继承自 `Parent`，[静态字段指令](../src/interpreter/instructions/opcode_static.rs) 会缓存 `Parent` 的类下标和字段名。`getstatic` 每次都读取当前值，`putstatic` 每次都检查 `final` 写入权限。类初始化失败后，再次命中缓存也会抛出 `NoClassDefFoundError`。
 
-[类型检查](../src/interpreter/instructions/opcode_instanceof.rs) 直接读取已有类名或数组头里的维数和元素类型。例如 `int[][]` 的每个元素都是 `int[]` 对象，所以可以转成 `Object[]`，但不能转成 `Object[][]`。
+[类型检查](../src/interpreter/instructions/opcode_instanceof.rs) 检查类的定义加载器、继承关系或数组头里的维数和元素类型。例如 `int[][]` 的每个元素都是 `int[]` 对象，所以可以转成 `Object[]`，但不能转成 `Object[][]`。
+
+### 什么时候检查字节码？
+
+在类和方法写入共享表之前，[验证器](../src/classloader/verifier/mod.rs) 沿着每个方法的分支走一遍，只记录值的类型。比如 `fconst_1` 压入一个 float，下一条 `ireturn` 要求栈顶是 int。即使从来没人调用这个方法，验证也会失败，该类的静态代码块和 main 都不会执行。
+
+[解码器](../src/classfile/bytecode.rs) 先标记每条指令的起点，防止跳到指令中间。两条分支走到同一处时，两边的栈和局部变量都要符合[栈映射表](../src/classloader/verifier/stack_map.rs)的要求。异常处理器入口的栈上只有一个异常对象。对于没有栈映射表的旧版类，Tomato 从各条路径推导入口类型。验证结束后，这些临时帧就会释放。
 
 ### 加载一个类时会执行静态代码吗？
 
 [类加载器](../src/classloader/class_loader.rs) 的 `find_class` 只加载并缓存类信息。`init_class` 在首次主动使用时执行 `<clinit>`。例如 `Child.value` 继承自 `Parent`，读取它只初始化 `Parent`。之后执行 `new Child()` 才初始化 `Child`。
 
-[ClassInitializationTest](../jre/src/tomato/test/ClassInitializationTest.java) 验证静态字段读写、静态方法调用、`Class.forName` 的初始化参数、父类和默认接口方法的初始化顺序，以及静态代码抛出异常后再次访问该类的行为。Tomato 目前使用同一份类缓存，没有实现自定义类加载器隔离。
+[ClassInitializationTest](../jre/src/tomato/test/ClassInitializationTest.java) 验证静态字段读写、静态方法调用、`Class.forName` 的初始化参数、父类和默认接口方法的初始化顺序，以及静态代码抛出异常后再次访问该类的行为。
+
+### 为什么两个同名类不能互相强转？
+
+假设应用和两个插件都包含 `probe.Plugin`。在 [LoaderProbe](../tests/classloader/LoaderProbe.java) 里，应用的静态字段 `counter` 初始为 1，两个插件的初始值都是 7。反射把插件 A 的值改成 41 后，三个对象调用 `value()` 的结果分别是 2、42、8。
+
+1. [加载逻辑](../src/classloader/loader.rs) 先查发起加载的对象有没有请求过这个名字。未命中时，Tomato 回调它的 Java `loadClass(String)`。JDK 默认先问父加载器，插件也可以重写方法，优先查找自己的类。
+2. 如果父加载器已经定义了该类，委派成功后子加载器记录同一个 `class_id`。如果两个子加载器分别调用 `defineClass`，它们各自得到一个编号，`getClassLoader()` 返回实际定义者。加载器执行 Java 代码时，类表的写锁已经释放。
+3. [反射](../src/native/native_reflect.rs)、字段、方法、类型判断和 JIT 都要保留这个区别。两个插件都能实现父加载器的 `Service`，但 A 的 `Plugin[]` 不能存入 B 的 `Plugin`。跨加载器方法签名要求同一个类型时，冲突会触发 `LinkageError`。
+
+Full GC 保留类镜像、保护域和已登记的加载器。反复创建新的加载器会累积类元数据，当前没有类卸载。
 
 ## 跟踪一次 Lambda 调用
 
@@ -190,13 +206,19 @@ python3 -B tests/thread_demos.py
 
 `synchronized native` 实例方法锁住接收者，静态方法锁住声明类的 `Class` 对象。等待监视器前，线程先向 GC 登记引用。正常返回或抛异常时，Tomato 释放本次调用取得的那一层锁。[SynchronizedNativeTest](../jre/src/tomato/test/SynchronizedNativeTest.java) 通过两个线程竞争同一把锁，检查实例锁、类锁和重入时的异常释放。
 
+`Thread.getStackTrace()` 和 `Thread.getAllStackTraces()` 复用 GC 安全点。线程阻塞时会记录各 Java 栈帧的类、方法和字节码位置。请求调用栈时，虚拟机暂停线程并复制这些记录，等线程恢复后再创建 `StackTraceElement` 数组。采集调用栈本身不会触发回收。
+
 ## 在本机验证 HTTP
 
-[LoopbackHttpTest](../jre/src/tomato/test/LoopbackHttpTest.java) 用系统分配的临时端口，在同一个解释器里完成 TCP 连接、请求、响应和关闭。[ThreadSocketTest](../jre/src/tomato/test/ThreadSocketTest.java) 在两个 Java 线程间收发数据。[SocketLifecycleTest](../jre/src/tomato/test/SocketLifecycleTest.java) 检查读超时后的连接复用，以及关闭输出后仍可接收响应。[NioSocketTest](../jre/src/tomato/test/NioSocketTest.java) 验证非阻塞接收、选择器唤醒、读写事件切换、直接缓冲区、半关闭和注销。四项都需要允许本地回环连接，NIO 用例还需要 Linux 版 Java 8 类库和 Unix 宿主。
+[LoopbackHttpTest](../jre/src/tomato/test/LoopbackHttpTest.java) 用系统分配的临时端口，在同一个解释器里完成 TCP 连接、请求、响应和关闭。[ThreadSocketTest](../jre/src/tomato/test/ThreadSocketTest.java) 在两个 Java 线程间收发数据。[SocketLifecycleTest](../jre/src/tomato/test/SocketLifecycleTest.java) 检查读超时后的连接复用，以及关闭输出后仍可接收响应。[NioSocketTest](../jre/src/tomato/test/NioSocketTest.java) 验证非阻塞接收、选择器唤醒、读写事件切换、直接缓冲区、半关闭和注销。[NioClientTest](../jre/src/tomato/test/NioClientTest.java) 验证阻塞与非阻塞连接、连接被拒、读超时、多缓冲区读写、跨线程关闭和中断。[NioDatagramTest](../jre/src/tomato/test/NioDatagramTest.java) 验证 UDP 单播、发送地址、报文截断、非阻塞接收、选择器事件和断开连接。六项都需要允许本地回环连接，NIO 用例还需要 Linux 版 Java 8 类库和 Unix 宿主。
+
+连接被拒绝时，套接字也可能报告可写。[通道实现](../src/native/native_channel.rs)收到连接事件后会检查套接字错误，确认连接是否成功。线程阻塞等待连接或接收新连接时，会同时监听一个唤醒端点。其他线程关闭通道时，关闭唤醒端点的另一端即可让等待线程返回，由 Java 区分异步关闭和线程中断。
 
 ```sh
 cargo run --locked -- tomato/test/LoopbackHttpTest
 cargo run --locked -- tomato/test/NioSocketTest
+cargo run --locked -- tomato/test/NioClientTest
+cargo run --locked -- tomato/test/NioDatagramTest
 cargo run --locked -- tomato/test/ThreadSocketTest
 cargo run --locked -- tomato/test/SocketLifecycleTest
 ```
@@ -241,7 +263,10 @@ cargo run --locked -- -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
 2. **登记引用**。发起请求的线程[扫描](../src/memory/gc.rs)自己的局部变量表、操作数栈、临时引用和因执行 `<clinit>` 挂起的外层调用栈。其他线程在等待监视器、等待类初始化、睡眠或阻塞网络 I/O 前也会登记这些引用。
 3. **等待安全点**。解释器每隔 256 条字节码在[安全点](../src/interpreter/instructions/op_code.rs)检查暂停请求。JIT 循环定期把控制权交回解释器。运行中的工作线程全部暂停后，GC 线程汇总各线程登记的引用、静态字段和其他根。
 4. **广度优先标记**。[收集器](../src/memory/gc.rs)把 GC Roots 中的引用加入队列，出队时沿实例引用字段和数组中的引用查找下一层对象。每个对象首次入队时就标记，因此循环引用不会导致重复遍历。
-5. **压缩与恢复**。收集器按地址顺序把存活对象移到堆前部，更新 `address_map`，保留对象 ID，清零腾出的空间，让旧分配区失效并恢复执行。回收后仍放不下的分配会抛出 `OutOfMemoryError`。单个对象超过整个堆容量时直接抛出同一类型的异常。虚拟机启动时会预留一个异常实例，以便堆耗尽时仍能抛出异常。
+5. **处理特殊引用**。遍历弱引用或虚引用时，先跳过 `Reference.referent` 字段，其他字段仍正常扫描。普通 `System.gc()` 保留软引用的目标，堆满或分配失败引起的 GC 也会跳过软引用的目标。等标记结束，若目标仍未标记，就清空这个字段。已注册队列的引用通过 `discovered` 字段连成链表，交给 Java 8 的 `Reference.pending`。
+6. **压缩与恢复**。收集器按地址顺序把存活对象移到堆前部，更新 `address_map`，保留对象 ID，清零腾出的空间，让旧分配区失效并恢复执行。回收后仍放不下的分配会抛出 `OutOfMemoryError`。单个对象超过整个堆容量时直接抛出同一类型的异常。虚拟机启动时会预留一个异常实例，以便堆耗尽时仍能抛出异常。
+
+恢复执行后，JDK 的 `ReferenceHandler` 线程负责把引用送入 `ReferenceQueue` 或调用 `Cleaner.clean()`。若处理线程正持有 `Reference.lock` 或上一批还未取完，[线程表](../src/runtime/threads.rs)会暂存新的链头并将它们作为 GC 根。直接缓冲区的释放由 JDK 的清理回调完成。直接内存限额与 Java 堆上限取相同数值，分别计量。直接通过 `Unsafe.allocateMemory` 分配的内存仍需调用方负责释放。
 
 ### 哪些引用能让对象存活
 

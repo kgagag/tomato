@@ -369,7 +369,7 @@ impl Output<'_> {
             }
         }
         if let Some(this) = self.known_receiver(id) {
-            if self.inherits(this.class, &self.classes[owner].class_name) {
+            if self.inherits(this.class, owner) {
                 return self.address(f, this.offset);
             }
         }
@@ -415,7 +415,7 @@ impl Output<'_> {
         k: Kind,
     ) -> Option<()> {
         let (owner, offset, ty, instance_size, reference_write, final_ref) = match field {
-            Field::WriteStatic(field, desc) => {
+            Field::WriteStatic(field, desc, loader) => {
                 let reg = *r.stack.last()?;
                 if reg.0 != k {
                     return None;
@@ -423,7 +423,13 @@ impl Output<'_> {
                 let value = bits(f, reg);
                 f.ins().store(MemFlagsData::new(), value, self.slots, 0);
                 let zero = f.ins().iconst(I32, 0);
-                self.access(f, r, ins.pc, Operation::WriteStatic(field, k, desc), zero);
+                self.access(
+                    f,
+                    r,
+                    ins.pc,
+                    Operation::WriteStatic(field, k, desc, loader),
+                    zero,
+                );
                 r.stack.pop();
                 return Some(());
             }
@@ -454,7 +460,13 @@ impl Output<'_> {
         let id = r.pop(Ref)?;
         if let Some(desc) = reference_write {
             self.scalars.publish(f, value?);
-            self.access(f, &before, ins.pc, Operation::Descriptor(desc), value?);
+            self.access(
+                f,
+                &before,
+                ins.pc,
+                Operation::Descriptor(desc, self.classes[owner].loader),
+                value?,
+            );
         }
         let ptr = self.field_address(f, &before, ins.pc, id, owner);
         let width = match ty {

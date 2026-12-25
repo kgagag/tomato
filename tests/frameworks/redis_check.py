@@ -10,8 +10,8 @@ import time
 
 from run import ROOT, compile_group, dependency
 
-JARS = ["redis.clients:jedis:3.9.0", "org.apache.commons:commons-pool2:2.11.1",
-        "org.slf4j:slf4j-api:1.7.36", "org.slf4j:slf4j-nop:1.7.36"]
+SLF4J = ["org.slf4j:slf4j-api:1.7.36", "org.slf4j:slf4j-nop:1.7.36"]
+JARS = ["redis.clients:jedis:3.9.0", "org.apache.commons:commons-pool2:2.11.1", *SLF4J]
 
 
 @contextmanager

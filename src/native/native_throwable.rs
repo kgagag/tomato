@@ -103,6 +103,48 @@ pub fn trace(
         return Err(Exception::IndexOutOfBoundsException("Stack trace index".into()).into());
     }
     let bits = heap.get_array_element(data.unwrap(), index).1.unwrap();
+    let object = stack_trace_element(bits, stack, heap, space)?;
+    stack.last_mut().unwrap().op_stack.push(Reference(object));
+    Ok(())
+}
+
+pub(super) fn dump_threads(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<(), Throwable> {
+    let threads = super::native_io::pop_ref(stack.last_mut().unwrap())?;
+    let len = heap.get_array_length(threads);
+    let ids: Vec<_> = (0..len as usize)
+        .map(|i| heap.get_reference_array_element(threads, i).unwrap_or(0) as u32)
+        .collect();
+    // 先结束安全点再构造 Java 数组，分配过程中仍然可以正常触发 GC。
+    let traces = heap.roots.thread_traces(stack, &ids);
+    let class = init_class(&"java/lang/StackTraceElement".into(), stack, heap, space)?.id as u32;
+    let result = heap
+        .alloc(stack, space)
+        .reference_array(class, len, 2, 12)? as u32;
+    for (i, trace) in traces.into_iter().enumerate() {
+        let Some(trace) = trace else { continue };
+        let row = heap
+            .alloc(stack, space)
+            .reference_array(class, trace.len() as u32, 1, 12)? as u32;
+        for (j, bits) in trace.into_iter().enumerate() {
+            let element = stack_trace_element(bits, stack, heap, space)?;
+            heap.put_reference_array_element(row, j, element.into());
+        }
+        heap.put_reference_array_element(result, i, row.into());
+    }
+    stack.last_mut().unwrap().op_stack.push(Reference(result));
+    Ok(())
+}
+
+fn stack_trace_element(
+    bits: u64,
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    space: &mut Metaspace,
+) -> Result<u32, Throwable> {
     let class = &space.classes[(bits >> 32) as usize];
     let method = &class.method_info[((bits >> 16) & 0xffff) as usize];
     let source = class.attribute_info.iter().find_map(|attr| match attr {
@@ -139,6 +181,5 @@ pub fn trace(
         heap.put_field_reference(object, fields["fileName"].offset, file);
     }
     heap.put_field_i32(object, fields["lineNumber"].offset, line);
-    stack.last_mut().unwrap().op_stack.push(Reference(object));
-    Ok(())
+    Ok(object)
 }

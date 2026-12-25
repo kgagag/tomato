@@ -1,7 +1,7 @@
 //! 字段和方法共用 JVM 的 public、private、protected 访问标志。
 use crate::{
     classfile::class::{Class, MethodAccessFlag as Access},
-    classloader::class_loader,
+    classloader::loader,
     common::{
         error::{JvmError, Throwable},
         stack_frame::StackFrame,
@@ -9,8 +9,9 @@ use crate::{
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 
-pub(super) fn same_package(a: &str, b: &str) -> bool {
-    a.rsplit_once('/').map(|p| p.0) == b.rsplit_once('/').map(|p| p.0)
+pub(super) fn same_package(a: &Class, b: &Class) -> bool {
+    a.loader == b.loader
+        && a.class_name.rsplit_once('/').map(|p| p.0) == b.class_name.rsplit_once('/').map(|p| p.0)
 }
 
 pub(super) fn denied(owner: &str, name: &str, kind: &str, caller: &str) -> Throwable {
@@ -24,20 +25,22 @@ pub(super) fn denied(owner: &str, name: &str, kind: &str, caller: &str) -> Throw
 }
 
 // 检查常量池里引用的类。公开子类可以继承非公开父类的 public 成员。
-pub(crate) fn check_class(caller: &str, class: &Class) -> Result<(), Throwable> {
-    if !Access::Public.is_set(class.access_flags) && !same_package(caller, &class.class_name) {
-        return Err(denied(&class.class_name, "", "class", caller));
+pub(crate) fn check_class(caller: &Class, class: &Class) -> Result<(), Throwable> {
+    if !Access::Public.is_set(class.access_flags) && !same_package(caller, class) {
+        return Err(denied(&class.class_name, "", "class", &caller.class_name));
     }
     Ok(())
 }
 
 // 类型引用只加载、不初始化。数组的访问权限由最内层元素类决定。
 pub(super) fn resolve_type(
-    frame: &StackFrame,
+    stack: &mut Vec<StackFrame>,
     index: u16,
     heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<(), Throwable> {
+    let frame = stack.last().unwrap();
+    let caller = frame.class;
     let name = space.classes[frame.class]
         .class_name_at(index)
         .ok_or_else(|| frame.verify_error("Invalid type reference"))?;
@@ -56,47 +59,65 @@ pub(super) fn resolve_type(
     } else {
         name.as_str()
     };
-    let loaded = space.class_map.read().unwrap().get(target).copied();
-    let class = if let Some(id) = loaded {
-        &space.classes[id]
-    } else {
-        class_loader::find_class(&target.to_owned(), &mut Vec::new(), heap, space)?
+    let loader = space.classes[caller].loader;
+    let cache = (matches!(loader, loader::Loader::User(_))
+        && !space
+            .classes
+            .cache(caller)
+            .resolved_types
+            .contains_key(target))
+    .then(|| target.to_owned());
+    let id = match space.loaded(loader, target) {
+        Some(id) => id,
+        None => loader::resolve(loader, &target.to_owned(), stack, heap, space)?,
     };
-    check_class(&frame.class_name, class)
+    check_class(&space.classes[caller], &space.classes[id])?;
+    if let Some(name) = cache {
+        space
+            .classes
+            .cache_mut(caller)
+            .resolved_types
+            .insert(name, id);
+    }
+    Ok(())
 }
 
 pub(super) fn check_member(
     frame: &StackFrame,
     space: &Metaspace,
-    declaring: &str,
+    declaring: usize,
     name: &str,
     flags: u16,
     kind: &str,
-    receiver: Option<&str>,
+    receiver: Option<usize>,
 ) -> Result<(), Throwable> {
-    if Access::Public.is_set(flags) || frame.class_name == declaring {
+    if Access::Public.is_set(flags) || frame.class == declaring {
         return Ok(());
     }
     // Lambda 的转发方法使用创建调用点的类所持有的访问权限。
     let caller = space.classes[frame.class]
         .lambda_host
         .unwrap_or(frame.class);
-    let caller = &space.classes[caller].class_name;
     if caller == declaring {
         return Ok(());
     }
     if !Access::Private.is_set(flags) {
-        if same_package(caller, declaring) {
+        if same_package(&space.classes[caller], &space.classes[declaring]) {
             return Ok(());
         }
-        if Access::Protected.is_set(flags) && space.is_subclass(caller, declaring) {
+        if Access::Protected.is_set(flags) && space.extends(caller, declaring) {
             if let Some(actual) = receiver {
-                if actual != caller && !space.is_subclass(actual, caller) {
+                if !space.extends(actual, caller) {
                     return Err(frame.verify_error("Invalid protected receiver"));
                 }
             }
             return Ok(());
         }
     }
-    Err(denied(declaring, name, kind, caller))
+    Err(denied(
+        &space.classes[declaring].class_name,
+        name,
+        kind,
+        &space.classes[caller].class_name,
+    ))
 }

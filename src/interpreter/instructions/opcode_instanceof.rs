@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use crate::{
-    classloader::class_loader::read_class_file,
+    classloader::{class_loader::read_class_file, loader::Loader},
     common::{
         error::{Exception, JvmError, Throwable},
         stack_frame::StackFrame,
@@ -148,6 +148,115 @@ fn assignable_from_class(id: usize, target: &str, space: &Metaspace) -> Result<b
     Ok(answer)
 }
 
+// 从对象头取定义加载器。数组头保存的是最内层元素的 class_id。
+pub(crate) fn reference_loader(id: u32, heap: &Heap, space: &Metaspace) -> Loader {
+    if let Some(class) = heap.instance_class(id) {
+        return space.classes[class as usize].loader;
+    }
+    let (class, atype, _) = heap.get_array_info(id);
+    if atype != 12 {
+        return Loader::Bootstrap;
+    }
+    class
+        .filter(|&c| c != UNRESOLVED_COMPONENT)
+        .map_or(Loader::Application, |c| space.classes[c as usize].loader)
+}
+
+// 引用的名字在各自的加载器中解析。沿父类和接口向上时使用声明方的加载器。
+pub(crate) fn assignable_in(
+    actual: &str,
+    from: Loader,
+    target: &str,
+    to: Loader,
+    space: &Metaspace,
+) -> Result<bool, Throwable> {
+    if from.namespace() == 0 && to.namespace() == 0 {
+        return assignable(actual, target, space);
+    }
+    if target.starts_with('[') {
+        return match (component(actual), component(target)) {
+            (Some(a), Some(t)) => assignable_in(a, from, t, to, space),
+            _ => Ok(actual == target),
+        };
+    }
+    if actual.starts_with('[') {
+        return Ok(array_supertype(target));
+    }
+    if primitive(actual) || primitive(target) {
+        return Ok(actual == target);
+    }
+    if target == "java/lang/Object" {
+        return Ok(true);
+    }
+    let expected = space.loaded(to, target);
+    if let Some(id) = expected {
+        if space.classes[id].loader.namespace() == 0 && from.namespace() == 0 {
+            return assignable(actual, target, space);
+        }
+    }
+    let Some(id) = space.loaded(from, actual) else {
+        return if from.namespace() == 0 && expected.is_none() {
+            assignable(actual, target, space)
+        } else {
+            Ok(false)
+        };
+    };
+    let mut pending = vec![id];
+    let mut seen = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let class = &space.classes[id];
+        if Some(id) == expected {
+            return Ok(true);
+        }
+        if class.loader.namespace() == 0 {
+            if expected.is_none_or(|id| space.classes[id].loader.namespace() == 0)
+                && assignable_from_class(id, target, space)?
+            {
+                return Ok(true);
+            }
+            continue;
+        }
+        if !class.super_class_name.is_empty() {
+            pending.push(class.super_class_id);
+        }
+        for &index in &class.interfaces {
+            if let Some(id) = class
+                .class_name_at(index)
+                .and_then(|n| space.loaded(class.loader, n))
+            {
+                pending.push(id);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn matches_in(
+    id: u32,
+    target: &str,
+    loader: Loader,
+    heap: &Heap,
+    space: &Metaspace,
+) -> Result<bool, Throwable> {
+    if target == "java/lang/Object" {
+        return Ok(true);
+    }
+    if loader.namespace() == 0 {
+        return matches_reference(id, target, heap, space);
+    }
+    let from = reference_loader(id, heap, space);
+    assignable_in(
+        &reference_name(id, heap, space)?,
+        from,
+        target,
+        loader,
+        space,
+    )
+}
+
 pub(crate) fn reference_name(id: u32, heap: &Heap, space: &Metaspace) -> Result<String, Throwable> {
     if !heap.is_array(id as usize) {
         return Ok(
@@ -205,7 +314,13 @@ pub(crate) fn matches_array(
         return Ok(actual_rank > rank && base.is_some_and(array_supertype));
     }
     match (cid, base) {
-        (Some(cid), Some(name)) => assignable(&array_base(id, cid, heap, space)?, name, space),
+        (Some(cid), Some(name)) => assignable_in(
+            &array_base(id, cid, heap, space)?,
+            reference_loader(id, heap, space),
+            name,
+            Loader::Application,
+            space,
+        ),
         (None, None) => Ok(actual_type == atype),
         _ => Ok(false),
     }
@@ -229,6 +344,10 @@ pub(crate) fn matches_reference(
     };
     let class_id = class_id as usize;
     let actual = &space.classes[class_id].class_name;
+    let loader = space.classes[class_id].loader;
+    if matches!(loader, Loader::User(_)) {
+        return assignable_in(actual, loader, target, Loader::Application, space);
+    }
     if actual == target || space.is_subclass_of(class_id, target) {
         return Ok(true);
     }
@@ -238,9 +357,10 @@ pub(crate) fn matches_reference(
     assignable_from_class(class_id, target, space)
 }
 
-pub(crate) fn matches_descriptor(
+pub(crate) fn descriptor_in(
     id: u32,
     descriptor: &str,
+    loader: Loader,
     heap: &Heap,
     space: &Metaspace,
 ) -> Result<bool, Throwable> {
@@ -252,7 +372,7 @@ pub(crate) fn matches_descriptor(
         None if descriptor.starts_with('[') => descriptor,
         None => return Ok(false),
     };
-    matches_reference(id, target, heap, space)
+    matches_in(id, target, loader, heap, space)
 }
 
 pub(crate) fn check_store(
@@ -271,8 +391,13 @@ pub(crate) fn check_store(
     let base = cid
         .map(|cid| array_base(array, cid, heap, space))
         .transpose()?;
+    let loader = reference_loader(array, heap, space);
     let valid = match (rank, base.as_deref()) {
-        (1, Some(name)) => matches_reference(value, name, heap, space)?,
+        (1, Some(name)) => matches_in(value, name, loader, heap, space)?,
+        (2.., Some(name)) if matches!(loader, Loader::User(_)) => {
+            let ty = format!("{}L{name};", "[".repeat(rank as usize - 1));
+            matches_in(value, &ty, loader, heap, space)?
+        }
         (2.., _) if heap.is_array(value as usize) => {
             matches_array(value, (rank - 1, atype, base.as_deref()), heap, space)?
         }
@@ -286,17 +411,18 @@ pub(crate) fn check_store(
 }
 
 pub(super) fn target_index(
-    frame: &StackFrame,
+    stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<u16, Throwable> {
+    let frame = stack.last().unwrap();
     let Some(&[_, hi, lo, ..]) = frame.code.get(frame.pc..) else {
         return Err(frame.verify_error("Truncated type instruction"));
     };
     let index = u16::from_be_bytes([hi, lo]);
     // null 只校验常量池索引，不需要加载目标类。
     if matches!(frame.op_stack.last(), Some(StackFrameValue::Reference(_))) {
-        super::access::resolve_type(frame, index, heap, space)?;
+        super::access::resolve_type(stack, index, heap, space)?;
     } else if space.classes[frame.class].class_name_at(index).is_none() {
         return Err(frame.verify_error("Invalid type reference"));
     }
@@ -304,16 +430,22 @@ pub(super) fn target_index(
 }
 
 pub fn instanceof(
-    vm_stack: &mut [StackFrame],
+    vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
+    let index = target_index(vm_stack, heap, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
-    let index = target_index(frame, heap, metaspace)?;
     let target = metaspace.classes[frame.class].class_name_at(index).unwrap();
     let result = match frame.op_stack.pop() {
         Some(StackFrameValue::Null) => false,
-        Some(StackFrameValue::Reference(id)) => matches_reference(id, target, heap, metaspace)?,
+        Some(StackFrameValue::Reference(id)) => matches_in(
+            id,
+            target,
+            metaspace.classes[frame.class].loader,
+            heap,
+            metaspace,
+        )?,
         _ => {
             return Err(JvmError::class_format(
                 &frame.class_name,
@@ -343,8 +475,10 @@ mod tests {
         let mut first = Class::new();
         first.class_name = "First".into();
         crate::classloader::class_loader::register_class(first, &mut heap, &mut space).unwrap();
-        let mut array =
-            |name| new_reference_array(name, &[1], &mut heap, &[], &space).unwrap() as u32;
+        let mut array = |name| {
+            new_reference_array(Loader::Application, name, &[1], &mut heap, &[], &space).unwrap()
+                as u32
+        };
         let loaded = array("First");
         let a = array("A");
         let b = array("B");

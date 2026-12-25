@@ -102,16 +102,19 @@ pub(crate) fn mirror_in(
 
 pub fn string_units(id: u32, heap: &Heap, metaspace: &Metaspace) -> Result<Vec<u16>, Throwable> {
     let class = &metaspace.classes[heap.get_object_class_id(id as usize)? as usize];
+    if class.class_name != "java/lang/String" {
+        return Err(Exception::IllegalArgumentException("Expected a String".into()).into());
+    }
     let field = class.field_info.get("value").ok_or_else(|| {
         JvmError::no_such_field(&class.class_name, "value", "Missing String.value")
     })?;
     let array = heap
         .get_field_ptr(id, field.offset)
         .ok_or_else(|| Exception::null_pointer("String.value"))?;
-    let units = (0..heap.get_array_length(array) as usize)
-        .map(|i| heap.get_basic_array_element(array, i).1.unwrap() as u16)
-        .collect();
-    Ok(units)
+    let chars = heap
+        .char_array(array)
+        .ok_or_else(|| Exception::IllegalStateException("String.value must be a char[]".into()))?;
+    Ok(chars.iter().collect())
 }
 
 pub fn convert_to_rust_string(

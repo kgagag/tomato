@@ -51,7 +51,7 @@ impl<'a> References<'a> {
         Some(Self {
             class,
             lock: static_reference(class, "lock")?,
-            referent: class.field_info.get("referent")?.offset,
+            referent: class.declared_referent()?,
             candidates: Vec::new(),
         })
     }
@@ -353,7 +353,24 @@ impl Drop for Roots {
     }
 }
 
+const WORKER: &str = "tomato-full-gc";
 type Job = (Box<Heap>, Option<Classes>, bool, mpsc::SyncSender<()>);
+
+// 标记、清扫或搬移中断后，堆可能只更新了一部分。此时不能再分配 Java 异常或换收集器。
+fn fatal_gc(name: &str, reason: &str) -> ! {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "Tomato fatal error: {name} {reason}. Heap state is unknown."
+    );
+    std::process::exit(1)
+}
+
+fn run_gc(name: &str, work: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+        fatal_gc(name, "panicked");
+    }
+}
 
 pub(crate) struct Collector {
     sender: Option<mpsc::SyncSender<Job>>,
@@ -362,18 +379,19 @@ pub(crate) struct Collector {
 impl Collector {
     pub fn start() -> std::io::Result<Self> {
         let (sender, jobs) = mpsc::sync_channel::<Job>(0);
-        let worker = thread::Builder::new()
-            .name("tomato-full-gc".into())
-            .spawn(move || {
-                while let Ok((heap, classes, clear_soft, reply)) = jobs.recv() {
+        let worker = thread::Builder::new().name(WORKER.into()).spawn(move || {
+            while let Ok((heap, classes, clear_soft, reply)) = jobs.recv() {
+                // reply 留在捕获范围外。出错时由 GC 报告原因，等待线程不会抢先收到断连。
+                run_gc(WORKER, || {
                     heap.roots.world.stop(&heap, classes.as_ref(), clear_soft);
                     drop(classes);
                     drop(heap);
-                    if reply.send(()).is_err() {
-                        break;
-                    }
+                });
+                if reply.send(()).is_err() {
+                    break;
                 }
-            })?;
+            }
+        })?;
         Ok(Self {
             sender: Some(sender),
             worker: Some(worker),
@@ -385,8 +403,9 @@ impl Collector {
             .as_ref()
             .unwrap()
             .send((Box::new(heap), classes, clear_soft, reply))
-            .expect("GC thread exited");
-        done.recv().expect("GC thread failed");
+            .unwrap_or_else(|_| fatal_gc(WORKER, "disconnected"));
+        done.recv()
+            .unwrap_or_else(|_| fatal_gc(WORKER, "stopped before completing collection"));
     }
 }
 impl Drop for Collector {
@@ -508,6 +527,48 @@ mod tests {
 
     fn frame() -> StackFrame {
         StackFrame::new(0, 2, 1, vec![], "run".into(), "()V".into(), "Worker".into())
+    }
+
+    #[test]
+    fn collector_failure_stops_the_vm() {
+        // 仅在测试子进程中破坏布局锁，实际走两种收集器的失败路径。
+        const CHILD: &str = "TOMATO_TEST_BROKEN_GC";
+        if let Ok(mode) = std::env::var(CHILD) {
+            thread::spawn(|| {
+                thread::sleep(Duration::from_secs(10));
+                std::process::exit(2);
+            });
+            let mut vm = Vm::with_limit(4096);
+            if mode == "concurrent" {
+                vm.heap.enable_concurrent_gc().unwrap();
+            }
+            let fields = &vm.heap.fields;
+            let _ = std::panic::catch_unwind(|| {
+                let _lock = fields.lock().unwrap();
+                panic!("test: invalid GC layout");
+            });
+            vm.heap.alloc(&[], &vm.metaspace).collect().unwrap();
+            panic!("collection returned after failure");
+        }
+
+        for mode in ["concurrent", "full"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "memory::gc::tests::collector_failure_stops_the_vm",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.code(), Some(1), "{log}");
+            assert_eq!(log.matches("Tomato fatal error:").count(), 1, "{log}");
+            assert!(
+                log.contains(&format!("Tomato fatal error: tomato-{mode}-gc panicked")),
+                "{log}"
+            );
+        }
     }
 
     #[test]

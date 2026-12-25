@@ -19,6 +19,12 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-java@v4
         with:
+          distribution: corretto
+          java-version: '8'
+      - name: Keep the Java 8 libraries for Tomato
+        run: echo "TOMATO_JAVA8_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with:
           distribution: temurin
           java-version: '17'
       - name: Check Rust formatting and lints
@@ -38,6 +44,14 @@ jobs:
         run: python3 tests/jit.py
       - name: Check concurrent initialization, heap access and Full GC
         run: python3 tests/concurrency/run.py --tomato bin/tomato --rounds 0
+      - name: Compare with OpenJDK and check class loading and concurrent GC
+        run: |
+          cargo build --locked --release --bin tomato
+          ./test.sh --tomato target/release/tomato --only diff classloader concurrent-gc
+      - name: Check class loading and JIT with concurrent GC
+        run: |
+          python3 -B tests/classloader/run.py --tomato target/release/tomato --concurrent-gc
+          python3 -B tests/jit.py --tomato target/release/tomato --concurrent-gc
       - name: Check for unexpected files or changes
         run: |
           git status --short

@@ -104,6 +104,8 @@ PGO 需要 `llvm-profdata`。脚本会查找 Rust 工具链、PATH 和 macOS 的
 
 并发 GC 的初始触发线是堆容量的 70%。标记期间，线程改写强引用时会把新旧引用都交给[收集器](src/memory/concurrent_gc.rs)，避免漏掉仍在使用的对象。并发模式不会自动切回 Full GC。调用 `System.gc()` 的线程会等待回收完成，申请不到空间的线程也可能等待。
 
+堆空间不足时，Java 程序可以捕获 `OutOfMemoryError`，释放引用后重试。如果 [GC 工作线程](src/memory/gc.rs) 在回收时崩溃或通信中断，堆可能只更新了一部分。Tomato 会向标准错误输出诊断并以状态码 1 终止整个进程。嵌入 Rust 应用时也会终止宿主进程。
+
 **空闲空间足够，却找不到一整块怎么办？** [碎片测试](tests/concurrency/FragmentationProbe.java)在 2 MiB 堆里创建 320 个 4 KiB 数组，隔一个释放一个，再申请一个 900 KiB 数组。一次实测中，[分配器](src/memory/free_list.rs)用 74 块空间装下了它。测试还检查了重叠复制、再次回收后的数据和相邻存活数组。实际块数取决于堆布局。
 
 这种做法能复用空洞，物理地址仍然分散。[跨块访问](docs/runtime.md#分散的空闲空间)需要查段表，依赖连续地址的 JIT 指令会回到解释器执行。对齐和线程预留的空间也有成本。
@@ -353,17 +355,17 @@ python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.lo
 
 | 复测命令 | 本地结果与范围 |
 | --- | --- |
-| `./test.sh --only rust rust-release` | 调试版和发布版各通过 109 项 Rust 测试 |
+| `./test.sh --only rust rust-release` | 调试版和发布版各通过 114 项 Rust 测试 |
 | `./test.sh --only java` | `Test` 通过 1,565 项，`Test0` 通过 148 项。[独立程序](tests/test_reports.py)默认检查 207 个，批量脚本加上 6 个本机网络程序，共 213 个 |
-| `./test.sh --only diff` | [OpenJDK 差分](docs/testing.md#与-openjdk-做差分测试)基础 2,374 项，本机另有 Gson 5 项、Spring IoC 13 项，共 2,392 项结果一致。需要完整的 Java 8 类库 |
+| `./test.sh --only diff` | [OpenJDK 差分](docs/testing.md#与-openjdk-做差分测试)基础 2,379 项，本机另有 Gson 5 项、Spring IoC 13 项，共 2,397 项结果一致。需要完整的 Java 8 类库 |
 | `./test.sh --only classloader` | [8 项检查](tests/classloader/LoaderProbe.java)在解释器、普通 JIT 和分层 JIT 下均与 OpenJDK 一致，覆盖父子委派、同名类隔离和并发加载 |
-| `./test.sh --only concurrent-gc` | 三种执行模式共通过 30 次运行，覆盖[跨线程传递引用](tests/concurrency/ConcurrentGcProbe.java)、跨块数组、小堆分配、引用队列和直接缓冲区 |
+| `./test.sh --only concurrent-gc` | 三种执行模式共通过 33 次运行，覆盖[跨线程传递引用](tests/concurrency/ConcurrentGcProbe.java)、跨块数组、堆耗尽后恢复、引用队列和直接缓冲区 |
 
 [JIT 专项测试](tests/jit.py)核对 JitProbe 的 227 行输出，并检查机器码确实执行过。[分层编译测试](tests/jit/TieredProbe.java)检查跨方法调用、GC、异常和缓存淘汰。[集合测试](tests/jit/CollectionProbe.java)覆盖虚方法分派、同步调用、扩容和循环中途切换到机器码。
 
 ### 复现 CI
 
-[Tomato CI](.github/workflows/ci.yml) 依次检查 Rust 格式和代码规范、运行 Rust 测试、构建项目、核对 Java 回归、JIT 和并发专项测试结果，并确认工作区保持干净。准备好 Python 3 和[构建工具](#快速运行)后，可以在干净的项目目录里执行同样的检查。
+[Tomato CI](.github/workflows/ci.yml) 用 Corretto 8 提供运行库，用 JDK 17 编译并做差分对照。它还在两种 GC 下验证类加载和 JIT。要在本机复现，请准备 Python 3 和[构建工具](#快速运行)，将 `TOMATO_JAVA8_HOME` 指向完整的 JDK 8 目录，确保 `java` 和 `javac` 使用 JDK 17。
 
 ```sh
 cargo fmt --all -- --check
@@ -374,6 +376,10 @@ python3 tests/test_reports.py
 python3 tests/unsafe.py
 python3 tests/jit.py
 python3 tests/concurrency/run.py --tomato bin/tomato --rounds 0
+cargo build --locked --release --bin tomato
+./test.sh --tomato target/release/tomato --only diff classloader concurrent-gc
+python3 -B tests/classloader/run.py --tomato target/release/tomato --concurrent-gc
+python3 -B tests/jit.py --tomato target/release/tomato --concurrent-gc
 git status --short
 ```
 
@@ -478,6 +484,8 @@ Excel 组还让 OpenJDK 重新打开 Tomato 写出的 4 份工作簿，核对工
 只测 `ArrayList` 可运行 `python3 -B tests/benchmark/compare.py --tiered --collections ArrayList`。输出中的 `TomatoJIT` 和 `TieredJIT` 分别对应普通和分层 JIT，毫秒数乘以 1,000 得到微秒数。原始样本写入 `target/benchmark*-tiered.csv`。对比两个版本时，用 `--tomato` 分别指定已保存的可执行文件，每轮结束后另存 CSV，避免覆盖。早期解释器结果见[历史基准](docs/benchmarks.md#运行性能基准)。
 
 ## 当前边界
+
+[运行时改造提案](docs/runtime-hardening.md)列出了堆原子访问、Java 内存模型和 JIT 恢复点的下一步实验及验收条件。这些方案仍待评审。
 
 [Unsafe](src/native/native_unsafe.rs) 支持八种基本类型和引用的字段与数组读写。普通读写可以按本机字节序跨基本类型数组元素访问，例如从 `byte[]` 读取 `short`。CAS 支持对齐的 `int`、`long` 和引用。堆外缓冲区使用 32 位虚拟地址，支持分配、扩缩容、复制和释放，总容量单独限制为 `-Xmx`。`monitorEnter` 等方法与 `synchronized` 共用监视器。Java 8 的 `defineAnonymousClass` 尚未实现。详见 [Native 清单和 Unsafe 测试](docs/testing.md#native-清单与-unsafe-测试)。
 

@@ -3,7 +3,7 @@ use crate::{
     classfile::class::{Class, FieldAccessFlag},
     classloader::loader::Loader,
     common::{
-        error::{JvmError, Throwable},
+        error::{Exception, JvmError, Throwable},
         param::DataType,
         stack_frame::StackFrame,
     },
@@ -292,10 +292,8 @@ impl Heap {
     }
 
     pub(crate) fn register_class(&self, class: &Class) {
-        if class.class_name == "java/lang/ref/Reference" {
-            if let (Some(gc), Some(field)) = (self.concurrent(), class.field_info.get("referent")) {
-                gc.marker.referent.set(field.offset).ok();
-            }
+        if let (Some(gc), Some(offset)) = (self.concurrent(), class.declared_referent()) {
+            gc.marker.referent.set(offset).ok();
         }
         if let Some(id) = class.protection_domain {
             self.protect(id);
@@ -978,7 +976,9 @@ impl Heap {
         (self.header(id) >> 32) as u32
     }
     pub fn get_object_class_id(&self, id: usize) -> Result<u32, Throwable> {
-        Ok(self.get_class(id as u32))
+        self.instance_class(id as u32).ok_or_else(|| {
+            Exception::IllegalArgumentException("Expected a non-array object".into()).into()
+        })
     }
     pub fn get_array_length(&self, id: u32) -> u32 {
         (self.header(id) >> 32) as u32
@@ -1211,11 +1211,26 @@ impl Heap {
 
     pub fn get_field_ptr(&self, id: u32, offset: u32) -> Option<u32> {
         if let Some(gc) = self.concurrent() {
-            if gc.marker.is_active() && gc.marker.referent.get() == Some(&offset) {
+            // 偏移只能快速排除，普通对象也可能在同一偏移存放强引用。
+            if gc.marker.is_active()
+                && gc.marker.referent.get() == Some(&offset)
+                && self.is_reference_object(id)
+            {
                 return gc.marker.weak_read(|| self.raw_reference(id, offset));
             }
         }
         self.raw_reference(id, offset)
+    }
+
+    fn is_reference_object(&self, id: u32) -> bool {
+        let Some(class) = self.instance_class(id) else {
+            return false;
+        };
+        self.fields
+            .lock()
+            .unwrap()
+            .get(&class)
+            .is_some_and(|layout| !matches!(layout.kind, ReferenceKind::Strong))
     }
 
     pub(crate) fn raw_reference(&self, id: u32, offset: u32) -> Option<u32> {

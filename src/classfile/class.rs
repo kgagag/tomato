@@ -131,9 +131,22 @@ impl Default for Class {
 }
 
 impl Class {
+    pub(crate) fn is_final(&self) -> bool {
+        const ACC_FINAL: u16 = 0x0010;
+        self.access_flags & ACC_FINAL != 0
+    }
+
     pub fn is_interface(&self) -> bool {
         const ACC_INTERFACE: u16 = 0x0200;
         self.access_flags & ACC_INTERFACE != 0
+    }
+
+    // 子类可以声明同名字段，只有 Reference 原本的 referent 需要特殊处理。
+    pub(crate) fn declared_referent(&self) -> Option<u32> {
+        if self.class_name != "java/lang/ref/Reference" {
+            return None;
+        }
+        self.field_info.get("referent").map(|f| f.offset)
     }
 
     pub fn interface_names(&self) -> Vec<String> {

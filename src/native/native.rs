@@ -220,8 +220,9 @@ fn invoke_native(
             native_system::library(vm_stack, heap, metaspace, key.1)
         }
         ("java/net/InetAddress" | "java/net/Inet4Address" | "java/net/Inet6Address" | "java/net/NetworkInterface", "init", "()V") => Ok(()),
-        ("java/net/NetworkInterface", "getAll", "()[Ljava/net/NetworkInterface;") => {
-            native_socket::network_interfaces(vm_stack, heap, metaspace)
+        ("java/net/NetworkInterface", "getAll", "()[Ljava/net/NetworkInterface;")
+        | ("java/net/NetworkInterface", "getByName0", "(Ljava/lang/String;)Ljava/net/NetworkInterface;") => {
+            native_socket::network_interfaces(vm_stack, heap, metaspace, key.1)
         }
         ("java/net/NetworkInterface", "getMacAddr0", "([BLjava/lang/String;I)[B") => {
             native_socket::hardware_address(vm_stack, heap, metaspace)

@@ -258,6 +258,14 @@ fn uninitialized_locals_cannot_be_loaded_or_incremented() {
 }
 
 #[test]
+fn string_conversion_rejects_arrays_before_using_their_length_as_a_class_id() {
+    let mut vm = tomato::runtime::vm::Vm::create();
+    let array = vm.heap.create_basic_array(5, 16, 1).unwrap();
+    let err = tomato::utils::java::string_units(array as u32, &vm.heap, &vm.metaspace).unwrap_err();
+    assert_eq!(err.type_name(), "IllegalArgumentException");
+}
+
+#[test]
 fn native_arguments_distinguish_missing_wrong_and_null_values() {
     use tomato::{
         native::{native_object::hash_code, native_system::array_copy},

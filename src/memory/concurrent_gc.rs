@@ -155,6 +155,7 @@ impl World {
     }
 }
 
+const WORKER: &str = "tomato-concurrent-gc";
 type Job = (Heap, Classes, bool);
 
 #[derive(Debug, Default)]
@@ -162,7 +163,6 @@ struct Progress {
     started: usize,
     completed: usize,
     last_pressure: usize,
-    failed: bool,
 }
 
 #[derive(Debug)]
@@ -177,22 +177,12 @@ pub(crate) struct Concurrent {
 impl Concurrent {
     pub fn start(heap: &Heap) -> std::io::Result<Self> {
         let (jobs, receiver) = mpsc::channel::<Job>();
-        thread::Builder::new()
-            .name("tomato-concurrent-gc".into())
-            .spawn(move || {
-                while let Ok((heap, classes, pressure)) = receiver.recv() {
+        thread::Builder::new().name(WORKER.into()).spawn(move || {
+            while let Ok((heap, classes, pressure)) = receiver.recv() {
+                super::run_gc(WORKER, || {
                     let gc = heap.concurrent().unwrap();
-                    // 回收器意外退出也必须唤醒等待者，不能让分配线程永远睡下去。
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        gc.marker.collect(&heap, &classes, pressure);
-                    }));
+                    gc.marker.collect(&heap, &classes, pressure);
                     let mut cycle = gc.cycle.lock().unwrap();
-                    if let Err(error) = result {
-                        cycle.failed = true;
-                        gc.done.notify_all();
-                        drop(cycle);
-                        std::panic::resume_unwind(error);
-                    }
                     let free = heap.free_bytes();
                     let used = heap.capacity() - free;
                     let threshold = heap.capacity() * 7 / 10;
@@ -210,8 +200,9 @@ impl Concurrent {
                         cycle.last_pressure = cycle.completed;
                     }
                     gc.done.notify_all();
-                }
-            })?;
+                });
+            }
+        })?;
         Ok(Self {
             marker: Arc::new(Marker::new(heap.address_map.len())),
             jobs,
@@ -226,7 +217,7 @@ impl Concurrent {
         cycle.started += 1;
         self.jobs
             .send((heap.fork(), classes.share(), pressure))
-            .expect("GC worker exited");
+            .unwrap_or_else(|_| super::fatal_gc(WORKER, "disconnected"));
     }
 
     pub fn trigger(&self, heap: &Heap, classes: &Classes, used: usize) {
@@ -244,7 +235,6 @@ impl Concurrent {
         let mut cycle = self.cycle.lock().unwrap();
         let target = cycle.started + 1;
         loop {
-            assert!(!cycle.failed, "concurrent GC worker failed");
             if pressure {
                 if heap.has_reservation() || cycle.last_pressure >= target {
                     return;
@@ -423,6 +413,40 @@ mod tests {
         assert_eq!(heap.free_bytes(), 512);
         let all = heap.create_basic_array(8, 504, 1).unwrap();
         assert_eq!(heap.address(all), 0);
+    }
+
+    #[test]
+    fn only_reference_targets_use_the_weak_read_barrier() {
+        use crate::classfile::class::Class;
+
+        let mut vm = Vm::with_limit(1024);
+        let heap = &mut vm.heap;
+        heap.enable_concurrent_gc().unwrap();
+        let mut class = Class::new();
+        class.instance_size = 8;
+        class.class_name = "Plain".into();
+        let plain = heap.create_object(&class).unwrap() as u32;
+        class.id = 1;
+        class.class_name = "java/lang/ref/WeakReference".into();
+        heap.register_class(&class);
+        class.super_class_name = class.class_name.clone();
+        class.super_class_id = class.id;
+        class.id = 2;
+        class.class_name = "Child".into();
+        let weak = heap.create_object(&class).unwrap() as u32;
+        let value = heap.create_basic_array(8, 1, 1).unwrap() as u32;
+        heap.put_field_reference(plain, 0, value);
+        heap.put_field_reference(weak, 0, value);
+        heap.put_field_reference(weak, 4, value);
+
+        // 模拟标记刚结束、尚未清空弱引用的窗口。
+        let marker = &heap.concurrent().unwrap().marker;
+        marker.referent.set(0).unwrap();
+        marker.active.store(true, Release);
+        marker.queue.lock().unwrap().closed = true;
+        assert_eq!(heap.get_field_ptr(plain, 0), Some(value));
+        assert_eq!(heap.get_field_ptr(weak, 4), Some(value));
+        assert_eq!(heap.get_field_ptr(weak, 0), None);
     }
 
     #[test]

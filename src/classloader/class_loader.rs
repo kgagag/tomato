@@ -10,8 +10,7 @@ use crate::classfile::class::{AttributeInfo, BootstrapMethod};
 use crate::classfile::class::{Class, InitState};
 use crate::classfile::class::{FieldAccessFlag, MethodAccessFlag, MethodIndex, MethodInfo};
 use crate::classloader::zip_reader::ZipReader;
-use crate::common::error::JvmError;
-use crate::common::error::Throwable;
+use crate::common::error::{ClassChangeType, JvmError, Throwable};
 use crate::common::param::DataType;
 use crate::common::stack_frame::*;
 use crate::common::value::StackFrameValue;
@@ -336,12 +335,20 @@ fn read_class(name: &String, cursor: &mut Cursor<Vec<u8>>) -> Result<Class, Thro
         );
     }
     class.class_name = owner.clone();
+    if (class.super_class == 0) != (class.class_name == "java/lang/Object") {
+        return Err(JvmError::class_format(name, "Only Object has no superclass", None).into());
+    }
     if class.super_class != 0 {
         let parent = class
             .class_name_at(class.super_class)
             .ok_or_else(|| JvmError::class_format(name, "Invalid superclass", None))?;
         if parent == &class.class_name {
             return Err(JvmError::class_format(name, "Class extends itself", None).into());
+        }
+        if class.is_interface() && parent != "java/lang/Object" {
+            return Err(
+                JvmError::class_format(name, "Interface superclass must be Object", None).into(),
+            );
         }
     }
     class.interface_count = read_u16(cursor, name)?;
@@ -450,16 +457,34 @@ fn link_parent(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<Class, Throwable> {
-    let name = &class.class_name;
+    let incompatible = |change_type, message| JvmError::IncompatibleClassChangeError {
+        class_name: class.class_name.clone(),
+        change_type,
+        message,
+    };
     if class.super_class != 0x00 {
         let parent = class
             .class_name_at(class.super_class)
-            .ok_or_else(|| JvmError::class_format(name, "Invalid superclass", None))?
+            .ok_or_else(|| JvmError::class_format(&class.class_name, "Invalid superclass", None))?
             .clone();
         let id = loader::resolve(class.loader, &parent, vm_stack, heap, metaspace)?;
         let super_class = &metaspace.classes[id];
         if !class.serialization_accessor {
             check_class(&class, super_class)?;
+        }
+        if super_class.is_interface() {
+            return Err(incompatible(
+                ClassChangeType::ClassToInterface,
+                format!("Superclass {parent} is an interface"),
+            )
+            .into());
+        }
+        if super_class.is_final() {
+            return Err(incompatible(
+                ClassChangeType::HierarchyChanged,
+                format!("Cannot inherit from final class {parent}"),
+            )
+            .into());
         }
         class.super_class_id = super_class.id;
         // 子类必须为父类的实例字段预留空间，包括 Throwable 的私有字段。
@@ -469,7 +494,15 @@ fn link_parent(
     }
     for name in class.interface_names() {
         let id = loader::resolve(class.loader, &name, vm_stack, heap, metaspace)?;
-        check_class(&class, &metaspace.classes[id])?;
+        let interface = &metaspace.classes[id];
+        check_class(&class, interface)?;
+        if !interface.is_interface() {
+            return Err(incompatible(
+                ClassChangeType::InterfaceToClass,
+                format!("{name} is not an interface"),
+            )
+            .into());
+        }
     }
     Ok(class)
 }
@@ -1272,6 +1305,23 @@ mod class_file_tests {
         parent.class_name = "Parent".into();
         publish_class(parent, &mut heap, &mut loader, true).unwrap();
         assert!(!assignable("Child", "OldInterface", &reader).unwrap());
+    }
+
+    #[test]
+    fn superclass_must_match_the_class_kind() {
+        // 常量池只含 A 和 B，分别由 #2 和 #4 引用。
+        let header = b"\xca\xfe\xba\xbe\0\0\0\x34\0\x05\x01\0\x01A\x07\0\x01\x01\0\x01B\x07\0\x03";
+        let parse = |flags: u16, parent: u16| {
+            let mut bytes = header.to_vec();
+            for n in [flags, 2, parent, 0, 0, 0, 0] {
+                bytes.extend(n.to_be_bytes());
+            }
+            parse_class(&"A".to_string(), bytes)
+        };
+        parse(0x21, 4).unwrap();
+        for invalid in [parse(0x21, 0), parse(0x601, 4)] {
+            assert_eq!(invalid.unwrap_err().type_name(), "ClassFormatError");
+        }
     }
 
     #[test]

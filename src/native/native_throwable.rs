@@ -94,15 +94,22 @@ pub fn trace(
         return Err(Exception::null_pointer("Throwable").into());
     };
     let data = heap.get_field_ptr(id, offset(space));
+    if let Some(a) = data {
+        if !heap.is_array(a as usize) || heap.get_array_info(a) != (None, 11, 1) {
+            return Err(
+                Exception::IllegalStateException("Expected a long[] backtrace".into()).into(),
+            );
+        }
+    }
     let depth = data.map_or(0, |a| heap.get_array_length(a));
     let Some(index) = index else {
         frame.op_stack.push(Int(depth as i32));
         return Ok(());
     };
-    if index >= depth as usize {
-        return Err(Exception::IndexOutOfBoundsException("Stack trace index".into()).into());
-    }
-    let bits = heap.get_array_element(data.unwrap(), index).1.unwrap();
+    let bits = data
+        .filter(|_| index < depth as usize)
+        .and_then(|a| heap.get_basic_array_element(a, index).1)
+        .ok_or_else(|| Exception::IndexOutOfBoundsException("Stack trace index".into()))?;
     let object = stack_trace_element(bits, stack, heap, space)?;
     stack.last_mut().unwrap().op_stack.push(Reference(object));
     Ok(())
@@ -145,8 +152,14 @@ fn stack_trace_element(
     heap: &mut Heap,
     space: &mut Metaspace,
 ) -> Result<u32, Throwable> {
-    let class = &space.classes[(bits >> 32) as usize];
-    let method = &class.method_info[((bits >> 16) & 0xffff) as usize];
+    let class = space
+        .classes
+        .get((bits >> 32) as usize)
+        .ok_or_else(|| Exception::IllegalStateException("Invalid stack trace class".into()))?;
+    let method = class
+        .method_info
+        .get(((bits >> 16) & 0xffff) as usize)
+        .ok_or_else(|| Exception::IllegalStateException("Invalid stack trace method".into()))?;
     let source = class.attribute_info.iter().find_map(|attr| match attr {
         AttributeInfo::SourceFile(file) => Some(file.clone()),
         _ => None,
@@ -182,4 +195,22 @@ fn stack_trace_element(
     }
     heap.put_field_i32(object, fields["lineNumber"].offset, line);
     Ok(object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{classfile::class::Class, runtime::vm::Vm};
+
+    #[test]
+    fn invalid_stack_trace_indices_are_java_errors() {
+        let mut vm = Vm::with_limit(1024);
+        vm.metaspace.classes.push(Class::new());
+        // 类不存在，或类存在但方法不存在。
+        for bits in [1 << 32, 1 << 16] {
+            let err = stack_trace_element(bits, &mut vec![], &mut vm.heap, &mut vm.metaspace)
+                .unwrap_err();
+            assert_eq!(err.type_name(), "IllegalStateException");
+        }
+    }
 }

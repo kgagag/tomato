@@ -44,6 +44,7 @@ def suites(args):
         "threads": probe("thread_demos"),
         "concurrency": probe("concurrency/run", "--rounds", "0"),
         "concurrent-gc": probe("concurrency/run", "--rounds", "0", "--concurrent-gc"),
+        "gc-stress": probe("concurrency/run", "--stress-gc", "1800"),
         "jit": probe("jit"),
         "unsafe": probe("unsafe"),
         "fastjson": probe("unsafe", "--fastjson-only"),
@@ -81,7 +82,7 @@ def disabled(name, args):
         return "--jdbc"
     if name == "ruoyi" and not args.ruoyi_port:
         return "--ruoyi-port PORT"
-    if name in ("jdbc-transactions", "ruoyi-startup"):
+    if name in ("jdbc-transactions", "ruoyi-startup", "gc-stress"):
         return "--only " + name
     return ""
 
@@ -148,15 +149,16 @@ def execute(name, command, log):
     with log.open("w") as output:
         proc = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                 stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        timeout = 2100 if name == "gc-stress" else 1800
         try:
-            return proc.wait(timeout=1800)
+            return proc.wait(timeout=timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
             # Terminate descendants too, including temporary Redis and web servers.
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
             if isinstance(exc, KeyboardInterrupt):
                 raise
-            print("Suite timed out after 1800 seconds", file=output)
+            print(f"Suite timed out after {timeout} seconds", file=output)
             return 124
 
 
@@ -170,7 +172,8 @@ def describe(name, lines, code):
         passed = sum(int(m[1]) for line in lines if (m := re.match(r"test result: ok\. (\d+) passed", line)))
         return f"{passed} passed"
     if name == "concurrent-gc":
-        probes = ("FragmentationProbe ", "ConcurrentGcProbe ", "ReferenceProbe ", "FullGcThreadTest ", "FullGcTest ")
+        probes = ("FragmentationProbe ", "ConcurrentGcProbe ", "ReferenceProbe ",
+                  "FullGcThreadTest ", "FullGcTest ", "GcRecoveryProbe ")
         runs = sum(" collections" in line or line.startswith(probes) for line in lines)
         return f"{runs} concurrent GC runs passed"
     if name == "bench-gc":

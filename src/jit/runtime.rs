@@ -285,7 +285,7 @@ impl Field {
                 instance_size: classes.get(owner_id)?.instance_size,
                 offset: field.offset,
                 ty: field.data_type.clone(),
-                referent: declaring.class_name == "java/lang/ref/Reference" && name == "referent",
+                referent: declaring.declared_referent() == Some(field.offset),
                 reference_write: (write && kind == Kind::Ref).then(|| desc.clone()),
                 final_ref: kind == Kind::Ref && Flag::Final.is_set(flags),
                 volatile: Flag::Volatile.is_set(flags),

@@ -1,4 +1,5 @@
 """Compile once, compare interpreter/JIT with OpenJDK and time independent heap updates."""
+from collections import deque
 from pathlib import Path
 import argparse
 import statistics
@@ -36,6 +37,58 @@ def measure_gc(vm, tmp, run, rounds):
               f"{rate:.3f} M samples/s, median max gap {gap:.3f} ms")
 
 
+def check_stress(output, log, seconds):
+    previous = [0] * 8
+    elapsed = 0
+    lines = output.splitlines()
+    for line in lines:
+        if line.startswith("progress "):
+            elapsed, used, *counts = map(int, line.split()[1:])
+            if not 0 < used <= 8 * 1024 * 1024:
+                raise RuntimeError(f"Invalid heap usage: {line}")
+            if len(counts) != 8 or any(n <= old for n, old in zip(counts, previous)):
+                raise RuntimeError(f"Worker stalled: {previous} -> {line}")
+            previous = counts
+    if elapsed < seconds * 1000 or lines[-1] != "tomato/test/GcStress passed":
+        raise RuntimeError(f"Incomplete stress run: {output[-500:]}")
+    graphs, total, retained, remaining = lines[-2].split()
+    if (graphs != "graphs" or int(total) < sum(previous)
+            or retained != "retainedBytes" or not 0 < int(remaining) <= 8 * 1024 * 1024):
+        raise RuntimeError(f"Invalid final counts: {lines[-2]}")
+
+    collections = 0
+    compiled = False
+    for line in log:
+        if "[Full GC #" in line or "panicked" in line or "Exception in thread" in line:
+            raise RuntimeError(line)
+        if "[Concurrent GC #" in line:
+            collections += 1
+        if "executed method GcStress$Worker.step" in line:
+            compiled = True
+    # The last two collections are explicitly requested after the workers join.
+    if collections <= 2 or not compiled:
+        raise RuntimeError(f"Expected concurrent collection and JIT execution: {collections=}, {compiled=}")
+    print(f"GcStress passed, {elapsed / 1000:.1f}s, 8 workers, {collections} collections, "
+          f"{total} graphs, {remaining} bytes retained")
+
+
+def stress_gc(vm, tmp, seconds):
+    jar = build(tmp, "GcStress")
+    cmd = [vm, "-Xgc:concurrent", "-Xmx8m", "-Xjit-tiered", "-Xjit-threshold=32",
+           "-verbose:gc", "-verbose:jit", "-jar", jar, str(seconds)]
+    print(f"Running GcStress for {seconds}s", flush=True)
+    # Verbose allocation logs can reach hundreds of MiB. Read them one line at a time.
+    with tempfile.TemporaryFile(mode="w+") as log:
+        result = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=log,
+                                text=True, timeout=seconds + 60)
+        print(result.stdout, end="")
+        log.seek(0)
+        if result.returncode:
+            print("".join(deque(log, maxlen=30)))
+            result.check_returncode()
+        check_stress(result.stdout, log, seconds)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tomato", type=Path, default=ROOT / "target/release/tomato")
@@ -43,8 +96,14 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--benchmark-only", action="store_true")
     modes.add_argument("--concurrent-gc", action="store_true")
+    modes.add_argument("--stress-gc", type=int, metavar="SECONDS",
+                       help="run concurrent GC checks, repeated heap exhaustion and a timed stress test")
     modes.add_argument("--benchmark-gc", action="store_true")
     args = parser.parse_args()
+    if args.stress_gc is not None:
+        if args.stress_gc < 2:
+            parser.error("--stress-gc requires at least 2 seconds")
+        args.concurrent_gc = True
     vm = args.tomato.resolve(strict=True)
     with tempfile.TemporaryDirectory() as tmp:
         def run(*cmd):
@@ -118,6 +177,18 @@ def main():
                 elapsed = statistics.median(times)
                 print(f"{n} threads, {elapsed/1e6:.2f} ms, "
                       f"{int(n)*1600000*1e3/elapsed:.2f} M updates/s", flush=True)
+
+        if args.concurrent_gc:
+            recovery = build(tmp, "GcRecoveryProbe")
+            for mode in ("-Xint", "-Xjit", "-Xjit-tiered"):
+                actual, _ = run_gc(mode, "-Xmx1m", "-Xjit-threshold=32", "-verbose:gc",
+                                   "-jar", recovery)
+                if actual != "tomato/test/GcRecoveryProbe passed":
+                    raise RuntimeError(f"heap recovery {mode}: {actual!r}")
+                print(f"GcRecoveryProbe {mode} passed", flush=True)
+
+        if args.stress_gc:
+            stress_gc(vm, tmp, args.stress_gc)
 
 
 if __name__ == "__main__":

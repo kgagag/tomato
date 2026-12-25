@@ -17,6 +17,7 @@ public class NetworkProbe {
         emit("wildcard", InetAddress.getByName("0.0.0.0").isAnyLocalAddress());
         emit("loop", InetAddress.getByName("localhost").isLoopbackAddress());
         boolean foundLoopback = false;
+        boolean byName = false;
         Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
         while (interfaces.hasMoreElements()) {
             NetworkInterface nic = interfaces.nextElement();
@@ -24,12 +25,19 @@ public class NetworkProbe {
             byte[] mac = nic.getHardwareAddress();
             if (mac != null && mac.length == 0) throw new AssertionError("hardware address");
             List<InetAddress> addresses = Collections.list(nic.getInetAddresses());
+            if (addresses.contains(loop)) {
+                NetworkInterface named = NetworkInterface.getByName(nic.getName());
+                byName = named != null && named.getIndex() == nic.getIndex()
+                        && Collections.list(named.getInetAddresses()).contains(loop);
+            }
             for (InterfaceAddress binding : nic.getInterfaceAddresses()) {
                 if (!addresses.contains(binding.getAddress())) throw new AssertionError("binding");
                 foundLoopback |= binding.getAddress().isLoopbackAddress();
             }
         }
         emit("interfaces", foundLoopback);
+        emit("byName", byName);
+        emit("missingInterface", NetworkInterface.getByName("tomato-no-such-interface") == null);
         emit("literal", loop.equals(InetAddress.getByAddress(new byte[]{127, 0, 0, 1})));
         emit("unresolved", InetSocketAddress.createUnresolved("example.invalid", 443).isUnresolved());
         emit("library", System.mapLibraryName("net"));

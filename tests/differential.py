@@ -77,7 +77,7 @@ public class WideProbe {
 def compile_tests(work, gson, spring=None):
     suites = {"ComparisonMatrixTest": 328, "RegexMatrixTest": 196,
               "TypeMatrixTest": 196, "ReflectArrayMatrixTest": 400,
-              "NetworkProbe": 15, "AnnotationProbe": 12, "NioProbe": 421, "ZipProbe": 31,
+              "NetworkProbe": 17, "AnnotationProbe": 12, "NioProbe": 421, "ZipProbe": 31,
               "ObjectStreamProbe": 5, "ArithmeticProbe": 220, "RuntimeApiProbe": 34,
               "StringProbe": 34, "InvokeProbe": 10,
               "RegressionProbe": regression_probe(work), "WideProbe": wide_probe(work)}
@@ -442,6 +442,13 @@ def compare_linkage(work, binary, timeout):
         "Cycle": "package api; public interface Cycle {}",
         "Face": "package api; public interface Face extends Cycle {}",
     })
+    changed = compile_sources(base / "changed", {
+        "Parent": "package api; public interface Parent {}",
+        "Face": "package api; public class Face {}",
+    })
+    final_parent = compile_sources(base / "final", {
+        "Parent": "package api; public final class Parent {}",
+    })
     cases = [
         ("app.Child", original, None),
         ("app.Impl", original, None),
@@ -454,6 +461,9 @@ def compare_linkage(work, binary, timeout):
         ("app.Impl", hidden, "IllegalAccessError"),
         ("app.Impl", {**original, "api/Face.class": circular["api/Face.class"]},
          "ClassCircularityError"),
+        ("app.Child", {**original, **final_parent}, "IncompatibleClassChangeError"),
+        ("app.Child", {**original, **changed}, "IncompatibleClassChangeError"),
+        ("app.Impl", {**original, **changed}, "IncompatibleClassChangeError"),
     ]
     for entry, classes, error in cases:
         with ZipFile(work / "linkage.jar", "w") as jar:

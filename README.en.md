@@ -104,6 +104,8 @@ Each run should print `tomato/test/FullGcThreadTest passed` twice. The first che
 
 Concurrent GC starts with a threshold of 70% heap usage. During marking, workers report both the old and new values on strong reference writes so the [collector](src/memory/concurrent_gc.rs) can still find live objects. The collector never switches to Full GC. A thread calling `System.gc()` waits for a collection to finish. An allocating thread may also wait for space.
 
+Java code can catch `OutOfMemoryError`, release references and retry. If a [GC worker](src/memory/gc.rs) panics or its channel disconnects during collection, the heap may be partially updated. Tomato writes a diagnostic to standard error and exits with status 1. This terminates the host process even when Tomato is embedded in a Rust application.
+
 **What if no single block is large enough?** The [fragmentation test](tests/concurrency/FragmentationProbe.java) allocates 320 arrays of 4 KiB each on a 2 MiB heap, releases every other array and requests one 900 KiB array. In one run the [allocator](src/memory/free_list.rs) used 74 blocks. The test checks an overlapping copy, the data after another collection and neighboring live arrays. The block count depends on the heap layout.
 
 The gaps remain usable. [Accessing a split object](docs/runtime.en.md#reusing-scattered-free-space) requires a segment lookup. JIT instructions that need contiguous addresses fall back to the interpreter. Alignment and thread-local reservations also consume space.
@@ -355,17 +357,17 @@ All 28 groups passed locally with `./test.sh --tomato target/release/tomato` usi
 
 | Rerun | Local results and coverage |
 | --- | --- |
-| `./test.sh --only rust rust-release` | 109 Rust tests passed in each of the debug and release builds |
+| `./test.sh --only rust rust-release` | 114 Rust tests passed in each of the debug and release builds |
 | `./test.sh --only java` | 1,565 checks in `Test` and 148 in `Test0`. The [standalone runner](tests/test_reports.py) checks 207 programs by default. The batch run includes six loopback programs for a total of 213 |
-| `./test.sh --only diff` | [OpenJDK comparison](docs/testing.en.md#differential-testing-with-openjdk) matched 2,374 base cases plus 5 Gson and 13 Spring IoC cases available locally, for 2,392 in total. Requires the full Java 8 libraries |
+| `./test.sh --only diff` | [OpenJDK comparison](docs/testing.en.md#differential-testing-with-openjdk) matched 2,379 base cases plus 5 Gson and 13 Spring IoC cases available locally, for 2,397 in total. Requires the full Java 8 libraries |
 | `./test.sh --only classloader` | [Eight checks](tests/classloader/LoaderProbe.java) matched OpenJDK in interpreter, JIT and tiered JIT modes, covering delegation, isolation of identically named classes and concurrent loading |
-| `./test.sh --only concurrent-gc` | 30 runs passed across the three modes, covering [cross-thread reference transfers](tests/concurrency/ConcurrentGcProbe.java), split arrays, small heaps, reference queues and direct buffers |
+| `./test.sh --only concurrent-gc` | 33 runs passed across the three modes, covering [cross-thread reference transfers](tests/concurrency/ConcurrentGcProbe.java), split arrays, recovery after heap exhaustion, reference queues and direct buffers |
 
 [The JIT suite](tests/jit.py) compares 227 lines of JitProbe output and checks that compiled code ran. [TieredProbe](tests/jit/TieredProbe.java) checks calls between methods, GC, exceptions and cache eviction. [CollectionProbe](tests/jit/CollectionProbe.java) covers virtual dispatch, synchronized calls, resizing and on-stack replacement.
 
 ### Reproducing CI
 
-[Tomato CI](.github/workflows/ci.yml) runs formatting and lint checks, Rust tests, the build, Java regression checks, JIT comparisons with OpenJDK, and concurrent heap tests. It also checks that the working tree stays clean. To reproduce the checks locally, start in a clean checkout with Python 3 and the [build tools](#quick-start) installed.
+[Tomato CI](.github/workflows/ci.yml) uses Corretto 8 for runtime libraries and JDK 17 for compilation and comparison. It checks class loading and JIT execution with both collectors. To reproduce the checks locally, install Python 3 and the [build tools](#quick-start), point `TOMATO_JAVA8_HOME` at a full JDK 8 installation, and keep JDK 17 on the path for `java` and `javac`.
 
 ```sh
 cargo fmt --all -- --check
@@ -376,6 +378,10 @@ python3 tests/test_reports.py
 python3 tests/unsafe.py
 python3 tests/jit.py
 python3 tests/concurrency/run.py --tomato bin/tomato --rounds 0
+cargo build --locked --release --bin tomato
+./test.sh --tomato target/release/tomato --only diff classloader concurrent-gc
+python3 -B tests/classloader/run.py --tomato target/release/tomato --concurrent-gc
+python3 -B tests/jit.py --tomato target/release/tomato --concurrent-gc
 git status --short
 ```
 
@@ -480,6 +486,8 @@ The [comparison script](tests/benchmark/compare.py) runs the same Java 8 bytecod
 For `ArrayList` alone, run `python3 -B tests/benchmark/compare.py --tiered --collections ArrayList`. The `TomatoJIT` and `TieredJIT` columns show the regular and tiered JITs. Multiply the reported milliseconds by 1,000 for microseconds. Raw samples go to `target/benchmark*-tiered.csv`. To compare builds, run each saved binary with `--tomato` and copy the CSV files after each run to avoid overwriting them. See [earlier benchmarks](docs/benchmarks.en.md#benchmarks) for interpreter results.
 
 ## Current limitations
+
+[Proposed runtime changes](docs/runtime-hardening.md) (in Chinese) describe experiments and acceptance criteria for atomic heap access, the Java Memory Model and JIT recovery points. These changes are pending review.
 
 Tomato is a learning project for experimenting with Java 8 bytecode. You can launch a main class or an application JAR. **Use small, trusted programs.** A malformed class file can still trigger a Rust panic.
 

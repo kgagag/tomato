@@ -131,19 +131,30 @@ pub(super) fn network_interfaces(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     space: &mut Metaspace,
+    op: &str,
 ) -> Result<(), Throwable> {
     // 同一网卡可以有多个 IPv4 和 IPv6 地址，按系统接口编号合并。
-    let interfaces = InterfaceFilter::new()
-        .v4()
-        .v6()
-        .collect()
-        .map_err(io_error)?;
+    let mut filter = InterfaceFilter::new().v4().v6();
+    if op == "getByName0" {
+        let name = pop_ref(stack.last_mut().unwrap())?;
+        filter = filter.name(String::from_utf16_lossy(&java::string_units(
+            name, heap, space,
+        )?));
+    }
+    let interfaces = filter.collect().map_err(io_error)?;
     let class = space.class_id("java/net/NetworkInterface");
     let inet = init_class(&"java/net/InetAddress".into(), stack, heap, space)?.id;
     let binding = init_class(&"java/net/InterfaceAddress".into(), stack, heap, space)?.id;
-    let result =
-        heap.alloc(stack, space)
-            .reference_array(class as u32, interfaces.len() as u32, 1, 12)? as u32;
+    let all = if op == "getAll" {
+        Some(heap.alloc(stack, space).reference_array(
+            class as u32,
+            interfaces.len() as u32,
+            1,
+            12,
+        )? as u32)
+    } else {
+        None
+    };
     let children = heap
         .alloc(stack, space)
         .reference_array(class as u32, 0, 1, 12)? as u32;
@@ -170,7 +181,6 @@ pub(super) fn network_interfaces(
         heap.put_field_reference(id, fields["addrs"].offset, addrs);
         heap.put_field_reference(id, fields["bindings"].offset, bindings);
         heap.put_field_reference(id, fields["childs"].offset, children);
-        heap.put_array_element(result, i, id.into());
 
         for (j, (network, addr)) in addresses.into_iter().enumerate() {
             let ip = address(stack, heap, space, None, addr)?;
@@ -193,8 +203,18 @@ pub(super) fn network_interfaces(
             heap.put_array_element(addrs, j, ip.into());
             heap.put_array_element(bindings, j, entry.into());
         }
+        if let Some(array) = all {
+            heap.put_array_element(array, i, id.into());
+        } else {
+            stack.last_mut().unwrap().op_stack.push(Reference(id));
+            return Ok(());
+        }
     }
-    stack.last_mut().unwrap().op_stack.push(Reference(result));
+    stack
+        .last_mut()
+        .unwrap()
+        .op_stack
+        .push(all.map_or(Null, Reference));
     Ok(())
 }
 

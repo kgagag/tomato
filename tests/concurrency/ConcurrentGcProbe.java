@@ -65,6 +65,28 @@ public class ConcurrentGcProbe {
         }
     }
 
+    // Transfer the only live graph to a new thread while the collector is running.
+    static class ShortWorker extends Thread {
+        Node argument;
+        final int tag;
+        boolean checked;
+
+        ShortWorker(int tag) {
+            this.tag = tag;
+            argument = new Node(tag);
+            argument.next = new Node(-tag);
+            argument.next.next = argument;
+        }
+
+        public void run() {
+            Node local = argument;
+            argument = null;
+            System.gc();
+            check(local, tag);
+            checked = true;
+        }
+    }
+
     static void publish(int i) {
         Node first = new Node(i);
         first.next = new Node(-i);
@@ -85,7 +107,15 @@ public class ConcurrentGcProbe {
         reader.setDaemon(true);
         reader.start();
         gc.start();
-        for (int i = 1; i <= 4000; i++) publish(i);
+        for (int i = 1; i <= 4000; i++) {
+            publish(i);
+            if (i % 125 == 0) {
+                ShortWorker worker = new ShortWorker(i);
+                worker.start();
+                worker.join();
+                if (!worker.checked) throw new AssertionError("worker lost its graph " + i);
+            }
+        }
         reader.join();
         gc.join();
         if (received != 4000 || gc.cycles == 0) throw new AssertionError("incomplete");

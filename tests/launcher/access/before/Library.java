@@ -11,6 +11,12 @@ public class Library {
     public int removed() { return 4; }
     public static int run() { return 5; }
 
+    public interface Base {
+        default int value() { return 1; }
+    }
+    public interface Refined extends Base {}
+    public interface Other {}
+
     public static class FieldParent {
         public int value = 7, ordinary = 8;
     }

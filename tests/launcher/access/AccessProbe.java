@@ -1,6 +1,8 @@
 package client;
 
 import api.Library;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 
 public class AccessProbe {
     static class Child extends Library {
@@ -11,6 +13,17 @@ public class AccessProbe {
 
     static class Subclass extends Library {
         static int readGuarded(Library obj) { return obj.guarded; }
+    }
+
+    static class Reabstracted implements Library.Refined {}
+    static class Conflict implements Library.Base, Library.Other {}
+
+    static void checkDefault(Method method, Object receiver, String name) throws Exception {
+        try {
+            throw new AssertionError(method.invoke(receiver));
+        } catch (InvocationTargetException e) {
+            System.out.println("@@" + name + "=" + e.getCause().getClass().getName());
+        }
     }
 
     // Each call site still refers to the old public API.
@@ -87,6 +100,9 @@ public class AccessProbe {
     }
 
     public static void main(String[] args) throws Exception {
+        Method value = Library.Base.class.getMethod("value");
+        checkDefault(value, new Reabstracted(), "abstractDefault");
+        checkDefault(value, new Conflict(), "conflictingDefaults");
         checkResolution();
         Library.Lazy missing = null;
         try {
@@ -136,7 +152,7 @@ public class AccessProbe {
         System.out.println("@@nullCast=" + (type(4, null) == null));
         System.out.println("@@nullInstanceof=" + type(5, null));
         System.out.println("@@lazyArray=" + (new Library.Lazy[1].getClass() == Library.Lazy[].class));
-        java.lang.reflect.Method method = Library.class.getDeclaredMethod("compute");
+        Method method = Library.class.getDeclaredMethod("compute");
         method.setAccessible(true);
         System.out.println("@@reflection=" + method.invoke(obj));
         System.out.println("@@fixed=" + obj.fixed);

@@ -540,7 +540,7 @@ def compare_access(work, binary, timeout):
     args = ["-jar", "access.jar"]
     expected = observe(work, ["java", *args], timeout)
     actual = observe(work, [binary, *args], timeout)
-    if len(expected) != 53 or expected != actual:
+    if len(expected) != 55 or expected != actual:
         raise RuntimeError(f"AccessProbe: OpenJDK={expected!r}, Tomato={actual!r}")
     print(f"AccessProbe: {len(expected)} matched")
     return len(expected)

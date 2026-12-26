@@ -17,6 +17,14 @@ public class Library {
     protected int count() { return 3; }
     private static int run() { return 5; }
 
+    public interface Base {
+        default int value() { return 1; }
+    }
+    public interface Refined extends Base { int value(); }
+    public interface Other {
+        default int value() { return 2; }
+    }
+
     public static class FieldParent {
         public int value = 7, ordinary = 8;
     }

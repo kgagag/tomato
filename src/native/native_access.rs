@@ -199,6 +199,7 @@ pub fn call(
     let name = class.class_name.clone();
     let mut method = class.method_info.get(slot).ok_or_else(invalid)?.clone();
     let is_static = MethodAccessFlag::Static.is_set(method.access_flag);
+    let mut receiver_class = None;
     if constructor || is_static {
         init_class_id(owner, stack, heap, space)?;
         if constructor {
@@ -212,32 +213,8 @@ pub fn call(
             return Err(invalid().into());
         }
         if !heap.is_array(id as usize) {
-            let actual = heap.get_object_class_id(id as usize)? as usize;
-            let target = select_override(space, actual, &method);
-            // 类和父类都没有实现时，反射拿到的接口声明仍可能被子接口覆盖。
-            method = if space.classes[target.class_id as usize].is_interface() {
-                let index = select_default_method(
-                    actual,
-                    &method.method_name,
-                    &method.descriptor,
-                    stack,
-                    heap,
-                    space,
-                )?;
-                space.method_at(index)
-            } else {
-                target
-            }
-            .clone();
+            receiver_class = Some(heap.get_object_class_id(id as usize)? as usize);
         }
-    }
-    if MethodAccessFlag::Abstract.is_set(method.access_flag) {
-        return Err(JvmError::AbstractMethodError {
-            class_name: name,
-            method_name: method.method_name.clone(),
-            message: "Abstract method".into(),
-        }
-        .into());
     }
     let (params, result) = super::native_reflect::signature(&method.descriptor)?;
     let count = match args {
@@ -273,7 +250,34 @@ pub fn call(
         };
         frame.op_stack.push(value);
     }
+    // 接收者和参数校验错误直接抛出，目标方法的分派和执行错误都要包装。
     frame.callback = Some(Callback::Reflect(primitive_code(&result).unwrap_or(b'L')));
+    if let Some(actual) = receiver_class {
+        let target = select_override(space, actual, &method);
+        // 类和父类都没有实现时，反射拿到的接口声明仍可能被子接口覆盖。
+        method = if space.classes[target.class_id as usize].is_interface() {
+            let index = select_default_method(
+                actual,
+                &method.method_name,
+                &method.descriptor,
+                stack,
+                heap,
+                space,
+            )?;
+            space.method_at(index)
+        } else {
+            target
+        }
+        .clone();
+    }
+    if MethodAccessFlag::Abstract.is_set(method.access_flag) {
+        return Err(JvmError::AbstractMethodError {
+            class_name: name,
+            method_name: method.method_name.clone(),
+            message: "Abstract method".into(),
+        }
+        .into());
+    }
     if MethodAccessFlag::Native.is_set(method.access_flag) {
         super::native::run_native(&method, stack, heap, space)
     } else {

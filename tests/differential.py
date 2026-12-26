@@ -162,6 +162,25 @@ def compare(work, binary, suite, count, timeout):
     print(f"{suite}: {count} matched")
 
 
+def compare_main(work, binary, timeout):
+    # Invalid entry points must fail before any application initializer runs.
+    cases = {
+        "Child": [b"parent", b"child", b"main arg"],
+        "Hidden": [b"parent", b"hidden"],
+        "Entry": [b"interface"],
+        "Invalid": [], "Private": [], "Instance": [], "WrongReturn": [], "Implements": [],
+    }
+    for suffix, lines in cases.items():
+        name = "tomato.test.MainProbe$" + suffix
+        for vm in (["java", "-cp", "tomato-tests.jar"], [binary]):
+            proc = subprocess.run([*vm, name, "arg"], cwd=work, capture_output=True, timeout=timeout)
+            if (proc.returncode != (0 if lines else 1) or proc.stdout.splitlines() != lines
+                    or (not lines and b"main" not in proc.stderr) or b"panicked" in proc.stderr):
+                raise RuntimeError(f"{name}: unexpected launch result: {proc!r}")
+    print(f"MainProbe: {len(cases)} matched")
+    return len(cases)
+
+
 def compare_jar(work, binary, timeout):
     source = ROOT / "tests/launcher/JarProbe.java"
     classes = work / "app"
@@ -651,6 +670,7 @@ def main():
         suites = compile_tests(work, args.gson.resolve(strict=True) if args.gson else None, args.spring)
         for suite, count in suites.items():
             compare(work, binary, suite, count, args.timeout)
+        launch = compare_main(work, binary, args.timeout)
         jar = compare_jar(work, binary, args.timeout)
         invalid = compare_invalid_bytecode(work, binary, args.timeout)
         verifier = compare_verifier(work, binary, args.timeout)
@@ -659,7 +679,8 @@ def main():
         operands = compare_operands(work, binary, args.timeout)
         streams = compare_streams(work, binary, args.timeout)
         uncaught = compare_uncaught(work, binary, args.timeout)
-        total = sum(suites.values()) + streams + uncaught + jar + invalid + verifier + linkage + access + operands
+        total = (sum(suites.values()) + streams + uncaught + launch + jar + invalid
+                 + verifier + linkage + access + operands)
         print(f"Total: {total} matched")
 
 

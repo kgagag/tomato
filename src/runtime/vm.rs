@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use crate::{
-    classloader::class_loader::init_class,
+    classfile::class::MethodAccessFlag,
+    classloader::class_loader::{find_class, init_class, init_class_id},
     common::{
         error::{JvmError, Throwable},
         stack_frame::{create_stack_frame, StackFrame},
@@ -195,37 +196,34 @@ impl JavaThread {
             }
         })?;
         let mut bootstrap = Vec::new();
-        let entry = {
-            let Vm { heap, metaspace } = &mut self.vm;
-            let class = init_class(&main_class_path, &mut bootstrap, heap, metaspace)?;
-            class
-                .method_info
-                .iter()
-                .find(|m| {
-                    m.method_name == "main"
-                        && m.descriptor == "([Ljava/lang/String;)V"
-                        && crate::classfile::class::MethodAccessFlag::Static.is_set(m.access_flag)
-                })
-                .and_then(create_stack_frame)
-        };
+        let Vm { heap, metaspace } = &mut self.vm;
+        // 先校验入口，避免无效的启动请求执行应用的静态初始化代码。
+        let class = find_class(&main_class_path, &mut bootstrap, heap, metaspace)?.id;
+        let entry = metaspace
+            .lookup_method(class, "main", "([Ljava/lang/String;)V")
+            .map(|index| metaspace.method_at(index))
+            .filter(|m| {
+                MethodAccessFlag::Public.is_set(m.access_flag)
+                    && MethodAccessFlag::Static.is_set(m.access_flag)
+            })
+            .and_then(create_stack_frame);
         let Some(mut entry) = entry else {
             return Err(JvmError::no_such_method(
                 main_class_path,
                 "main",
-                "Missing static main(String[])",
+                "Missing public static void main(String[])",
             )
             .into());
         };
 
-        {
-            let Vm { heap, metaspace } = &mut self.vm;
-            let slot = entry.local.first_mut().ok_or_else(|| {
-                JvmError::class_format(&main_class_path, "Missing main argument slot", None)
-            })?;
-            let args = crate::utils::java::string_array(args, &mut bootstrap, heap, metaspace)?;
-            *slot = Reference(args);
-            metaspace.threads.set_pending(self.object_id, Some(args));
-        }
+        // main 可以继承自父类，仍需初始化命令行指定的类。
+        init_class_id(class, &mut bootstrap, heap, metaspace)?;
+        let slot = entry.local.first_mut().ok_or_else(|| {
+            JvmError::class_format(&main_class_path, "Missing main argument slot", None)
+        })?;
+        let args = crate::utils::java::string_array(args, &mut bootstrap, heap, metaspace)?;
+        *slot = Reference(args);
+        metaspace.threads.set_pending(self.object_id, Some(args));
         Ok(entry)
     }
 

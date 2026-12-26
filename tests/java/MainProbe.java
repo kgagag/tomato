@@ -1,0 +1,41 @@
+package tomato.test;
+
+public class MainProbe {
+    static { System.out.println("parent"); }
+
+    public static void main(String[] args) {
+        System.out.println("main " + args[0]);
+    }
+
+    static class Child extends MainProbe {
+        static { System.out.println("child"); }
+        public static void main(Object[] args) { throw new AssertionError(); }
+    }
+
+    static class Hidden extends MainProbe {
+        public static void main(String[] args) { System.out.println("hidden"); }
+    }
+
+    // 无效入口连父类的静态初始化也不能触发。
+    static class Invalid {
+        static { System.out.println("unexpected initialization"); }
+    }
+
+    static class Private extends Invalid {
+        private static void main(String[] args) { throw new AssertionError(); }
+    }
+
+    static class Instance extends Invalid {
+        public void main(String[] args) { throw new AssertionError(); }
+    }
+
+    static class WrongReturn extends Invalid {
+        public static int main(String[] args) { return 1; }
+    }
+
+    interface Entry {
+        static void main(String[] args) { System.out.println("interface"); }
+    }
+
+    static class Implements extends Invalid implements Entry {}
+}

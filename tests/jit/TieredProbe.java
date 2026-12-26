@@ -148,8 +148,15 @@ public final class TieredProbe {
         }
     }
 
-    static void worker() {
+    static Thread a, b;
+
+    static boolean onThread(Thread expected) {
+        return Thread.currentThread() == expected;
+    }
+
+    static void worker(Thread expected) {
         for (int i = 0; i < 2000; i++) {
+            if (!onThread(expected)) throw new AssertionError("stale currentThread");
             try {
                 increment(i);
             } catch (RuntimeException ex) {
@@ -190,8 +197,12 @@ public final class TieredProbe {
         // Keep the compiled version live while the workers request their entries.
         for (int i = 0; i < 400; i++) increment(1);
         counter = 0;
-        Thread a = new Thread(TieredProbe::worker);
-        Thread b = new Thread(TieredProbe::worker);
+        Thread main = Thread.currentThread();
+        for (int i = 0; i < 400; i++) {
+            if (!onThread(main)) throw new AssertionError("main thread");
+        }
+        a = new Thread(() -> worker(a));
+        b = new Thread(() -> worker(b));
         a.start();
         b.start();
         a.join();

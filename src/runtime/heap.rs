@@ -1007,7 +1007,12 @@ impl Heap {
 
     #[inline]
     fn header(&self, id: u32) -> u32 {
-        self.word32(self.address(id as usize)).load(Relaxed)
+        let start = self.address(id as usize);
+        debug_assert!(start.is_multiple_of(8) && !self.wide.contains(start / 8));
+        let base = self.memory[start / 8].as_ptr();
+        // SAFETY: 地址表指向 8 字节对齐的对象开头，首字固定为 32 位对象头。
+        // 宽字段只可能位于头部之后，只访问第一个 u32，与分配时的原子写同宽。
+        unsafe { AtomicU32::from_ptr(base.cast()).load(Relaxed) }
     }
 
     #[inline]
@@ -1244,16 +1249,20 @@ impl Heap {
             }
             return;
         }
-        let from = self.address(src as usize) + 8 + from;
-        let to = self.address(dst as usize) + 8 + to;
-        for i in 0..len {
-            let n = if reverse { len - i - 1 } else { i };
-            self.write(to + n * width, width, self.read(from + n * width, width));
-        }
+        // 未对齐的 byte/char/short 数组也可按目标字批量复制，只有边缘需要 CAS。
+        let header = ARRAY_HEADER_SIZE as usize;
+        self.copy_segment(
+            source + header + from,
+            target + header + to,
+            bytes,
+            width,
+            reverse,
+            false,
+        );
     }
 
     pub(crate) fn char_array(&self, id: u32) -> Option<Chars<'_>> {
-        if !self.is_array(id as usize) || self.get_array_info(id) != (None, 5, 1) {
+        if self.get_array_info(id) != (None, 5, 1) {
             return None;
         }
         Some(Chars {

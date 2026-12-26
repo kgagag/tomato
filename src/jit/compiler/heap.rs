@@ -487,7 +487,7 @@ impl Output<'_> {
                 f,
                 &before,
                 ins.pc,
-                Operation::Descriptor(desc, self.classes[owner].loader),
+                Operation::Descriptor(TypeCheck::new(desc, self.classes[owner].loader)),
                 value?,
             );
         }

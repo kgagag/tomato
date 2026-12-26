@@ -342,7 +342,14 @@ pub(crate) fn matches_reference(
             None => Ok(array_supertype(target)),
         };
     };
-    let class_id = class_id as usize;
+    matches_class(class_id as usize, target, space)
+}
+
+pub(crate) fn matches_class(
+    class_id: usize,
+    target: &str,
+    space: &Metaspace,
+) -> Result<bool, Throwable> {
     let actual = &space.classes[class_id].class_name;
     let loader = space.classes[class_id].loader;
     if matches!(loader, Loader::User(_)) {
@@ -357,6 +364,14 @@ pub(crate) fn matches_reference(
     assignable_from_class(class_id, target, space)
 }
 
+#[inline]
+pub(crate) fn reference_type(descriptor: &str) -> Option<&str> {
+    if descriptor.starts_with('[') {
+        return Some(descriptor);
+    }
+    descriptor.strip_prefix('L')?.strip_suffix(';')
+}
+
 pub(crate) fn descriptor_in(
     id: u32,
     descriptor: &str,
@@ -364,13 +379,8 @@ pub(crate) fn descriptor_in(
     heap: &Heap,
     space: &Metaspace,
 ) -> Result<bool, Throwable> {
-    let target = match descriptor
-        .strip_prefix('L')
-        .and_then(|s| s.strip_suffix(';'))
-    {
-        Some(name) => name,
-        None if descriptor.starts_with('[') => descriptor,
-        None => return Ok(false),
+    let Some(target) = reference_type(descriptor) else {
+        return Ok(false);
     };
     matches_in(id, target, loader, heap, space)
 }

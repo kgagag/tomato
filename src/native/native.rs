@@ -95,6 +95,7 @@ pub(crate) fn run_native_body(
 
 // 这些 Native 不分配 Java 对象、不阻塞、不会回调 Java。解释器和 JIT 共用绑定。
 pub(crate) enum LeafNative {
+    CurrentThread,
     IdentityHash,
     IsInstance,
     IsAssignableFrom,
@@ -112,6 +113,7 @@ pub(crate) fn leaf_native(method: &MethodInfo) -> Option<LeafNative> {
             method.method_name.as_str(),
             method.descriptor.as_str(),
         ) {
+            ("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;") => CurrentThread,
             ("java/lang/Class", "isInstance", "(Ljava/lang/Object;)Z") => IsInstance,
             ("java/lang/Class", "isAssignableFrom", "(Ljava/lang/Class;)Z") => IsAssignableFrom,
             ("java/lang/Object", "hashCode", "()I")
@@ -166,6 +168,15 @@ fn invoke_native(
         return match call {
             LeafNative::IsInstance | LeafNative::IsAssignableFrom => {
                 super::native_class::test_type(frame, heap, metaspace, &method.method_name)
+            }
+            LeafNative::CurrentThread => {
+                let id = if frame.thread_object == 0 {
+                    metaspace.threads.main_id()
+                } else {
+                    frame.thread_object
+                };
+                frame.op_stack.push(StackFrameValue::Reference(id));
+                Ok(())
             }
             LeafNative::IdentityHash => hash_code(frame),
             LeafNative::ReadReference | LeafNative::AtomicWrite => {
@@ -542,12 +553,6 @@ fn invoke_native(
                 heap.put_reference_array_element(array, i, id.into());
             }
             vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Reference(array));
-            Ok(())
-        }
-        ("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;") => {
-            let frame = vm_stack.last_mut().unwrap();
-            let id = if frame.thread_object == 0 { metaspace.threads.main_id() } else { frame.thread_object };
-            frame.op_stack.push(StackFrameValue::Reference(id));
             Ok(())
         }
         ("java/lang/System", "setIn0", "(Ljava/io/InputStream;)V")

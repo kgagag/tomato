@@ -199,13 +199,13 @@ pub(crate) fn check_array_copy(
     if src == 0 || dst == 0 {
         return Err(Exception::null_pointer("arraycopy on null").into());
     }
-    if !heap.is_array(src as usize) || !heap.is_array(dst as usize) {
+    let source = heap.get_array_info(src);
+    let target = heap.get_array_info(dst);
+    if source.2 == 0 || target.2 == 0 {
         return Err(Exception::ArrayStoreException("arraycopy requires arrays".into()).into());
     }
 
     // 多维数组的直接元素是引用，只有一维基本类型数组要求元素类型完全一致。
-    let source = heap.get_array_info(src);
-    let target = heap.get_array_info(dst);
     let primitive = |(_, atype, depth)| (depth == 1 && atype != 12).then_some(atype);
     if primitive(source) != primitive(target) {
         return Err(Exception::ArrayStoreException("Incompatible array types".into()).into());

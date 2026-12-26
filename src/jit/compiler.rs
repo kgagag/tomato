@@ -11,7 +11,7 @@ mod recursion;
 mod scalars;
 use super::{
     decode::{decode, Instruction},
-    runtime::{CallTarget, Field},
+    runtime::{CallTarget, Field, TypeCheck},
     slots::{Kind, SLOTS},
     CompileError, Compiled, Dependency, Entry, Exit, Operation, ResumeKind, SavedFrame,
 };
@@ -347,8 +347,9 @@ impl Output<'_> {
         }
         let mut cached = None;
         // 编译时解析数组描述符，执行时仍按解释器的规则检查实际类型和协变。
-        if let Operation::Descriptor(desc, loader) | Operation::Cast(desc, loader) = &op {
-            if loader.namespace() == 0 {
+        if let Operation::Descriptor(check) | Operation::Cast(check) = &op {
+            if check.loader.namespace() == 0 {
+                let desc = &check.text;
                 let descriptor = matches!(op, Operation::Descriptor(..));
                 if descriptor && self.proven_type(id, desc) {
                     return;
@@ -1015,7 +1016,10 @@ fn inline(
                         f,
                         r,
                         pc,
-                        Operation::Descriptor("Ljava/lang/Class;".into(), Loader::Bootstrap),
+                        Operation::Descriptor(TypeCheck::new(
+                            "Ljava/lang/Class;",
+                            Loader::Bootstrap,
+                        )),
                         arg,
                     );
                 }
@@ -1024,6 +1028,18 @@ fn inline(
                 out.access(f, r, pc, Operation::TypeQuery { instance }, this);
                 r.stack.truncate(receiver_slot);
                 r.stack.push(read(f, out.slots, 0, Int));
+            }
+            LeafNative::CurrentThread => {
+                // 共享代码必须读取当前执行线程的对象。启动早期没有绑定时交给解释器。
+                let thread = f.ins().load(
+                    I32,
+                    MemFlagsData::new(),
+                    out.table,
+                    std::mem::offset_of!(super::Runtime, thread_object) as i32,
+                );
+                let bound = f.ins().icmp_imm(IntCC::NotEqual, thread, 0);
+                out.guard(f, bound, r, pc);
+                r.stack.push(Reg(Ref, thread));
             }
             LeafNative::IdentityHash => {
                 let Reg(Ref, id) = *r.stack.last()? else {
@@ -1129,7 +1145,7 @@ fn inline(
                 f,
                 r,
                 pc,
-                Operation::Descriptor(desc.into(), class.loader),
+                Operation::Descriptor(TypeCheck::new(desc, class.loader)),
                 arg.1,
             );
         }
@@ -1472,7 +1488,7 @@ fn inline_return(
                 f,
                 r,
                 ins.pc,
-                Operation::Descriptor(ret.into(), loader),
+                Operation::Descriptor(TypeCheck::new(ret, loader)),
                 *value,
             );
         }
@@ -1813,13 +1829,13 @@ fn emit_body(
                         f,
                         &before,
                         pc,
-                        Operation::InstanceOf(name.clone(), class.loader),
+                        Operation::InstanceOf(TypeCheck::new(name.clone(), class.loader)),
                         id,
                     );
                     r.stack.push(read(f, out.slots, 0, Int));
                 } else {
                     // 泛型集合返回的对象常和强转目标完全相同。子类、数组和 null 走完整检查。
-                    let cast = Operation::Cast(name.clone(), class.loader);
+                    let cast = Operation::Cast(TypeCheck::new(name.clone(), class.loader));
                     if program.optimized
                         && rank == 0
                         && !program.classes[target as usize].is_interface()
@@ -2100,7 +2116,7 @@ pub(super) struct Prepared {
     lock_receiver: bool,
     input: Vec<Kind>,
     preserve_locals: bool,
-    return_type: Box<str>,
+    return_type: TypeCheck,
     translation: Translation,
 }
 
@@ -2230,11 +2246,10 @@ fn compile_method(
         lock_receiver,
         input,
         preserve_locals: osr_live.is_none() && !handlers.is_empty(),
-        return_type: frame
-            .descriptor
-            .rsplit_once(')')
-            .map_or("", |(_, ret)| ret)
-            .into(),
+        return_type: TypeCheck::new(
+            frame.descriptor.rsplit_once(')').map_or("", |(_, ret)| ret),
+            classes[frame.class].loader,
+        ),
         translation: (exits, operations, continuations),
     })
 }

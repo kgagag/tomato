@@ -35,7 +35,7 @@ use crate::{
 const SAMPLE_INTERVAL: u8 = 32;
 const MAX_INLINE_DEPTH: usize = 6;
 // 直接调用只跨有限层机器码。更深的调用从 Java 栈继续，避免耗尽宿主栈。
-const MAX_LINKS: usize = 8;
+const MAX_LINKS: usize = 20;
 const LOOP_BUDGET: i64 = 4096;
 
 type Entry = unsafe extern "C" fn(*mut u64, *mut Heap, *mut Runtime<'_>) -> i32;
@@ -103,7 +103,7 @@ struct Compiled {
     operations: Vec<Operation>,
     input: Vec<Kind>,
     preserve_locals: bool,
-    return_type: Box<str>,
+    return_type: runtime::TypeCheck,
     exits: Vec<Exit>,
     continuations: Vec<continuation::Point>,
     size: usize,
@@ -806,7 +806,7 @@ fn enter(
             if calls::return_to_caller(
                 stack.last_mut().unwrap(),
                 argc,
-                &compiled.return_type,
+                &compiled.return_type.text,
                 *kind,
                 slots[0],
                 heap,

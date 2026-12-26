@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     classfile::class::{Class, ConstantPoolInfo as Cp, FieldAccessFlag as Flag, InvocationKind},
+    classloader::loader::Loader,
     common::param::DataType,
     interpreter::instructions::{opcode_field, opcode_instanceof},
     runtime::{heap::Heap, metaspace::Metaspace},
@@ -125,6 +126,68 @@ impl CallTarget {
     }
 }
 
+// 每个编译位置的目标类型固定。只记住普通实例的实际类，不保存对象 ID 或堆地址。
+// 不同线程共享机器码，版本、类号和判断结果必须作为一个整体发布。
+pub(super) struct TypeCheck {
+    pub text: Box<str>,
+    pub loader: Loader,
+    last: std::sync::atomic::AtomicU64,
+}
+
+impl TypeCheck {
+    pub fn new(text: impl Into<Box<str>>, loader: Loader) -> Self {
+        Self {
+            text: text.into(),
+            loader,
+            last: 0.into(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn descriptor(&self, id: u32, heap: &Heap, space: &Metaspace) -> Option<bool> {
+        let target = opcode_instanceof::reference_type(&self.text)?;
+        self.matches_target(id, target, heap, space)
+    }
+
+    #[inline]
+    fn matches(&self, id: u32, heap: &Heap, space: &Metaspace) -> Option<bool> {
+        self.matches_target(id, &self.text, heap, space)
+    }
+
+    #[inline(always)]
+    fn matches_target(
+        &self,
+        id: u32,
+        target: &str,
+        heap: &Heap,
+        space: &Metaspace,
+    ) -> Option<bool> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if target == "java/lang/Object" {
+            return Some(true);
+        }
+        if self.loader.namespace() == 0 {
+            if let Some(class) = heap.instance_class(id) {
+                // 类号占 20 位。显式定义类可能改变只从 JAR 查询到的继承关系。
+                let version = space.definitions.load(Acquire) as u64;
+                let key = (version << 32) | ((u64::from(class) + 1) << 1);
+                let last = self.last.load(Relaxed);
+                if last & !1 == key {
+                    return Some(last & 1 != 0);
+                }
+                let result =
+                    opcode_instanceof::matches_class(class as usize, target, space).ok()?;
+                // 用户加载器的委派结果可能在没有新定义时改变。
+                if space.classes[class as usize].loader.namespace() == 0 {
+                    self.last.store(key | u64::from(result), Relaxed);
+                }
+                return Some(result);
+            }
+        }
+        opcode_instanceof::matches_in(id, target, self.loader, heap, space).ok()
+    }
+}
+
 pub(super) enum Operation {
     Link(MethodIndex, Box<[Kind]>),
     Call(CallTarget, Box<[Kind]>, Option<Kind>),
@@ -155,10 +218,10 @@ pub(super) enum Operation {
     TypeQuery {
         instance: bool,
     },
-    Descriptor(String, crate::classloader::loader::Loader),
+    Descriptor(TypeCheck),
     ArrayDescriptor(u8, u8, Option<Box<str>>),
-    Cast(String, crate::classloader::loader::Loader),
-    InstanceOf(String, crate::classloader::loader::Loader),
+    Cast(TypeCheck),
+    InstanceOf(TypeCheck),
     Static(StaticField),
     WriteStatic(
         StaticField,
@@ -423,9 +486,8 @@ impl Operation {
                 space.classes.get(id as usize)?;
                 space.extends(id as usize, *owner).then_some(0)
             }
-            Self::Descriptor(desc, loader) => (id == 0
-                || opcode_instanceof::descriptor_in(id, desc, *loader, heap, space).ok()?)
-            .then_some(0),
+            Self::Descriptor(check) => (id == 0 || check.descriptor(id, heap, space)?).then_some(0),
+            Self::Cast(check) => (id == 0 || check.matches(id, heap, space)?).then_some(id as u64),
             Self::ArrayDescriptor(rank, atype, base) => {
                 let target = (*rank, *atype, base.as_deref());
                 (id == 0
@@ -433,12 +495,7 @@ impl Operation {
                         && opcode_instanceof::matches_array(id, target, heap, space).ok()?)
                 .then_some(id as u64)
             }
-            Self::Cast(name, loader) => (id == 0
-                || opcode_instanceof::matches_in(id, name, *loader, heap, space).ok()?)
-            .then_some(id as u64),
-            Self::InstanceOf(name, loader) => Some(u64::from(
-                id != 0 && opcode_instanceof::matches_in(id, name, *loader, heap, space).ok()?,
-            )),
+            Self::InstanceOf(check) => Some(u64::from(id != 0 && check.matches(id, heap, space)?)),
             Self::WriteStatic(field, k, desc, loader) => {
                 let mut v = k.unpack(slots[0]);
                 if *k == Kind::Int {
@@ -505,4 +562,61 @@ pub(super) unsafe extern "C" fn access(
     };
     slots[0] = result;
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classloader::class_loader::register_class;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn reused_object_id_does_not_reuse_a_type_check() {
+        let mut space = Metaspace::create();
+        // 让分配区一次只领取一个对象编号，压缩后立即复用。
+        let mut heap = Heap::with_limit(256);
+        let instance = |name: &str, heap: &mut Heap, space: &mut Metaspace| {
+            let mut class = Class::new();
+            class.class_name = name.into();
+            let id = register_class(class, heap, space).unwrap();
+            heap.create_object(&space.classes[id]).unwrap() as u32
+        };
+        let check = TypeCheck::new("A", Loader::Application);
+        let first = instance("A", &mut heap, &mut space);
+        assert_eq!(check.matches(first, &heap, &space), Some(true));
+        let marked = crate::memory::bitmap::Bitmap::new(heap.id_limit());
+        heap.compact(&marked, 0, &heap.fields.lock().unwrap());
+        let second = instance("B", &mut heap, &mut space);
+        assert_eq!(second, first);
+        assert_eq!(check.matches(second, &heap, &space), Some(false));
+    }
+
+    #[test]
+    fn type_cache_follows_class_identity_and_definition_changes() {
+        let mut space = Metaspace::create();
+        let mut heap = Heap::with_limit(4096);
+        let mut child = Class::new();
+        child.class_name = "Child".into();
+        child.constant_pool = vec![Cp::Unusable, Cp::Class(2), Cp::Utf8("Parent".into())];
+        child.interfaces.push(1);
+        let class = register_class(child, &mut heap, &mut space).unwrap();
+        let obj = heap.create_object(&space.classes[class]).unwrap() as u32;
+        let array = heap.create_basic_array(10, 1, 1).unwrap() as u32;
+        let check = TypeCheck::new("LMarker;", Loader::Application);
+        space
+            .unloaded_parents
+            .get_mut()
+            .insert("Parent".into(), ["Marker".to_string()].into());
+        assert_eq!(check.descriptor(obj, &heap, &space), Some(true));
+        assert_eq!(check.descriptor(array, &heap, &space), Some(false));
+        assert_eq!(check.descriptor(obj, &heap, &space), Some(true));
+
+        // 模拟另一线程显式定义 Parent，第一次只读解析的接口列表不再有效。
+        let mut parent = Class::new();
+        parent.class_name = "Parent".into();
+        register_class(parent, &mut heap, &mut space).unwrap();
+        space.definitions.fetch_add(1, Ordering::Release);
+        assert_eq!(check.descriptor(obj, &heap, &space), Some(false));
+        assert_eq!(check.descriptor(obj, &heap, &space), Some(false));
+    }
 }

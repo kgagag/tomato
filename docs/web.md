@@ -128,7 +128,7 @@ python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.lo
 ./bin/tomato -Xjit-tiered -Xmx512m -jar ruoyi-admin.jar
 ```
 
-要在若依上试用[并发 GC](usage.md#选择垃圾收集器)，可运行 `./bin/tomato -Xjit-tiered -Xgc:concurrent -Xmx512m -verbose:gc -jar ruoyi-admin.jar`。[首张验证码的启动计时](#启动和首张验证码分别要多久)使用的是早期分层 JIT 和 Full GC。
+要在若依上试用[并发 GC](usage.md#选择垃圾收集器)，可运行 `./bin/tomato -Xjit-tiered -Xgc:concurrent -Xmx512m -verbose:gc -jar ruoyi-admin.jar`。[首张验证码的启动计时](#启动和首张验证码分别要多久)使用的是分层 JIT 和 Full GC。
 
 看到 `若依启动成功` 后访问[登录页](http://127.0.0.1:8090/login)。本地测试中，演示账号通过验证码登录后，成功打开了首页、用户管理、角色管理和部门管理页面。勾选“记住我”后，移除会话 Cookie 仍能打开当前账号的首页。用户、角色、部门和菜单列表通过了只读查询检查。测试只覆盖了部分功能。
 
@@ -155,15 +155,18 @@ python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.lo
 
 ### 启动和首张验证码分别要多久
 
-[第一版分层 JIT 实测](jit-redesign.md#第一版实测)在 macOS arm64 上使用同一个若依 JAR，堆上限为 512 MiB。每种模式只启动了一个进程，以下是当时的单次记录。
+在 macOS arm64 上使用同一份若依 4.8.4 JAR、本地临时 MySQL 和 512 MiB 堆。Tomato 使用 `-Xjit-tiered` 和 Full GC。优化前使用 `26bd944d` 版本。各组独立启动三次，取各项中位数，总耗时从进程启动算到收到完整的首张 PNG。
 
-| 阶段 | 改造前 `-Xjit-startup` | 第一版 `-Xjit-tiered` |
-| --- | ---: | ---: |
-| 启动到成功日志 | 51.01 秒 | 35.85 秒 |
-| 请求登录页 | 1.74 秒 | 1.25 秒 |
-| 请求首张验证码 | 47.54 秒 | 27.81 秒 |
-| 从启动到拿到首张验证码 | 100.29 秒 | 64.91 秒 |
+| 阶段 | Tomato 优化前 | Tomato 优化后 | OpenJDK 17.0.19 |
+| --- | ---: | ---: | ---: |
+| 启动到成功日志 | 17.488 秒 | 14.732 秒 | 2.799 秒 |
+| 请求登录页 | 0.712 秒 | 0.633 秒 | 0.156 秒 |
+| 请求首张验证码 | 14.348 秒 | 11.528 秒 | 0.878 秒 |
+| 从启动到拿到首张验证码 | 32.854 秒 | 27.027 秒 | 3.832 秒 |
+| 同一会话刷新 | 21.1 毫秒 | 16.7 毫秒 | 3.4 毫秒 |
 
-首张验证码为什么慢？在分层 JIT 的这次测试中，`request.getSession()` 就用了 27.75 秒。首次创建会话会触发 Yauaa 加载浏览器识别规则。进程加载完规则后，另开会话请求三张验证码，分别用了 30、17 和 29 毫秒。
+首次创建会话会触发 Yauaa 加载规则、构建匹配器。用[独立探针](../tests/frameworks/ruoyi/yauaa.py)从类初始化计时到首次取得操作系统和浏览器，三轮中位数从 12.338 秒降到 8.819 秒，OpenJDK 为 0.829 秒。探针使用同一份 JAR 中的依赖，Tomato 读取嵌套 JAR，OpenJDK 使用解包后的类路径。每次都校验 119 份规则文件、197,922 项匹配表、2,964 项范围表和两种浏览器的结果。
+
+在仓库根目录运行 `python3 -B tests/frameworks/ruoyi/yauaa.py` 即可单测，无需 MySQL。可用 `--baseline 旧版可执行文件路径` 加入对照，或用 `--max-seconds 10` 检查本机的阶段目标。[早期分层 JIT 的单次记录](jit-redesign.md#第一版实测)保留在设计文档中。
 
 要在本机复测，先确保 8090 端口空闲，再运行 `python3 -B tests/frameworks/ruoyi/startup.py --mode Xjit-tiered`。[启动脚本](../tests/frameworks/ruoyi/startup.py)会启动新进程，测量启动、登录页、首张验证码和同一会话刷新验证码的耗时，最后停止该进程。测量 `getSession()` 内部耗时需要额外的计时代码。

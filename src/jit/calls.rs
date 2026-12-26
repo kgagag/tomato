@@ -179,7 +179,7 @@ impl Runtime<'_> {
         let len = match exit {
             Exit::Resume(frames, _) => frames.iter().map(|f| f.kinds.len()).sum(),
             Exit::Return(_, _, kind) => {
-                if *kind == result && self.valid_return(target, *kind, slots[0], heap) {
+                if *kind == result && self.valid_return(code, *kind, slots[0], heap) {
                     return Some(());
                 }
                 // 交回原来的 return 指令处理不合法的返回值。
@@ -197,9 +197,10 @@ impl Runtime<'_> {
         None
     }
 
+    #[inline]
     fn valid_return(
         &self,
-        target: MethodIndex,
+        code: &super::Compiled,
         kind: Option<Kind>,
         value: u64,
         heap: &Heap,
@@ -207,17 +208,9 @@ impl Runtime<'_> {
         if kind != Some(Kind::Ref) || value == 0 {
             return true;
         }
-        let method = self.space.method_at(target);
-        method.descriptor.rsplit_once(')').is_some_and(|(_, ty)| {
-            opcode_instanceof::descriptor_in(
-                value as u32,
-                ty,
-                self.space.classes[target.class_id as usize].loader,
-                heap,
-                self.space,
-            )
+        code.return_type
+            .descriptor(value as u32, heap, self.space)
             .unwrap_or(false)
-        })
     }
 }
 
@@ -398,8 +391,8 @@ pub(super) extern "C" fn end(
     let exit = &call.code.exits[id as usize];
     let values = match exit {
         Exit::Return(_, _, kind) => {
-            let expected = Kind::descriptor(&call.code.return_type);
-            if *kind == expected && runtime.valid_return(call.target, *kind, value, heap) {
+            let expected = Kind::descriptor(&call.code.return_type.text);
+            if *kind == expected && runtime.valid_return(call.code, *kind, value, heap) {
                 return 1;
             }
             vec![value]

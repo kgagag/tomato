@@ -6,7 +6,10 @@ use crate::{
         stack_frame::{push_stack_frame, StackFrame},
         value::StackFrameValue::{self, Null, Reference},
     },
-    interpreter::instructions::{opcode_field::read_value, opcode_invoke::select_override},
+    interpreter::instructions::{
+        opcode_field::read_value,
+        opcode_invoke::{select_default_method, select_override},
+    },
     runtime::{heap::Heap, metaspace::Metaspace},
     utils::java,
 };
@@ -210,7 +213,22 @@ pub fn call(
         }
         if !heap.is_array(id as usize) {
             let actual = heap.get_object_class_id(id as usize)? as usize;
-            method = select_override(space, actual, &method).clone();
+            let target = select_override(space, actual, &method);
+            // 类和父类都没有实现时，反射拿到的接口声明仍可能被子接口覆盖。
+            method = if space.classes[target.class_id as usize].is_interface() {
+                let index = select_default_method(
+                    actual,
+                    &method.method_name,
+                    &method.descriptor,
+                    stack,
+                    heap,
+                    space,
+                )?;
+                space.method_at(index)
+            } else {
+                target
+            }
+            .clone();
         }
     }
     if MethodAccessFlag::Abstract.is_set(method.access_flag) {

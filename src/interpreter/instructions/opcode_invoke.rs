@@ -58,14 +58,14 @@ fn method_ref<'a>(
 }
 
 // 只有类及其父类都没有实现时才搜索接口。子接口的声明会遮蔽父接口的声明。
-fn default_owner(
+pub(crate) fn select_default_method(
     receiver: usize,
     name: &str,
     descriptor: &str,
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
-) -> Result<Option<usize>, Throwable> {
+) -> Result<MethodIndex, Throwable> {
     let mut pending = Vec::new();
     let mut id = receiver;
     loop {
@@ -95,7 +95,10 @@ fn default_owner(
         }) {
             shadowed.extend(supers.iter().cloned());
             if !MethodAccessFlag::Abstract.is_set(method.access_flag) {
-                defaults.push(owner);
+                defaults.push(MethodIndex {
+                    class_id: method.class_id,
+                    method_id: method.method_id,
+                });
             }
         }
         pending.extend(supers.iter().cloned());
@@ -108,7 +111,7 @@ fn default_owner(
             shadowed.extend(parents[&owner].iter().cloned());
         }
     }
-    defaults.retain(|owner| !hidden.contains(owner));
+    defaults.retain(|index| !hidden.contains(&(index.class_id as usize)));
     if defaults.len() > 1 {
         return Err(JvmError::IncompatibleClassChangeError {
             class_name: metaspace.classes[receiver].class_name.clone(),
@@ -117,7 +120,14 @@ fn default_owner(
         }
         .into());
     }
-    Ok(defaults.pop())
+    defaults.pop().ok_or_else(|| {
+        JvmError::AbstractMethodError {
+            class_name: metaspace.classes[receiver].class_name.clone(),
+            method_name: name.to_owned(),
+            message: descriptor.to_owned(),
+        }
+        .into()
+    })
 }
 
 // 先解析接口声明，再去实际接收者上选择实现。实现类的同名方法不能代替接口声明。
@@ -599,21 +609,10 @@ fn resolve_target(
             method
         } else {
             // 只有搜索默认方法时才可能加载新接口，需要先复制元空间里的名字。
-            let lookup_name = metaspace.classes[lookup].class_name.clone();
             let name = name.clone();
             let descriptor = descriptor.clone();
-            let default = default_owner(lookup, &name, &descriptor, stack, heap, metaspace)?;
-            default
-                .and_then(|owner| {
-                    metaspace
-                        .declared_method(owner, &name, &descriptor)
-                        .map(|index| metaspace.method_at(index))
-                })
-                .ok_or(JvmError::AbstractMethodError {
-                    class_name: lookup_name,
-                    method_name: name,
-                    message: descriptor,
-                })?
+            let index = select_default_method(lookup, &name, &descriptor, stack, heap, metaspace)?;
+            metaspace.method_at(index)
         }
     };
     if kind == Kind::Interface && !MethodAccessFlag::Public.is_set(method.access_flag) {

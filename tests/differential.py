@@ -79,7 +79,7 @@ def compile_tests(work, gson, spring=None):
               "TypeMatrixTest": 196, "ReflectArrayMatrixTest": 400,
               "NetworkProbe": 17, "AnnotationProbe": 12, "NioProbe": 421, "ZipProbe": 31,
               "ObjectStreamProbe": 5, "ArithmeticProbe": 220, "RuntimeApiProbe": 34,
-              "StringProbe": 34, "InvokeProbe": 10,
+              "StringProbe": 34, "InvokeProbe": 14,
               "RegressionProbe": regression_probe(work), "WideProbe": wide_probe(work)}
     classes = work / "classes"
     classes.mkdir()

@@ -177,8 +177,19 @@ def compare_main(work, binary, timeout):
             if (proc.returncode != (0 if lines else 1) or proc.stdout.splitlines() != lines
                     or (not lines and b"main" not in proc.stderr) or b"panicked" in proc.stderr):
                 raise RuntimeError(f"{name}: unexpected launch result: {proc!r}")
-    print(f"MainProbe: {len(cases)} matched")
-    return len(cases)
+    # A valid native entry initializes the launch class before native binding fails.
+    native = {"Native": [b"native"], "NativeChild": [b"native", b"child"]}
+    for suffix, lines in native.items():
+        name = "tomato.test.MainProbe$" + suffix
+        for vm in (["java", "-cp", "tomato-tests.jar"], [binary]):
+            proc = subprocess.run([*vm, name], cwd=work, capture_output=True, timeout=timeout)
+            if (proc.returncode != 1 or proc.stdout.splitlines() != lines
+                    or b"java.lang.UnsatisfiedLinkError" not in proc.stderr
+                    or b"MainProbe$Native.main(Native Method)" not in proc.stderr):
+                raise RuntimeError(f"{name}: unexpected native launch result: {proc!r}")
+    count = len(cases) + len(native)
+    print(f"MainProbe: {count} matched")
+    return count
 
 
 def compare_jar(work, binary, timeout):

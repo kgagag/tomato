@@ -201,28 +201,31 @@ impl JavaThread {
         let class = find_class(&main_class_path, &mut bootstrap, heap, metaspace)?.id;
         let entry = metaspace
             .lookup_method(class, "main", "([Ljava/lang/String;)V")
-            .map(|index| metaspace.method_at(index))
-            .filter(|m| {
-                MethodAccessFlag::Public.is_set(m.access_flag)
-                    && MethodAccessFlag::Static.is_set(m.access_flag)
+            .filter(|&index| {
+                let flags = metaspace.method_at(index).access_flag;
+                MethodAccessFlag::Public.is_set(flags) && MethodAccessFlag::Static.is_set(flags)
             })
-            .and_then(create_stack_frame);
-        let Some(mut entry) = entry else {
-            return Err(JvmError::no_such_method(
-                main_class_path,
-                "main",
-                "Missing public static void main(String[])",
-            )
-            .into());
-        };
+            .ok_or_else(|| {
+                JvmError::no_such_method(
+                    &main_class_path,
+                    "main",
+                    "Missing public static void main(String[])",
+                )
+            })?;
 
         // main 可以继承自父类，仍需初始化命令行指定的类。
         init_class_id(class, &mut bootstrap, heap, metaspace)?;
-        let slot = entry.local.first_mut().ok_or_else(|| {
-            JvmError::class_format(&main_class_path, "Missing main argument slot", None)
-        })?;
         let args = crate::utils::java::string_array(args, &mut bootstrap, heap, metaspace)?;
-        *slot = Reference(args);
+        let method = metaspace.method_at(entry);
+        let entry = if MethodAccessFlag::Native.is_set(method.access_flag) {
+            StackFrame::native_entry(method, Reference(args))
+        } else {
+            let mut frame = create_stack_frame(method).ok_or_else(|| {
+                JvmError::class_format(&main_class_path, "Missing Code for main", None)
+            })?;
+            frame.store_local(0, Reference(args))?;
+            frame
+        };
         metaspace.threads.set_pending(self.object_id, Some(args));
         Ok(entry)
     }

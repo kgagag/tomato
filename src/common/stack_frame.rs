@@ -50,6 +50,14 @@ impl std::ops::Deref for StackFrame {
 }
 
 impl StackFrame {
+    // Native 入口没有 Java 调用者，用入口帧保存实参和异常栈需要的方法信息。
+    pub(crate) fn native_entry(method: &MethodInfo, argument: Value) -> Self {
+        let mut frame = Self::from_body(method.class_id as usize, 1, 0, method.body.clone());
+        frame.method_id = method.method_id;
+        frame.op_stack.push(argument);
+        frame
+    }
+
     pub fn new(
         class: usize,
         max_stack: u16,

@@ -6,6 +6,7 @@ use super::{
     opcode_static::*, opcode_store::*, opcode_swap::*, opcode_thread::*, opcode_wide,
 };
 use crate::{
+    classfile::class::MethodAccessFlag,
     common::{
         error::{Exception, Throwable},
         stack_frame::StackFrame,
@@ -21,6 +22,24 @@ pub(crate) fn do_opcode(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
+    // native main 没有 Code，直接走普通 native 调用的加锁、挂起和异常分发路径。
+    if let Some(entry) = stack.last().filter(|frame| frame.code.is_empty()) {
+        let method = metaspace
+            .classes
+            .get(entry.class)
+            .and_then(|class| class.method_info.get(entry.method_id as usize))
+            .filter(|method| MethodAccessFlag::Native.is_set(method.access_flag))
+            .ok_or_else(|| entry.verify_error("Missing opcode"))?
+            .clone();
+        let mut runtime = RuntimeAccess(heap, metaspace);
+        let result = runtime.execute(stack, |stack, heap, space| {
+            crate::native::native::run_native(&method, stack, heap, space)
+        });
+        return match result.and_then(|_| runtime.finish_call(stack)) {
+            Ok(()) => _return(stack),
+            Err(error) => runtime.dispatch(error, stack),
+        };
+    }
     // 静态初始化通常只执行一次，长循环仍需要按回跳次数触发 JIT。
     let jit = metaspace.jit.is_some();
     interpret(stack, RuntimeAccess(heap, metaspace), jit, false).map(|_| ())

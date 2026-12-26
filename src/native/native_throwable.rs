@@ -1,5 +1,5 @@
 use crate::{
-    classfile::class::AttributeInfo,
+    classfile::class::{AttributeInfo, MethodAccessFlag},
     classloader::class_loader::init_class,
     common::{
         error::{Exception, JvmError, Throwable},
@@ -176,7 +176,11 @@ fn stack_trace_element(
                 .map(|&(_, line)| line as i32),
             _ => None,
         })
-        .unwrap_or(-1);
+        .unwrap_or(if MethodAccessFlag::Native.is_set(method.access_flag) {
+            -2 // StackTraceElement.isNativeMethod()
+        } else {
+            -1
+        });
     let name = class.class_name.replace('/', ".");
     let method = method.method_name.clone();
     let class_name = java::create_string_object(name, stack, heap, space)?;

@@ -37,5 +37,14 @@ public class MainProbe {
         static void main(String[] args) { System.out.println("interface"); }
     }
 
+    static class Native {
+        static { System.out.println("native"); }
+        public static native void main(String[] args);
+    }
+
+    static class NativeChild extends Native {
+        static { System.out.println("child"); }
+    }
+
     static class Implements extends Invalid implements Entry {}
 }

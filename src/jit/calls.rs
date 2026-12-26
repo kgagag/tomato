@@ -163,6 +163,7 @@ impl Runtime<'_> {
         };
         // 被调方法有自己的字段、分配和调用记录。跨方法时暂时关闭独立的自递归路径。
         let previous = std::mem::replace(&mut self.operations, &code.operations);
+        let previous_tier = std::mem::replace(&mut self.tier, cached.tier.as_ref());
         let depth = std::mem::take(&mut self.recursion_left);
         self.links_left -= 1;
         self.calls_left -= 1;
@@ -171,6 +172,7 @@ impl Runtime<'_> {
         self.links_left += 1;
         self.recursion_left = depth;
         self.operations = previous;
+        self.tier = previous_tier;
         self.count_link(slot, slots[SLOTS]);
 
         let exit = &code.exits[id];
@@ -333,6 +335,7 @@ pub(super) struct Active<'a> {
     code: &'a std::sync::Arc<super::Compiled>,
     target: MethodIndex,
     operations: &'a [super::Operation],
+    tier: Option<&'a super::tiered::Tier>,
     depth: u32,
 }
 
@@ -368,10 +371,12 @@ pub(super) extern "C" fn begin(runtime: &mut Runtime<'_>, index: u32) -> usize {
         code,
         target: *target,
         operations: runtime.operations,
+        tier: runtime.tier,
         depth: runtime.recursion_left,
     });
     runtime.recursion_left = 0;
     runtime.operations = &code.operations;
+    runtime.tier = cached.tier.as_ref();
     runtime.typed_calls += 1;
     entry
 }
@@ -387,6 +392,7 @@ pub(super) extern "C" fn end(
     let call = runtime.active[runtime.links_left].take().unwrap();
     runtime.links_left += 1;
     runtime.operations = call.operations;
+    runtime.tier = call.tier;
     runtime.recursion_left = call.depth;
     runtime.count_link(call.slot, slots[SLOTS]);
     let exit = &call.code.exits[id as usize];

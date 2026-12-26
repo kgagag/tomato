@@ -13,6 +13,9 @@ pub(super) struct Stats {
     pub skipped: u64,
     pub continued: u64,
     pub typed_calls: u64,
+    pub polls: u64,
+    pub poll_resumes: u64,
+    pub poll_deopts: u64,
     pub misses: BTreeMap<&'static str, u64>,
     pub promoted: u64,
     pub queued: u64,
@@ -142,7 +145,7 @@ impl Stats {
                 *self.completed.entry(site).or_default() += 1;
             }
             Exit::Resume(_, ResumeKind::LoopEnd) => self.loop_ends += 1,
-            Exit::Resume(_, ResumeKind::Guard) if fuel == 0 => self.budget += 1,
+            Exit::Resume(_, ResumeKind::Poll(_)) if fuel == 0 => self.budget += 1,
             Exit::Resume(frames, kind) => {
                 // 内联时，真正回退的指令在最内层方法，父帧记录了它的编号。
                 let method = frames.iter().rev().find_map(|f| f.callee).unwrap_or(origin);
@@ -160,6 +163,10 @@ impl Stats {
         let fallbacks: u64 = self.fallbacks.values().sum();
         eprintln!("[jit-stats] {phase} compiled={} rejected={rejected} compile_ms={:.2} evicted={} skipped={} executions={} returns={} loop_ends={} budget={} fallbacks={fallbacks}",
             self.compiled, self.compile_time.as_secs_f64() * 1000.0, self.evicted, self.skipped, self.executions, self.returns, self.loop_ends, self.budget);
+        eprintln!(
+            "[jit-stats] safepoints polls={} resumed={} deoptimized={}",
+            self.polls, self.poll_resumes, self.poll_deopts
+        );
         if self.queued > 0 {
             eprintln!(
                 "[jit-stats] tier queued={} promoted={} shared={} generated_bytes={}",

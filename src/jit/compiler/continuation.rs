@@ -50,9 +50,8 @@ impl Output<'_> {
         direct: bool,
     ) -> Option<()> {
         let kinds = result_types(class, ins, before)?;
-        let entry = f.create_block();
-        let join = f.create_block();
         self.returns.points.push(Point {
+            entry: self.returns.entries.len() as u32 + 1,
             pc: ins.pc,
             next: ins.pc
                 + match ins.op {
@@ -62,6 +61,19 @@ impl Output<'_> {
                 },
             kinds: kinds.clone().into_boxed_slice(),
         });
+        self.reload(f, r, kinds, direct)
+    }
+
+    // 调用返回与 GC 恢复共用入口分派。入口只接收 Java 值，不携带回收前的堆地址。
+    fn reload(
+        &mut self,
+        f: &mut FunctionBuilder,
+        r: &mut Registers,
+        kinds: Vec<Kind>,
+        direct: bool,
+    ) -> Option<()> {
+        let entry = f.create_block();
+        let join = f.create_block();
         self.returns.entries.push(entry);
         if direct {
             if !r.all().map(|v| v.0).eq(kinds.iter().copied()) {
@@ -102,9 +114,107 @@ impl Output<'_> {
                 }
             }
         }
-        r.stack = regs.split_off(before.locals.len());
+        r.stack = regs.split_off(r.locals.len());
         r.locals = regs;
         r.fuel = fuel;
+        Some(())
+    }
+
+    // 热路径只递减计数。没有暂停或升级请求时在机器码中重置计数，不写回 Java 帧。
+    pub(super) fn loop_poll(
+        &mut self,
+        f: &mut FunctionBuilder,
+        r: &mut Registers,
+        ins: &Instruction,
+        restart: bool,
+        live: liveness::Live,
+    ) -> Option<()> {
+        let check = f.create_block();
+        let spill = f.create_block();
+        let pass = f.create_block();
+        let header = if matches!(ins.op, 0xa7 | 0xc8) {
+            self.labels.get(&ins.dest?).cloned()
+        } else {
+            None
+        };
+        let left = f.ins().iadd_imm(r.fuel, -1);
+        let fast = f.ins().icmp_imm(IntCC::NotEqual, left, 0);
+        let fuel = if header.is_some() {
+            f.ins().brif(fast, pass, &[], check, &[]);
+            left
+        } else {
+            let fuel = f.append_block_param(pass, I32);
+            f.ins()
+                .brif(fast, pass, &[BlockArg::Value(left)], check, &[]);
+            fuel
+        };
+        f.switch_to_block(check);
+        f.set_cold_block(check);
+        let stop = abi::helper(
+            f,
+            crate::jit::runtime::poll as *const () as usize,
+            &[(I64, self.heap), (I64, self.table)],
+            I32,
+        );
+        // 单独标冷，避免后端把重置预算的跳转放进每一轮的正常路径。
+        let again = f.create_block();
+        f.ins().brif(stop, spill, &[], again, &[]);
+        f.switch_to_block(again);
+        f.set_cold_block(again);
+        let budget = f.ins().iconst(I32, crate::jit::LOOP_BUDGET);
+        // goto 的两条慢路径都直接回循环头，常规回跳不搬运任何额外的寄存器。
+        if let Some((head, params)) = &header {
+            let mut args = vec![BlockArg::Value(budget)];
+            for (k, v) in params.all().zip(r.all()) {
+                if !matches!(k.0, Empty | Tail) {
+                    args.push(BlockArg::Value(v.1));
+                }
+            }
+            f.ins().jump(*head, &args);
+        } else {
+            f.ins().jump(pass, &[BlockArg::Value(budget)]);
+        }
+
+        // OSR 无条件跳回入口时可直接重用原入口。内联帧仍由解释器逐层恢复。
+        let entry = if !self.parents.is_empty() {
+            None
+        } else if restart {
+            Some(0)
+        } else {
+            Some(self.returns.entries.len() as u32 + 1)
+        };
+        f.switch_to_block(spill);
+        f.set_cold_block(spill);
+        r.fuel = left;
+        for (i, reg) in r.locals.iter_mut().enumerate() {
+            if !live.contains(i) {
+                reg.0 = Empty;
+            }
+        }
+        self.spill(f, r, ins.pc, ResumeKind::Poll(entry));
+        let reload = entry.is_some_and(|id| id != 0);
+        if let (true, Some((head, params))) = (reload, &header) {
+            let block = f.create_block();
+            self.returns.entries.push(block);
+            f.switch_to_block(block);
+            f.set_cold_block(block);
+            let mut args = vec![BlockArg::Value(
+                f.ins().iconst(I32, crate::jit::LOOP_BUDGET),
+            )];
+            for (i, &Reg(k, _)) in params.all().enumerate() {
+                if !matches!(k, Empty | Tail) {
+                    args.push(BlockArg::Value(read(f, self.slots, i, k).1));
+                }
+            }
+            f.ins().jump(*head, &args);
+        }
+        f.switch_to_block(pass);
+        r.fuel = fuel;
+        if reload && header.is_none() {
+            let kinds = r.all().map(|v| v.0).collect();
+            self.reload(f, r, kinds, true)?;
+            self.last_array = None;
+        }
         Some(())
     }
 }

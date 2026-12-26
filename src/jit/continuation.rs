@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) struct Point {
+    pub entry: u32,
     pub pc: usize,
     pub next: usize,
     pub kinds: Box<[Kind]>,

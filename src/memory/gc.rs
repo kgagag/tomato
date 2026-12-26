@@ -245,6 +245,15 @@ pub(crate) struct Roots {
     seen: std::cell::Cell<usize>,
 }
 
+// JIT 在安全点已经把寄存器写回临时槽。普通入口替换栈顶的旧局部变量，
+// 直接调用则多出一帧，调用者自己的引用和调用位置仍要保留。
+#[derive(Clone, Copy)]
+pub(crate) struct CompiledFrame<'a> {
+    pub refs: &'a [u32],
+    pub trace: u64,
+    pub direct: bool,
+}
+
 fn scan(stack: &[StackFrame], refs: &mut Vec<u32>) {
     for frame in stack {
         for slot in frame.local.iter().chain(&frame.op_stack) {
@@ -305,8 +314,19 @@ impl Roots {
         })
     }
 
-    fn snapshot(&self, stack: &[StackFrame]) -> Vec<u32> {
+    fn snapshot(&self, mut stack: &[StackFrame], compiled: Option<CompiledFrame>) -> Vec<u32> {
         let mut refs = self.temporary.clone();
+        if let Some(frame) = compiled {
+            if !frame.direct {
+                let (top, callers) = stack.split_last().unwrap();
+                stack = callers;
+                refs.extend_from_slice(&top.native_roots);
+                if top.throwable_id != 0 {
+                    refs.push(top.throwable_id);
+                }
+            }
+            refs.extend_from_slice(frame.refs);
+        }
         scan(stack, &mut refs);
         for caller in &self.callers {
             scan(caller, &mut refs);
@@ -314,17 +334,26 @@ impl Roots {
         refs
     }
 
-    // 只在自己的栈已经还原时响应，交完这一轮的根就继续执行。
+    pub(crate) fn needs_poll(&self) -> bool {
+        self.world.requested.load(Ordering::Acquire)
+            || self.world.handshake.load(Ordering::Acquire) != self.seen.get()
+    }
+
     pub(crate) fn poll(&self, stack: &[StackFrame]) {
+        self.poll_with(stack, None);
+    }
+
+    // 只在解释器栈已还原或机器码已提交引用映射时响应。
+    pub(crate) fn poll_with(&self, stack: &[StackFrame], compiled: Option<CompiledFrame>) {
         if self.world.requested.load(Ordering::Acquire) {
-            self.pause(stack, || ());
+            self.pause_with(stack, compiled, || ());
         }
         let epoch = self.world.handshake.load(Ordering::Acquire);
         if epoch == self.seen.get() {
             return;
         }
         let refs = if epoch.is_multiple_of(2) {
-            self.snapshot(stack)
+            self.snapshot(stack, compiled)
         } else {
             Vec::new()
         };
@@ -339,18 +368,34 @@ impl Roots {
     }
 
     pub fn pause<T>(&self, stack: &[StackFrame], wait: impl FnOnce() -> T) -> T {
-        let refs = self.snapshot(stack);
+        self.pause_with(stack, None, wait)
+    }
+
+    fn pause_with<T>(
+        &self,
+        stack: &[StackFrame],
+        compiled: Option<CompiledFrame>,
+        wait: impl FnOnce() -> T,
+    ) -> T {
+        let refs = self.snapshot(stack, compiled);
         // 已经阻塞的线程不能再响应采样请求，只保留每帧的类、方法和调用位置。
         let thread = stack.last().map_or(0, |f| f.thread_object);
-        let trace = stack
-            .iter()
-            .rev()
-            .chain(self.callers.iter().rev().flat_map(|s| s.iter().rev()))
-            .map(|f| {
-                ((f.class as u64) << 32)
-                    | ((f.method_id as u64) << 16)
-                    | f.instruction_pc as u16 as u64
-            })
+        let skip = usize::from(compiled.is_some_and(|f| !f.direct));
+        let trace = compiled
+            .map(|f| f.trace)
+            .into_iter()
+            .chain(
+                stack
+                    .iter()
+                    .rev()
+                    .skip(skip)
+                    .chain(self.callers.iter().rev().flat_map(|s| s.iter().rev()))
+                    .map(|f| {
+                        ((f.class as u64) << 32)
+                            | ((f.method_id as u64) << 16)
+                            | f.instruction_pc as u16 as u64
+                    }),
+            )
             .collect();
         {
             let mut state = self.world.state.lock().unwrap();
@@ -593,6 +638,38 @@ mod tests {
 
     fn frame() -> StackFrame {
         StackFrame::new(0, 2, 1, vec![], "run".into(), "()V".into(), "Worker".into())
+    }
+
+    #[test]
+    fn compiled_roots_replace_stale_locals_but_keep_callers_and_native_handles() {
+        let mut roots = Roots::default();
+        roots.temporary.push(1);
+        let mut stack = [frame(), frame()];
+        stack[0].local[0] = Reference(2);
+        stack[1].local[0] = Reference(3);
+        stack[1].op_stack.push(Reference(4));
+        stack[1].native_roots.push(5);
+        stack[1].throwable_id = 6;
+        for direct in [false, true] {
+            let mapped = CompiledFrame {
+                refs: &[7],
+                trace: 42,
+                direct,
+            };
+            let mut refs = roots.snapshot(&stack, Some(mapped));
+            refs.sort_unstable();
+            if direct {
+                assert_eq!(refs, [1, 2, 3, 4, 5, 6, 7]);
+            } else {
+                assert_eq!(refs, [1, 2, 5, 6, 7]);
+            }
+            roots.pause_with(&stack, Some(mapped), || {
+                let state = roots.world.state.lock().unwrap();
+                let parked = &state.parked[&thread::current().id()];
+                assert_eq!(parked.trace[0], 42);
+                assert_eq!(parked.trace.len(), stack.len() + usize::from(direct));
+            });
+        }
     }
 
     #[test]

@@ -1597,6 +1597,10 @@ fn translate(
     Ok((out.exits, out.operations, out.returns.points))
 }
 
+fn backward(i: &Instruction) -> bool {
+    i.dest.is_some_and(|x| x <= i.pc) || i.cases.iter().any(|&(_, x)| x <= i.pc)
+}
+
 fn emit_body(
     f: &mut FunctionBuilder,
     out: &mut Output,
@@ -1639,10 +1643,14 @@ fn emit_body(
     let mut fixed = Vec::new();
     // 重新进入机器码时，方法入口的 SSA 值已不可用。
     let can_resume = program.tiered && body.join.is_none() && out.recursive.is_none();
-    let has_resume = can_resume
+    let restart =
+        |i: &Instruction| osr && matches!(i.op, 0xa7 | 0xc8) && i.dest == Some(body.start);
+    // 只有从原入口重新执行的 OSR 才能保留入口处提前计算的数组地址。
+    let has_resume = (can_resume
         && instructions
             .iter()
-            .any(|i| matches!(i.op, 0xb6..=0xba | 0xc2 | 0xc3));
+            .any(|i| matches!(i.op, 0xb6..=0xba | 0xc2 | 0xc3)))
+        || (body.join.is_none() && instructions.iter().any(|i| backward(i) && !restart(i)));
     let mut written = Vec::new();
     if !labels.is_empty() && (!has_resume || loop_body) {
         written = last_writes(&instructions, r.locals.len())?;
@@ -1691,11 +1699,9 @@ fn emit_body(
         if !live {
             continue;
         }
-        if ins.dest.is_some_and(|x| x <= pc) || ins.cases.iter().any(|&(_, x)| x <= pc) {
+        if backward(ins) {
             backedge |= ins.dest == Some(body.start);
-            r.fuel = f.ins().iadd_imm(r.fuel, -1);
-            let ok = f.ins().icmp_imm(IntCC::NotEqual, r.fuel, 0);
-            out.guard(f, ok, &r, pc);
+            out.loop_poll(f, &mut r, ins, restart(ins), needed[pc - body.start])?;
         }
         match op {
             0 => {}

@@ -54,7 +54,7 @@ pub(super) fn adapter(
     Ok(ctx.compiled_code().ok_or("adapter")?.code_buffer().len())
 }
 
-fn helper(
+pub(super) fn helper(
     f: &mut FunctionBuilder,
     addr: usize,
     params: &[(cranelift_codegen::ir::Type, Value)],

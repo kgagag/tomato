@@ -40,7 +40,7 @@ const LOOP_BUDGET: i64 = 4096;
 
 type Entry = unsafe extern "C" fn(*mut u64, *mut Heap, *mut Runtime<'_>) -> i32;
 
-// 内联时没有真正创建 Java 栈帧。只有回退才需要这些信息。
+// 退出点的槽位映射。GC 只读 Ref，去优化按同一份类型表还原 Java 值。
 struct SavedFrame {
     pc: usize,
     instruction_pc: usize,
@@ -48,11 +48,44 @@ struct SavedFrame {
     callee: Option<MethodIndex>,
 }
 
+impl SavedFrame {
+    fn references(&self, slots: &[u64]) -> Vec<u32> {
+        self.kinds
+            .iter()
+            .zip(slots)
+            .filter_map(|(&k, &raw)| (k == Kind::Ref && raw != 0).then_some(raw as u32))
+            .collect()
+    }
+
+    fn poll(
+        &self,
+        heap: &Heap,
+        stack: &[StackFrame],
+        method: MethodIndex,
+        direct: bool,
+        slots: &[u64],
+    ) {
+        let refs = self.references(slots);
+        let trace = (u64::from(method.class_id) << 32)
+            | (u64::from(method.method_id) << 16)
+            | self.instruction_pc as u16 as u64;
+        heap.roots.poll_with(
+            stack,
+            Some(crate::memory::gc::CompiledFrame {
+                refs: &refs,
+                trace,
+                direct,
+            }),
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 enum ResumeKind {
     Guard,
     Unsupported,
     LoopEnd,
+    Poll(Option<u32>),
 }
 
 enum Exit {
@@ -638,7 +671,12 @@ fn enter(
     start: Start,
 ) -> Result<(), Throwable> {
     let (site, compiled, direct_args, resume) = match &start {
-        Start::Continue(addr) => (addr.site, &addr.code, None, addr.index + 1),
+        Start::Continue(addr) => (
+            addr.site,
+            &addr.code,
+            None,
+            addr.code.continuations[addr.index].entry,
+        ),
         _ => {
             let cached = &jit.cache[slot];
             let args = if let Start::Direct(n) = start {
@@ -675,17 +713,41 @@ fn enter(
     // 入口和每次直接调用都可能额外内联一层，留足恢复 Java 栈帧的空间。
     let room = crate::common::stack_frame::MAX_STACK_FRAMES - stack_depth;
     context.recursion_left = ((room - 1) / 2).min(32) as u32;
-    context.resume = resume as u32;
+    context.resume = resume;
+    if !matches!(start, Start::Continue(_)) {
+        context.tier = jit.cache[slot].tier.as_ref();
+    }
     context.methods = &jit.methods;
     context.cache = &jit.cache;
     // 每次跨方法调用都要给被内联的帧预留恢复空间。
     context.links_left =
         ((room + 1) / (MAX_INLINE_DEPTH + 1) - 1).min(if jit.tiered { MAX_LINKS } else { 4 });
-    // SAFETY: 编译时限制局部变量和栈深之和，入口按上述签名生成。当前线程持有模块的 Arc，退出机器码并恢复栈帧后才可暂停。
-    let exit = unsafe { (compiled.entry)(slots.as_mut_ptr(), heap, &mut context) };
+    let mut resumed = 0;
+    let exit = loop {
+        // SAFETY: 槽数在编译时检查。整个调用和暂停期间都持有模块的 Arc。
+        let id = unsafe { (compiled.entry)(slots.as_mut_ptr(), heap, &mut context) };
+        let Exit::Resume(frames, ResumeKind::Poll(Some(entry))) = &compiled.exits[id as usize]
+        else {
+            break id;
+        };
+        // 升级请求走原来的换代流程。多层机器码已分别保存现场，先统一去优化再交根。
+        if !context.safepoint || frames.len() != 1 || !context.pending.is_empty() {
+            break id;
+        }
+        frames[0].poll(heap, stack, site.method(), direct_args.is_some(), slots);
+        context.safepoint = false;
+        context.resume = *entry;
+        context.memory = heap.jit_memory();
+        context.map = heap.address_map.jit_pages();
+        context.count = heap.address_map.len();
+        resumed += 1;
+    };
     if let Some(stats) = &mut jit.stats {
         let mut stats = stats.lock().unwrap();
         stats.typed_calls += context.typed_calls;
+        stats.polls += context.polls;
+        stats.poll_resumes += resumed;
+        stats.poll_deopts += u64::from(context.safepoint);
         if jit.tiered {
             if let Some(cause) = context.missed {
                 *stats.misses.entry(cause).or_default() += 1;
@@ -775,6 +837,9 @@ fn enter(
             for call in context.pending.into_iter().rev() {
                 call.resume(stack, space)?;
             }
+            if context.safepoint {
+                heap.roots.poll(stack);
+            }
             Ok(())
         }
         Exit::Return(pc, op, kind) => {
@@ -809,6 +874,18 @@ mod tests {
     use super::*;
     use crate::classfile::class::Class;
     use crate::common::value::StackFrameValue;
+
+    #[test]
+    fn safepoint_map_ignores_null_numbers_and_unused_slots() {
+        use Kind::*;
+        let frame = SavedFrame {
+            pc: 10,
+            instruction_pc: 10,
+            kinds: vec![Ref, Int, Long, Tail, Float, Double, Tail, Empty, Ref, Ref],
+            callee: None,
+        };
+        assert_eq!(frame.references(&[8, 1, 2, 3, 4, 5, 6, 7, 0, 9]), [8, 9]);
+    }
 
     #[test]
     fn shared_code_table_reclaims_only_dead_entries_before_growth() {

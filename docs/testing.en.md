@@ -109,7 +109,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-**All 132 Rust tests passed** in the recorded run.
+**All 134 Rust tests passed** in the recorded run.
 
 - [Instruction checks](../tests/invalid_bytecode.rs) cover empty stacks, native arguments, uninitialized locals, overwritten wide slots, and incomplete switch tables.
 - [Class file parsing](../src/classloader/class_loader.rs) covers truncating a minimal class at every byte, invalid constant pool indices, and out-of-range exception tables.

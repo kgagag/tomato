@@ -33,6 +33,9 @@ pub(super) struct Runtime<'a> {
     pub promote: Option<usize>,
     pub space: &'a Metaspace,
     pub operations: &'a [Operation],
+    pub tier: Option<&'a super::tiered::Tier>,
+    pub polls: u64,
+    pub safepoint: bool,
 }
 
 impl<'a> Runtime<'a> {
@@ -57,8 +60,23 @@ impl<'a> Runtime<'a> {
             promote: None,
             space,
             operations,
+            tier: None,
+            polls: 0,
+            safepoint: false,
         }
     }
+}
+
+// 循环预算耗尽时只查询请求。此时父调用还可能持有堆地址，绝不能在这里暂停。
+pub(super) extern "C" fn poll(heap: &Heap, runtime: &mut Runtime<'_>) -> i32 {
+    runtime.polls += 1;
+    runtime.safepoint = heap.roots.needs_poll();
+    i32::from(
+        runtime.safepoint
+            || runtime
+                .tier
+                .is_some_and(|tier| tier.hot(super::LOOP_BUDGET as u32)),
+    )
 }
 
 // 缓存静态字段的存储位置，每次执行 getstatic 仍读当前值。

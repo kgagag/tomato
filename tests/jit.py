@@ -49,7 +49,7 @@ def main():
                         SOURCE.with_name("AllocationProbe.java"), SOURCE.with_name("BranchProbe.java"),
                         SOURCE.with_name("RecursionProbe.java"), SOURCE.with_name("CallProbe.java"),
                         SOURCE.with_name("OptimizationProbe.java"), SOURCE.with_name("InitProbe.java"),
-                        SOURCE.with_name("RetryProbe.java"),
+                        SOURCE.with_name("RetryProbe.java"), SOURCE.with_name("SafepointProbe.java"),
                         SOURCE.with_name("DirectCallProbe.java"), SOURCE.with_name("ExceptionProbe.java"),
                         SOURCE.with_name("TieredProbe.java"), SOURCE.with_name("GuardProbe.java"),
                         SOURCE.with_name("CollectionProbe.java"), SOURCE.with_name("ArrayTypeProbe.java")], check=True)
@@ -81,8 +81,8 @@ def main():
         snapshots = re.findall(r"\[jit-stats\] snapshot .* executions=(\d+)", stats.stderr)
         if not snapshots or list(map(int, snapshots)) != list(range(5000, counts["executions"] + 1, 5000)):
             raise SystemExit(f"Unexpected cumulative snapshots: {snapshots}")
-        if not counts["budget"] or not counts["loop_ends"]:
-            raise SystemExit("Expected both budget exits and completed loops")
+        if not counts["loop_ends"] or not re.search(r"safepoints polls=[1-9]", stats.stderr):
+            raise SystemExit("Expected compiled polling and completed loops")
         for detail in ("rejected synchronized JitProbe.locked", "executed method JitProbe.caught",
                        "guard idiv GenericProbe$Scale.divide(II)I pc=", "guard iastore HeapProbe.nested",
                        "unsupported invokevirtual", "JitProbe.once(I)V loop="):
@@ -119,6 +119,28 @@ def main():
                 raise SystemExit(f"Expected compiled return for HeapProbe.{name}, saw {heap}")
         print(f"JitProbe passed, {len(expected.splitlines())} outputs matched, "
               f"{len(hits) + len(library) + len(generic) + len(heap)} compiled entries executed")
+
+        subprocess.run(["jar", "cfe", jar, "SafepointProbe", *classes], cwd=temp, check=True)
+        for args in ((), ("direct",), ("nested",), ("osr",)):
+            expected = run("java", "-Xint", program_args=args).stdout
+            for mode in (("-Xjit",), ("-Xjit-tiered", "-Xjit-sync"), ("-Xjit-tiered",)):
+                result = run(vm, *mode, "-Xjit-threshold=3", "-Xjit-stats", "-Xmx8m",
+                             "-verbose:gc", program_args=args)
+                if result.stdout != expected:
+                    raise SystemExit(f"SafepointProbe output mismatch: {mode} {args}")
+                counts = check_stats(result.stderr)
+                report = re.search(r"safepoints polls=(\d+) resumed=(\d+) deoptimized=(\d+)", result.stderr)
+                if not report:
+                    raise SystemExit("Missing safepoint statistics")
+                polls, resumed, deoptimized = map(int, report.groups())
+                if not args:
+                    if polls < 2 or (mode == ("-Xjit",) and counts["budget"]):
+                        raise SystemExit("A long loop without requests should keep running in machine code")
+                elif gc_label not in result.stderr or not resumed:
+                    raise SystemExit(f"No compiled resumption after GC: {mode} {args}")
+                elif args == ("nested",) and mode == ("-Xjit",) and not deoptimized:
+                    raise SystemExit("Missing nested frame recovery at a safepoint")
+        print("SafepointProbe passed, long loops, GC roots, thread dumps and nested recovery verified")
 
         subprocess.run(["jar", "cfe", jar, "AllocationProbe", *classes], cwd=temp, check=True)
         expected = run("java", "-Xint")

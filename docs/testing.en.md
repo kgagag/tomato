@@ -2,6 +2,8 @@
 
 [Tomato](../README.en.md) · [简体中文](testing.md) | English
 
+[Batch verification](#batch-verification) · [Local results](#local-regression-results) · [CI](#reproducing-ci) · [Add a test](#adding-a-test) · [Compare with OpenJDK](#differential-testing-with-openjdk) · [Frameworks](#framework-checks)
+
 ## Batch verification
 
 Install the [build tools](../README.en.md#quick-start) and Python 3.8 or later. From the repository root, run
@@ -26,7 +28,7 @@ The [runner](../tests/run_all.py) builds the current sources into `target/releas
 | `netty`, `redis`, `lettuce`, `redisson` | TCP endpoints, codecs, Jedis interoperability and Netty-based Redis clients |
 | `boot`, `boot-nested`, `boot-redis`, `boot-nested-redis`, `boot-nested-lettuce` | Flat and nested Spring Boot JARs using local caching or a disposable Redis instance |
 
-Network tests require loopback ports. Full coverage requires [the Java 8 libraries](../README.en.md#using-a-full-java-8-runtime), a local `redis-server` executable and framework JARs. The runner uses cached framework JARs by default. Add `--download` to fetch missing ones. The Fastjson2 check only extracts a dependency from the RuoYi JAR.
+Network tests require loopback ports. Full coverage requires [the Java 8 libraries](usage.en.md#using-a-full-java-8-runtime), a local `redis-server` executable and framework JARs. The runner uses cached framework JARs by default. Add `--download` to fetch missing ones. The Fastjson2 check only extracts a dependency from the RuoYi JAR.
 
 ```sh
 ./test.sh --list
@@ -43,7 +45,7 @@ Network tests require loopback ports. Full coverage requires [the Java 8 librari
 | `./test.sh --only jdbc-transactions` | Writes, commit and rollback in a session-local temporary table on a dedicated test database |
 | `./test.sh --ruoyi-port 8090` | Check CAPTCHA responses from an existing local RuoYi instance without logging in |
 | `./test.sh --only ruoyi-startup --ruoyi-port 8091` | Start RuoYi with local configuration on a free port, time the login page and CAPTCHA, then stop the process |
-| `./test.sh --bench` | Basic, heap access and concurrent benchmarks plus [five comparison groups](../README.en.md#performance-overview) |
+| `./test.sh --bench` | Basic, heap access and concurrent benchmarks plus [five comparison groups](benchmarks.en.md#performance-overview) |
 
 To benchmark specific workloads, select groups by name. For example, `./test.sh --only bench-hashmap bench-collections` compares HashMap and other collections. Run `./test.sh --only bench-heap` to verify heap layouts and reuse, then compare two write strategies across three Rust test processes. See the [experiment notes](runtime-hardening.md) (in Chinese). The other groups are `bench-basic` (simple timings), `bench-concurrency` (throughput), `bench` (classic workloads and optional Gson), `bench-access` (access costs) and `bench-generic` (user-defined classes).
 
@@ -54,6 +56,41 @@ Failures allow subsequent groups to run and produce exit code 1 at the end. Miss
 Run `./test.sh --only classloader` to compare OpenJDK with the interpreter and both JIT modes. The [runner](../tests/classloader/run.py) compiles Java 8 bytecode and keeps the plugin off the application class path. The [eight groups](../tests/classloader/LoaderProbe.java) cover parent-first and child-first delegation, reflection and static state, linkage constraints, failed initialization, six concurrent callers, arrays, direct buffers and `URLClassLoader`. The runner also checks for Full GC and compiled execution of all three definitions of the same method.
 
 Run `./test.sh --only netty` to exercise [Netty 4.1.109.Final](../tests/frameworks/NettyChecks.java) on OpenJDK and all three Tomato modes. The nine cases include client and server checks against plain sockets, multiple connections and a `duplex` test that runs both Netty endpoints in the same VM and verifies a UTF-8 echo across two buffers.
+
+### Local regression results
+
+All 28 groups passed locally with `./test.sh --tomato target/release/tomato` using an existing release build. The table combines that run and subsequent focused checks. The groups overlap, so count them separately.
+
+| Rerun | Local results and coverage |
+| --- | --- |
+| `./test.sh --only rust rust-release` | 139 Rust tests passed in each of the debug and release builds |
+| `./test.sh --only java` | 1,565 checks in `Test` and 148 in `Test0`. The [standalone runner](../tests/test_reports.py) checks 207 programs by default. The batch run includes six loopback programs for a total of 213 |
+| `./test.sh --only diff` | [OpenJDK comparison](#differential-testing-with-openjdk) matched 2,413 base cases plus 5 Gson and 13 Spring IoC cases available locally, for 2,431 in total. Requires the full Java 8 libraries |
+| `./test.sh --only classloader` | [Eight checks](../tests/classloader/LoaderProbe.java) matched OpenJDK in interpreter, JIT and tiered JIT modes, covering delegation, isolation of identically named classes and concurrent loading |
+| `./test.sh --only concurrency` | 12 combinations of thread count and execution mode, six reference runs and 18 runs covering the [Java Memory Model and class initialization](testing.en.md) passed |
+| `./test.sh --only concurrent-gc` | 51 runs passed across the three modes, covering memory visibility, class initialization, [cross-thread reference transfers](../tests/concurrency/ConcurrentGcProbe.java), split arrays, recovery after heap exhaustion, reference queues and direct buffers |
+
+[The JIT suite](../tests/jit.py) compares 227 lines of JitProbe output and checks that compiled code ran. [TieredProbe](../tests/jit/TieredProbe.java) checks calls between methods, GC, exceptions and cache eviction. [CollectionProbe](../tests/jit/CollectionProbe.java) covers virtual dispatch, synchronized calls, resizing and on-stack replacement.
+
+### Reproducing CI
+
+[Tomato CI](../.github/workflows/ci.yml) uses Corretto 8 for runtime libraries and JDK 17 for compilation and comparison. It checks class loading and JIT execution with both collectors. To reproduce the checks locally, install Python 3 and the [build tools](../README.en.md#quick-start), point `TOMATO_JAVA8_HOME` at a full JDK 8 installation, and keep JDK 17 on the path for `java` and `javac`.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+./build.sh
+python3 tests/test_reports.py
+python3 tests/unsafe.py
+python3 tests/jit.py
+python3 tests/concurrency/run.py --tomato bin/tomato --rounds 0
+cargo build --locked --release --bin tomato
+./test.sh --tomato target/release/tomato --only diff classloader concurrent-gc
+python3 -B tests/classloader/run.py --tomato target/release/tomato --concurrent-gc
+python3 -B tests/jit.py --tomato target/release/tomato --concurrent-gc
+git status --short
+```
 
 ## Running and adding regression tests
 
@@ -76,7 +113,7 @@ The recorded run produced **1,565 results, 1,565 passed, 0 failed**. A class nam
 - [TypeMatrixTest](../jre/src/tomato/test/TypeMatrixTest.java) checks 14 values against 14 target types for 196 results.
 - [ReflectArrayMatrixTest](../jre/src/tomato/test/ReflectArrayMatrixTest.java) combines 16 element types with 25 dimension sets, including zero and negative lengths and elements that are themselves arrays.
 
-[ObjectStreamTest](../jre/src/tomato/test/ObjectStreamTest.java) checks Java serialization with an explicit `serialVersionUID`, superclass constructors, transient fields, reference identity, cycles, collections, stream resets, and invalid headers. Run it with `./bin/tomato tomato/test/ObjectStreamTest`. The bundled Windows runtime lacks the SHA provider used to compute default serial version IDs. Use the [full Java 8 libraries](../README.en.md#using-a-full-java-8-runtime) for the array and default ID checks below.
+[ObjectStreamTest](../jre/src/tomato/test/ObjectStreamTest.java) checks Java serialization with an explicit `serialVersionUID`, superclass constructors, transient fields, reference identity, cycles, collections, stream resets, and invalid headers. Run it with `./bin/tomato tomato/test/ObjectStreamTest`. The bundled Windows runtime lacks the SHA provider used to compute default serial version IDs. Use the [full Java 8 libraries](usage.en.md#using-a-full-java-8-runtime) for the array and default ID checks below.
 
 [JdkRuntimeTest](../jre/src/tomato/test/JdkRuntimeTest.java) covers inherited thread-local variables, two threads calling `ConcurrentHashMap.merge`, `Random.ints`, UTF-16BE encoding, widening conversions in reflective array access, and wrapping constructor exceptions.
 
@@ -166,7 +203,7 @@ python3 -B tests/jit.py --concurrent-gc --tomato bin/tomato
 
 ## Differential testing with OpenJDK
 
-Run [tests/differential.py](../tests/differential.py) from the project root with Python 3, Cargo, and a JDK. The reference runs used OpenJDK 17. Install the [matching Java 8 libraries](../README.en.md#using-a-full-java-8-runtime) first. The script prefers `TOMATO_JAVA8_HOME` and falls back to the Java 8 libraries in `bin/lib/`.
+Run [tests/differential.py](../tests/differential.py) from the project root with Python 3, Cargo, and a JDK. The reference runs used OpenJDK 17. Install the [matching Java 8 libraries](usage.en.md#using-a-full-java-8-runtime) first. The script prefers `TOMATO_JAVA8_HOME` and falls back to the Java 8 libraries in `bin/lib/`.
 
 ```sh
 python3 tests/differential.py
@@ -213,7 +250,7 @@ python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/
 
 ### Rerunning the 25 framework checks
 
-Install the [full Java 8 libraries](../README.en.md#using-a-full-java-8-runtime) first. JCE requires a cryptography provider. Apache HttpClient and OkHttp initialize TLS components even for plain HTTP requests. Run the following commands from the project root.
+Install the [full Java 8 libraries](usage.en.md#using-a-full-java-8-runtime) first. JCE requires a cryptography provider. Apache HttpClient and OkHttp initialize TLS components even for plain HTTP requests. Run the following commands from the project root.
 
 ```sh
 cargo build --release --locked --bin tomato
@@ -236,7 +273,7 @@ cargo build --release --locked --bin tomato
 python3 -B tests/frameworks/redis_check.py --download
 ```
 
-[RedisChecks](../tests/frameworks/RedisChecks.java) covers 16 cases. Eight check ping, strings, expiration, hashes, EXEC, DISCARD, WATCH and serialized objects exchanged between the two VMs. Eight exercise connection reuse, transaction cleanup, JMX registration, waiting, reconnection, close, timeout and recovery. JMX coverage is limited to registration and removal. Reading pool attributes through JMX still fails. TLS and clustering are untested. Omit `--download` with cached dependencies. For the integrated test see [Spring Boot with Redis](../README.en.md#spring-boot-with-redis).
+[RedisChecks](../tests/frameworks/RedisChecks.java) covers 16 cases. Eight check ping, strings, expiration, hashes, EXEC, DISCARD, WATCH and serialized objects exchanged between the two VMs. Eight exercise connection reuse, transaction cleanup, JMX registration, waiting, reconnection, close, timeout and recovery. JMX coverage is limited to registration and removal. Reading pool attributes through JMX still fails. TLS and clustering are untested. Omit `--download` with cached dependencies. For the integrated test see [Spring Boot with Redis](web.en.md#spring-boot-with-redis).
 
 ### Lettuce and Redisson
 
@@ -293,4 +330,4 @@ python3 tests/differential.py --spring target/spring-5.3.39
 
 The script adds the Spring classes and `META-INF/spring.factories` to a temporary `tomato-tests.jar`, leaving `bin/` untouched. The message `SpringProbe: 13 matched` means all 13 results matched OpenJDK. The total is **2,426 checks** with the default suite or **2,431** when you also pass `--gson`.
 
-Generated proxies are registered under their defining loaders. Spring uses CGLIB to enhance the default `@Configuration` class. Calling an `@Bean` method directly on the configuration object still returns the container's singleton. These 13 tests cover IoC only. General AOP remains untested. See [Spring Boot Web](../README.en.md#spring-boot-web) for component scanning and web startup. A separate non-web application also read `application.properties` and ran a `CommandLineRunner`.
+Generated proxies are registered under their defining loaders. Spring uses CGLIB to enhance the default `@Configuration` class. Calling an `@Bean` method directly on the configuration object still returns the container's singleton. These 13 tests cover IoC only. General AOP remains untested. See [Spring Boot Web](web.en.md#spring-boot-web) for component scanning and web startup. A separate non-web application also read `application.properties` and ran a `CommandLineRunner`.

@@ -6,7 +6,7 @@
 
 [Redis 和 Jedis](../../docs/testing.md#redis-和-jedis) 的 16 项测试由 [redis_check.py](redis_check.py) 启动独立的临时 Redis，包含连接池和两个虚拟机互读 Java 序列化对象。
 
-[Spring Boot Web 测试](../../README.md#运行-spring-boot-web) 由 [boot.py](boot.py) 单独运行。默认每个虚拟机各跑 13 项，覆盖 JSON 订单、异常处理、缓存与应用关闭。用 `--nested` 测试 Spring Boot 2 的原始嵌套 JAR 布局。加 `--redis` 使用 Jedis，加 `--lettuce` 使用 Lettuce。两种配置都通过 Spring Data Redis 验证两端互读订单、缓存命中和失效，共 38 项。
+[Spring Boot Web 测试](../../docs/web.md#运行-spring-boot-web) 由 [boot.py](boot.py) 单独运行。默认每个虚拟机各跑 13 项，覆盖 JSON 订单、异常处理、缓存与应用关闭。用 `--nested` 测试 Spring Boot 2 的原始嵌套 JAR 布局。加 `--redis` 使用 Jedis，加 `--lettuce` 使用 Lettuce。两种配置都通过 Spring Data Redis 验证两端互读订单、缓存命中和失效，共 38 项。
 
 [Redis 客户端测试](redis_netty.py) 分别打包 [Lettuce](LettuceChecks.java) 和 [Redisson](RedissonChecks.java)，使用独立的临时 Redis。执行 `./test.sh --only lettuce redisson boot-nested-lettuce` 可同时复查客户端和 Spring Boot 集成。
 
@@ -101,7 +101,7 @@ Excel 组默认每个进程限时 120 秒，其他组为 30 秒。可用 `--time
 | BouncySHA256 | Bouncy Castle 计算 SHA-256 | 通过 |
 | CodecSHA256 | Commons Codec 1.16.0 计算相同输入的 SHA-256 | 通过 |
 
-测试脚本从 `bin/lib/` 复制已安装的可选 JCE 文件，配置见[构建说明](../../README.md#为什么有两个-jar)。缺少它们时，JceAES 和 HutoolAES 会分别找不到 `Cipher` 和 `SecretKeySpec`。
+测试脚本从 `bin/lib/` 复制已安装的可选 JCE 文件，配置见[构建说明](../../docs/usage.md#完整的-java-8-类库)。缺少它们时，JceAES 和 HutoolAES 会分别找不到 `Cipher` 和 `SecretKeySpec`。
 
 AES 固定密钥及单分组模式只用于对照测试。摘要用例单独计数。
 

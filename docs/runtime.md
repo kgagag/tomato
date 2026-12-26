@@ -2,6 +2,8 @@
 
 [Tomato](../README.md) · 简体中文 | [English](runtime.en.md)
 
+[异常](#跟踪一次异常跳转) · [堆与类加载](#运行时怎么组织) · [Lambda](#跟踪一次-lambda-调用) · [线程](#运行多线程示例) · [JMM](#java-内存模型与对象终结) · [HTTP](#在本机验证-http) · [Full GC](#full-gc) · [并发 GC](#并发-gc)
+
 按[快速运行](../README.md#快速运行)完成构建后，在项目根目录执行本文命令。
 
 ## 跟踪一次异常跳转
@@ -80,6 +82,10 @@ JavaThread B → 栈 B、Vm B ─┘
 ```
 
 两个线程可以同时读写不同对象。静态字段各有一把锁。每个[类](../src/runtime/classes.rs)单独记录初始化状态和正在执行初始化的线程。该线程递归访问本类可以继续执行，其他需要初始化该类的线程会等待结果。Java 的 `synchronized` 由[对象监视器](../src/runtime/threads.rs)实现。
+
+### 对象和字段放在哪里？
+
+我第一次用 C 写 JVM 时，没处理好指针和内存管理，最后写崩了。换成 Rust 后，我先用 `HashMap` 模拟堆。后来嫌它慢，就自己管理对象地址和字段偏移。
 
 以 `obj.value = 42` 为例，`putfield` 需要分别确定写入哪个对象，以及写入对象内的哪一个字段。
 
@@ -217,6 +223,22 @@ python3 -B tests/thread_demos.py
 `synchronized native` 实例方法锁住接收者，静态方法锁住声明类的 `Class` 对象。等待监视器前，线程先向 GC 登记引用。正常返回或抛异常时，Tomato 释放本次调用取得的那一层锁。[SynchronizedNativeTest](../jre/src/tomato/test/SynchronizedNativeTest.java) 通过两个线程竞争同一把锁，检查实例锁、类锁和重入时的异常释放。
 
 `Thread.getStackTrace()` 和 `Thread.getAllStackTraces()` 复用 GC 安全点。线程阻塞时会记录各 Java 栈帧的类、方法和字节码位置。请求调用栈时，虚拟机暂停线程并复制这些记录，等线程恢复后再创建 `StackTraceElement` 数组。采集调用栈本身不会触发回收。
+
+## Java 内存模型与对象终结
+
+[MemoryModelProbe](../tests/concurrency/MemoryModelProbe.java) 用两个线程收发消息。发送方先写普通字段 `payload`，再写 `volatile` 字段 `sequence`。接收方读到本轮序号时，就能看到发送方在发布序号前写入的数据。读完后，接收方写回 `ack`，发送方等到确认才会覆盖这条消息。
+
+[SynchronizationProbe](../tests/concurrency/SynchronizationProbe.java) 检查了一个容易写错的时序。线程在 `wait()` 中被中断，另一线程仍持有对象锁。等待线程在重新拿到锁之前应保留中断标志，拿回锁并恢复原来的重入次数后，才清除标志并抛出 `InterruptedException`。
+
+对象终结也涉及跨线程可见性。两种 GC 都通过 JDK 8 的引用队列把对象交给 `Finalizer` 线程，保证它能看到构造器写入的内容。[FinalizationProbe](../tests/concurrency/FinalizationProbe.java) 暂时阻塞终结线程，让两个互相引用的对象排队，连续触发三次 GC，再检查对象是否完整。另一个对象在 `finalize()` 中把自己保存到静态字段，复活后再次失去引用也只会被自动终结一次。JVM 退出前不保证执行完所有回调。
+
+在项目根目录复测并发、两种 GC、Unsafe 和 JIT 相关路径。
+
+```sh
+./test.sh --only concurrency concurrent-gc unsafe jit
+```
+
+常规回归覆盖 6 个程序、3 种执行模式（解释器、普通 JIT、分层 JIT）和 2 种 GC，共 36 次运行。另一次 macOS arm64 本机复测使用 4 MiB 堆，覆盖 26 个场景，含同步和异步分层编译，累计 **960 次运行**的断言结果与 OpenJDK 一致。[验证范围](runtime-hardening.md#验证范围)列出了各程序的检查项。这些测试无法穷尽线程交错和 JMM 的全部因果性条件。
 
 ## 在本机验证 HTTP
 

@@ -2,9 +2,125 @@
 
 [Tomato](../README.en.md) · [简体中文](benchmarks.md) | English
 
+[Memory](#memory-use-for-one-million-objects) · [GC](#worker-progress-during-gc) · [JIT vs. OpenJDK](#single-threaded-jit-performance-against-openjdk) · [Run benchmarks](#running-the-benchmarks) · [Earlier results](#earlier-interpreter-benchmarks)
+
 Run commands from the project root after the [quick start](../README.en.md#quick-start).
 
-## Benchmarks
+## Performance overview
+
+### Memory use for one million objects
+
+[Users.java](../tests/benchmark/Users.java) keeps a million `User` instances in one array, calls `System.gc()` and checks every field. With a **32 MiB heap**, revision `9293c523` threw `OutOfMemoryError`. The compact layout produced the expected sum of `3499996500000` in three configurations, using the default interpreter, the regular JIT and the tiered JIT with concurrent GC.
+
+Each `User` holds two `int` fields, one `long` and a reference to a shared string. The ordinary object header shrank from 8 to 4 bytes. The [class loader](../src/classloader/class_loader.rs) places one `int` after the header so the `long` starts at offset 8. This [instance layout](runtime.en.md#runtime-organization) needs no padding. Objects still start on 8-byte boundaries, so other field combinations may leave gaps. Reference array headers shrank from 12 to 8 bytes, matching primitive array headers.
+
+| Metric | Revision `9293c523` | Compact layout | Reduction |
+| --- | ---: | ---: | ---: |
+| One `User` | 32 B | 24 B | 25% |
+| Java heap after Full GC | 34.47 MiB | 26.83 MiB | 22.1% |
+| Peak process resident memory (RSS) | 105.59 MiB | 74.61 MiB | 29.3% |
+
+Both versions could finish with `-Xmx512m`, so the table uses that limit. The measurements are medians of five runs per version, alternating release builds on macOS arm64 with the default interpreter and Full GC. Median process CPU time changed from 1.939 s to 1.962 s for this workload.
+
+Peak RSS includes memory outside the Java heap. The [address table](../src/runtime/heap/address_map.rs) now allocates pages on demand and uses 4 bytes per entry, down from 8. The [width bitmap](../src/memory/bitmap.rs) uses one bit per 8 bytes of heap, down from one byte.
+
+Run the 32 MiB case from the project root. Change the limit to `-Xmx512m` to compare heap usage after Full GC with the table.
+
+```sh
+cargo build --locked --release --bin tomato
+mkdir -p target/users
+javac --release 8 -d target/users tests/benchmark/Users.java
+jar cfe target/users.jar Users -C target/users .
+./target/release/tomato -Xmx32m -verbose:gc -jar target/users.jar
+```
+
+### Execution engine and JAR index memory use
+
+Tomato [allocates resolution caches on demand](../src/classfile/class.rs). Stack frames for the same method share its body. Threads reading the same JAR [share a read-only directory index](../src/classloader/zip_reader.rs) while keeping separate read positions and buffers.
+
+The Spring Boot 2.7.18 [BootChecks](../tests/frameworks/BootChecks.java) sample ran on macOS arm64 with `-Xjit-tiered -Xmx128m`. After one warmup per build, the two builds alternated for six launches each. The table shows medians. Peak RSS measures resident memory for the entire process.
+
+| Metric | Before (`1ebbf6f1`) | After (`2eb41a1b`) |
+| --- | ---: | ---: |
+| Peak RSS | 408.77 MiB | 305.59 MiB |
+| Startup time reported by Spring Boot | 3.928 s | 3.899 s |
+
+Peak RSS fell **25.2%** for this sample. Startup time was about the same. See the [separate RuoYi measurements](web.en.md#startup-and-the-first-captcha) for startup and request latency.
+
+### Worker progress during GC
+
+```sh
+./test.sh --only concurrent-gc bench-gc
+```
+
+The first group checks correctness. The second runs [the same Java program](../tests/concurrency/GcLatency.java) with each collector. It keeps 120,000 `int[1]` arrays alive on a 32 MiB heap. The main thread calls `System.gc()` 20 times while a worker records the longest gap between successive calls to `System.nanoTime()`.
+
+| Metric (median of five runs) | Full GC | Concurrent GC |
+| --- | ---: | ---: |
+| Longest gap between worker samples per run | 2.728 ms | 0.032 ms |
+| Observation window for 20 collections | 51.140 ms | 18.946 ms |
+
+The [script](../tests/concurrency/run.py) warmed up each collector once and alternated launch order on macOS arm64 with a release build and `-Xjit-tiered -Xjit-threshold=32`. Sample gaps include OS scheduling and clock overhead. They cannot establish a GC pause bound or predict HTTP latency.
+
+**Concurrent collection has a cost.** In a separate run of the 10 [general benchmarks](../tests/benchmark/Compare.java) including [Gson](../tests/benchmark/GsonBench.java), only the collector changed. Both modes used the same bytecode and `-Xjit-tiered -Xmx64m`. We alternated launch order across seven processes per collector. Each process took seven samples. The table shows four cases in microseconds per batch, using the median of the seven process medians.
+
+| Work per batch | Full GC | Concurrent GC | Time change |
+| --- | ---: | ---: | ---: |
+| 100,000 arithmetic steps | 96.57 | 96.68 | +0.11% |
+| Allocate 10,000 objects and read fields | 225.13 | 268.34 | +19.19% |
+| Append 500 records with `StringBuilder` and hash the result | 62.13 | 59.94 | −3.51% |
+| Parse 20 JSON objects with Gson | 92.20 | 108.55 | +17.73% |
+
+With concurrent GC, the seven Gson process medians ranged from 96.81 to 212.85 µs. One allocation run reached 1,056.63 µs. For allocation-heavy workloads, measure both worker delays and the time to finish a fixed amount of work.
+
+### Single-threaded JIT performance against OpenJDK
+
+**Checksums matched across all 54 cases in the earlier comparison.** These figures exclude the four field write and update cases added later to [AccessCost](../tests/benchmark/AccessCost.java). The geometric mean of the per-case Tomato to OpenJDK time ratios was **10.51×** for the regular JIT and **10.37×** for the tiered JIT. The geometric mean of tiered JIT batch times was effectively unchanged, down 0.03% from the previous standard run saved before the concurrent collector was added. Both runs used the default Full GC.
+
+The table shows 18 cases in **microseconds per batch**. Lower is better. The last column divides tiered JIT time by OpenJDK time before rounding. Each collection benchmark uses one thread, including the `ConcurrentHashMap` cases.
+
+| Work per batch | `-Xjit` | `-Xjit-tiered` | OpenJDK 17 | Tiered JIT / JDK |
+| --- | ---: | ---: | ---: | ---: |
+| `ArrayList` iteration | 8.45 | 9.11 | 2.95 | 3.09× |
+| `ArrayList.get`, shuffled indices | 20.77 | 22.19 | 3.00 | 7.40× |
+| `ArrayList.add` with growth | 46.07 | 50.60 | 5.17 | 9.80× |
+| `HashMap.put`, 4,096 integer keys | 301.07 | 241.03 | 28.01 | 8.61× |
+| 100,000 arithmetic steps | 102.48 | 96.36 | 48.34 | 1.99× |
+| 100,000 static calls | 98.53 | 95.37 | 48.93 | 1.95× |
+| Recursive `fib(20)` | 40.94 | 40.57 | 8.75 | 4.64× |
+| Sum 65,536 integers | 34.45 | 34.57 | 15.66 | 2.21× |
+| Copy 65,536 integers in 64 chunks | 16.41 | 15.39 | 4.84 | 3.18× |
+| Copy, sort and hash 2,048 integers | 71.47 | 72.41 | 18.57 | 3.90× |
+| Allocate 10,000 objects and read fields | 225.96 | 227.35 | 38.41 | 5.92× |
+| Append 500 records with `StringBuilder` and hash the result | 39.17 | 58.59 | 4.56 | 12.85× |
+| Parse 20 JSON objects with Gson | 90.06 | 93.32 | 7.60 | 12.28× |
+| 4,096 `HashMap.get` calls with 1,024 string keys | 118.48 | 112.73 | 6.03 | 18.68× |
+| `HashMap.get`, 4,096 distinct string keys | 108.42 | 106.80 | 8.36 | 12.78× |
+| Custom linked lookup `find4096` | 44.06 | 50.71 | 3.87 | 13.12× |
+| `HashMap.put`, 4,096 distinct string keys with growth | 336.18 | 322.37 | 29.59 | 10.89× |
+| `ConcurrentHashMap.put`, 4,096 integer keys | 4000.19 | 3745.62 | 87.15 | 42.98× |
+
+The [tiered JIT](usage.en.md#running-with-the-jit) took about 20% less time than the regular JIT for `HashMap.put` with integer keys and about 50% more for string building. These figures cover warmed-up execution. See the [RuoYi measurements](web.en.md#startup-and-the-first-captcha) for startup and first-request latency.
+
+### Running the benchmarks
+
+This command builds a release binary and measures basic operations, GC latency, concurrent updates and five groups of single-threaded tasks. Install Gson 2.9.0 locally to include the JSON case or append `--download` to fetch missing dependencies.
+
+```sh
+./test.sh --only bench-basic bench-gc bench-concurrency bench \
+  bench-hashmap bench-access bench-generic bench-collections
+```
+
+The [comparison script](../tests/benchmark/compare.py) runs the same Java 8 bytecode with a 64 MiB heap. Tomato uses Java 8 libraries and OpenJDK 17.0.19 uses its own libraries. Launch order rotates across Tomato's interpreter, regular JIT and tiered JIT, and OpenJDK's interpreter and default mode. For each case and mode the script launches three processes. Each warms up for at least 350 ms and takes seven samples. The result is the median of the three process medians.
+
+- The 10 [general cases](../tests/benchmark/Compare.java) cover arithmetic, calls, recursion, arrays, objects, strings, collections and [Gson parsing](../tests/benchmark/GsonBench.java).
+- The [string-key HashMap suite](../tests/benchmark/HashMapBench.java) measures 4,096 lookups, inserts with default or preset capacity, and replacements in separate batches. Keys have cached hashes and values are preboxed. Timing includes initial bucket allocation. Readback checks follow the timed section.
+- The [access benchmark](../tests/benchmark/AccessCost.java) compares local, field, getter and array reads, plus ordinary and `volatile` field updates. [Custom classes](../tests/benchmark/GenericBench.java) exercise linked lookups, buffer writes and interface calls.
+- The [collections suite](../tests/benchmark/CollectionsBench.java) covers 33 operations on 14 implementations. Each runs in a separate JVM with 4,096 preboxed integers. Inserts include resizing, half the set queries hit, and each queue batch includes 4,096 enqueues and 4,096 dequeues.
+
+For `ArrayList` alone, run `python3 -B tests/benchmark/compare.py --tiered --collections ArrayList`. The `TomatoJIT` and `TieredJIT` columns show the regular and tiered JITs. Multiply the reported milliseconds by 1,000 for microseconds. Raw samples go to `target/benchmark*-tiered.csv`. To compare builds, run each saved binary with `--tomato` and copy the CSV files after each run to avoid overwriting them. See [earlier benchmarks](#earlier-interpreter-benchmarks) for interpreter results.
+
+## Earlier interpreter benchmarks
 
 Between `4fd3a095` and `ea518743`, Tomato achieved a **2.23× geometric mean speedup** over ten single-threaded workloads. Array copying improved by 13.33×. Excluding that workload, the geometric mean speedup was **1.83×** over the other nine. Startup is measured separately.
 

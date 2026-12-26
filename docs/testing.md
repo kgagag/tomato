@@ -2,6 +2,8 @@
 
 [Tomato](../README.md) · 简体中文 | [English](testing.en.md)
 
+[批量验证](#批量验证) · [本地结果](#本地回归结果) · [复现 CI](#复现-ci) · [新增用例](#新增用例) · [OpenJDK 差分](#与-openjdk-做差分测试) · [框架测试](#框架测试)
+
 ## 批量验证
 
 准备好[构建工具](../README.md#快速运行)和 Python 3.8 以上版本，在项目根目录运行一次命令。
@@ -26,7 +28,7 @@
 | `netty`、`redis`、`lettuce`、`redisson` | Netty 缓冲区、编解码、TCP 双端、Jedis 互操作和基于 Netty 的 Redis 客户端 |
 | `boot`、`boot-nested`、`boot-redis`、`boot-nested-redis`、`boot-nested-lettuce` | Spring Boot 普通包和嵌套包，分别验证本地缓存及临时 Redis |
 
-网络用例需要监听回环端口。完整覆盖需要[配套的 Java 8 类库](../README.md#为什么有两个-jar)、本机 `redis-server` 和框架依赖。框架默认从本机缓存读取，加 `--download` 可下载缺失的 JAR。Redis 测试使用临时实例。Fastjson2 测试只读取若依包里的依赖。
+网络用例需要监听回环端口。完整覆盖需要[配套的 Java 8 类库](usage.md#完整的-java-8-类库)、本机 `redis-server` 和框架依赖。框架默认从本机缓存读取，加 `--download` 可下载缺失的 JAR。Redis 测试使用临时实例。Fastjson2 测试只读取若依包里的依赖。
 
 ```sh
 ./test.sh --list
@@ -44,7 +46,7 @@
 | `./test.sh --only jdbc-transactions` | 在专用测试库中使用会话临时表验证写入、提交和回滚 |
 | `./test.sh --ruoyi-port 8090` | 追加已运行的本机若依验证码检查，不提交登录表单 |
 | `./test.sh --only ruoyi-startup --ruoyi-port 8091` | 使用本地配置及空闲端口启动若依，测量登录页和验证码，随后关闭该进程 |
-| `./test.sh --bench` | 追加基础计时、堆访问、并发和[五组性能对比](../README.md#性能概览)，用 `--list` 查看单组名称 |
+| `./test.sh --bench` | 追加基础计时、堆访问、并发和[五组性能对比](benchmarks.md#性能概览)，用 `--list` 查看单组名称 |
 
 只测性能时，用 `--only` 选择分组。比如 `./test.sh --only bench-hashmap bench-collections` 只比较 HashMap 和其他集合。堆访问实验使用 `./test.sh --only bench-heap`，先验证堆布局和回收复用，再用三个独立的 Rust 测试进程比较两种写入方式。详见[实验说明](runtime-hardening.md)。其余分组为 `bench-basic`（基础计时）、`bench-concurrency`（并发吞吐）、`bench`（经典场景及可选 Gson）、`bench-access`（访问开销）和 `bench-generic`（自定义类）。
 
@@ -55,6 +57,41 @@
 运行 `./test.sh --only classloader` 单独验证[加载器](../tests/classloader/run.py)。脚本编译 Java 8 字节码，把应用和插件分开放置，再对照 OpenJDK 与 Tomato 的解释、JIT 和分层 JIT 模式。[8 组检查](../tests/classloader/LoaderProbe.java) 覆盖父优先和子优先、反射和静态字段、跨加载器链接、初始化失败隔离、6 个线程同时加载、数组、直接缓冲区和 `URLClassLoader`。脚本还核对 Full GC 日志和三份同名方法的机器码执行记录。
 
 运行 `./test.sh --only netty` 可在 OpenJDK 和 Tomato 的三种模式下验证 [Netty 4.1.109.Final](../tests/frameworks/NettyChecks.java)。共 9 个场景，包括用普通套接字分别验证客户端与服务端、多连接收发，以及 `duplex` 双端测试。双端测试在同一台虚拟机内启动 Netty 客户端和服务端，分两个缓冲区发送 UTF-8 文本并核对回传内容。
+
+### 本地回归结果
+
+本地使用已构建的 release 版运行 `./test.sh --tomato target/release/tomato`，28 组全部通过。下表汇总完整回归和后续专项复测的结果。各组有重叠，检查数量不能直接相加。
+
+| 复测命令 | 本地结果与范围 |
+| --- | --- |
+| `./test.sh --only rust rust-release` | 调试版和发布版各通过 139 项 Rust 测试 |
+| `./test.sh --only java` | `Test` 通过 1,565 项，`Test0` 通过 148 项。[独立程序](../tests/test_reports.py)默认检查 207 个，批量脚本加上 6 个本机网络程序，共 213 个 |
+| `./test.sh --only diff` | [OpenJDK 差分](#与-openjdk-做差分测试)基础 2,413 项，本机另有 Gson 5 项、Spring IoC 13 项，共 2,431 项结果一致。需要完整的 Java 8 类库 |
+| `./test.sh --only classloader` | [8 项检查](../tests/classloader/LoaderProbe.java)在解释器、普通 JIT 和分层 JIT 下均与 OpenJDK 一致，覆盖父子委派、同名类隔离和并发加载 |
+| `./test.sh --only concurrency` | 12 种线程数与执行模式组合、6 次引用测试、18 次[内存模型与类初始化测试](runtime-hardening.md#验证范围)通过 |
+| `./test.sh --only concurrent-gc` | 三种执行模式共通过 51 次运行，覆盖内存可见性、类初始化、[跨线程传递引用](../tests/concurrency/ConcurrentGcProbe.java)、跨块数组、堆耗尽后恢复、引用队列和直接缓冲区 |
+
+[JIT 专项测试](../tests/jit.py)核对 JitProbe 的 227 行输出，并检查机器码确实执行过。[分层编译测试](../tests/jit/TieredProbe.java)检查跨方法调用、GC、异常和缓存淘汰。[集合测试](../tests/jit/CollectionProbe.java)覆盖虚方法分派、同步调用、扩容和循环中途切换到机器码。
+
+### 复现 CI
+
+[Tomato CI](../.github/workflows/ci.yml) 用 Corretto 8 提供运行库，用 JDK 17 编译并做差分对照。它还在两种 GC 下验证类加载和 JIT。要在本机复现，请准备 Python 3 和[构建工具](../README.md#快速运行)，将 `TOMATO_JAVA8_HOME` 指向完整的 JDK 8 目录，确保 `java` 和 `javac` 使用 JDK 17。
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+./build.sh
+python3 tests/test_reports.py
+python3 tests/unsafe.py
+python3 tests/jit.py
+python3 tests/concurrency/run.py --tomato bin/tomato --rounds 0
+cargo build --locked --release --bin tomato
+./test.sh --tomato target/release/tomato --only diff classloader concurrent-gc
+python3 -B tests/classloader/run.py --tomato target/release/tomato --concurrent-gc
+python3 -B tests/jit.py --tomato target/release/tomato --concurrent-gc
+git status --short
+```
 
 ## 运行和增加回归测试
 
@@ -72,7 +109,7 @@ LC_ALL=C awk '
 
 当前实测 **1565 条结果，1565 通过，0 失败**。其中 [ComparisonMatrixTest](../jre/src/tomato/test/ComparisonMatrixTest.java) 记录 328 组输入，[RegexMatrixTest](../jre/src/tomato/test/RegexMatrixTest.java) 记录 14 种规则与 14 个输入的 196 个组合，[TypeMatrixTest](../jre/src/tomato/test/TypeMatrixTest.java) 检查 14 个值和 14 种目标类型的 196 个组合。[ReflectArrayMatrixTest](../jre/src/tomato/test/ReflectArrayMatrixTest.java) 用 16 种元素类型和 25 组维度检查反射创建的数组，包括零长度、负长度和元素本身为数组的情况。同一个类名出现多次，代表该类返回了多次测试结果。单个用例失败时程序仍可能以 0 退出，请同时核对结果总数和失败数。
 
-[ObjectStreamTest](../jre/src/tomato/test/ObjectStreamTest.java) 用显式声明了 `serialVersionUID` 的类检查 Java 序列化，覆盖父类构造器、`transient` 字段、引用身份、循环引用、集合、流重置和错误流头。可单独运行 `./bin/tomato tomato/test/ObjectStreamTest`。仓库自带的 Windows 运行库缺少计算默认序列号所需的 SHA 提供者，下方数组和默认序列号的差分测试需要[完整的 Java 8 类库](../README.md#为什么有两个-jar)。
+[ObjectStreamTest](../jre/src/tomato/test/ObjectStreamTest.java) 用显式声明了 `serialVersionUID` 的类检查 Java 序列化，覆盖父类构造器、`transient` 字段、引用身份、循环引用、集合、流重置和错误流头。可单独运行 `./bin/tomato tomato/test/ObjectStreamTest`。仓库自带的 Windows 运行库缺少计算默认序列号所需的 SHA 提供者，下方数组和默认序列号的差分测试需要[完整的 Java 8 类库](usage.md#完整的-java-8-类库)。
 
 [JdkRuntimeTest](../jre/src/tomato/test/JdkRuntimeTest.java) 检查子线程继承变量、两个线程同时调用 `ConcurrentHashMap.merge`、`Random.ints`、UTF-16BE 编码、反射数组类型拓宽和构造器异常包装。
 
@@ -153,7 +190,7 @@ python3 -B tests/jit.py --concurrent-gc --tomato bin/tomato
 
 ## 与 OpenJDK 做差分测试
 
-在项目根目录运行 [tests/differential.py](../tests/differential.py)。需要 Python 3、Cargo 和 JDK，已用 OpenJDK 17 验证。请先[安装配套的 Java 8 类库](../README.md#为什么有两个-jar)。脚本优先使用 `TOMATO_JAVA8_HOME` 指定的类库，未设置时沿用 `bin/lib/` 中已安装的 Java 8 类库。
+在项目根目录运行 [tests/differential.py](../tests/differential.py)。需要 Python 3、Cargo 和 JDK，已用 OpenJDK 17 验证。请先[安装配套的 Java 8 类库](usage.md#完整的-java-8-类库)。脚本优先使用 `TOMATO_JAVA8_HOME` 指定的类库，未设置时沿用 `bin/lib/` 中已安装的 Java 8 类库。
 
 ```sh
 python3 tests/differential.py
@@ -200,7 +237,7 @@ python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/
 
 ### 复测 25 个框架用例
 
-先按[运行库说明](../README.md#为什么有两个-jar)配齐 Java 8 类库。JCE 用例需要加密提供者，Apache HttpClient 和 OkHttp 在发送明文请求前也会初始化 TLS 组件。以下命令在项目根目录执行。
+先按[运行库说明](usage.md#完整的-java-8-类库)配齐 Java 8 类库。JCE 用例需要加密提供者，Apache HttpClient 和 OkHttp 在发送明文请求前也会初始化 TLS 组件。以下命令在项目根目录执行。
 
 ```sh
 cargo build --release --locked --bin tomato
@@ -223,7 +260,7 @@ cargo build --release --locked --bin tomato
 python3 -B tests/frameworks/redis_check.py --download
 ```
 
-[RedisChecks](../tests/frameworks/RedisChecks.java) 共 16 项。前 8 项验证连通性、字符串、自动过期、哈希、EXEC、DISCARD、WATCH 冲突和两个虚拟机互读序列化对象。另 8 项验证连接复用、事务清理、JMX 注册、等待唤醒、断线重连、关闭、超时和恢复。JMX 仅验证注册和注销，直接读取连接池属性仍会失败。未验证 TLS 和集群。依赖已缓存时可省略 `--download`。联调见 [Spring Boot 接入 Redis](../README.md#spring-boot-接入-redis)。
+[RedisChecks](../tests/frameworks/RedisChecks.java) 共 16 项。前 8 项验证连通性、字符串、自动过期、哈希、EXEC、DISCARD、WATCH 冲突和两个虚拟机互读序列化对象。另 8 项验证连接复用、事务清理、JMX 注册、等待唤醒、断线重连、关闭、超时和恢复。JMX 仅验证注册和注销，直接读取连接池属性仍会失败。未验证 TLS 和集群。依赖已缓存时可省略 `--download`。联调见 [Spring Boot 接入 Redis](web.md#spring-boot-接入-redis)。
 
 ### Lettuce 和 Redisson
 
@@ -280,4 +317,4 @@ python3 tests/differential.py --spring target/spring-5.3.39
 
 脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `tomato-tests.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2426 项**，同时传入 `--gson` 时共 **2431 项**。
 
-运行时生成的代理类按定义它的加载器登记。测试使用默认的 `@Configuration`，由 Spring 通过 CGLIB 增强配置类。直接调用配置对象的 `@Bean` 方法也会返回容器里的单例。这 13 项只覆盖 IoC 场景，未验证通用 AOP。组件扫描和 Web 启动见[运行 Spring Boot Web](../README.md#运行-spring-boot-web)。非 Web 应用还单独验证过读取 `application.properties` 和执行 `CommandLineRunner`。
+运行时生成的代理类按定义它的加载器登记。测试使用默认的 `@Configuration`，由 Spring 通过 CGLIB 增强配置类。直接调用配置对象的 `@Bean` 方法也会返回容器里的单例。这 13 项只覆盖 IoC 场景，未验证通用 AOP。组件扫描和 Web 启动见[运行 Spring Boot Web](web.md#运行-spring-boot-web)。非 Web 应用还单独验证过读取 `application.properties` 和执行 `CommandLineRunner`。

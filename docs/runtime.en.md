@@ -2,6 +2,8 @@
 
 [Tomato](../README.en.md) · [简体中文](runtime.md) | English
 
+[Exceptions](#tracing-an-exception) · [Heap and classes](#runtime-organization) · [Lambdas](#tracing-a-lambda-call) · [Threads](#threading-examples) · [JMM](#java-memory-model-and-finalization) · [HTTP](#local-http-server) · [Full GC](#full-gc) · [Concurrent GC](#concurrent-gc)
+
 Run commands from the project root after the [quick start](../README.en.md#quick-start).
 
 ## Tracing an exception
@@ -80,6 +82,10 @@ JavaThread B → stack B, Vm B ─┘
 ```
 
 Two Java threads can access different objects at the same time. Each static field has its own lock. Each [class](../src/runtime/classes.rs) tracks its initialization state and owner. Recursive access by the owner can proceed. Other threads that need the class initialized wait for the result. Java `synchronized` uses [object monitors](../src/runtime/threads.rs).
+
+### Where do objects and fields live?
+
+My first JVM was in C. I struggled with pointers and memory management, and it crashed. When I switched to Rust, I used a `HashMap` to simulate the heap. It was slow, so I started managing object addresses and field offsets myself.
 
 For `obj.value = 42`, `putfield` has to find both the object and the field within it.
 
@@ -216,6 +222,22 @@ A `synchronized native` instance method locks its receiver. A static method lock
 
 `Thread.getStackTrace()` and `Thread.getAllStackTraces()` reuse GC safepoints. A parked thread publishes a compact record of the class, method and bytecode position for each Java frame. A dump copies the records while threads are paused and builds the `StackTraceElement` arrays after they resume. The snapshot does not trigger a collection by itself.
 
+## Java Memory Model and finalization
+
+In [MemoryModelProbe](../tests/concurrency/MemoryModelProbe.java), the sender writes an ordinary field, `payload`, then publishes the message by writing to a `volatile` field, `sequence`. Once the receiver reads the new sequence number, it can see the data written before publication. The receiver writes `ack` when it finishes reading. The sender waits for that acknowledgment before overwriting the message.
+
+[SynchronizationProbe](../tests/concurrency/SynchronizationProbe.java) interrupts a thread in `wait()` while another thread still holds the monitor. The interrupt flag must remain visible until the waiter reacquires the monitor. Once the waiter has restored its original lock count, it clears the flag and throws `InterruptedException`.
+
+Finalization also depends on visibility across threads. Both collectors use the JDK 8 reference queue to pass objects to the `Finalizer` thread, which can see the constructor's writes. [FinalizationProbe](../tests/concurrency/FinalizationProbe.java) blocks that thread, queues two objects that point to each other, triggers three collections and checks that both objects survive intact. A separate object resurrects itself by storing a reference to itself in a static field. The JVM calls its finalizer automatically only once, even if the object becomes unreachable again. Some callbacks may still be pending at JVM exit.
+
+Run the concurrency, GC, Unsafe and JIT checks from the repository root.
+
+```sh
+./test.sh --only concurrency concurrent-gc unsafe jit
+```
+
+The regular suite runs six programs under the interpreter, regular JIT and tiered JIT with both collectors, for 36 runs. A separate series of tests on macOS arm64 used a 4 MiB heap and included synchronous and asynchronous tiered compilation. Assertion results matched OpenJDK across **960 runs** covering 26 scenarios. The [test matrix](testing.en.md#concurrent-execution-and-full-gc) covers selected thread interleavings. It cannot establish every JMM causality condition.
+
 ## Local HTTP server
 
 All six tests require loopback connections. The NIO tests also require a Unix host and the Linux Java 8 class libraries.
@@ -246,7 +268,7 @@ cargo run --locked -- tomato/test/MyHttpServer2
 
 ### Local HTTPS test
 
-The [test script](../tests/https/run.py) uses Python 3, OpenSSL, and JDK tools to generate a temporary certificate and start an HTTPS server bound to `127.0.0.1`. Install the [full Java 8 runtime](../README.en.md#using-a-full-java-8-runtime) first. Use a release build because the TLS handshake is computationally expensive.
+The [test script](../tests/https/run.py) uses Python 3, OpenSSL, and JDK tools to generate a temporary certificate and start an HTTPS server bound to `127.0.0.1`. Install the [full Java 8 runtime](usage.en.md#using-a-full-java-8-runtime) first. Use a release build because the TLS handshake is computationally expensive.
 
 ```sh
 cargo build --release --locked

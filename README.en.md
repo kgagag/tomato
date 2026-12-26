@@ -4,7 +4,7 @@
 
 Tomato is a Java 8 virtual machine I wrote in Rust. It runs bytecode from the unmodified Java 8 standard library and manages its own threads, heap and garbage collector. It interprets bytecode by default. With the [tiered JIT](#running-with-the-jit) enabled, hot methods and loops can switch to machine code at runtime.
 
-**Tomato can start [Spring Boot 2.7.18](#spring-boot-web) and [RuoYi 4.8.4](#ruoyi-support).** In the order demo, services running on Tomato and OpenJDK can read each other's orders, share a Redis cache and invalidate entries. Local tests of the original nested RuoYi JAR cover login and selected admin queries.
+**Tomato can start [Spring Boot 2.7.18](#spring-boot-web) and [RuoYi 4.8.4](#ruoyi-support).** In the order demo, services running on Tomato and OpenJDK can read each other's orders, share a Redis cache and invalidate entries. All 42,041 requests passed validation in a [one-hour RuoYi test](#one-hour-ruoyi-stability-test), including 116 cycles of creating, reading, updating and deleting notices.
 
 [Start two threads](#quick-start) and run the same program [with the JIT](#running-with-the-jit). The default Full GC pauses all Java workers. With [concurrent GC](#choosing-a-garbage-collector), workers can keep running during collection. See the [measurements](#performance-overview) for the effects on latency and execution time.
 
@@ -334,6 +334,23 @@ Open the [login page](http://127.0.0.1:8090/login) after `若依启动成功` ap
 The [setup script](tests/frameworks/ruoyi.py) leaves the original JAR intact. It creates a directory next to the JAR for the loopback port, log path, in-memory Ehcache settings and a [CAPTCHA controller](tests/frameworks/ruoyi/TomatoCaptchaController.java). The host JDK generates glyphs during setup. Tomato renders the PNG at runtime, while RuoYi and Shiro handle the challenge and validation. The adapter is for local demos. Native AWT drawing remains incomplete.
 
 While the service is running, use `python3 -B tests/frameworks/ruoyi/check.py --port 8090` to check the image format, refreshes and caching without submitting the login form.
+
+### One-hour RuoYi stability test
+
+A single Tomato process ran RuoYi 4.8.4 for one hour. **All 42,041 requests passed HTTP status and application-level checks.** The test covered login and queries for users, roles, departments, menus and notices. The client read each test notice back after creating and updating it, then verified that it was gone after deletion. The database recorded 116 inserts, 116 updates and 116 deletions for notices. No test notices remained.
+
+Tomato, a dedicated MySQL 9.6 instance and the load generator ran on the same ARM64 Mac. Tomato used `-Xjit-tiered -Xgc:concurrent -Xmx512m`. The database held RuoYi sample data. Only the temporary instance had the login CAPTCHA disabled. The hour started after startup and warm-up.
+
+| Minutes | Sessions | Peak requests in flight | Requests | P50 | P99 | Heap after last GC in phase |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0–15 | 10 | 4 | 4,521 | 43 ms | 83 ms | 153.5 MiB |
+| 15–30 | 25 | 10 | 11,121 | 43 ms | 288 ms | 159.8 MiB |
+| 30–45 | 50 | 21 | 21,892 | 40 ms | 542 ms | 170.6 MiB |
+| 45–60 | 10 | 5 | 4,507 | 48 ms | 93 ms | 156.6 MiB |
+
+Each session logged in separately with the same test account and waited 1.35 to 2.65 seconds after each query or full write cycle. Latency includes client-side response validation. When the load returned to 10 sessions, P99 fell from 542 ms to 93 ms. Tomato completed 53 concurrent GC cycles. Sampled process RSS peaked at 1.47 GiB.
+
+**Slow requests clustered just before concurrent GC finished.** During the 50-session phase, 282 requests took over 500 ms. Of those, 259 (91.8%) started in the two seconds before a GC completion log entry, timed using the log file's modification time. This correlation alone cannot establish the cause of the delays or the duration of any GC pause. The single-host test did not measure peak throughput, long-term stability or recovery from failures.
 
 ### Startup and the first CAPTCHA
 

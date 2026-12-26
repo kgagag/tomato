@@ -216,7 +216,7 @@ pub fn dispatch(
             frame.pc = pc;
             return Ok(());
         }
-        stack.pop();
+        stack.pop().unwrap().freeze_constructor();
     }
     // A nested interpreter (e.g. <clinit>) may still have a caller.
     Err(Throwable::JavaObject(id))

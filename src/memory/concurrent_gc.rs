@@ -106,7 +106,7 @@ impl Marker {
         }
         loop {
             while let Some(id) = todo.pop_front() {
-                trace(heap, id, &fields, &mut references, pressure, |child| {
+                trace(heap, id, &fields, references.as_mut(), pressure, |child| {
                     if self.first(child) {
                         todo.push_back(child);
                     }
@@ -120,7 +120,7 @@ impl Marker {
             std::mem::swap(&mut todo, &mut q.incoming);
         }
         if let Some(refs) = references {
-            refs.process(heap, |id| self.live(id), null_queue);
+            refs.process(heap, &fields, &self.bits, null_queue, pressure);
         }
         let freed = heap.sweep(end, &fields, |id| self.live(id));
         self.active.store(false, Release);

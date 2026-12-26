@@ -109,7 +109,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-**All 123 Rust tests passed** in the recorded run.
+**All 132 Rust tests passed** in the recorded run.
 
 - [Instruction checks](../tests/invalid_bytecode.rs) cover empty stacks, native arguments, uninitialized locals, overwritten wide slots, and incomplete switch tables.
 - [Class file parsing](../src/classloader/class_loader.rs) covers truncating a minimal class at every byte, invalid constant pool indices, and out-of-range exception tables.
@@ -139,6 +139,14 @@ python3 tests/concurrency/run.py --rounds 11
 ```
 
 The [runner](../tests/concurrency/run.py) compiles [ConcurrentProbe](../tests/concurrency/ConcurrentProbe.java) once with JDK 17 targeting Java 8. It compares OpenJDK with the Tomato interpreter, regular JIT and tiered JIT using 1, 2, 4 and 8 workers. Tomato runs with a 512 KiB heap. The test requires a Full GC in each run and checks that the regular JIT executed the worker's write method. It covers class initialization success and failure, waiting inside a static initializer, volatile publication, atomic updates, and writes to adjacent array elements.
+
+Run `./test.sh --only concurrency concurrent-gc unsafe` to compare with OpenJDK. Each collector runs six programs covering 26 cases on a 4 MiB heap in all three execution modes. Tiered mode uses `-Xjit-sync` to check that compiled code completes both a static `volatile` store and object publication.
+
+- [MemoryModelProbe](../tests/concurrency/MemoryModelProbe.java) and [InitializationProbe](../tests/concurrency/InitializationProbe.java) cover field visibility, synchronized methods, class initialization races and failure.
+- [SynchronizationProbe](../tests/concurrency/SynchronizationProbe.java) checks startup, termination, interrupts, wait sets and the ordering of accesses to different volatile variables.
+- [PublicationProbe](../tests/concurrency/PublicationProbe.java) checks exceptional constructor exits, reflective writes, atomic classes and stream replacement.
+- [FinalizationProbe](../tests/concurrency/FinalizationProbe.java) checks constructor visibility, queued cycles, resurrection, phantom delivery, cloning and failed constructors.
+- [RacyAccessProbe](../tests/concurrency/RacyAccessProbe.java) checks default values, cyclic dependencies, adjacent bytes and wide fields. A separate [UnsafeProbe](../tests/unsafe/UnsafeProbe.java) checks visibility across Unsafe operations and Java bytecode.
 
 The command `./test.sh --only concurrency` also runs [ReferenceProbe](../tests/concurrency/ReferenceProbe.java). It checks 1,000 weak references, phantom delivery, cycles, strongly reachable targets, `WeakHashMap` and soft references under memory pressure. The direct memory case retains a live view while allocating 64 one-MiB buffers under a 16 MiB limit. Only the JDK requests collection during that test.
 
@@ -180,7 +188,7 @@ The script builds Tomato and compiles the Java 8 bytecode once in a temporary di
 | [ObjectStreamProbe](../tests/java/ObjectStreamProbe.java) | Serialized bytes for classes with and without a static initializer, float and double arrays, and rejection of non-serializable objects | 5 |
 | [ZipProbe](../tests/java/ZipProbe.java) | Chunked compression and decompression, empty input, compression levels, raw DEFLATE, and exceptions | 31 |
 | [JarProbe](../tests/launcher/JarProbe.java) | Standalone JAR launch, class loaders, test JAR isolation, manifests, arguments, resources, inner classes, and JarFile reads | 14 |
-| InvalidBytecode | `ClassFormatError` or `VerifyError` and exit codes for malformed classes, truncated instructions, bad locals, and invalid native calls | 30 |
+| InvalidBytecode | `ClassFormatError` or `VerifyError` and exit codes for fields marked both `final` and `volatile`, malformed classes, truncated instructions, bad locals, and invalid native calls | 31 |
 | [VerifyProbe](../tests/differential.py) | Compare OpenJDK with all three Tomato modes on unused methods, branches, stack maps, uninitialized objects, handlers and a Java loader catching `VerifyError` | 50 |
 | [LinkageProbe](../tests/differential.py) | Compare names, access checks, final superclasses, class and interface swaps, and circular interfaces in all three modes against OpenJDK | 11 |
 | [StringProbe](../tests/java/StringProbe.java) | UTF-16 code units, case conversion, identity, hash codes, search and bounds | 34 |
@@ -192,9 +200,9 @@ The script builds Tomato and compiles the Java 8 bytecode once in a temporary di
 | [StandardStreamsProbe](../tests/java/StandardStreamsProbe.java) | UTF-8 input, object output, standard error, formatting, and unexpected output | 4 |
 | [UncaughtProbe](../tests/java/UncaughtProbe.java) | Complete uncaught exception traces, including causes and suppressed exceptions | 1 |
 
-These **2,379 checks** overlap with the regression suite. Count them separately. Missing or duplicate output, a timeout, an abnormal exit, or a mismatch makes the script exit with a nonzero status. For example, `cmp/float/4/5` identifies a comparison between elements 4 and 5 in the floating-point input array.
+These **2,380 checks** overlap with the regression suite. Count them separately. Missing or duplicate output, a timeout, an abnormal exit, or a mismatch makes the script exit with a nonzero status. For example, `cmp/float/4/5` identifies a comparison between elements 4 and 5 in the floating-point input array.
 
-If you have Gson 2.9.0 locally, enable the optional [Gson checks](../tests/gson). The script adds Gson classes only to the temporary JAR. Five extra checks cover streaming reads and writes, JSON round trips with private fields, arrays and nested objects, and invalid field values. This brings the total to **2,384 checks**.
+If you have Gson 2.9.0 locally, enable the optional [Gson checks](../tests/gson). The script adds Gson classes only to the temporary JAR. Five extra checks cover streaming reads and writes, JSON round trips with private fields, arrays and nested objects, and invalid field values. This brings the total to **2,385 checks**.
 
 ```sh
 python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
@@ -282,6 +290,6 @@ done
 python3 tests/differential.py --spring target/spring-5.3.39
 ```
 
-The script adds the Spring classes and `META-INF/spring.factories` to a temporary `tomato-tests.jar`, leaving `bin/` untouched. The message `SpringProbe: 13 matched` means all 13 results matched OpenJDK. The total is **2,392 checks** with the default suite or **2,397** when you also pass `--gson`.
+The script adds the Spring classes and `META-INF/spring.factories` to a temporary `tomato-tests.jar`, leaving `bin/` untouched. The message `SpringProbe: 13 matched` means all 13 results matched OpenJDK. The total is **2,393 checks** with the default suite or **2,398** when you also pass `--gson`.
 
 Generated proxies are registered under their defining loaders. Spring uses CGLIB to enhance the default `@Configuration` class. Calling an `@Bean` method directly on the configuration object still returns the container's singleton. These 13 tests cover IoC only. General AOP remains untested. See [Spring Boot Web](../README.en.md#spring-boot-web) for component scanning and web startup. A separate non-web application also read `application.properties` and ran a `CommandLineRunner`.

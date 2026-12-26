@@ -13,6 +13,7 @@ pub fn _return(stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
     if !frame.descriptor.ends_with(")V") {
         return Err(frame.verify_error("Expected a return value"));
     }
+    frame.freeze_constructor();
     stack.pop().unwrap().recycle();
     Ok(())
 }

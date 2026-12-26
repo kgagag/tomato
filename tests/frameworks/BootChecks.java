@@ -18,6 +18,9 @@ public class BootChecks {
     }
 
     public static void main(String[] args) throws Exception {
+        if (Boolean.getBoolean("spring.backgroundpreinitializer.ignore")) {
+            throw new AssertionError("Boot background initialization disabled");
+        }
         try (ServletWebServerApplicationContext context =
                      (ServletWebServerApplicationContext) SpringApplication.run(BootChecks.class, args)) {
             System.out.println("PORT=" + context.getWebServer().getPort());

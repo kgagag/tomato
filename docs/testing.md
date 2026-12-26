@@ -103,7 +103,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-Rust 测试共 **123 条，全部通过**。[指令边界测试](../tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](../src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](../tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](../tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查类注册表写锁被占用时，栈指令和数组访问仍能执行。[动态调用测试](../tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](../tests/field_descriptor.rs)、[常量池索引宽度](../tests/ldc.rs)、[操作数栈的槽位宽度](../tests/operand_stack.rs)和[宽指令及长跳转](../tests/wide.rs)。
+Rust 测试共 **132 条，全部通过**。[指令边界测试](../tests/invalid_bytecode.rs) 检查空栈、Native 参数、未初始化的局部变量、宽类型槽被覆盖和不完整的跳转表。[类文件解析测试](../src/classloader/class_loader.rs) 覆盖空类在每个字节位置被截断、常量池索引错误和异常表越界。[数组指令测试](../tests/array_bytecode.rs) 覆盖截断指令、无效常量池索引、操作数不足，以及 8 组数组读写指令与 9 种元素类型的组合。[共享运行时测试](../tests/shared_runtime.rs) 用两个 Rust 线程验证独立栈和共享数组，并检查类注册表写锁被占用时，栈指令和数组访问仍能执行。[动态调用测试](../tests/invokedynamic.rs) 检查保留字节、截断的引导方法参数和每个调用点独立缓存链接错误的行为。其他集成测试覆盖[字段描述符](../tests/field_descriptor.rs)、[常量池索引宽度](../tests/ldc.rs)、[操作数栈的槽位宽度](../tests/operand_stack.rs)和[宽指令及长跳转](../tests/wide.rs)。
 
 ## Native 清单与 Unsafe 测试
 
@@ -126,6 +126,14 @@ python3 tests/concurrency/run.py --rounds 11
 ```
 
 [测试脚本](../tests/concurrency/run.py) 用 JDK 17 将 [ConcurrentProbe](../tests/concurrency/ConcurrentProbe.java) 编译成 Java 8 字节码，分别用 1、2、4、8 个工作线程对比 OpenJDK、Tomato 解释器、普通 JIT 和分层 JIT 的输出。Tomato 使用 512 KiB 堆。每次运行都要触发 Full GC，普通 JIT 模式还要确认工作线程的写入方法执行过机器码。测试覆盖类初始化成功与失败、静态初始化期间等待、volatile 发布、原子更新和相邻数组元素写入。
+
+用 `./test.sh --only concurrency concurrent-gc unsafe` 对照 OpenJDK。两个 GC 各用 4 MiB 堆运行 6 个程序，覆盖 26 个场景。每个程序分别在解释器、普通 JIT、分层 JIT 下运行。分层模式使用 `-Xjit-sync`，检查静态 `volatile` 写入和对象发布在机器码中完成。
+
+- [MemoryModelProbe](../tests/concurrency/MemoryModelProbe.java) 和 [InitializationProbe](../tests/concurrency/InitializationProbe.java) 检查字段可见性、同步方法、类初始化竞争和失败。
+- [SynchronizationProbe](../tests/concurrency/SynchronizationProbe.java) 检查启动、终止、中断、等待集和多个 `volatile` 变量的读写顺序。
+- [PublicationProbe](../tests/concurrency/PublicationProbe.java) 检查构造器抛异常、反射写入、原子类和标准流替换。
+- [FinalizationProbe](../tests/concurrency/FinalizationProbe.java) 检查终结时可见的构造器写入、队列中的循环图、复活与虚引用、克隆和构造失败。
+- [RacyAccessProbe](../tests/concurrency/RacyAccessProbe.java) 检查默认值、循环依赖、相邻字节和宽字段。另用 [UnsafeProbe](../tests/unsafe/UnsafeProbe.java) 检查 Unsafe 与普通字节码混用时的可见性。
 
 运行 `./test.sh --only concurrency` 也会执行 [ReferenceProbe](../tests/concurrency/ReferenceProbe.java)。它核对 1,000 个弱引用、虚引用入队、循环引用、强引用存活、`WeakHashMap` 和软引用在堆压力下的行为。直接内存用例保留一个可读的缓冲区视图，在 16 MiB 限额下连续分配 64 个 1 MiB 缓冲区，全程由 JDK 请求回收。
 
@@ -167,7 +175,7 @@ python3 tests/differential.py
 | [ObjectStreamProbe](../tests/java/ObjectStreamProbe.java) | 比较有无静态初始化方法的类、浮点数组和双精度数组的序列化字节，核对不可序列化对象抛出的异常 | 5 |
 | [ZipProbe](../tests/java/ZipProbe.java) | 分块压缩与解压，覆盖空输入、压缩级别、原始 DEFLATE 流及异常 | 31 |
 | [JarProbe](../tests/launcher/JarProbe.java) | 从单独的应用 JAR 启动，检查类加载器、测试包隔离、清单、参数、资源、内部类和 JarFile 读取 | 14 |
-| InvalidBytecode | 构造损坏的类文件、截断指令、错误的局部变量和 Native 调用，比较两边的 `ClassFormatError` 或 `VerifyError` 及退出码 | 30 |
+| InvalidBytecode | 构造同时标记为 `final` 和 `volatile` 的字段、损坏的类文件、截断指令、错误的局部变量和 Native 调用，比较两边的 `ClassFormatError` 或 `VerifyError` 及退出码 | 31 |
 | [VerifyProbe](../tests/differential.py) | 对照 OpenJDK 和 Tomato 三种模式，覆盖未调用的方法、分支合流、栈映射、未初始化对象、异常处理器和 Java 加载器捕获 `VerifyError` | 50 |
 | [LinkageProbe](../tests/differential.py) | 对照 OpenJDK 和 Tomato 三种模式，检查类名、父类与接口的访问权限、继承 final 类、类和接口互换、接口循环继承 | 11 |
 | [StringProbe](../tests/java/StringProbe.java) | UTF-16 码元、大小写转换、对象身份、哈希、查找和越界 | 34 |
@@ -179,9 +187,9 @@ python3 tests/differential.py
 | [StandardStreamsProbe](../tests/java/StandardStreamsProbe.java) | UTF-8 输入、对象输出、错误流和格式化，检查是否存在多余输出 | 4 |
 | [UncaughtProbe](../tests/java/UncaughtProbe.java) | 对比未捕获异常的整段堆栈，包含原因链和 suppressed 异常 | 1 |
 
-这 **2379 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
+这 **2380 项** 与统一入口有重叠，不能相加。遇到缺失或重复的输出、执行超时、异常退出或结果不同，脚本以非零状态退出。比如 `cmp/float/4/5` 表示比较浮点输入数组中下标为 4 和 5 的两个值。
 
-如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](../tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **2384 项**。
+如果本机有 Gson 2.9.0，可以再运行 [Gson 差分用例](../tests/gson)。脚本仅将 Gson 的类加入临时 JAR，默认测试不依赖 Gson。额外 5 项覆盖流式读写、包含私有字段、数组和嵌套对象的 JSON 往返，以及非法字段值，共 **2385 项**。
 
 ```sh
 python3 tests/differential.py --gson "$HOME/.m2/repository/com/google/code/gson/gson/2.9.0/gson-2.9.0.jar"
@@ -269,6 +277,6 @@ done
 python3 tests/differential.py --spring target/spring-5.3.39
 ```
 
-脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `tomato-tests.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2392 项**，同时传入 `--gson` 时共 **2397 项**。
+脚本把 Spring 类和 `META-INF/spring.factories` 加入临时的 `tomato-tests.jar`，不会覆盖 `bin/` 下的运行库。`SpringProbe: 13 matched` 表示 13 项都与 OpenJDK 一致。加上默认用例共 **2393 项**，同时传入 `--gson` 时共 **2398 项**。
 
 运行时生成的代理类按定义它的加载器登记。测试使用默认的 `@Configuration`，由 Spring 通过 CGLIB 增强配置类。直接调用配置对象的 `@Bean` 方法也会返回容器里的单例。这 13 项只覆盖 IoC 场景，未验证通用 AOP。组件扫描和 Web 启动见[运行 Spring Boot Web](../README.md#运行-spring-boot-web)。非 Web 应用还单独验证过读取 `application.properties` 和执行 `CommandLineRunner`。

@@ -98,6 +98,35 @@ fn fieldref_skips_a_same_named_field_with_the_wrong_descriptor() {
 }
 
 #[test]
+fn numeric_putfield_rejects_a_wrong_type_and_accepts_a_narrow_int() {
+    use tomato::common::value::StackFrameValue::{Byte, Float};
+    let (mut vm, id) = classes();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    let offset = space.classes[0].field_info["value"].offset;
+    heap.put_field_i32(id, offset, 42);
+    for value in [Float(1.0), Reference(id), Byte(-1)] {
+        let mut frame = StackFrame::new(
+            1,
+            2,
+            0,
+            vec![0xb5, 0, 1],
+            "test".into(),
+            "()V".into(),
+            "Child".into(),
+        );
+        frame.op_stack.extend([Reference(id), value]);
+        let result = putfield(&mut vec![frame], heap, space);
+        if value == Byte(-1) {
+            result.unwrap();
+            assert_eq!(heap.get_field_i32(id, offset), -1);
+        } else {
+            assert_eq!(result.unwrap_err().type_name(), "VerifyError");
+            assert_eq!(heap.get_field_i32(id, offset), 42);
+        }
+    }
+}
+
+#[test]
 fn field_opcodes_require_the_matching_static_flag() {
     let (mut vm, id) = classes();
     let (heap, space) = (&mut vm.heap, &mut vm.metaspace);

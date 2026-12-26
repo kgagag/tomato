@@ -149,6 +149,33 @@ def main():
                     print(f"{case} {mode} passed", flush=True)
 
         if not args.benchmark_only:
+            for name in ("MemoryModelProbe", "InitializationProbe", "SynchronizationProbe",
+                         "PublicationProbe", "RacyAccessProbe", "FinalizationProbe"):
+                probe = build(tmp, name)
+                expected, _ = run("java", "-jar", probe)
+                for mode in ("-Xint", "-Xjit", "-Xjit-tiered"):
+                    # Compile the short helpers before the handshakes finish.
+                    sync = ["-Xjit-sync"] if mode == "-Xjit-tiered" else []
+                    actual, log = run_gc(mode, *sync, "-Xjit-threshold=16", "-Xmx4m",
+                                         "-verbose:gc", "-verbose:jit", "-jar", probe)
+                    if not expected or actual != expected:
+                        raise RuntimeError(f"{name} {mode}: {actual!r}, expected {expected!r}")
+                    if name == "PublicationProbe" and mode != "-Xint":
+                        if not any("executed method PublicationProbe$Holder.publish(" in line
+                                   and "exit=return" in line for line in log.splitlines()):
+                            raise RuntimeError(f"{mode}: publication did not complete in the JIT")
+                    if name == "MemoryModelProbe" and mode != "-Xint":
+                        helpers = ["Mailbox.publish", "Cell.left", "Cell.right", "Counter.increment"]
+                        for helper in helpers:
+                            if f"executed method {name}${helper}(" not in log:
+                                raise RuntimeError(f"{mode}: {helper} did not enter the JIT")
+                        if mode == "-Xjit-tiered" and not any(
+                                "executed method MemoryModelProbe.signal(" in line and "exit=return" in line
+                                for line in log.splitlines()):
+                            raise RuntimeError("Tiered JIT did not complete the volatile static write")
+                    print(f"{name} {mode} passed", flush=True)
+                    print(actual, flush=True)
+
             refs = build(tmp, "ReferenceProbe")
             for case in ("references", "direct"):
                 expected, _ = run("java", "-Xint", "-Xmx16m", "-XX:MaxDirectMemorySize=16m",

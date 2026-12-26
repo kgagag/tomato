@@ -1322,6 +1322,10 @@ fn inline_java(
     let (pc, op) = (ins.pc, ins.op);
     let class = program.classes.get(target.class_id as usize)?;
     let method = class.method_info.get(target.method_id as usize)?;
+    // 分别判断每个内联分支的实际类型，需要登记的对象在 invokespecial 处恢复。
+    if method.is_object_init() && program.classes.get(receiver? as usize)?.has_finalizer {
+        return Some(Inline::Unavailable);
+    }
     let synchronized = MethodAccessFlag::Synchronized.is_set(method.access_flag);
     if (synchronized && receiver.is_none())
         || MethodAccessFlag::Static.is_set(method.access_flag) != receiver.is_none()
@@ -1771,7 +1775,7 @@ fn emit_body(
                 Inline::Continue => {}
             },
             0xb2..=0xb5 if op != 0xb3 || program.tiered => {
-                let Some((field, k)) = Field::resolve(
+                let Some((field, k, volatile)) = Field::resolve(
                     program.classes,
                     class,
                     ins.arg as u16,
@@ -1783,6 +1787,8 @@ fn emit_body(
                     live = false;
                     continue;
                 };
+                // volatile 读写前后的普通字段也不能跨迭代复用。
+                out.loops.has_volatile |= volatile;
                 out.field(f, &mut r, ins, field, k)?;
             }
             0xc0 | 0xc1 => {
@@ -1965,6 +1971,17 @@ fn emit_body(
             }
             0xac..=0xb1 => {
                 returns = true;
+                // 内联和机器码之间直接调用都可能不经过解释器的 return。
+                // 没有实例 final 字段的类（尤其是 Object）不需要冻结。
+                if body.constructor
+                    && class.field_info.values().any(|field| {
+                        use crate::classfile::class::FieldAccessFlag as Flag;
+                        Flag::Final.is_set(field.access_flag)
+                            && !Flag::Static.is_set(field.access_flag)
+                    })
+                {
+                    f.ins().fence();
+                }
                 if let Some((join, ret)) = body.join {
                     inline_return(f, out, &r, ins, join, ret, class.loader)?;
                     live = false;

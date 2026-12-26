@@ -78,6 +78,14 @@ impl Runtime<'_> {
             self.missed = Some("native");
             return None;
         }
+        // 多态调用到这里才知道实际类型，不能把终结登记当成空构造器跳过。
+        if method.is_object_init() {
+            let class = heap.instance_class(slots[0] as u32)?;
+            if self.space.classes[class as usize].has_finalizer {
+                self.missed = Some("finalizer");
+                return None;
+            }
+        }
         // 分派和参数检查已经结束。空的 Java 方法无需再占一层本机栈。
         if !synchronized
             && result.is_none()

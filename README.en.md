@@ -27,6 +27,7 @@ If an interviewer asks me “What happens when the JVM executes `new`?”, I wan
 | Recursion | [Recover from a stack overflow](docs/runtime.en.md#recovering-from-a-stack-overflow) and see when frames and locks are released |
 | Lambdas and method references | [Trace a lambda call](docs/runtime.en.md#tracing-a-lambda-call) to see how `invokedynamic` captures a variable |
 | Threads | [Run the threading examples](docs/runtime.en.md#threading-examples) to see OS threads execute Java code and compete for monitors |
+| Java Memory Model (JMM) | [Why can a reader see the payload once it sees the new sequence number?](#java-memory-model-and-finalization) |
 | Memory | [Keep a million objects on a 32 MiB heap](#memory-use-for-one-million-objects) or [compare Full GC and concurrent GC](#choosing-a-garbage-collector) |
 | Networking | [Open a page served by Java](docs/runtime.en.md#local-http-server) in a browser or with curl |
 | Spring Web | [Send a request to embedded Tomcat](#spring-boot-web) from a separate client |
@@ -82,7 +83,7 @@ The launcher reads the main section of the manifest, including continuation line
 
 **Spring Boot 2 nested JARs.** For `org.springframework.boot.loader.JarLauncher`, Tomato reads `Start-Class` and calls the application's `main` directly. The [launcher](src/classloader/boot_jar.rs) extracts `BOOT-INF/classes` and each dependency JAR to a private temporary directory. It follows `BOOT-INF/classpath.idx` when present and archive order otherwise. The original archive and the individual libraries stay intact. A normal exit removes the temporary directory. Forced termination can leave temporary files.
 
-An optional sibling directory named `<jar>.d/` takes precedence on the class path and can override classes and resources. Only use trusted directories. Tomato sets `spring.backgroundpreinitializer.ignore=true` for nested launches to avoid contention on JAR locks during class initialization. This launch path gives the extracted classes and dependencies to the system loader. Boot's own loader and nested URL protocol remain outside this path.
+An optional sibling directory named `<jar>.d/` takes precedence on the class path and can override classes and resources. Only use trusted directories. Spring Boot decides whether to run background initialization for nested launches. This launch path gives the extracted classes and dependencies to the system loader. Boot's own loader and nested URL protocol remain outside this path.
 
 After changing Rust code, use `cargo run --locked -- tomato/test/Test` to compile and run the latest version. After changing Java code, run `./build.sh` again to rebuild `tomato-tests.jar`.
 
@@ -147,7 +148,7 @@ return hash;
 2. **Avoid repeated work.** [The loop optimizer](src/jit/compiler/loops.rs) starts on the original path. Once it establishes which references and lengths stay unchanged on the selected path, later iterations can reuse them, [combine bounds checks](src/jit/compiler/loops/bounds.rs) and keep some `int` fields of a small, unescaped object in registers. The iterator still lives on the heap. Each element is still loaded and type-checked.
 3. **Preserve progress on exceptions.** On a null reference, type change or bounds failure, Tomato writes back completed iterations and retries the current iteration on the original path. [GuardProbe](tests/jit/GuardProbe.java) checks that `items[cursor.index++]` advances the cursor exactly once when a load or cast fails.
 
-This optimization uses instructions and data dependencies to select a path. It skips methods that access `volatile` instance fields. The chosen path must be free of external calls, synchronization and shared writes.
+This optimization uses instructions and data dependencies to select a path. It skips methods that access `volatile` instance or static fields. The chosen path must be free of external calls, synchronization and shared writes.
 
 The JIT targets 64-bit AArch64 and x86-64. Local tests ran on macOS arm64. It supports [field and array access](src/jit/compiler/heap.rs), selected [recursive calls](src/jit/compiler/recursion.rs), hot loops during class initialization, normal paths through methods with exception handlers, and synchronized instance methods. The interpreter handles contended monitor acquisition, static synchronized methods and exception dispatch. See the [implementation notes](docs/jit.md) in Chinese.
 
@@ -225,6 +226,8 @@ python3 -B tests/frameworks/boot.py --nested --download
 ```
 
 [boot.py](tests/frameworks/boot.py) fetches missing dependencies from Maven Central and packages the application, its dependencies, and a merged `META-INF/spring.factories` into one temporary JAR. With `--nested`, the script keeps each library intact and packages the official Boot 2.7.18 launcher. It runs the same JAR on OpenJDK and then on Tomato, each with a 128 MiB heap limit. Omit `--download` once the dependencies are cached.
+
+For 100 consecutive cold starts, run `python3 -B tests/frameworks/boot.py --nested --cold-starts 100`. The script checks OpenJDK once, then starts a fresh Tomato process with tiered JIT for each run. All 100 Tomato processes shut down cleanly in the local run, and all 1,200 HTTP responses matched expectations.
 
 The default run uses an in-memory store and cache. A Python client sends 12 requests to each instance and checks shutdown. The [order controller](tests/frameworks/OrderController.java) exercises Jackson JSON binding, service injection, path variables and `@RestControllerAdvice`. Two reads of one order should enter the service method only once with `@Cacheable`. After deletion, `@CacheEvict` clears the entry and another read must return 404.
 
@@ -357,13 +360,30 @@ All 28 groups passed locally with `./test.sh --tomato target/release/tomato` usi
 
 | Rerun | Local results and coverage |
 | --- | --- |
-| `./test.sh --only rust rust-release` | 123 Rust tests passed in each of the debug and release builds |
+| `./test.sh --only rust rust-release` | 132 Rust tests passed in each of the debug and release builds |
 | `./test.sh --only java` | 1,565 checks in `Test` and 148 in `Test0`. The [standalone runner](tests/test_reports.py) checks 207 programs by default. The batch run includes six loopback programs for a total of 213 |
-| `./test.sh --only diff` | [OpenJDK comparison](docs/testing.en.md#differential-testing-with-openjdk) matched 2,379 base cases plus 5 Gson and 13 Spring IoC cases available locally, for 2,397 in total. Requires the full Java 8 libraries |
+| `./test.sh --only diff` | [OpenJDK comparison](docs/testing.en.md#differential-testing-with-openjdk) matched 2,380 base cases plus 5 Gson and 13 Spring IoC cases available locally, for 2,398 in total. Requires the full Java 8 libraries |
 | `./test.sh --only classloader` | [Eight checks](tests/classloader/LoaderProbe.java) matched OpenJDK in interpreter, JIT and tiered JIT modes, covering delegation, isolation of identically named classes and concurrent loading |
-| `./test.sh --only concurrent-gc` | 33 runs passed across the three modes, covering [cross-thread reference transfers](tests/concurrency/ConcurrentGcProbe.java), split arrays, recovery after heap exhaustion, reference queues and direct buffers |
+| `./test.sh --only concurrency` | 12 combinations of thread count and execution mode, six reference runs and 18 runs covering the [Java Memory Model and class initialization](docs/testing.en.md) passed |
+| `./test.sh --only concurrent-gc` | 51 runs passed across the three modes, covering memory visibility, class initialization, [cross-thread reference transfers](tests/concurrency/ConcurrentGcProbe.java), split arrays, recovery after heap exhaustion, reference queues and direct buffers |
 
 [The JIT suite](tests/jit.py) compares 227 lines of JitProbe output and checks that compiled code ran. [TieredProbe](tests/jit/TieredProbe.java) checks calls between methods, GC, exceptions and cache eviction. [CollectionProbe](tests/jit/CollectionProbe.java) covers virtual dispatch, synchronized calls, resizing and on-stack replacement.
+
+### Java Memory Model and finalization
+
+In [MemoryModelProbe](tests/concurrency/MemoryModelProbe.java), the sender writes an ordinary field, `payload`, then publishes the message by writing to a `volatile` field, `sequence`. Once the receiver reads the new sequence number, it can see the data written before publication. The receiver writes `ack` when it finishes reading. The sender waits for that acknowledgment before overwriting the message.
+
+[SynchronizationProbe](tests/concurrency/SynchronizationProbe.java) interrupts a thread in `wait()` while another thread still holds the monitor. The interrupt flag must remain visible until the waiter reacquires the monitor. Once the waiter has restored its original lock count, it clears the flag and throws `InterruptedException`.
+
+Finalization also depends on visibility across threads. Both collectors use the JDK 8 reference queue to pass objects to the `Finalizer` thread, which can see the constructor's writes. [FinalizationProbe](tests/concurrency/FinalizationProbe.java) blocks that thread, queues two objects that point to each other, triggers three collections and checks that both objects survive intact. A separate object resurrects itself by storing a reference to itself in a static field. The JVM calls its finalizer automatically only once, even if the object becomes unreachable again. Some callbacks may still be pending at JVM exit.
+
+Run the concurrency, GC, Unsafe and JIT checks from the repository root.
+
+```sh
+./test.sh --only concurrency concurrent-gc unsafe jit
+```
+
+The regular suite runs six programs under the interpreter, regular JIT and tiered JIT with both collectors, for 36 runs. A separate series of tests on macOS arm64 used a 4 MiB heap and included synchronous and asynchronous tiered compilation. Assertion results matched OpenJDK across **960 runs** covering 26 scenarios. The [test matrix](docs/testing.en.md#concurrent-execution-and-full-gc) covers selected thread interleavings. It cannot establish every JMM causality condition.
 
 ### Reproducing CI
 
@@ -438,6 +458,19 @@ jar cfe target/users.jar Users -C target/users .
 ./target/release/tomato -Xmx32m -verbose:gc -jar target/users.jar
 ```
 
+### Execution engine and JAR index memory use
+
+Tomato [allocates resolution caches on demand](src/classfile/class.rs). Stack frames for the same method share its body. Threads reading the same JAR [share a read-only directory index](src/classloader/zip_reader.rs) while keeping separate read positions and buffers.
+
+The Spring Boot 2.7.18 [BootChecks](tests/frameworks/BootChecks.java) sample ran on macOS arm64 with `-Xjit-tiered -Xmx128m`. After one warmup per build, the two builds alternated for six launches each. The table shows medians. Peak RSS measures resident memory for the entire process.
+
+| Metric | Before (`1ebbf6f1`) | After (`2eb41a1b`) |
+| --- | ---: | ---: |
+| Peak RSS | 408.77 MiB | 305.59 MiB |
+| Startup time reported by Spring Boot | 3.928 s | 3.899 s |
+
+Peak RSS fell **25.2%** for this sample. Startup time was about the same. See the [separate RuoYi measurements](#startup-and-the-first-captcha) for startup and request latency.
+
 ### Worker progress during GC
 
 ```sh
@@ -466,7 +499,7 @@ With concurrent GC, the seven Gson process medians ranged from 96.81 to 212.85 �
 
 ### Single-threaded JIT performance against OpenJDK
 
-**Checksums matched across all 54 cases.** The geometric mean of the per-case Tomato to OpenJDK time ratios was **10.51×** for the regular JIT and **10.37×** for the tiered JIT. The geometric mean of tiered JIT batch times was effectively unchanged, down 0.03% from the previous standard run saved before the concurrent collector was added. Both runs used the default Full GC.
+**Checksums matched across all 54 cases in the earlier comparison.** These figures exclude the four field write and update cases added later to [AccessCost](tests/benchmark/AccessCost.java). The geometric mean of the per-case Tomato to OpenJDK time ratios was **10.51×** for the regular JIT and **10.37×** for the tiered JIT. The geometric mean of tiered JIT batch times was effectively unchanged, down 0.03% from the previous standard run saved before the concurrent collector was added. Both runs used the default Full GC.
 
 The table shows 18 cases in **microseconds per batch**. Lower is better. The last column divides tiered JIT time by OpenJDK time before rounding. Each collection benchmark uses one thread, including the `ConcurrentHashMap` cases.
 
@@ -506,14 +539,14 @@ The [comparison script](tests/benchmark/compare.py) runs the same Java 8 bytecod
 
 - The 10 [general cases](tests/benchmark/Compare.java) cover arithmetic, calls, recursion, arrays, objects, strings, collections and [Gson parsing](tests/benchmark/GsonBench.java).
 - The [string-key HashMap suite](tests/benchmark/HashMapBench.java) measures 4,096 lookups, inserts with default or preset capacity, and replacements in separate batches. Keys have cached hashes and values are preboxed. Timing includes initial bucket allocation. Readback checks follow the timed section.
-- The [access benchmark](tests/benchmark/AccessCost.java) compares locals, fields, getters and array reads. [Custom classes](tests/benchmark/GenericBench.java) exercise linked lookups, buffer writes and interface calls.
+- The [access benchmark](tests/benchmark/AccessCost.java) compares local, field, getter and array reads, plus ordinary and `volatile` field updates. [Custom classes](tests/benchmark/GenericBench.java) exercise linked lookups, buffer writes and interface calls.
 - The [collections suite](tests/benchmark/CollectionsBench.java) covers 33 operations on 14 implementations. Each runs in a separate JVM with 4,096 preboxed integers. Inserts include resizing, half the set queries hit, and each queue batch includes 4,096 enqueues and 4,096 dequeues.
 
 For `ArrayList` alone, run `python3 -B tests/benchmark/compare.py --tiered --collections ArrayList`. The `TomatoJIT` and `TieredJIT` columns show the regular and tiered JITs. Multiply the reported milliseconds by 1,000 for microseconds. Raw samples go to `target/benchmark*-tiered.csv`. To compare builds, run each saved binary with `--tomato` and copy the CSV files after each run to avoid overwriting them. See [earlier benchmarks](docs/benchmarks.en.md#benchmarks) for interpreter results.
 
 ## Current limitations
 
-[Proposed runtime changes](docs/runtime-hardening.md) (in Chinese) document the heap access rules and measurements. Run `./test.sh --only bench-heap` to repeat the experiment. Changes to the Java Memory Model implementation and JIT recovery points are pending review.
+[Proposed runtime changes](docs/runtime-hardening.md) (in Chinese) document the heap access rules and measurements. Run `./test.sh --only bench-heap` to repeat the experiment. JIT recovery points are still under review.
 
 Tomato is a learning project for experimenting with Java 8 bytecode. You can launch a main class or an application JAR. **Use small, trusted programs.** A malformed class file can still trigger a Rust panic.
 
@@ -527,7 +560,9 @@ Tomato is a learning project for experimenting with Java 8 bytecode. You can lau
 
 ### Threads and class initialization
 
-Tomato supports thread startup, state queries, daemon threads, child thread exceptions, sleep, wait, notification, interrupts, timed joins, synchronized blocks, and synchronized instance and static methods. Thread groups support queries, inheritance, and explicit selection. Managing all threads in a group is incomplete. Each Java thread has its own stack, resolution caches and [thread-local allocation buffer (TLAB)](src/runtime/heap.rs) for small objects. Threads can read and write ordinary instance fields and array elements concurrently without taking a global VM lock. Each static field has a separate lock. The Java Memory Model, thread groups, and `java.util.concurrent` are only partially implemented.
+Tomato supports thread startup, state queries, daemon threads, child thread exceptions, sleep, wait, notification, interrupts, timed joins, synchronized blocks, and synchronized instance and static methods. Thread groups support queries, inheritance, and explicit selection. Managing all threads in a group is incomplete. Each Java thread has its own stack, resolution caches and [thread-local allocation buffer (TLAB)](src/runtime/heap.rs) for small objects. Threads can read and write ordinary instance fields and array elements concurrently without taking a global VM lock. Each static field has a separate lock. Support for `java.util.concurrent` remains partial.
+
+The [Java Memory Model implementation](docs/runtime-hardening.md#2-字段可见性和类初始化) covers monitors, thread startup and termination, interrupts, class initialization and field publication. The interpreter uses acquire loads and release stores for ordinary 32-bit and 64-bit numeric instance fields, and sequentially consistent operations for `volatile` and `final` fields of those types. The interpreter and JIT freeze final fields on constructor exit. The [concurrency tests](#java-memory-model-and-finalization) have yet to run on every target architecture.
 
 Each class tracks its initialization state. The initializing thread can access the class recursively. Other threads that need the same class initialized wait for the result. Unrelated classes can initialize concurrently. The default Full GC pauses all Java workers. See the [runtime guide](docs/runtime.en.md#runtime-organization) and [concurrency tests](tests/concurrency/ConcurrentProbe.java).
 
@@ -537,7 +572,7 @@ The JDK manages `ThreadLocal` and `InheritableThreadLocal`. [AccessController.do
 
 [Unsafe](src/native/native_unsafe.rs) supports field and array access for all eight primitive types and references. Plain reads and writes can span primitive array elements in native byte order, such as reading a `short` from a `byte[]`. CAS supports aligned `int`, `long`, and reference slots. Off-heap buffers use 32-bit virtual addresses, support allocation, resizing, copying and release, and have a separate capacity limit equal to `-Xmx`. The monitor methods share locks with `synchronized`. Java 8's `defineAnonymousClass` remains unsupported. See the [native inventory and Unsafe tests](docs/testing.en.md#native-inventory-and-unsafe-tests).
 
-[Both collectors](#choosing-a-garbage-collector) reclaim Java heap memory. Classes stay loaded. Collecting stack traces from all threads still requires a global safepoint, even with concurrent GC. The stack scanner follows references in slots, so an unused local can keep an object alive until the slot is overwritten or the method returns. The [collector](docs/runtime.en.md#full-gc) processes weak and phantom references, retains soft references during explicit GC and clears eligible soft references under heap pressure. The Java 8 `ReferenceHandler` enqueues references and runs `Cleaner` callbacks to release unreachable direct buffers. Finalization is unsupported.
+[Both collectors](#choosing-a-garbage-collector) reclaim Java heap memory. Classes stay loaded. Collecting stack traces from all threads still requires a global safepoint, even with concurrent GC. The stack scanner follows references in slots, so an unused local can keep an object alive until the slot is overwritten or the method returns. The [collector](docs/runtime.en.md#full-gc) processes weak and phantom references, retains soft references during explicit GC and clears eligible soft references under heap pressure. The Java 8 `ReferenceHandler` enqueues references and runs `Cleaner` callbacks to release unreachable direct buffers. `System.runFinalization()` can help process [finalizers already in the queue](#java-memory-model-and-finalization).
 
 The same [assignability check](src/interpreter/instructions/opcode_instanceof.rs) handles `instanceof`, `checkcast`, reflective type checks, and reference array stores. Querying an unloaded interface only reads its class file. Creating a reference array leaves the element class uninitialized. `Array.newInstance` accepts multiple lengths. Dimensions already present in the element type count toward the 255-dimension limit. [ArrayDescriptorTest](jre/src/tomato/test/ArrayDescriptorTest.java) checks the boundary and verifies that `Class.forName` throws `ClassNotFoundException` for invalid array descriptors.
 

@@ -20,7 +20,7 @@ pub(crate) use address_map::{PAGE_SHIFT, PAGE_SIZE, PRESENT};
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::*},
         Arc, Mutex, RwLock,
     },
 };
@@ -339,6 +339,7 @@ impl Heap {
         layout.kind = match class.class_name.as_str() {
             "java/lang/ref/WeakReference" => ReferenceKind::Weak,
             "java/lang/ref/SoftReference" => ReferenceKind::Soft,
+            "java/lang/ref/FinalReference" => ReferenceKind::Final,
             "java/lang/ref/PhantomReference" => ReferenceKind::Phantom,
             _ => layout.kind,
         };
@@ -1149,15 +1150,15 @@ impl Heap {
                 self.store_reference(self.word32(to), self.word32(from).load(Acquire));
             } else if step == 8 {
                 self.word64(to)
-                    .store(self.word64(from).load(Relaxed), Relaxed);
+                    .store(self.word64(from).load(Acquire), Release);
             } else if step == 4 {
                 let shift = (from & 3) * 8;
-                let mut bits = self.word32(from).load(Relaxed);
+                let mut bits = self.word32(from).load(Acquire);
                 if shift != 0 {
-                    let high = self.word32(from + 3).load(Relaxed);
+                    let high = self.word32(from + 3).load(Acquire);
                     bits = (bits >> shift) | (high << (32 - shift));
                 }
-                self.word32(to).store(bits, Relaxed);
+                self.word32(to).store(bits, Release);
             } else {
                 self.write(to, step, self.read(from, step));
             }
@@ -1222,7 +1223,7 @@ impl Heap {
                 if refs {
                     self.store_reference(b, a.load(Acquire));
                 } else {
-                    b.store(a.load(Relaxed), Relaxed);
+                    b.store(a.load(Acquire), Release);
                 }
             };
             if reverse {
@@ -1239,7 +1240,7 @@ impl Heap {
             let target = &self.memory[b..b + len];
             for i in 0..len {
                 let n = if reverse { len - i - 1 } else { i };
-                target[n].store(source[n].load(Relaxed), Relaxed);
+                target[n].store(source[n].load(Acquire), Release);
             }
             return;
         }
@@ -1307,6 +1308,25 @@ impl Heap {
     pub fn put_field_i16(&self, id: u32, offset: u32, value: i16) {
         self.write(self.field_at(id, offset), 2, value as u64);
     }
+
+    // 只有独占完整原子单元的数值字段可放宽顺序，引用仍走独立的 GC 屏障。
+    #[inline]
+    pub(crate) fn load_field32(&self, id: u32, offset: u32, order: Ordering) -> u32 {
+        self.word32(self.field_at(id, offset)).load(order)
+    }
+    #[inline]
+    pub(crate) fn store_field32(&self, id: u32, offset: u32, bits: u32, order: Ordering) {
+        self.word32(self.field_at(id, offset)).store(bits, order);
+    }
+    #[inline]
+    pub(crate) fn load_field64(&self, id: u32, offset: u32, order: Ordering) -> u64 {
+        self.word64(self.field_at(id, offset)).load(order)
+    }
+    #[inline]
+    pub(crate) fn store_field64(&self, id: u32, offset: u32, bits: u64, order: Ordering) {
+        self.word64(self.field_at(id, offset)).store(bits, order);
+    }
+
     pub fn get_field_i32(&self, id: u32, offset: u32) -> i32 {
         self.read(self.field_at(id, offset), 4) as i32
     }

@@ -1,6 +1,6 @@
 # Tomato 运行时改造提案
 
-堆布局已压缩，字段访问仍沿用 32/64 位混合宽度。后两项保留为待验证的提案。
+堆布局已压缩，字段访问仍沿用 32/64 位混合宽度。字段可见性和类初始化已有专项回归，JIT 恢复点仍是待验证的提案。
 
 ## 1. 堆访问宽度与验证
 
@@ -54,13 +54,53 @@ macOS arm64，Rust 1.96.0，release。共六个独立测试进程，每个进程
 
 A 需要维护布局标记和两处窄原子视图。B 的普通写增加了读取旧字、掩码合并和重试循环。实验没有增加 `unsafe`，也没有移除现有视图。完整迁移要同步改动 JIT、复制、引用屏障和清扫，尚无法给出整机代码量和性能变化。建议先保留 A，优先核对 JIT 对布局的假设。若某条具体路径难以保证宽度约束，再试验只改该路径的方案 C。
 
-## 2. 给解释器和 JIT 一份共同的字段访问规则
+## 2. 字段可见性和类初始化
 
-先让两边共用解析后的字段属性，区分普通字段、`volatile`、`final` 和引用。先保留现有内存序。Java 线程间可见性和 GC 需要的写屏障分别验证。
+### Java 代码可以依赖什么
 
-用 Java 写三个最小例子。在写完数据后发布 `volatile` 标志，通过同一把锁传递对象，以及在构造器正常返回后读取 `final` 字段。每个例子分别在解释器、JIT、分层 JIT 下运行，检查规范禁止出现的结果。某次 OpenJDK 运行没有出现某个结果，不能用来证明它永远不允许出现。
+线程 A 先写普通字段 `payload`，再把 `volatile` 字段 `ready` 改为 `true`。线程 B 读到这次写入的 `true` 后就能看到 A 在此之前写的 `payload`，前提是没有其他线程再修改数据。这条先行发生关系可以传递。把 `ready` 改成普通字段后，Java 程序不能依赖相同的结果，也不能靠 `sleep` 或 `yield` 获得可见性。[JLS 17.4.5](https://docs.oracle.com/javase/specs/jls/se8/html/jls-17.html#jls-17.4.5)
 
-完成这些检查再讨论普通读写能放宽到什么程度。监视器拆锁另做竞争测量，避免一次同时改动内存序和锁。
+| 规则 | Tomato 的实现 |
+|---|---|
+| 默认初始化 | 堆先清零再发布地址，GC 复用空间也要先清零。数组槽和对象字段在 Java 赋值前为零或 `null`。 |
+| 普通实例字段 | [解释器](../src/interpreter/instructions/opcode_field.rs)对独占 32 或 64 位的数值采用 Acquire 读、Release 写。原始类型数组的批量复制也保留这个顺序。这样保守地限制读写重排，不改变 Java 程序必须正确同步的要求。 |
+| `volatile` | 以解析到的声明为准，包含父类同名字段。实例访问使用顺序一致的原子操作。每个静态字段有一把锁，解释器、机器码和 Unsafe 通过同一把锁读写。类加载器拒绝同时标记为 `final` 和 `volatile` 的字段。 |
+| 相邻字段与数组元素 | [堆](../src/runtime/heap.rs)用掩码和 CAS 更新共享一个字的窄值。单独读写 `long` 和 `double` 时保留整个 64 位值。复合操作如 `count++` 仍需锁或原子类。 |
+| `synchronized` | [线程表](../src/runtime/threads.rs)在同一把短时锁内交接监视器。同步块、同步方法、同步 native 和 Unsafe 共用对象编号。静态同步方法锁定声明类的 Class 对象。 |
+| `wait` 与中断 | 在表锁内移出等待集，记录通知和中断的先后。先中断时，恢复全部重入层数后清标志并抛异常，后来的通知仍可交给其他线程。先通知时正常返回并保留后来的中断标志。超时后重新竞争监视器，等待期间保留对象根。[JLS 17.2](https://docs.oracle.com/javase/specs/jls/se8/html/jls-17.html#jls-17.2) |
+| 启动、终止与中断检测 | 在创建宿主线程前注册 Java 线程。结束时持表锁移除记录并通知等待者。成功等待终止的 `join` 和检测到终止的 `isAlive` 都经过线程表。中断设置和检测也由表锁协调。 |
+| 类初始化 | 每个类单独同步。初始化线程递归访问本类时可以读到默认值。其他线程等待成功或失败，成功状态以 Release 写入、Acquire 读取。 |
+
+### 构造器和 final 字段
+
+`final int[] data` 的引用赋值后，构造器可能继续写入 `data[0]`。冻结的时间点因此要覆盖构造器退出。只要对象没有提前逸出，即使通过普通引用看到它，也应看到完整的 `final` 值以及冻结前经该引用写入的内容。构造结束后继续修改数组仍需同步。[JLS 17.5](https://docs.oracle.com/javase/specs/jls/se8/html/jls-17.html#jls-17.5)
+
+- [正常返回](../src/interpreter/instructions/opcode_return.rs)和[异常出栈](../src/exception.rs)执行同一个 Release 屏障。异常在本构造器内被捕获时，等到真正离开方法才冻结。
+- [JIT](../src/jit/compiler.rs)在声明实例 `final` 字段的构造器返回处生成屏障，包含内联和机器码之间直接调用的情况。循环优化不能跨过屏障、调用或 `volatile` 访问复用旧值。Cranelift 的原子读写采用顺序一致的内存序。
+- [Unsafe](../src/native/native_unsafe.rs)按偏移找到实际声明的字段。反射和 Unsafe 在构造后成功改写实例 `final` 字段时再次冻结。引用读写保留 GC 屏障。`System.in`、`out`、`err` 从静态槽读取当前值，允许通过标准方法替换。
+
+### 构造器和自动终结
+
+[类加载器](../src/classloader/class_loader.rs)记录类自己声明或继承的终结方法。Java 8 运行库的 `Object.<init>()` 只有一条 `return`。[解释器](../src/interpreter/instructions/opcode_invoke.rs)在此处调用 `Finalizer.register(this)`。同一条构造器链只经过这里一次。若在调用父构造器之前就抛错，对象没有登记。若在成功调用之后抛错，对象仍具备被终结的条件。[JLS 12.6](https://docs.oracle.com/javase/specs/jls/se8/html/jls-12.html#jls-12.6)
+
+JIT 在这里检查实际类型，需要登记时回到解释器。`Object.clone()` 不执行构造器，复制后单独登记副本。构造期间对象由活动栈保活。Full GC 的安全点和并发 GC 的根快照都通过线程同步取得根，GC 再通过监视器和 JDK 引用队列把终结任务交给 Java 线程。终结方法能读到构造器写入的普通字段和引用。
+
+两个收集器共用[引用处理](../src/memory/gc.rs)。先清弱引用，再选出需要终结的对象，一起标记并遍历它们能访问的对象。此后才处理虚引用。等待入队和等待回调期间仍然保留终结目标。JDK 负责调用、忽略回调抛出的异常、清空引用。复活的对象不会重新登记。`System.runFinalization()` 可以协助处理已入队的任务。它不保证所有不可达对象都会在返回前完成终结。
+
+### 验证范围
+
+运行 `./test.sh --only concurrency concurrent-gc unsafe`。两个收集器各在解释器、普通 JIT、分层 JIT 下运行下列六个程序，用同一份 Java 8 字节码和 OpenJDK 对照。用例检查禁止出现的结果，允许不同的合法调度。
+
+| 程序 | 检查 |
+|---|---|
+| [MemoryModelProbe](../tests/concurrency/MemoryModelProbe.java) | 发布普通字段、交叉读写 volatile、继承隐藏字段、构造完成后的 final、同步方法和异常解锁 |
+| [InitializationProbe](../tests/concurrency/InitializationProbe.java) | 初始化阻塞、父类失败、首次 Error 对象身份 |
+| [SynchronizationProbe](../tests/concurrency/SynchronizationProbe.java) | 通知和中断的两种顺序、启动和终止、中断传递数据、两个读者观察静态与实例 volatile 的顺序 |
+| [PublicationProbe](../tests/concurrency/PublicationProbe.java) | 异常退出构造器、反射修改 final、lazySet 和 CAS、替换标准流 |
+| [RacyAccessProbe](../tests/concurrency/RacyAccessProbe.java) | 复用后初始值、互相转发不能凭空造值、相邻字节独立更新、volatile 宽字段不撕裂 |
+| [FinalizationProbe](../tests/concurrency/FinalizationProbe.java) | 终结队列中的循环图、构造写入可见性、复活与虚引用、继承和克隆、失败构造器的登记时机 |
+
+[UnsafeProbe](../tests/unsafe/UnsafeProbe.java)另测静态 CAS、写入顺序、内存屏障与普通 Java 字节码的配合。测试只能覆盖选定的线程交错。尚未穷举 [JLS 17.4.8 的因果性条件](https://docs.oracle.com/javase/specs/jls/se8/html/jls-17.html#jls-17.4.8)，也未在所有目标架构上验证。
 
 ## 3. 先验证一个 JIT 恢复点
 

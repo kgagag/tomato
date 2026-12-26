@@ -93,6 +93,15 @@ impl StackFrame {
         }
     }
 
+    // JLS 17.5.1。构造器正常或异常退出时冻结 final 字段，包含经该引用修改的内容。
+    // 此后若发布对象，读到该引用的线程至少使用 Acquire。
+    #[inline]
+    pub(crate) fn freeze_constructor(&self) {
+        if self.method_name == "<init>" {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        }
+    }
+
     #[inline]
     pub(crate) fn recycle(mut self) {
         const MAX_SLOTS: usize = 256;

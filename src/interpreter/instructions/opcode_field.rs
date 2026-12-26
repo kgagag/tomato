@@ -10,6 +10,7 @@ use crate::{
     },
     runtime::{heap::Heap, metaspace::Metaspace},
 };
+use std::sync::atomic::Ordering;
 
 // 四条字段指令都按 Fieldref 里的类名、字段名和描述符解析。
 fn field_ref<'a>(
@@ -248,6 +249,33 @@ fn instance_field<'a>(
     Ok((id, field))
 }
 
+// 对普通数值也保留读写间的依赖，避免两个线程互相转发读到的值时形成因果环。
+// 以实际声明字段的标志为准。返回值依次是读取和写入使用的内存序。
+#[inline]
+fn numeric_order(flags: u16) -> (Ordering, Ordering) {
+    if FieldAccessFlag::Volatile.is_set(flags) || FieldAccessFlag::Final.is_set(flags) {
+        (Ordering::SeqCst, Ordering::SeqCst)
+    } else {
+        (Ordering::Acquire, Ordering::Release)
+    }
+}
+
+#[test]
+fn instance_field_order_follows_declaration() {
+    let public = FieldAccessFlag::Public as u16;
+    assert_eq!(
+        numeric_order(public),
+        (Ordering::Acquire, Ordering::Release)
+    );
+    for flag in [FieldAccessFlag::Volatile, FieldAccessFlag::Final] {
+        assert_eq!(
+            numeric_order(public | flag as u16),
+            (Ordering::SeqCst, Ordering::SeqCst)
+        );
+    }
+}
+
+#[inline]
 pub fn putfield(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -259,8 +287,25 @@ pub fn putfield(
     let value = frame.pop_operand()?;
     let receiver = frame.pop_operand()?;
     let (id, field) = instance_field(frame, heap, metaspace, receiver, resolved, true)?;
-    let value = field_value(frame, &field.descriptor, value, heap, metaspace)?;
-    write_value(heap, id, field.offset, &field.data_type, value)?;
+    // 已匹配声明类型的数值直接写入，窄整数转换、引用检查及错误值走通用路径。
+    let (_, order) = numeric_order(field.access_flag);
+    let offset = field.offset;
+    match (&field.data_type, value) {
+        (DataType::Int, StackFrameValue::Int(v)) => heap.store_field32(id, offset, v as u32, order),
+        (DataType::Long, StackFrameValue::Long(v)) => {
+            heap.store_field64(id, offset, v as u64, order)
+        }
+        (DataType::Float, StackFrameValue::Float(v)) => {
+            heap.store_field32(id, offset, v.to_bits(), order)
+        }
+        (DataType::Double, StackFrameValue::Double(v)) => {
+            heap.store_field64(id, offset, v.to_bits(), order)
+        }
+        _ => {
+            let value = field_value(frame, &field.descriptor, value, heap, metaspace)?;
+            write_value(heap, id, offset, &field.data_type, value)?;
+        }
+    }
     frame.pc += 3;
     Ok(())
 }
@@ -290,7 +335,19 @@ pub fn getfield(
             state
         })
     } else {
-        read_value(heap, id, field.offset, &field.data_type)
+        let (order, _) = numeric_order(field.access_flag);
+        let offset = field.offset;
+        match field.data_type {
+            DataType::Int => StackFrameValue::Int(heap.load_field32(id, offset, order) as i32),
+            DataType::Long => StackFrameValue::Long(heap.load_field64(id, offset, order) as i64),
+            DataType::Float => {
+                StackFrameValue::Float(f32::from_bits(heap.load_field32(id, offset, order)))
+            }
+            DataType::Double => {
+                StackFrameValue::Double(f64::from_bits(heap.load_field64(id, offset, order)))
+            }
+            _ => read_value(heap, id, offset, &field.data_type),
+        }
     };
     frame.op_stack.push(value);
     frame.pc += 3;

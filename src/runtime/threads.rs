@@ -50,7 +50,9 @@ struct Thread {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum State {
     Runnable,
-    Blocked,
+    Blocked { object: u32 },
+    // 已离开 wait 集合，重入前记住是通知还是中断先到。
+    Reenter { object: u32, interrupted: bool },
     Sleeping,
     Parked { timed: bool },
     Waiting { object: u32, timed: bool },
@@ -113,10 +115,11 @@ impl Table {
     // notify 只选择尚在该对象等待集中的线程。竞争锁的线程不在等待集内。
     fn notify(&mut self, object: u32, all: bool) {
         for thread in self.live.values_mut() {
-            if matches!(thread.state, State::Waiting { object: key, .. } if key == object)
-                && !thread.interrupted
-            {
-                thread.state = State::Blocked;
+            if matches!(thread.state, State::Waiting { object: key, .. } if key == object) {
+                thread.state = State::Reenter {
+                    object,
+                    interrupted: false,
+                };
                 if !all {
                     break;
                 }
@@ -164,8 +167,11 @@ impl Threads {
         roots.extend(table.monitors.keys().copied());
         for thread in table.live.values() {
             roots.extend(thread.pending);
-            if let State::Waiting { object, .. } = thread.state {
-                roots.push(object);
+            match thread.state {
+                State::Waiting { object, .. }
+                | State::Reenter { object, .. }
+                | State::Blocked { object } => roots.push(object),
+                _ => {}
             }
         }
     }
@@ -279,7 +285,7 @@ impl Threads {
         match self.table.lock().unwrap().live.get(&id).map(|t| t.state) {
             None => 0,
             Some(State::Runnable) => 0x0005,
-            Some(State::Blocked) => 0x0401,
+            Some(State::Blocked { .. } | State::Reenter { .. }) => 0x0401,
             Some(State::Parked { timed: false }) => 0x0291,
             Some(State::Parked { timed: true }) => 0x02a1,
             Some(State::Waiting { timed: false, .. }) => 0x0011,
@@ -290,6 +296,12 @@ impl Threads {
     pub(crate) fn interrupt(&self, id: u32) {
         if let Some(thread) = self.table.lock().unwrap().live.get_mut(&id) {
             thread.interrupted = true;
+            if let State::Waiting { object, .. } = thread.state {
+                thread.state = State::Reenter {
+                    object,
+                    interrupted: true,
+                };
+            }
             self.changed.notify_all();
         }
     }
@@ -322,7 +334,7 @@ impl Threads {
         let mut table = self.table.lock().unwrap();
         while !table.try_enter(id, object) {
             table.monitors.get_mut(&object).unwrap().contended = true;
-            table.set_state(id, State::Blocked);
+            table.set_state(id, State::Blocked { object });
             table = self.changed.wait(table).unwrap();
         }
         table.set_state(id, State::Runnable);
@@ -405,12 +417,12 @@ impl Threads {
         object: Option<u32>,
         millis: i64,
     ) -> Result<(), Throwable> {
-        if millis < 0 {
-            return Err(Exception::IllegalArgumentException("Negative timeout".into()).into());
-        }
         let mut table = self.table.lock().unwrap();
         if let Some(key) = object {
             table.check_owner(id, key)?;
+        }
+        if millis < 0 {
+            return Err(Exception::IllegalArgumentException("Negative timeout".into()).into());
         }
         let thread = table
             .live
@@ -438,11 +450,11 @@ impl Threads {
             None
         };
         let interrupted = loop {
-            let thread = table.live.get_mut(&id).unwrap();
-            if thread.state == State::Blocked {
-                break false;
+            let thread = &table.live[&id];
+            if let State::Reenter { interrupted, .. } = thread.state {
+                break interrupted;
             }
-            if std::mem::take(&mut thread.interrupted) {
+            if thread.interrupted {
                 break true;
             }
             if millis == 0 && object.is_some() {
@@ -455,7 +467,7 @@ impl Threads {
             }
         };
         if let (Some(key), Some(lock)) = (object, held) {
-            table.set_state(id, State::Blocked);
+            table.set_state(id, State::Blocked { object: key });
             while let Some(owner) = table.monitors.get_mut(&key) {
                 owner.contended = true;
                 table = self.changed.wait(table).unwrap();
@@ -464,6 +476,8 @@ impl Threads {
         }
         table.set_state(id, State::Runnable);
         if interrupted {
+            // JLS 17.2.1 要求先恢复全部重入层数，再清除标志并抛异常。
+            table.live.get_mut(&id).unwrap().interrupted = false;
             return Err(Exception::InterruptedException("interrupted".into()).into());
         }
         Ok(())
@@ -482,6 +496,62 @@ impl Drop for OnExit {
 mod tests {
     use super::*;
     use StackFrameValue::{Null, Reference};
+
+    #[test]
+    fn pre_interrupted_wait_checks_ownership_and_keeps_the_monitor() {
+        let threads = Threads::default();
+        threads.register(1, false);
+        threads.interrupt(1);
+        assert!(matches!(
+            threads.wait_or_sleep(1, Some(7), 0),
+            Err(Throwable::Exception(
+                Exception::IllegalMonitorStateException(_)
+            ))
+        ));
+        assert!(threads.interrupted(1, false));
+        assert!(threads.try_enter(1, 7));
+        assert!(matches!(
+            threads.wait_or_sleep(1, Some(7), 0),
+            Err(Throwable::Exception(Exception::InterruptedException(_)))
+        ));
+        assert!(!threads.interrupted(1, false));
+        assert!(threads.holds(1, 7));
+    }
+
+    #[test]
+    fn interrupted_waiter_leaves_notify_for_its_peer_and_keeps_a_gc_root() {
+        let threads = Threads::default();
+        for id in [1, 2] {
+            threads.register(id, false);
+            threads.table.lock().unwrap().set_state(
+                id,
+                State::Waiting {
+                    object: 7,
+                    timed: false,
+                },
+            );
+        }
+        assert!(threads.try_enter(3, 7));
+        threads.interrupt(1);
+        assert_eq!(threads.state(1), 0x0401);
+        threads.notify(3, 7, false).unwrap();
+        threads.interrupt(2);
+        threads.exit(3, 7).unwrap();
+        let mut roots = Vec::new();
+        threads.gc_roots(&mut roots);
+        assert!(roots.contains(&7));
+        let table = threads.table.lock().unwrap();
+        for id in [1, 2] {
+            assert!(table.live[&id].interrupted);
+            assert_eq!(
+                table.live[&id].state,
+                State::Reenter {
+                    object: 7,
+                    interrupted: id == 1
+                }
+            );
+        }
+    }
 
     #[test]
     fn reference_batches_wait_for_the_handler_and_survive_another_gc() {

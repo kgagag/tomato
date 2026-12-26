@@ -464,19 +464,15 @@ impl Output<'_> {
                 reference_write,
                 referent,
                 final_ref,
-                volatile,
-            } => {
-                self.loops.has_volatile |= volatile;
-                (
-                    owner,
-                    offset,
-                    ty,
-                    instance_size,
-                    reference_write,
-                    final_ref,
-                    referent,
-                )
-            }
+            } => (
+                owner,
+                offset,
+                ty,
+                instance_size,
+                reference_write,
+                final_ref,
+                referent,
+            ),
         };
         let before = r.clone();
         let value = if ins.op == 0xb5 {

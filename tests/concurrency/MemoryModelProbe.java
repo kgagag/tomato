@@ -1,0 +1,234 @@
+// Every check describes a forbidden result, independent of which thread runs first.
+public class MemoryModelProbe {
+    static final int ROUNDS = 4096;
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError();
+    }
+
+    static class Mailbox {
+        int payload;
+        long checksum;
+        float ratio;
+        double balance;
+        volatile long sequence;
+        volatile int ack;
+
+        void publish(int n) {
+            payload = n;
+            checksum = ~(long) n;
+            ratio = -n * 0.25f;
+            balance = n + 0.125;
+            sequence = ((long) n << 32) | n;
+        }
+
+        boolean receive(int n) {
+            if (sequence != (((long) n << 32) | n)) return false;
+            check(payload == n && checksum == ~(long) n);
+            check(ratio == -n * 0.25f && balance == n + 0.125);
+            ack = n;
+            return true;
+        }
+    }
+
+    static void publication() throws Exception {
+        final Mailbox box = new Mailbox();
+        Thread writer = new Thread() {
+            public void run() {
+                for (int n = 1; n <= ROUNDS; n++) {
+                    while (box.ack != n - 1) Thread.yield();
+                    box.publish(n);
+                }
+            }
+        };
+        writer.start();
+        for (int n = 1; n <= ROUNDS; n++) {
+            while (!box.receive(n)) Thread.yield();
+            if (n == ROUNDS / 2) System.gc();
+        }
+        writer.join();
+        check(box.ack == ROUNDS);
+        System.out.println("tomato/test/VolatilePublication passed");
+    }
+
+    static class Cell {
+        volatile int x, y;
+        int left, right;
+
+        void left() { x = 1; left = y; }
+        void right() { y = 1; right = x; }
+    }
+
+    // Each worker writes its own volatile before reading its peer's volatile.
+    // Both reads cannot return zero in a single synchronization order.
+    static void storeBuffering() throws Exception {
+        final Cell[] cells = new Cell[ROUNDS];
+        for (int i = 0; i < ROUNDS; i++) cells[i] = new Cell();
+        Thread other = new Thread() {
+            public void run() {
+                for (int i = 0; i < ROUNDS; i++) {
+                    while (current != cells[i]) Thread.yield();
+                    cells[i].left();
+                    done = i + 1;
+                }
+            }
+        };
+        other.start();
+        for (int i = 0; i < ROUNDS; i++) {
+            signal(cells[i]);
+            cells[i].right();
+            while (done != i + 1) Thread.yield();
+            check(cells[i].left == 1 || cells[i].right == 1);
+        }
+        other.join();
+        System.out.println("tomato/test/VolatileStoreBuffering passed");
+    }
+
+    static volatile Cell current;
+    static volatile int done;
+
+    static void signal(Cell cell) { current = cell; }
+
+    // The flag belongs to the parent. The child hides it with a plain field.
+    static class Parent {
+        volatile int version;
+    }
+
+    static class Message extends Parent {
+        int version;
+        long value;
+        volatile int ack;
+
+        void send(int n) {
+            version = -n;
+            value = ((long) n << 32) | n;
+            super.version = n;
+        }
+    }
+
+    static void inheritedVolatile() throws Exception {
+        final Message message = new Message();
+        Parent parent = message;
+        Thread writer = new Thread() {
+            public void run() {
+                for (int n = 1; n <= ROUNDS; n++) {
+                    while (message.ack != n - 1) Thread.yield();
+                    message.send(n);
+                }
+            }
+        };
+        writer.start();
+        for (int n = 1; n <= ROUNDS; n++) {
+            while (parent.version != n) Thread.yield();
+            check(message.version == -n && message.value == (((long) n << 32) | n));
+            message.ack = n;
+        }
+        writer.join();
+        System.out.println("tomato/test/InheritedVolatile passed");
+    }
+
+    static class Snapshot {
+        final int number;
+        final long inverse;
+        final int[] data;
+        final Details details;
+
+        static class Details {
+            int number;
+            long inverse;
+        }
+
+        Snapshot(int n) {
+            number = n;
+            inverse = ~(long) n;
+            data = new int[] {n, n + 1};
+            details = new Details();
+            details.number = n;
+            details.inverse = inverse;
+        }
+
+        boolean valid() {
+            return number > 0 && inverse == ~(long) number
+                    && data != null && data[0] == number && data[1] == number + 1
+                    && details != null && details.number == number && details.inverse == inverse;
+        }
+    }
+
+    static class Holder {
+        Snapshot current = new Snapshot(1); // Deliberately plain, not volatile.
+        volatile boolean ready;
+
+        void publish(int n) { current = new Snapshot(n); }
+        boolean valid() { return current.valid(); }
+    }
+
+    static void finalFields() throws Exception {
+        final Holder holder = new Holder();
+        Thread writer = new Thread() {
+            public void run() {
+                while (!holder.ready) Thread.yield();
+                for (int i = 2; i <= ROUNDS; i++) holder.publish(i);
+            }
+        };
+        writer.start();
+        holder.ready = true;
+        // A stale reference is legal. A partially constructed final field is not.
+        for (int i = 0; i < ROUNDS * 4; i++) check(holder.valid());
+        writer.join();
+        check(holder.current.number == ROUNDS && holder.valid());
+        System.out.println("tomato/test/FinalPublication passed");
+    }
+
+    static class Counter {
+        int value, inverse = -1;
+        static int total;
+
+        synchronized void increment() {
+            check(inverse == ~value);
+            inverse = ~++value;
+        }
+
+        static synchronized void incrementStatic() { total++; }
+
+        synchronized void fail() {
+            increment();  // Reentrant acquisition, then exceptional return.
+            throw new IllegalStateException();
+        }
+    }
+
+    static void monitors() throws Exception {
+        final Counter counter = new Counter();
+        for (int i = 0; i < 64; ++i) {
+            try { counter.fail(); throw new AssertionError(); }
+            catch (IllegalStateException expected) {}
+        }
+        Thread writer = new Thread() {
+            public void run() {
+                for (int i = 0; i < ROUNDS; i++) {
+                    counter.increment();
+                    Counter.incrementStatic();
+                }
+            }
+        };
+        writer.start();
+        for (int i = 0; i < ROUNDS; i++) {
+            synchronized (counter) {
+                check(counter.inverse == ~counter.value);
+                counter.inverse = ~++counter.value;
+            }
+            synchronized (Counter.class) { Counter.total++; }
+        }
+        writer.join();
+        check(counter.value == 2 * ROUNDS + 64 && counter.inverse == ~counter.value);
+        check(Counter.total == 2 * ROUNDS);
+        System.out.println("tomato/test/MonitorPublication passed");
+    }
+
+    public static void main(String[] args) throws Exception {
+        publication();
+        inheritedVolatile();
+        storeBuffering();
+        finalFields();
+        monitors();
+    }
+}

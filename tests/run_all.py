@@ -172,9 +172,11 @@ def describe(name, lines, code):
     if name in ("rust", "rust-release"):
         passed = sum(int(m[1]) for line in lines if (m := re.match(r"test result: ok\. (\d+) passed", line)))
         return f"{passed} passed"
+    memory_probes = ("MemoryModelProbe ", "InitializationProbe ", "SynchronizationProbe ",
+                     "PublicationProbe ", "RacyAccessProbe ", "FinalizationProbe ")
     if name == "concurrent-gc":
         probes = ("FragmentationProbe ", "ConcurrentGcProbe ", "ReferenceProbe ",
-                  "FullGcThreadTest ", "FullGcTest ", "GcRecoveryProbe ")
+                  "FullGcThreadTest ", "FullGcTest ", "GcRecoveryProbe ") + memory_probes
         runs = sum(" collections" in line or line.startswith(probes) for line in lines)
         return f"{runs} concurrent GC runs passed"
     if name == "bench-gc":
@@ -182,7 +184,8 @@ def describe(name, lines, code):
     if name == "concurrency":
         threads = sum(' collections' in line for line in lines)
         refs = sum(line.startswith("ReferenceProbe ") for line in lines)
-        return f"{threads} thread-count / VM combinations and {refs} reference runs passed"
+        probes = sum(line.startswith(memory_probes) for line in lines)
+        return f"{threads} thread-count / VM combinations, {refs} reference and {probes} memory model / initialization runs passed"
     if name.startswith("boot"):
         return f"{sum(line.startswith('tomato/test/') for line in lines)} checks passed across both VMs"
     if name == "jit":

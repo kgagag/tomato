@@ -147,7 +147,7 @@ def main():
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--gson", type=Path, help="include JSON parsing using a local Gson 2.9.0 JAR")
     scenario.add_argument("--generic", action="store_true", help="measure only user-defined Java classes")
-    scenario.add_argument("--access", action="store_true", help="compare local, field, getter and array reads")
+    scenario.add_argument("--access", action="store_true", help="compare reads, ordinary and volatile field updates")
     scenario.add_argument("--hashmap", action="store_true", help="compare get, insertion, growth and replacement")
     scenario.add_argument("--collections", nargs="?", const="all", metavar="CLASS",
                           choices=["all", *COLLECTIONS],
@@ -173,7 +173,8 @@ def main():
         elif args.hashmap:
             run(jar, ["get", "put_grow", "put_presized", "put_replace"], tomato, args.jit, "benchmark-hashmap")
         elif args.access:
-            run(jar, ["local", "field", "getter", "array"], tomato, args.jit, "benchmark-access")
+            run(jar, ["local", "field", "getter", "array", "field_write", "field_update",
+                      "volatile_update", "mixed_fields"], tomato, args.jit, "benchmark-access")
         elif args.generic:
             run(jar, ["find4096", "put256", "apply4096"], tomato, args.jit, "benchmark-generic")
         else:

@@ -316,20 +316,24 @@ def main():
 
         subprocess.run(["jar", "cfe", jar, "CacheProbe", *classes], cwd=temp, check=True)
         expected = run("java", "-Xint")
-        small = run(vm, "-Xjit", "-Xjit-threshold=2", "-Xjit-cache-entries=2", "-verbose:jit", "-Xjit-stats")
-        counts = check_stats(small.stderr)
-        if counts["evicted"] != counts["compiled"] - 2 or "[jit-stats] snapshot" in small.stderr:
-            raise SystemExit(f"Unexpected cache statistics: {counts}")
-        if small.stdout != expected.stdout:
-            raise SystemExit(f"CacheProbe output mismatch: {small.stdout!r}")
-        hits = re.findall(r"\[jit\] executed (method|loop) CacheProbe\.(\w+)\(", small.stderr)
-        methods = [name for kind, name in hits if kind == "method"]
-        if methods[:5] != ["prime", "hot", "cold", "late", "cold"] or hits.count(("loop", "loop")) != 2:
-            raise SystemExit(f"Unexpected cache replacements: {hits}")
-        single = run(vm, "-Xjit", "-Xjit-threshold=2", "-Xjit-cache-entries=1", "-Xjit-stats")
-        counts = check_stats(single.stderr)
-        if single.stdout != expected.stdout or counts["evicted"] != counts["compiled"] - 1:
-            raise SystemExit("CLOCK failed with a single cache slot")
+        # Compilation counts include daemon threads such as Finalizer. Each thread
+        # has its own CLOCK cache, so inspect the entries executed by CacheProbe.
+        for slots in (1, 2):
+            small = run(vm, "-Xjit", "-Xjit-threshold=2", f"-Xjit-cache-entries={slots}",
+                        "-verbose:jit", "-Xjit-stats")
+            counts = check_stats(small.stderr)
+            if not counts["evicted"] or "[jit-stats] snapshot" in small.stderr:
+                raise SystemExit(f"Unexpected cache statistics: {counts}")
+            if small.stdout != expected.stdout:
+                raise SystemExit(f"CacheProbe output mismatch: {small.stdout!r}")
+            hits = re.findall(r"\[jit\] executed (method|loop) CacheProbe\.(\w+)\(", small.stderr)
+            methods = [name for kind, name in hits if kind == "method"]
+            prefix = ["prime", "hot", "cold", "late"]
+            if slots == 1:
+                prefix.append("hot")
+            prefix.append("cold")
+            if methods[:len(prefix)] != prefix or hits.count(("loop", "loop")) != 2:
+                raise SystemExit(f"Unexpected cache replacements with {slots} slots: {hits}")
         print("CacheProbe passed, hot method kept, evicted method and loop recompiled")
 
         # Reuse the existing probes with both tiers enabled and compare every line.

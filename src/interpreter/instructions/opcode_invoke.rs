@@ -332,7 +332,7 @@ fn invoke(
                     .record(kind, id, target);
             }
         }
-        return call(kind, target, stack, heap, metaspace);
+        return call(kind, target, receiver_class, stack, heap, metaspace);
     }
 
     let target = resolve_target(
@@ -365,7 +365,7 @@ fn invoke(
                 .record(kind, id, target);
         }
     }
-    call(kind, target, stack, heap, metaspace)
+    call(kind, target, receiver_class, stack, heap, metaspace)
 }
 
 // 即使同一条指令连续命中缓存，传入的对象也可能不同。
@@ -645,6 +645,7 @@ fn resolve_target(
 fn call(
     kind: Kind,
     target: MethodIndex,
+    receiver_class: Option<u32>,
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
     metaspace: &mut Metaspace,
@@ -652,6 +653,14 @@ fn call(
     let method = metaspace.method_at(target);
     let frame = stack.last_mut().unwrap();
     frame.pc += if kind == Kind::Interface { 5 } else { 3 };
+    // JDK 8 的 Object.<init>() 只有 return。此时才满足登记条件，接收者
+    // 正好是 Finalizer.register(Object) 的参数。this()/super() 链只登记一次。
+    if kind == Kind::Special
+        && method.is_object_init()
+        && receiver_class.is_some_and(|id| metaspace.classes[id as usize].has_finalizer)
+    {
+        return crate::native::native_object::register_finalizer(stack, heap, metaspace);
+    }
     if MethodAccessFlag::Native.is_set(method.access_flag) {
         let method = metaspace.native_method(target);
         return run_shared_native(method, stack, heap, metaspace);

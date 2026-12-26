@@ -1,6 +1,6 @@
 use super::native_access::{class_name, member};
 use crate::{
-    classfile::class::FieldAccessFlag,
+    classfile::class::{FieldAccessFlag, FieldInfo},
     common::{
         error::{Exception, Throwable},
         param::DataType,
@@ -82,7 +82,11 @@ pub(super) fn layout(
 }
 
 // 偏移只在目标对象内有效。沿继承链核对实例字段，不能越过对象边界。
-fn field_type(space: &Metaspace, class_id: usize, offset: u32) -> Result<&DataType, Throwable> {
+fn field_at_offset(
+    space: &Metaspace,
+    class_id: usize,
+    offset: u32,
+) -> Result<&FieldInfo, Throwable> {
     let mut class = &space.classes[class_id];
     loop {
         if let Some(field) = class
@@ -90,7 +94,7 @@ fn field_type(space: &Metaspace, class_id: usize, offset: u32) -> Result<&DataTy
             .values()
             .find(|f| f.offset == offset && !FieldAccessFlag::Static.is_set(f.access_flag))
         {
-            return Ok(&field.data_type);
+            return Ok(field);
         }
         if class.super_class_name.is_empty() {
             return Err(invalid().into());
@@ -120,7 +124,7 @@ fn check_kind(ty: &DataType, op: &str) -> Result<(), Throwable> {
 }
 
 enum Slot<'a> {
-    Field(&'a DataType),
+    Field(&'a FieldInfo),
     Primitive(usize),
     Object(usize),
 }
@@ -381,7 +385,7 @@ pub(super) fn atomic(
     }
     let slot = checked_slot(heap, space, id, offset, op)?;
     let old = match slot {
-        Slot::Field(ty) => read_value(heap, id, offset, ty),
+        Slot::Field(field) => read_value(heap, id, offset, &field.data_type),
         Slot::Object(i) => heap
             .get_reference_array_element(id, i)
             .map_or(Null, |v| Reference(v as u32)),
@@ -415,13 +419,13 @@ fn checked_slot<'a>(
     if heap.is_array(id as usize) {
         array_slot(heap, id, offset, op).ok_or_else(|| invalid().into())
     } else {
-        let ty = field_type(
+        let field = field_at_offset(
             space,
             heap.get_object_class_id(id as usize)? as usize,
             offset,
         )?;
-        check_kind(ty, op)?;
-        Ok(Slot::Field(ty))
+        check_kind(&field.data_type, op)?;
+        Ok(Slot::Field(field))
     }
 }
 
@@ -439,7 +443,10 @@ pub(crate) fn atomic_write(
         return Err(invalid().into());
     }
     let slot = checked_slot(heap, space, id, offset, op)?;
-    if let Some(expected) = expected {
+    // Java 8 的反射写也会走 Unsafe。构造后成功修改 final 字段须再次冻结。
+    let freeze =
+        matches!(slot, Slot::Field(field) if FieldAccessFlag::Final.is_set(field.access_flag));
+    let result = if let Some(expected) = expected {
         let bits = |value| match value {
             Int(v) => Ok(v as u32 as u64),
             Long(v) => Ok(v as u64),
@@ -461,26 +468,35 @@ pub(crate) fn atomic_write(
         if let Reference(value) = new {
             heap.protect(value);
         }
-        let success = heap.compare_exchange(id, pos, width, bits(expected)?, bits(new)?);
-        return Ok(Some(success));
-    }
-    match (slot, new) {
-        (Slot::Field(ty), _) => write_value(heap, id, offset, ty, new)?,
-        (Slot::Primitive(i), Int(v)) => {
-            let n = if op.contains("Boolean") { v & 1 } else { v };
-            heap.put_basic_array_element(id, i, n as u64)
+        if !heap.compare_exchange(id, pos, width, bits(expected)?, bits(new)?) {
+            return Ok(Some(false));
         }
-        (Slot::Primitive(i), Float(v)) => heap.put_basic_array_element(id, i, v.to_bits().into()),
-        (Slot::Primitive(i), Double(v)) => heap.put_basic_array_element(id, i, v.to_bits()),
-        (Slot::Primitive(i), Long(v)) => heap.put_basic_array_element(id, i, v as u64),
-        (Slot::Object(i), Null) => heap.put_reference_array_element(id, i, 0),
-        (Slot::Object(i), Reference(v)) => {
-            check_store(id, v, heap, space)?;
-            heap.put_reference_array_element(id, i, v.into());
+        Some(true)
+    } else {
+        match (slot, new) {
+            (Slot::Field(field), _) => write_value(heap, id, offset, &field.data_type, new)?,
+            (Slot::Primitive(i), Int(v)) => {
+                let n = if op.contains("Boolean") { v & 1 } else { v };
+                heap.put_basic_array_element(id, i, n as u64)
+            }
+            (Slot::Primitive(i), Float(v)) => {
+                heap.put_basic_array_element(id, i, v.to_bits().into())
+            }
+            (Slot::Primitive(i), Double(v)) => heap.put_basic_array_element(id, i, v.to_bits()),
+            (Slot::Primitive(i), Long(v)) => heap.put_basic_array_element(id, i, v as u64),
+            (Slot::Object(i), Null) => heap.put_reference_array_element(id, i, 0),
+            (Slot::Object(i), Reference(v)) => {
+                check_store(id, v, heap, space)?;
+                heap.put_reference_array_element(id, i, v.into());
+            }
+            _ => return Err(invalid().into()),
         }
-        _ => return Err(invalid().into()),
+        None
+    };
+    if freeze {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
     }
-    Ok(None)
+    Ok(result)
 }
 
 pub(super) fn load_average(frame: &mut StackFrame, heap: &Heap) -> Result<(), Throwable> {

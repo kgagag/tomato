@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        error::{Exception, Throwable},
-        stack_frame::StackFrame,
+        error::{Exception, JvmError, Throwable},
+        stack_frame::{push_stack_frame, StackFrame},
         value::StackFrameValue,
     },
     interpreter::instructions::opcode_instanceof::{
@@ -14,14 +14,44 @@ use crate::{
     utils::java,
 };
 
-pub fn clone_object(
-    stack: &mut [StackFrame],
+// 登记和主动排空队列均执行 rt.jar 的 Java 代码。Finalizer.<clinit> 启动守护线程。
+pub(crate) fn call_finalizer(
+    stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
-    metaspace: &Metaspace,
+    metaspace: &mut Metaspace,
+    name: &str,
+    descriptor: &str,
+) -> Result<(), Throwable> {
+    let class = "java/lang/ref/Finalizer";
+    crate::classloader::class_loader::init_class(&class.into(), stack, heap, metaspace)?;
+    let method = metaspace
+        .get_method_from_pool(class, name, descriptor)
+        .ok_or_else(|| JvmError::NoSuchMethodError {
+            class_name: class.into(),
+            method_name: name.into(),
+            method_descriptor: Some(descriptor.into()),
+            message: "Missing Finalizer method".into(),
+        })?;
+    push_stack_frame(stack, method)
+}
+
+pub(crate) fn register_finalizer(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
+) -> Result<(), Throwable> {
+    call_finalizer(stack, heap, metaspace, "register", "(Ljava/lang/Object;)V")
+}
+
+pub fn clone_object(
+    stack: &mut Vec<StackFrame>,
+    heap: &mut Heap,
+    metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
     let StackFrameValue::Reference(id) = stack.last_mut().unwrap().pop_reference()? else {
         return Err(Exception::null_pointer("Object.clone").into());
     };
+    let mut register = false;
     let copy = if heap.is_array(id as usize) {
         let (component, atype, rank) = heap.get_array_info(id);
         let len = heap.get_array_length(id);
@@ -52,6 +82,7 @@ pub fn clone_object(
             let name = class.class_name.replace('/', ".");
             return Err(Exception::CloneNotSupportedException(name).into());
         }
+        register = class.has_finalizer;
         heap.alloc(stack, metaspace).clone_instance(id, class)?
     };
     stack
@@ -59,6 +90,15 @@ pub fn clone_object(
         .unwrap()
         .op_stack
         .push(StackFrameValue::Reference(copy as u32));
+    if register {
+        // clone 不执行构造器。保留返回值，复制一份作为 register 的参数。
+        stack
+            .last_mut()
+            .unwrap()
+            .op_stack
+            .push(StackFrameValue::Reference(copy as u32));
+        register_finalizer(stack, heap, metaspace)?;
+    }
     Ok(())
 }
 

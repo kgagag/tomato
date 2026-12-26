@@ -85,11 +85,6 @@ pub fn init_properties(
         );
         text.push('\n');
     }
-    if crate::classloader::class_loader::is_boot_application() {
-        // 嵌套执行 <clinit> 时不能等待另一个线程持有的 JarFile 锁。
-        // 关闭 Boot 2 的后台预热，交给应用按需初始化。
-        text.push_str("spring.backgroundpreinitializer.ignore=true\n");
-    }
     let data = java::create_string_object(text, stack, heap, metaspace)?;
     let owner = "java/io/StringReader".to_owned();
     let class = crate::classloader::class_loader::init_class(&owner, stack, heap, metaspace)?.id;

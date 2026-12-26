@@ -67,7 +67,7 @@ static synchronized long middle(int n) {
 2. 如果这一轮成功，后续可以复用列表、数组和长度，把游标和上次访问的位置留在寄存器里。对同一下标的[上界检查](../src/jit/compiler/loops/bounds.rs)可以合并成一次无符号比较。数组元素仍然逐个读取和检查类型。
 3. 遇到循环结束、分支变化、类型不匹配或执行预算耗尽时，只把已经完成的迭代写回堆，从当前轮开头走原代码。例如 `items[cursor.index++]` 强转失败时，游标只会自增一次。若缓存依赖的类定义版本发生变化，则丢弃整段未写回的计算，从进入快速路径的位置重试。
 
-每次编译最多复制一条路径。含 `volatile` 实例字段访问的方法暂不启用。所选路径不能有外部调用、同步或共享写入。延迟写回仅适用于已跟踪、未逃逸的小对象的 `int` 字段。对象本身仍在堆上分配。
+每次编译最多复制一条路径。访问 `volatile` 实例字段或静态字段的方法暂不启用。所选路径不能有外部调用、同步或共享写入。延迟写回仅适用于已跟踪、未逃逸的小对象的 `int` 字段。对象本身仍在堆上分配。
 
 [循环回归用例](../tests/jit/GuardProbe.java)覆盖了接收对象切换、局部对象被外部方法修改、遍历时修改列表、强转失败、空引用、越界、跨执行预算的游标写回和 GC 后重新进入机器码。更多目标和未完成部分见[设计进度](jit-redesign.md#实现进度)。
 
@@ -241,7 +241,7 @@ Spring Boot 启动时会扫描大量类，部分方法只在启动阶段调用�
 ## 支持范围
 
 - 支持常见数值运算和转换、条件、循环、两种 switch、多处返回和引用比较。数组长度、基本类型数组和引用数组读写都可以直接生成[堆访问指令](../src/jit/compiler/heap.rs)。
-- [对象操作](../src/jit/runtime.rs)支持普通实例字段读写、已初始化类的已解析静态字段读取，以及已加载且可访问类型的 `checkcast` 和 `instanceof`。构造器可以写入本类声明的 final 字段。分层模式允许写入已初始化、已解析且非 final 的普通静态字段。静态 `volatile` 字段的写入仍交回解释器。
+- [对象操作](../src/jit/runtime.rs)支持普通实例字段读写、已初始化类的已解析静态字段读取，以及已加载且可访问类型的 `checkcast` 和 `instanceof`。构造器可以写入本类声明的 final 字段。类已完成初始化且字段已解析时，分层模式可以写入非 `final` 的普通静态字段和 `volatile` 静态字段。写入使用与解释器相同的字段锁和 GC 引用写屏障。
 - 支持内联已解析的静态、虚、接口和特殊调用，包括符合条件的构造器，排除同步方法。每次最多内联 6 层，累计最多 1536 字节。每个调用点最多按两种类型内联。单个目标通常最多 192 字节。如果调用方是编译入口或第一层内联方法，且自身不超过 64 字节，首选目标可以放宽到 384 字节。本类尚未执行过的虚调用只尝试内联 32 字节以内的方法。
 - `System.identityHashCode` 使用稳定的对象编号。`Object.hashCode` 先检查实际接收者，遇到重写方法会回到解释器。`Class.isInstance` 和 `Class.isAssignableFrom` 复用解释器的类型判断和类镜像名称。
 - `Unsafe.getObject` 和 `getObjectVolatile` 可以直接读取引用数组元素。`ConcurrentHashMap` 查找桶时就用到了这种读取。非数组对象、类型不匹配、偏移未对齐或越界时回到原 Native 实现。
@@ -280,7 +280,7 @@ python3 tests/benchmark/compare.py --tomato target/release/tomato --jit --hashma
 
 [HashMap 专项基准](../tests/benchmark/HashMapBench.java) 每批执行 4096 次操作，分开测查询、默认容量插入、初始容量 8192 的插入和覆盖已有键。字符串键已计算过哈希值，整数值提前装箱。计时包含 `put` 返回值检查和首次分配桶数组，构造 Map、核对大小及逐键读回都在计时之外。原始样本保存在 `target/benchmark-hashmap-jit.csv`。
 
-`--access` 用[同一段计算](../tests/benchmark/AccessCost.java)比较局部变量、字段、getter 和数组读取。每个任务循环 2000 次，读取的值保持不变。时间包含循环和算术，不能当作单次内存访问的延迟。原始结果保存在 `target/benchmark-access-jit.csv`。
+`--access` 用[同一段计算](../tests/benchmark/AccessCost.java)比较局部变量、字段、getter 和数组读取。另测普通字段写入、普通与 `volatile` 字段的读改写，以及整数和浮点数字段混合更新。每个任务循环 2000 次。时间包含循环和算术，编译器还可能合并写入，不能当作单次内存访问的延迟。原始结果保存在 `target/benchmark-access-jit.csv`。
 
 `--generic` 单独运行[自定义类基准](../tests/benchmark/GenericBench.java)，依次做 4096 次链表查找、256 次字符写入、4096 次接口调用。带 `--jit` 时原始样本保存在 `target/benchmark-generic-jit.csv`。
 

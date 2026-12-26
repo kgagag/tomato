@@ -23,6 +23,7 @@ pub(crate) enum ReferenceKind {
     Strong,
     Soft,
     Weak,
+    Final,
     Phantom,
 }
 
@@ -45,7 +46,9 @@ struct References<'a> {
     class: &'a Class,
     lock: u32,
     referent: u32,
-    candidates: Vec<u32>,
+    weak: Vec<u32>,
+    finalizers: Vec<u32>,
+    phantoms: Vec<u32>,
 }
 
 impl<'a> References<'a> {
@@ -54,30 +57,74 @@ impl<'a> References<'a> {
             class,
             lock: static_reference(class, "lock")?,
             referent: class.declared_referent()?,
-            candidates: Vec::new(),
+            weak: Vec::new(),
+            finalizers: Vec::new(),
+            phantoms: Vec::new(),
         })
     }
 
-    // 强引用图已遍历完毕。清空不再可达的目标，把需要通知的 Reference 串成链。
-    fn process(self, heap: &Heap, live: impl Fn(u32) -> bool, null_queue: Option<u32>) {
+    // 共用 ReferenceHandler 的 pending 链。Reference.next 非空表示已提交，
+    // 与 Finalizer 管理未终结对象的同名 next 字段是两个不同的槽。
+    fn process(
+        mut self,
+        heap: &Heap,
+        layouts: &HashMap<u32, GcFields>,
+        marked: &Bitmap,
+        null_queue: Option<u32>,
+        clear_soft: bool,
+    ) -> usize {
         let fields = &self.class.field_info;
         let mut head = 0;
-        for id in self.candidates {
-            let Some(target) = heap.raw_reference(id, self.referent) else {
-                continue;
-            };
-            if live(target) || !heap.cas_reference(id, self.referent, target, 0) {
-                continue;
-            }
-            let queue = heap.get_field_ptr(id, fields["queue"].offset);
-            if queue.is_none()
-                || queue == null_queue
-                || !heap.cas_reference(id, fields["next"].offset, 0, id)
+        let mut enqueue = |id| {
+            let queue = heap.raw_reference(id, fields["queue"].offset);
+            if queue.is_some()
+                && queue != null_queue
+                && heap.cas_reference(id, fields["next"].offset, 0, id)
             {
-                continue;
+                heap.put_field_reference(id, fields["discovered"].offset, head);
+                head = id;
             }
-            heap.put_field_reference(id, fields["discovered"].offset, head);
-            head = id;
+        };
+        let referent = self.referent;
+        let clear = |id| {
+            let Some(target) = heap.raw_reference(id, referent) else {
+                return false;
+            };
+            !marked.contains(target as usize) && heap.cas_reference(id, referent, target, 0)
+        };
+
+        // 先清弱引用。终结方法可以复活对象，不能让旧弱引用跟着复活。
+        for id in self.weak.drain(..) {
+            if clear(id) {
+                enqueue(id);
+            }
+        }
+
+        // 只标记终结目标，暂不遍历子对象，避免相互引用的两个目标互相遮蔽。
+        // 保留 referent，直到 JDK Finalizer 调用完 finalize 并自行 clear。
+        let mut todo = VecDeque::new();
+        for id in self.finalizers.drain(..) {
+            if let Some(target) = heap.raw_reference(id, referent) {
+                if marked.insert(target as usize) {
+                    enqueue(id);
+                    todo.push_back(target);
+                }
+            }
+        }
+        let mut retained = 0;
+        while let Some(id) = todo.pop_front() {
+            retained += 1;
+            trace(heap, id, layouts, Some(&mut self), clear_soft, |child| {
+                if marked.insert(child as usize) {
+                    todo.push_back(child);
+                }
+            });
+        }
+        // 新发现的弱引用和虚引用要等保活图确定后再处理。
+        for id in self.weak.into_iter().chain(self.phantoms) {
+            if clear(id) {
+                enqueue(id);
+            }
         }
         if head != 0 {
             heap.roots.world.threads.pending_references(
@@ -86,6 +133,7 @@ impl<'a> References<'a> {
                 head,
             );
         }
+        retained
     }
 }
 
@@ -435,7 +483,7 @@ fn trace(
     heap: &Heap,
     id: u32,
     fields: &HashMap<u32, GcFields>,
-    references: &mut Option<References<'_>>,
+    references: Option<&mut References<'_>>,
     clear_soft: bool,
     mut visit: impl FnMut(u32),
 ) {
@@ -450,16 +498,25 @@ fn trace(
         }
     } else {
         let layout = &fields[&heap.get_class(id)];
-        let defer = match layout.kind {
-            ReferenceKind::Strong => false,
-            ReferenceKind::Soft => clear_soft,
-            ReferenceKind::Weak | ReferenceKind::Phantom => true,
-        };
         let mut skip = None;
-        if defer {
-            if let Some(refs) = references {
+        if let Some(refs) = references {
+            let pending = match layout.kind {
+                ReferenceKind::Weak => Some(&mut refs.weak),
+                ReferenceKind::Soft if clear_soft => Some(&mut refs.weak),
+                ReferenceKind::Phantom => Some(&mut refs.phantoms),
+                // 已入队的终结目标在回调结束前按强引用追踪，哪怕此时又触发 GC。
+                ReferenceKind::Final
+                    if heap
+                        .raw_reference(id, refs.class.field_info["next"].offset)
+                        .is_none() =>
+                {
+                    Some(&mut refs.finalizers)
+                }
+                _ => None,
+            };
+            if let Some(list) = pending {
                 skip = Some(refs.referent);
-                refs.candidates.push(id);
+                list.push(id);
             }
         }
         for &offset in &layout.offsets {
@@ -497,12 +554,17 @@ fn full_gc(
     }
 
     while let Some(id) = queue.pop_front() {
-        trace(heap, id, &fields, &mut references, clear_soft, |child| {
-            enqueue(child, &mut queue)
-        });
+        trace(
+            heap,
+            id,
+            &fields,
+            references.as_mut(),
+            clear_soft,
+            |child| enqueue(child, &mut queue),
+        );
     }
     if let Some(refs) = references {
-        refs.process(heap, |id| marked.contains(id as usize), null_queue);
+        live += refs.process(heap, &fields, &marked, null_queue, clear_soft);
     }
     drop(queue);
     heap.compact(&marked, live, &fields);

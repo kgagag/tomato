@@ -175,10 +175,6 @@ pub fn open_application(path: String) -> Result<(String, Option<boot_jar::Direct
     Ok((main, dir))
 }
 
-pub(crate) fn is_boot_application() -> bool {
-    matches!(APPLICATION.get(), Some(Application::Boot(_)))
-}
-
 // -jar 模式只加载指定应用。直接指定类名时，默认用项目的测试包。
 pub(crate) fn application_paths(dir: &Path) -> Vec<PathBuf> {
     match APPLICATION.get() {
@@ -481,6 +477,7 @@ fn link_parent(
             .into());
         }
         class.super_class_id = super_class.id;
+        class.has_finalizer = super_class.has_finalizer;
         // 子类必须为父类的实例字段预留空间，包括 Throwable 的私有字段。
         class.instance_size = super_class.instance_size;
         class.wide_offsets.clone_from(&super_class.wide_offsets);
@@ -516,6 +513,17 @@ pub fn parse_method_field(
         method.param = parse_descriptor(descriptor).ok_or_else(|| {
             JvmError::class_format(&class.class_name, "Invalid method descriptor", None)
         })?;
+        // 只为真正需要执行 finalize 的类登记对象。Object 和 Enum 的空实现不入队。
+        if name == "finalize"
+            && descriptor == "()V"
+            && !MethodAccessFlag::Static.is_set(method.access_flag)
+            && !MethodAccessFlag::Private.is_set(method.access_flag)
+        {
+            class.has_finalizer = !method
+                .attributes
+                .iter()
+                .any(|a| matches!(a, AttributeInfo::Code(c) if c.body.code.as_slice() == [0xb1]));
+        }
         // 实例方法的 this 占一槽，long 和 double 各占两槽。
         let mut slots = usize::from(!MethodAccessFlag::Static.is_set(method.access_flag));
         for param in &method.param {
@@ -639,6 +647,16 @@ pub fn get_field(
     let mut fields = LinkedHashMap::new();
     for _ in 0..count {
         let access_flag = read_u16(cursor, class_name)?;
+        if FieldAccessFlag::Final.is_set(access_flag)
+            && FieldAccessFlag::Volatile.is_set(access_flag)
+        {
+            return Err(JvmError::class_format(
+                class_name,
+                "Field cannot be both final and volatile",
+                Some(cursor.position() as u32 - 2),
+            )
+            .into());
+        }
         let name_index = read_u16(cursor, class_name)?;
         let descriptor_index = read_u16(cursor, class_name)?;
         let attribute_count = read_u16(cursor, class_name)?;

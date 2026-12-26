@@ -617,6 +617,9 @@ fn invoke_native(
             vm_stack.last_mut().unwrap().pop_reference()?;
             heap.alloc(vm_stack, metaspace).collect()
         }
+        ("java/lang/Runtime", "runFinalization0", "()V") => {
+            super::native_object::call_finalizer(vm_stack, heap, metaspace, "runFinalization", "()V")
+        }
         ("java/lang/Runtime", method @ ("maxMemory" | "totalMemory" | "freeMemory"), "()J") => {
             let frame = vm_stack.last_mut().unwrap();
             frame.pop_reference()?;

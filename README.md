@@ -27,6 +27,7 @@ Tomato 是我用 Rust 写的 Java 8 虚拟机。它直接执行原版 Java 8 类
 | 递归和栈溢出 | [捕获栈溢出后继续递归](docs/runtime.md#捕获栈溢出后继续递归)，看栈帧如何释放、同步锁何时解开 |
 | Lambda 和方法引用 | [跟踪一次 Lambda 调用](docs/runtime.md#跟踪一次-lambda-调用)，看 `invokedynamic` 如何保存捕获变量 |
 | 多线程 | [运行多线程示例](docs/runtime.md#运行多线程示例)，看操作系统线程如何执行 Java 代码、竞争对象锁 |
+| Java 内存模型（JMM） | [读到新序号后，为什么也能读到对应的数据？](#java-内存模型与对象终结) |
 | 内存管理 | [用 32 MiB 堆保留 100 万个对象](#百万对象的内存占用)，或[对比 Full GC 和并发 GC](#选择垃圾收集器) |
 | 网络和标准库 | [在本机验证 HTTP](docs/runtime.md#在本机验证-http)，用浏览器或 curl 访问 Java 返回的中文页面 |
 | Spring Web | [运行 Spring Boot Web](#运行-spring-boot-web)，用独立 HTTP 客户端访问内嵌 Tomcat |
@@ -82,7 +83,7 @@ PGO 需要 `llvm-profdata`。脚本会查找 Rust 工具链、PATH 和 macOS 的
 
 **Spring Boot 2 嵌套 JAR**　遇到 `org.springframework.boot.loader.JarLauncher` 时，Tomato 读取 `Start-Class` 并直接调用应用的 `main`。[启动器](src/classloader/boot_jar.rs) 自动在私有临时目录展开 `BOOT-INF/classes` 和各个依赖 JAR，按 `BOOT-INF/classpath.idx` 排序，未指定时沿用包内顺序。依赖保持独立，原包不变。程序正常退出时清理临时目录，强制终止可能留下临时文件。
 
-可选的同名 `<jar>.d/` 目录在类路径最前面，能覆盖类和资源，只使用可信目录。嵌套包启动时设置 `spring.backgroundpreinitializer.ignore=true`，避免后台预热线程在类初始化期间与主线程争抢 JAR 锁。这个启动方式把解包后的类和依赖交给系统类加载器，仍未接入 Boot 专用的加载器和嵌套 URL 协议。
+可选的同名 `<jar>.d/` 目录在类路径最前面，能覆盖类和资源，只使用可信目录。嵌套包启动时，由 Spring Boot 自己决定是否在后台预热。这个启动方式把解包后的类和依赖交给系统类加载器，仍未接入 Boot 专用的加载器和嵌套 URL 协议。
 
 只改 Rust 时，用 `cargo run --locked -- tomato/test/Test` 编译并运行最新代码。修改 Java 源码后需要重新打包 `tomato-tests.jar`，可以重跑 `./build.sh`。
 
@@ -147,7 +148,7 @@ return hash;
 2. **减少循环内的重复工作。** [循环优化](src/jit/compiler/loops.rs)先沿原路径执行。确认引用和长度在选定路径上保持不变后，后续迭代可以复用它们、[合并下标检查](src/jit/compiler/loops/bounds.rs)，并把未逃逸的小对象的部分 `int` 字段暂存在寄存器里。迭代器仍在堆上分配，元素仍逐个读取并检查类型。
 3. **保留异常发生时的进度。** 如果遇到 `null`、类型变化或越界，先写回已完成的迭代，再从当前轮开头执行原代码。[回归测试](tests/jit/GuardProbe.java)用 `items[cursor.index++]` 检查出错时游标只增加一次。
 
-这套优化根据指令和数据依赖选择路径。含 `volatile` 实例字段访问的方法暂不启用这项循环优化，所选路径也不能有外部调用、同步或共享写入。
+这套优化根据指令和数据依赖选择路径。访问 `volatile` 实例字段或静态字段的方法暂不启用这项循环优化，所选路径也不能有外部调用、同步或共享写入。
 
 JIT 面向 64 位 AArch64 和 x86-64，本地验证平台为 macOS arm64。它支持[字段和数组访问](src/jit/compiler/heap.rs)、部分[直接递归](src/jit/compiler/recursion.rs)、静态初始化中的热点循环、带异常表方法的正常路径和同步实例方法。锁竞争、静态同步方法和异常派发仍交给解释器。详见[从操作数栈到机器码](docs/jit.md)。
 
@@ -223,6 +224,8 @@ python3 -B tests/frameworks/boot.py --nested --download
 ```
 
 [boot.py](tests/frameworks/boot.py) 从 Maven Central 补齐缺少的依赖，把应用、依赖和合并后的 `META-INF/spring.factories` 打进同一个临时 JAR。加上 `--nested` 后保留每个依赖 JAR，使用官方 Boot 2.7.18 启动器打包。脚本先用 OpenJDK 运行，再用 Tomato 运行，两边的堆上限都设为 128 MiB。依赖已缓存时可以省略 `--download`。
+
+要连续检查 100 次启动，运行 `python3 -B tests/frameworks/boot.py --nested --cold-starts 100`。脚本先用 OpenJDK 验证一次，再逐次启动新的 Tomato 进程，使用分层 JIT。本机 100 轮全部正常关闭，Tomato 处理的 1,200 次 HTTP 请求都返回了预期结果。
 
 默认使用内存存储和本地缓存。Python 客户端向每个服务发送 12 次请求，再检查应用关闭。[订单接口](tests/frameworks/OrderController.java) 覆盖 Jackson 解析 JSON、Service 注入、路径参数和 `@RestControllerAdvice` 异常处理。连续查两次同一订单时，`@Cacheable` 让查询方法只执行一次。删除后，`@CacheEvict` 清除缓存，再查必须返回 404。
 
@@ -355,13 +358,30 @@ python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.lo
 
 | 复测命令 | 本地结果与范围 |
 | --- | --- |
-| `./test.sh --only rust rust-release` | 调试版和发布版各通过 123 项 Rust 测试 |
+| `./test.sh --only rust rust-release` | 调试版和发布版各通过 132 项 Rust 测试 |
 | `./test.sh --only java` | `Test` 通过 1,565 项，`Test0` 通过 148 项。[独立程序](tests/test_reports.py)默认检查 207 个，批量脚本加上 6 个本机网络程序，共 213 个 |
-| `./test.sh --only diff` | [OpenJDK 差分](docs/testing.md#与-openjdk-做差分测试)基础 2,379 项，本机另有 Gson 5 项、Spring IoC 13 项，共 2,397 项结果一致。需要完整的 Java 8 类库 |
+| `./test.sh --only diff` | [OpenJDK 差分](docs/testing.md#与-openjdk-做差分测试)基础 2,380 项，本机另有 Gson 5 项、Spring IoC 13 项，共 2,398 项结果一致。需要完整的 Java 8 类库 |
 | `./test.sh --only classloader` | [8 项检查](tests/classloader/LoaderProbe.java)在解释器、普通 JIT 和分层 JIT 下均与 OpenJDK 一致，覆盖父子委派、同名类隔离和并发加载 |
-| `./test.sh --only concurrent-gc` | 三种执行模式共通过 33 次运行，覆盖[跨线程传递引用](tests/concurrency/ConcurrentGcProbe.java)、跨块数组、堆耗尽后恢复、引用队列和直接缓冲区 |
+| `./test.sh --only concurrency` | 12 种线程数与执行模式组合、6 次引用测试、18 次[内存模型与类初始化测试](docs/runtime-hardening.md#验证范围)通过 |
+| `./test.sh --only concurrent-gc` | 三种执行模式共通过 51 次运行，覆盖内存可见性、类初始化、[跨线程传递引用](tests/concurrency/ConcurrentGcProbe.java)、跨块数组、堆耗尽后恢复、引用队列和直接缓冲区 |
 
 [JIT 专项测试](tests/jit.py)核对 JitProbe 的 227 行输出，并检查机器码确实执行过。[分层编译测试](tests/jit/TieredProbe.java)检查跨方法调用、GC、异常和缓存淘汰。[集合测试](tests/jit/CollectionProbe.java)覆盖虚方法分派、同步调用、扩容和循环中途切换到机器码。
+
+### Java 内存模型与对象终结
+
+[MemoryModelProbe](tests/concurrency/MemoryModelProbe.java) 用两个线程收发消息。发送方先写普通字段 `payload`，再写 `volatile` 字段 `sequence`。接收方读到本轮序号时，就能看到发送方在发布序号前写入的数据。读完后，接收方写回 `ack`，发送方等到确认才会覆盖这条消息。
+
+[SynchronizationProbe](tests/concurrency/SynchronizationProbe.java) 检查了一个容易写错的时序。线程在 `wait()` 中被中断，另一线程仍持有对象锁。等待线程在重新拿到锁之前应保留中断标志，拿回锁并恢复原来的重入次数后，才清除标志并抛出 `InterruptedException`。
+
+对象终结也涉及跨线程可见性。两种 GC 都通过 JDK 8 的引用队列把对象交给 `Finalizer` 线程，保证它能看到构造器写入的内容。[FinalizationProbe](tests/concurrency/FinalizationProbe.java) 暂时阻塞终结线程，让两个互相引用的对象排队，连续触发三次 GC，再检查对象是否完整。另一个对象在 `finalize()` 中把自己保存到静态字段，复活后再次失去引用也只会被自动终结一次。JVM 退出前不保证执行完所有回调。
+
+在项目根目录复测并发、两种 GC、Unsafe 和 JIT 相关路径。
+
+```sh
+./test.sh --only concurrency concurrent-gc unsafe jit
+```
+
+常规回归覆盖 6 个程序、3 种执行模式（解释器、普通 JIT、分层 JIT）和 2 种 GC，共 36 次运行。另一次 macOS arm64 本机复测使用 4 MiB 堆，覆盖 26 个场景，含同步和异步分层编译，累计 **960 次运行**的断言结果与 OpenJDK 一致。[验证范围](docs/runtime-hardening.md#验证范围)列出了各程序的检查项。这些测试无法穷尽线程交错和 JMM 的全部因果性条件。
 
 ### 复现 CI
 
@@ -436,6 +456,19 @@ jar cfe target/users.jar Users -C target/users .
 ./target/release/tomato -Xmx32m -verbose:gc -jar target/users.jar
 ```
 
+### 执行引擎和 JAR 索引占用多少内存
+
+Tomato [按需创建解析缓存](src/classfile/class.rs)，同一方法的多个栈帧共享方法体。多个线程读取同一个 JAR 时，[共享只读目录索引](src/classloader/zip_reader.rs)，各自保留读取位置和缓冲区。
+
+在 macOS arm64 上用 Spring Boot 2.7.18 的 [BootChecks](tests/frameworks/BootChecks.java) 对比这组优化前后的版本。两版都使用 `-Xjit-tiered -Xmx128m`，各预热一次，再交替启动各 6 次。表中是中位数，峰值 RSS 包含整个进程的驻留内存。
+
+| 指标 | 优化前 `1ebbf6f1` | 优化后 `2eb41a1b` |
+| --- | ---: | ---: |
+| 进程峰值 RSS | 408.77 MiB | 305.59 MiB |
+| Spring Boot 日志中的启动时间 | 3.928 秒 | 3.899 秒 |
+
+这个样例的峰值 RSS 下降了 **25.2%**，启动时间基本持平。若依的启动和请求耗时见[单独测试](#启动和首张验证码分别要多久)。
+
 ### 回收期间工作线程要等多久
 
 ```sh
@@ -464,7 +497,7 @@ jar cfe target/users.jar Users -C target/users .
 
 ### 单线程 JIT 与 OpenJDK
 
-**54 项任务的校验值全部一致。** 按每项 Tomato 耗时除以 OpenJDK 耗时，再等权取几何平均，普通 JIT 为 **10.51×**，分层 JIT 为 **10.37×**。和加入并发收集器前保存的上一轮标准脚本结果相比，分层 JIT 的每批耗时几何平均下降 0.03%，整体持平。两轮都使用默认 Full GC。
+**此前对照的 54 项任务校验值全部一致。** [访问开销基准](tests/benchmark/AccessCost.java)后来新增的 4 项字段写入和更新测试未计入这组数据。 按每项 Tomato 耗时除以 OpenJDK 耗时，再等权取几何平均，普通 JIT 为 **10.51×**，分层 JIT 为 **10.37×**。和加入并发收集器前保存的上一轮标准脚本结果相比，分层 JIT 的每批耗时几何平均下降 0.03%，整体持平。两轮都使用默认 Full GC。
 
 下表选取 18 项，单位为**微秒/批**，越小越快。最后一列用未舍入的分层 JIT 耗时除以 OpenJDK 耗时。集合基准由单线程执行，包括 `ConcurrentHashMap`。
 
@@ -504,14 +537,14 @@ jar cfe target/users.jar Users -C target/users .
 
 - [通用任务](tests/benchmark/Compare.java)包含整数运算、方法调用、递归、数组、对象、字符串、集合和 [Gson 解析](tests/benchmark/GsonBench.java)，共 10 项。
 - [字符串键 HashMap](tests/benchmark/HashMapBench.java)每批处理 4,096 个键，分开测查询、默认容量插入、预设容量插入和覆盖。键的哈希已计算，值已装箱。计时包含首次分配桶数组，逐键读回校验在计时结束后进行。
-- [访问开销](tests/benchmark/AccessCost.java)比较局部变量、字段、getter 和数组读取。[自定义类](tests/benchmark/GenericBench.java)另测链表查询、缓冲区写入和接口调用。
+- [访问开销](tests/benchmark/AccessCost.java)比较局部变量、字段、getter 和数组读取，以及普通和 `volatile` 字段更新。[自定义类](tests/benchmark/GenericBench.java)另测链表查询、缓冲区写入和接口调用。
 - [集合基准](tests/benchmark/CollectionsBench.java)覆盖 14 种集合的 33 项操作。每种集合单独启动 JVM，每批处理 4,096 个提前装箱的整数。插入计入扩容，Set 查询一半命中，队列每批入队、出队各 4,096 次。
 
 只测 `ArrayList` 可运行 `python3 -B tests/benchmark/compare.py --tiered --collections ArrayList`。输出中的 `TomatoJIT` 和 `TieredJIT` 分别对应普通和分层 JIT，毫秒数乘以 1,000 得到微秒数。原始样本写入 `target/benchmark*-tiered.csv`。对比两个版本时，用 `--tomato` 分别指定已保存的可执行文件，每轮结束后另存 CSV，避免覆盖。早期解释器结果见[历史基准](docs/benchmarks.md#运行性能基准)。
 
 ## 当前边界
 
-[运行时改造提案](docs/runtime-hardening.md)记录了堆原子访问的约束和 A/B 实验结果。可运行 `./test.sh --only bench-heap` 复测。Java 内存模型和 JIT 恢复点的方案仍待评审。
+[运行时改造提案](docs/runtime-hardening.md)记录了堆原子访问的约束和 A/B 实验结果。可运行 `./test.sh --only bench-heap` 复测。JIT 恢复点方案仍待评审。
 
 [Unsafe](src/native/native_unsafe.rs) 支持八种基本类型和引用的字段与数组读写。普通读写可以按本机字节序跨基本类型数组元素访问，例如从 `byte[]` 读取 `short`。CAS 支持对齐的 `int`、`long` 和引用。堆外缓冲区使用 32 位虚拟地址，支持分配、扩缩容、复制和释放，总容量单独限制为 `-Xmx`。`monitorEnter` 等方法与 `synchronized` 共用监视器。Java 8 的 `defineAnonymousClass` 尚未实现。详见 [Native 清单和 Unsafe 测试](docs/testing.md#native-清单与-unsafe-测试)。
 
@@ -525,7 +558,9 @@ Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 J
 
 每个[解释器栈](docs/runtime.md#捕获栈溢出后继续递归)的上限固定为 1024 个 Java 栈帧。类初始化使用的嵌套栈单独计数。`-Xmx` 只控制 Java 堆大小，暂不支持用 `-Xss` 调整栈大小。
 
-线程支持覆盖启动、状态查询、守护线程、子线程异常处理、睡眠、等待、唤醒、中断、限时 join、同步块以及实例和静态同步方法。线程组支持查询、继承和显式指定，尚未实现完整的组内线程管理。每个 Java 线程都有自己的栈、解析缓存和[本地分配区（TLAB）](src/runtime/heap.rs)。小对象优先在本线程的分配区内分配。多个线程可以并行读写普通实例字段和数组元素，无需争用整台虚拟机的一把锁。静态字段各自加锁。尚未完整实现 Java 内存模型、线程组和 JUC。
+线程支持覆盖启动、状态查询、守护线程、子线程异常处理、睡眠、等待、唤醒、中断、限时 join、同步块以及实例和静态同步方法。线程组支持查询、继承和显式指定，尚未实现完整的组内线程管理。每个 Java 线程都有自己的栈、解析缓存和[本地分配区（TLAB）](src/runtime/heap.rs)。小对象优先在本线程的分配区内分配。多个线程可以并行读写普通实例字段和数组元素，无需争用整台虚拟机的一把锁。静态字段各自加锁。JUC 支持仍不完整。
+
+[Java 内存模型实现](docs/runtime-hardening.md#2-字段可见性和类初始化)覆盖监视器、线程启动与终止、中断、类初始化和字段发布。解释器对普通实例的 32/64 位数值字段使用 Acquire 读、Release 写，对同类型的 `volatile` 和 `final` 字段使用顺序一致的原子操作。解释器和 JIT 在构造器退出时处理 `final` 冻结。[并发测试](#java-内存模型与对象终结)尚未覆盖所有目标架构。
 
 每个类单独记录初始化状态。执行 `<clinit>` 的线程可以递归访问本类，其他需要初始化该类的线程等待结果。无关的类可以并行初始化。默认 Full GC 会暂停全部 Java 工作线程。详见[运行时说明](docs/runtime.md#运行时怎么组织)和[并发测试](tests/concurrency/ConcurrentProbe.java)。
 
@@ -545,7 +580,7 @@ Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 J
 - 日期测试覆盖 `Date`、`Instant`、`Duration`、闰日和时间进位。已验证 `SimpleDateFormat` 按 `Asia/Shanghai` 格式化 Unix 纪元。默认时区取自 `TZ` 或 `/etc/localtime` 的时区链接，无法识别链接时使用 UTC。
 - 系统属性初始化默认使用 UTF-8 和 en_US。`System.getenv()` 可以读取启动 Tomato 的进程环境变量。
 
-[两种收集器](#选择垃圾收集器)都只回收 Java 堆，不卸载类。即使开启并发 GC，采集所有线程的调用栈仍需要全局安全点。栈扫描按槽位中的引用判断存活，局部变量即使已不再使用，只要槽位尚未覆盖，对象仍可能保留到方法返回。[引用处理](docs/runtime.md#full-gc)支持弱引用、虚引用和引用队列。软引用在显式 GC 时保留，在堆分配遇到容量限制时按可达性清理。Java 8 的 `ReferenceHandler` 负责入队和执行 `Cleaner`，包括释放不再使用的直接缓冲区。暂不支持 `finalize()`。
+[两种收集器](#选择垃圾收集器)都只回收 Java 堆，不卸载类。即使开启并发 GC，采集所有线程的调用栈仍需要全局安全点。栈扫描按槽位中的引用判断存活，局部变量即使已不再使用，只要槽位尚未覆盖，对象仍可能保留到方法返回。[引用处理](docs/runtime.md#full-gc)支持弱引用、虚引用和引用队列。软引用在显式 GC 时保留，在堆分配遇到容量限制时按可达性清理。Java 8 的 `ReferenceHandler` 负责入队和执行 `Cleaner`，包括释放不再使用的直接缓冲区。`System.runFinalization()` 可协助处理[已经入队的终结任务](#java-内存模型与对象终结)。
 
 `instanceof`、`checkcast`、反射类型检查和引用数组赋值共用[类型兼容性判断](src/interpreter/instructions/opcode_instanceof.rs)。查询尚未加载的接口时只读取类文件。创建引用数组不会初始化元素类。`Array.newInstance` 支持指定多维长度，已有的元素数组维度也计入 255 维上限。[ArrayDescriptorTest](jre/src/tomato/test/ArrayDescriptorTest.java) 检查维度边界和 `Class.forName` 对非法数组描述符抛出的 `ClassNotFoundException`。
 

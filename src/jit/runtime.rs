@@ -161,7 +161,6 @@ pub(super) enum Field {
         reference_write: Option<String>,
         referent: bool,
         final_ref: bool,
-        volatile: bool,
     },
 }
 
@@ -186,7 +185,7 @@ impl Field {
         op: u8,
         constructor: bool,
         waiting: &mut Vec<Dependency>,
-    ) -> Option<(Self, Kind)> {
+    ) -> Option<(Self, Kind, bool)> {
         let Cp::Fieldref(owner, sig) = caller.constant_pool.get(index as usize)? else {
             return None;
         };
@@ -202,17 +201,19 @@ impl Field {
                 return None;
             }
             let k = Kind::descriptor(&field.descriptor)?;
+            let volatile = Flag::Volatile.is_set(field.access_flag);
             if op == 0xb3 {
-                if Flag::Final.is_set(field.access_flag) || Flag::Volatile.is_set(field.access_flag)
-                {
+                if Flag::Final.is_set(field.access_flag) {
                     return None;
                 }
+                // WriteStatic 和解释器共用字段锁和 store_static 的引用屏障。
                 return Some((
                     Self::WriteStatic(field.value.clone(), field.descriptor.clone(), owner.loader),
                     k,
+                    volatile,
                 ));
             }
-            return Some((Self::Static(field.value.clone()), k));
+            return Some((Self::Static(field.value.clone()), k, volatile));
         }
         let Cp::NameAndType(name, desc) = caller.constant_pool.get(*sig as usize)? else {
             return None;
@@ -283,9 +284,9 @@ impl Field {
                 referent: declaring.declared_referent() == Some(field.offset),
                 reference_write: (write && kind == Kind::Ref).then(|| desc.clone()),
                 final_ref: kind == Kind::Ref && Flag::Final.is_set(flags),
-                volatile: Flag::Volatile.is_set(flags),
             },
             kind,
+            Flag::Volatile.is_set(flags),
         ))
     }
 }

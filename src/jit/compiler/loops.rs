@@ -69,7 +69,7 @@ impl Loops {
             if f.layout.block_insts(b).any(|i| {
                 matches!(
                     f.dfg.insts[i].opcode(),
-                    Opcode::Store | Opcode::CallIndirect | Opcode::Call
+                    Opcode::Store | Opcode::CallIndirect | Opcode::Call | Opcode::Fence
                 )
             }) {
                 continue;

@@ -21,7 +21,9 @@ public final class CacheProbe {
         // hot was reused, cold was only executed once. LRU would evict hot.
         n = cold(cold(n));
         n = late(late(n));
-        n = hot(n);
+        // Two calls recompile hot when a single slot forced it out.
+        // With two slots the existing entry must still be present.
+        n = hot(hot(n));
         n = cold(cold(n));
         System.out.println(n);
         System.out.println(loop(1000));

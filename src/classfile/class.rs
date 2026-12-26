@@ -96,6 +96,7 @@ pub struct Class {
     pub init: Arc<Initialization>,
     pub(crate) lambda_host: Option<usize>,
     pub(crate) serialization_accessor: bool,
+    pub(crate) has_finalizer: bool,
     pub magic: u32,
     pub minor_version: u16,
     pub major_version: u16,
@@ -203,6 +204,7 @@ impl Class {
             init: Arc::default(),
             lambda_host: None,
             serialization_accessor: false,
+            has_finalizer: false,
             magic: 0,
             minor_version: 0,
             major_version: 0,
@@ -292,6 +294,12 @@ impl std::ops::Deref for MethodInfo {
 
     fn deref(&self) -> &MethodBody {
         &self.body
+    }
+}
+
+impl MethodInfo {
+    pub(crate) fn is_object_init(&self) -> bool {
+        self.method_name == "<init>" && self.class_name == "java/lang/Object"
     }
 }
 

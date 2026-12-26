@@ -341,7 +341,7 @@ class VerifyLoader extends ClassLoader {
 def compare_invalid_bytecode(work, binary, timeout):
     # With -g:none, empty main has one instruction and no nested Code attributes.
     source = work / "Broken.java"
-    source.write_text("public class Broken { public static void main(String[] args) {} }")
+    source.write_text("public class Broken { public volatile int value; public static void main(String[] args) {} }")
     subprocess.run(["javac", "--release", "8", "-g:none", source], check=True)
     data = source.with_suffix(".class").read_bytes()
     empty_main = bytes.fromhex("0000000d 0000 0001 00000001 b1 0000 0000")
@@ -381,7 +381,14 @@ def compare_invalid_bytecode(work, binary, timeout):
     }
     for label, body in cases.items():
         check(label, with_code(bytes.fromhex(body)), b"java.lang.VerifyError")
+    # No interfaces, one public volatile field without attributes, two methods.
+    # Leave the name and descriptor indices assigned by javac untouched.
+    fields = list(re.finditer(rb"\x00\x00\x00\x01\x00\x41....\x00\x00\x00\x02", data, re.S))
+    if len(fields) != 1:
+        raise RuntimeError("Cannot locate Broken.value")
+    flags = fields[0].start() + 4
     broken_classes = {
+        "final volatile field": data[:flags] + struct.pack(">H", 0x0051) + data[flags + 2:],
         "missing attribute count": data[:-1],
         "truncated constant pool": data[:25],
         "empty constant pool": data[:8] + bytes(2) + data[10:],

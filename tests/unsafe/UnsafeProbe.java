@@ -152,6 +152,47 @@ public class UnsafeProbe {
         check(U.getInt(U.staticFieldBase(field), U.staticFieldOffset(field)) == 42, "static field");
     }
 
+    static class Envelope {
+        final int id;
+        int payload;
+        static volatile int sequence;
+        volatile int ack;
+        Envelope(int id) { this.id = id; }
+    }
+
+    static void publication() throws Exception {
+        final Envelope box = new Envelope(1);
+        long id = U.objectFieldOffset(Envelope.class.getDeclaredField("id"));
+        check(!U.compareAndSwapInt(box, id, 2, 3), "failed final CAS");
+        check(U.compareAndSwapInt(box, id, 1, 2) && U.getInt(box, id) == 2, "final CAS");
+        Field field = Envelope.class.getDeclaredField("sequence");
+        final Object base = U.staticFieldBase(field);
+        final long seq = U.staticFieldOffset(field);
+        final long ack = U.objectFieldOffset(Envelope.class.getDeclaredField("ack"));
+        Thread writer = new Thread() {
+            public void run() {
+                for (int i = 1; i <= 1024; ++i) {
+                    while (U.getIntVolatile(box, ack) != i - 1) Thread.yield();
+                    box.payload = ~i;
+                    U.storeFence();
+                    if ((i & 1) == 0) U.putIntVolatile(base, seq, i);
+                    else check(U.compareAndSwapInt(base, seq, i - 1, i), "static CAS");
+                }
+            }
+        };
+        writer.setDaemon(true);
+        writer.start();
+        for (int i = 1; i <= 1024; ++i) {
+            while (Envelope.sequence != i) Thread.yield();
+            U.loadFence();
+            check(box.payload == ~i, "static publication");
+            U.putOrderedInt(box, ack, i);
+        }
+        writer.join();
+        check(box.ack == 1024, "ordered ack");
+        System.out.println("tomato/test/UnsafePublication passed");
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length > 0) {
             MonitorProbe.test();
@@ -165,6 +206,7 @@ public class UnsafeProbe {
         }
         System.out.println("arrays, bytes, buffers passed");
         classes();
+        publication();
         check((U.addressSize() == 4 || U.addressSize() == 8) && U.pageSize() > 0, "layout");
         Exception mark = new Exception();
         try {

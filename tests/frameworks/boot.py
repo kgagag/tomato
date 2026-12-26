@@ -83,10 +83,10 @@ def build(work, jars, redis=False, loader=None):
 
 
 @contextmanager
-def application(vm, jar, redis_port=None, client="jedis"):
+def application(vm, jar, redis_port=None, client="jedis", tiered=False):
     name = "java" if vm == "java" else "tomato"
     print(name, flush=True)
-    args = [vm, "-Xmx128m", "-jar", jar]
+    args = [vm, *(["-Xjit-tiered"] if tiered else []), "-Xmx128m", "-jar", jar]
     if redis_port:
         args.extend(["--spring.profiles.active=redis", "--spring.cache.type=redis",
                      "--spring.redis.url=redis://127.0.0.1:" + redis_port,
@@ -107,7 +107,8 @@ def application(vm, jar, redis_port=None, client="jedis"):
             proc.communicate(input=b"\n", timeout=30)
             text = log.read_text()
             if proc.returncode or "tomato/test/BootClose passed" not in text or any(
-                    error in text for error in ("Exception in thread", "UnsatisfiedLinkError")):
+                    error in text for error in ("Exception in thread", "UnsatisfiedLinkError",
+                                                "panicked at", "Tomato fatal error")):
                 raise RuntimeError("Server failed")
             if redis_port:
                 print(name)
@@ -193,7 +194,11 @@ def main():
     clients.add_argument("--lettuce", dest="client", action="store_const", const="lettuce",
                          help="Test Spring Data with Lettuce against a temporary Redis")
     parser.add_argument("--nested", action="store_true", help="Run a Spring Boot 2 JarLauncher archive")
+    parser.add_argument("--cold-starts", type=int, metavar="N",
+                        help="Run the Web checks in N fresh tiered Tomato processes after OpenJDK")
     args = parser.parse_args()
+    if args.cold_starts is not None and (args.cold_starts < 1 or args.client):
+        parser.error("--cold-starts needs a positive count and the standalone Web sample")
     binary = args.tomato.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="tomato-boot-") as folder:
         work = Path(folder)
@@ -210,9 +215,15 @@ def main():
                     test(tomato, 2)
                     exchange(java, tomato)
         else:
-            for vm in ("java", binary):
-                with application(vm, jar) as port:
+            with application("java", jar) as port:
+                test(port)
+            for run in range(1, (args.cold_starts or 1) + 1):
+                start = time.monotonic()
+                with application(binary, jar, tiered=bool(args.cold_starts)) as port:
+                    ready = time.monotonic() - start
                     test(port)
+                if args.cold_starts:
+                    print(f"Cold start {run}/{args.cold_starts} passed, port ready in {ready:.3f}s", flush=True)
 
 
 if __name__ == "__main__":

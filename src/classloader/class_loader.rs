@@ -311,7 +311,8 @@ fn read_class(name: &String, cursor: &mut Cursor<Vec<u8>>) -> Result<Class, Thro
     class.minor_version = read_u16(cursor, name)?;
     class.major_version = read_u16(cursor, name)?;
     class.constant_pool_count = read_u16(cursor, name)?;
-    class.constant_pool = read_constant_pool_info(class.constant_pool_count, cursor, name)?;
+    class.constant_pool =
+        read_constant_pool_info(class.constant_pool_count, class.major_version, cursor, name)?;
     class.access_flags = read_u16(cursor, name)?;
     class.this_class = read_u16(cursor, name)?;
     class.super_class = read_u16(cursor, name)?;
@@ -908,7 +909,7 @@ pub fn get_attribute(
     Ok(ans)
 }
 
-fn read_constant(reader: &mut impl Read) -> io::Result<ConstantPoolInfo> {
+fn read_constant(reader: &mut impl Read, major_version: u16) -> io::Result<ConstantPoolInfo> {
     use ConstantPoolInfo as Cp;
     let tag = reader.read_u8()?;
     Ok(match tag {
@@ -916,7 +917,10 @@ fn read_constant(reader: &mut impl Read) -> io::Result<ConstantPoolInfo> {
             let length = reader.read_u16::<BigEndian>()?;
             let mut bytes = vec![0; length as usize];
             reader.read_exact(&mut bytes)?;
-            Cp::Utf8(u8c::decode_java_mutf8(&bytes))
+            let text = u8c::decode_java_mutf8(&bytes, major_version).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Invalid modified UTF-8")
+            })?;
+            Cp::Utf8(text)
         }
         3 => Cp::Integer(reader.read_i32::<BigEndian>()?),
         4 => Cp::Float(reader.read_f32::<BigEndian>()?),
@@ -959,6 +963,7 @@ fn read_constant(reader: &mut impl Read) -> io::Result<ConstantPoolInfo> {
 
 fn read_constant_pool_info(
     count: u16,
+    major_version: u16,
     reader: &mut Cursor<Vec<u8>>,
     name: &str,
 ) -> Result<Vec<ConstantPoolInfo>, Throwable> {
@@ -974,7 +979,7 @@ fn read_constant_pool_info(
     let mut pool = Vec::with_capacity(usize::from(count).min(remaining / 3 + 1));
     pool.push(Cp::Unusable);
     while pool.len() < usize::from(count) {
-        let entry = read_constant(reader).map_err(|e| {
+        let entry = read_constant(reader, major_version).map_err(|e| {
             JvmError::class_format(
                 name,
                 format!("Invalid constant pool entry: {e}"),
@@ -1389,7 +1394,7 @@ mod class_file_tests {
             (2, &[5, 0, 0, 0, 0, 0, 0, 0, 0]),          // long 缺第二槽
             (4, &[6, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 2]), // 引用 double 的第二槽
         ] {
-            let err = read_constant_pool_info(count, &mut Cursor::new(data.to_vec()), "Test")
+            let err = read_constant_pool_info(count, 52, &mut Cursor::new(data.to_vec()), "Test")
                 .unwrap_err();
             assert_eq!(err.type_name(), "ClassFormatError");
         }

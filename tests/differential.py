@@ -205,6 +205,7 @@ import java.nio.file.Paths;
 public class VerifyProbe {
     static { System.out.println("static ran"); }
     static int unused(int x) { return 1; }
+    static String unusedText() { return "mutf8"; }
     static int choose(boolean b) { return b ? 1 : 2; }
     static int largeSwitch(int x) { switch (x) {
 """ + cases + """
@@ -273,6 +274,22 @@ class VerifyLoader extends ClassLoader {
         return modified[:6] + struct.pack(">H", version) + modified[8:]
 
     check("valid switch with 140 cases", original, None)
+    # Even an unused string must be checked before the class initializer runs.
+    marker = b"\x01\x00\x05mutf8"
+    if original.count(marker) != 1:
+        raise RuntimeError("Cannot locate modified UTF-8 fixture")
+
+    def with_utf8(encoded, version=52):
+        payload = bytes.fromhex(encoded)
+        entry = struct.pack(">BH", 1, len(payload)) + payload
+        return original[:6] + struct.pack(">H", version) + original[8:].replace(marker, entry)
+
+    check("encoded NUL and surrogate pair", with_utf8("c080 eda0bd edb880"), None)
+    for encoded in ("00", "80", "c081", "c1bf", "e09fbf", "c2", "e180", "c241",
+                    "e14180", "e18041", "f09f9880", "ff"):
+        check("invalid modified UTF-8 " + encoded, with_utf8(encoded), "ClassFormatError")
+    check("legacy overlong encoding", with_utf8("c081 e09fbf", 47), None)
+    check("overlong encoding since version 48", with_utf8("c081", 48), "ClassFormatError")
     check("unused float returned as int", method("0c ac"))
     check("jump into operand", method("a70001 04ac", "0001 03"))
     check("jump past end", method("a70003"))

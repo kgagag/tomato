@@ -88,88 +88,30 @@ pub fn split_u16_to_u8(value: u16) -> [u8; 2] {
     ]
 }
 
-pub fn decode_java_mutf8(bytes: &[u8]) -> String {
-    // MUTF-8 逐个编码 UTF-16 码元，补充字符由两个三字节序列组成。
+// MUTF-8 按 UTF-16 码元编码，允许代理项，NUL 只能写成 C0 80。
+// 与 OpenJDK 一致，主版本号小于 48 的旧类文件允许过长编码。
+pub fn decode_java_mutf8(mut bytes: &[u8], major_version: u16) -> Option<String> {
     let mut units = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-
-    while i < bytes.len() {
-        let b1 = bytes[i];
-
-        // 1. ASCII 字符 (0x01-0x7F)
-        if b1 < 0x80 && b1 != 0 {
-            units.push(b1 as u16);
-            i += 1;
-        }
-        // 2. Java 特殊 null 编码 (0xC0 0x80)
-        else if b1 == 0xC0 && i + 1 < bytes.len() && bytes[i + 1] == 0x80 {
-            units.push(0);
-            i += 2;
-        }
-        // 3. 非法直接 null (应该用 0xC0 0x80 编码)
-        else if b1 == 0 {
-            units.push(0xfffd); // 非法，替换为替换字符
-            i += 1;
-        }
-        // 4. 双字节 UTF-8 (0xC2-0xDF)
-        else if (0xC2..=0xDF).contains(&b1) {
-            if i + 1 >= bytes.len() {
-                units.push(0xfffd);
-                break;
+    while !bytes.is_empty() {
+        let (unit, rest) = match bytes {
+            [b @ 1..=0x7f, rest @ ..] => (u16::from(*b), rest),
+            [0xc0, 0x80, rest @ ..] => (0, rest),
+            [a @ 0xc0..=0xdf, b @ 0x80..=0xbf, rest @ ..] if *a >= 0xc2 || major_version < 48 => {
+                ((u16::from(a & 0x1f) << 6) | u16::from(b & 0x3f), rest)
             }
-            let b2 = bytes[i + 1];
-            if !(0x80..=0xBF).contains(&b2) {
-                units.push(0xfffd);
-                i += 1;
-                continue;
+            [a @ 0xe0..=0xef, b @ 0x80..=0xbf, c @ 0x80..=0xbf, rest @ ..]
+                if *a != 0xe0 || *b >= 0xa0 || major_version < 48 =>
+            {
+                let unit =
+                    (u16::from(a & 0x0f) << 12) | (u16::from(b & 0x3f) << 6) | u16::from(c & 0x3f);
+                (unit, rest)
             }
-            let code = ((b1 as u32 & 0x1F) << 6) | (b2 as u32 & 0x3F);
-            units.push(code as u16);
-            i += 2;
-        }
-        // 5. 三字节 UTF-8 (0xE0-0xEF)
-        else if (0xE0..=0xEF).contains(&b1) {
-            if i + 2 >= bytes.len() {
-                units.push(0xfffd);
-                break;
-            }
-            let b2 = bytes[i + 1];
-            let b3 = bytes[i + 2];
-
-            // 检查后续字节有效性
-            if !(0x80..=0xBF).contains(&b2) || !(0x80..=0xBF).contains(&b3) {
-                units.push(0xfffd);
-                i += 1;
-                continue;
-            }
-
-            let code = ((b1 as u32 & 0x0F) << 12) | ((b2 as u32 & 0x3F) << 6) | (b3 as u32 & 0x3F);
-
-            // 检查码点有效性
-            if code < 0x800 {
-                units.push(0xfffd);
-                i += 3;
-                continue;
-            }
-
-            units.push(code as u16);
-            i += 3;
-        }
-        // 6. 其他情况（四字节 UTF-8 在 Java MUTF-8 中应该用6字节编码）
-        else if (0xF0..=0xF7).contains(&b1) {
-            // 标准 UTF-8 四字节序列，但在 Java MUTF-8 中不应该出现
-            // 安全处理：跳过4字节
-            units.push(0xfffd);
-            i += if i + 3 < bytes.len() { 4 } else { 1 };
-        }
-        // 7. 完全无效的字节
-        else {
-            units.push(0xfffd);
-            i += 1;
-        }
+            _ => return None,
+        };
+        units.push(unit);
+        bytes = rest;
     }
-
-    String::from_utf16_lossy(&units)
+    Some(String::from_utf16_lossy(&units))
 }
 
 #[cfg(test)]
@@ -179,7 +121,23 @@ mod tests {
     #[test]
     fn modified_utf8_decodes_nul_and_surrogate_pairs() {
         let bytes = [0x41, 0xc0, 0x80, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80];
-        assert_eq!(decode_java_mutf8(&bytes), "A\0😀");
-        assert_eq!(decode_java_mutf8(&bytes[3..6]), "�");
+        assert_eq!(decode_java_mutf8(&bytes, 52).as_deref(), Some("A\0😀"));
+        assert_eq!(decode_java_mutf8(&bytes[3..6], 52).as_deref(), Some("�"));
+    }
+
+    #[test]
+    fn modified_utf8_checks_encoding_boundaries() {
+        let bytes = b"\x01\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80\xef\xbf\xbf";
+        assert_eq!(
+            decode_java_mutf8(bytes, 52).as_deref(),
+            Some("\x01\x7f\u{80}\u{7ff}\u{800}\u{ffff}")
+        );
+        for bytes in [&b"\xc0\x81"[..], b"\xc1\xbf", b"\xe0\x9f\xbf"] {
+            assert!(decode_java_mutf8(bytes, 48).is_none());
+            assert!(decode_java_mutf8(bytes, 47).is_some());
+        }
+        for bytes in [&b"\0"[..], b"\xc2", b"\xe1\x80", b"\xf0\x9f\x98\x80"] {
+            assert!(decode_java_mutf8(bytes, 47).is_none());
+        }
     }
 }

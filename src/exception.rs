@@ -190,11 +190,15 @@ pub fn dispatch(
     heap: &mut Heap,
     metaspace: &mut Metaspace,
 ) -> Result<(), Throwable> {
+    // 引导阶段还没有预留异常对象。此时再加载 Error 并分配异常会掩盖最初的 OOM。
+    if matches!(error, Throwable::Error(JvmError::OutOfMemoryError { .. }))
+        && heap.roots.world.emergency.get().is_none()
+    {
+        return Err(error);
+    }
     let mut id = match materialize(error, stack, heap, metaspace) {
-        Err(Throwable::Error(JvmError::OutOfMemoryError { .. }))
-            if heap.roots.world.emergency.get().is_some() =>
-        {
-            *heap.roots.world.emergency.get().unwrap()
+        Err(oom @ Throwable::Error(JvmError::OutOfMemoryError { .. })) => {
+            heap.roots.world.emergency.get().copied().ok_or(oom)?
         }
         result => result?,
     };

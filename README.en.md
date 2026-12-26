@@ -81,7 +81,11 @@ You can also run a Java 8 application JAR with a `Main-Class` entry. Both forms 
 
 The launcher reads the main section of the manifest, including continuation lines. It exits with status 2 if the JAR path is missing, the file cannot be opened, or the main class declaration cannot be read. Package application classes and dependencies in the same JAR. JDK 8 resource lookup can use the manifest's `Class-Path` to let Spring scan a directory for components.
 
-**Spring Boot 2 nested JARs.** For `org.springframework.boot.loader.JarLauncher`, Tomato reads `Start-Class` and calls the application's `main` directly. The [launcher](src/classloader/boot_jar.rs) extracts `BOOT-INF/classes` and each dependency JAR to a private temporary directory. It follows `BOOT-INF/classpath.idx` when present and archive order otherwise. The original archive and the individual libraries stay intact. A normal exit removes the temporary directory. Forced termination can leave temporary files.
+**Spring Boot 2 nested JARs.** For `org.springframework.boot.loader.JarLauncher`, Tomato reads `Start-Class` and calls the application's `main` directly. The [launcher](src/classloader/boot_jar.rs) extracts `BOOT-INF/classes` and each dependency JAR to a private temporary directory. It follows `BOOT-INF/classpath.idx` when present and archive order otherwise. The original archive and the individual libraries stay intact. The launcher cleans up after a normal exit, a startup failure or an interrupted extraction. Forced termination can leave temporary files.
+
+**If startup fails**, check standard error. When the main class fails to initialize, Tomato prints the Java stack trace and cause chain and exits with status 1. If the VM runs out of heap during bootstrap, `heap` and `requested` report the heap capacity and the attempted allocation in bytes.
+
+**Launcher limits** apply independently of `-Xmx`. The application manifest and Boot's `classpath.idx` are each limited to 4 MiB. The outer Boot archive can contain up to 100,000 entries. Extracted application files and dependency JARs share a 2 GiB disk budget. Dependency JARs can contain up to 1,000,000 entries in total. Exceeding a limit returns status 2. These checks only cover launcher operations. Use trusted application archives.
 
 An optional sibling directory named `<jar>.d/` takes precedence on the class path and can override classes and resources. Only use trusted directories. Spring Boot decides whether to run background initialization for nested launches. This launch path gives the extracted classes and dependencies to the system loader. Boot's own loader and nested URL protocol remain outside this path.
 
@@ -377,9 +381,9 @@ All 28 groups passed locally with `./test.sh --tomato target/release/tomato` usi
 
 | Rerun | Local results and coverage |
 | --- | --- |
-| `./test.sh --only rust rust-release` | 134 Rust tests passed in each of the debug and release builds |
+| `./test.sh --only rust rust-release` | 139 Rust tests passed in each of the debug and release builds |
 | `./test.sh --only java` | 1,565 checks in `Test` and 148 in `Test0`. The [standalone runner](tests/test_reports.py) checks 207 programs by default. The batch run includes six loopback programs for a total of 213 |
-| `./test.sh --only diff` | [OpenJDK comparison](docs/testing.en.md#differential-testing-with-openjdk) matched 2,380 base cases plus 5 Gson and 13 Spring IoC cases available locally, for 2,398 in total. Requires the full Java 8 libraries |
+| `./test.sh --only diff` | [OpenJDK comparison](docs/testing.en.md#differential-testing-with-openjdk) matched 2,413 base cases plus 5 Gson and 13 Spring IoC cases available locally, for 2,431 in total. Requires the full Java 8 libraries |
 | `./test.sh --only classloader` | [Eight checks](tests/classloader/LoaderProbe.java) matched OpenJDK in interpreter, JIT and tiered JIT modes, covering delegation, isolation of identically named classes and concurrent loading |
 | `./test.sh --only concurrency` | 12 combinations of thread count and execution mode, six reference runs and 18 runs covering the [Java Memory Model and class initialization](docs/testing.en.md) passed |
 | `./test.sh --only concurrent-gc` | 51 runs passed across the three modes, covering memory visibility, class initialization, [cross-thread reference transfers](tests/concurrency/ConcurrentGcProbe.java), split arrays, recovery after heap exhaustion, reference queues and direct buffers |

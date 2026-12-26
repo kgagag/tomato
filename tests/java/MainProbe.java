@@ -46,5 +46,36 @@ public class MainProbe {
         static { System.out.println("child"); }
     }
 
+    static class Broken extends MainProbe {
+        static {
+            if (true) throw new IllegalStateException("missing settings");
+        }
+    }
+
+    static class Observer extends Thread implements Thread.UncaughtExceptionHandler {
+        final Thread parent = Thread.currentThread();
+        public void uncaughtException(Thread thread, Throwable failure) {
+            System.gc();
+            System.out.println(thread.getName() + " " + failure);
+        }
+        public void run() {
+            try {
+                parent.join();
+                System.out.println("joined " + parent.getState());
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+        }
+    }
+
+    static class FailingWithWorker extends MainProbe {
+        static {
+            Observer observer = new Observer();
+            Thread.currentThread().setUncaughtExceptionHandler(observer);
+            observer.start();
+            if (true) throw new AssertionError("boot error");
+        }
+    }
+
     static class Implements extends Invalid implements Entry {}
 }

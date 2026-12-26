@@ -143,10 +143,11 @@ enum Application {
 static APPLICATION: OnceLock<Application> = OnceLock::new();
 
 pub fn open_application(path: String) -> Result<(String, Option<boot_jar::Directory>), String> {
-    let manifest = read_jar_entry(&path, "META-INF/MANIFEST.MF")
-        .ok_or_else(|| format!("-jar 无法读取 {path} 或缺少 META-INF/MANIFEST.MF"))?;
+    // 启动失败不缓存旧文件，允许调用者替换同名 JAR 后重试。
+    let mut archive = LocalArchive::open(&path).ok_or_else(|| format!("-jar 无法打开 {path}"))?;
+    let text = boot_jar::metadata(&mut archive.reader, "META-INF/MANIFEST.MF")
+        .map_err(|e| format!("-jar {path} META-INF/MANIFEST.MF: {e}"))?;
     // 续行的第一个空格不属于属性值。只查主段，忽略各条目的属性。
-    let text = String::from_utf8(manifest).map_err(|_| "-jar 清单编码无效")?;
     let text = text
         .replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -164,14 +165,18 @@ pub fn open_application(path: String) -> Result<(String, Option<boot_jar::Direct
     let (application, main, dir) = if main == "org/springframework/boot/loader/JarLauncher" {
         let start = attribute("Start-Class")
             .ok_or_else(|| format!("-jar {path} 的清单缺少 Start-Class"))?;
-        let (app, dir) = boot_jar::unpack(&path).map_err(|e| format!("-jar {path}: {e}"))?;
+        let (app, dir) = boot_jar::unpack(&path, &mut archive.reader)
+            .map_err(|e| format!("-jar {path}: {e}"))?;
         (Application::Boot(app), start, Some(dir))
     } else {
-        (Application::Jar(path.into()), main, None)
+        (Application::Jar(PathBuf::from(&path)), main, None)
     };
     APPLICATION
         .set(application)
         .map_err(|_| "-jar 重复设置应用路径")?;
+    if dir.is_none() {
+        ARCHIVE_CACHE.with_borrow_mut(|cache| cache.insert(path, archive));
+    }
     Ok((main, dir))
 }
 

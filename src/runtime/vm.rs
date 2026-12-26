@@ -180,8 +180,43 @@ impl JavaThread {
     ) -> Result<(u32, StackFrame), Throwable> {
         self.vm.heap.roots.start();
         let result = self.main_entry(main_class_path, args);
+        if let Err(Throwable::JavaObject(id)) = &result {
+            self.report_startup_exception(*id);
+        }
         self.vm.heap.roots.finish();
+        if result.is_err() {
+            // <clinit> 可能已经启动了等待 main.join() 的工作线程。
+            if self.object_id != 0 {
+                let _ = self.exit_thread();
+            }
+            let threads = &self.vm.metaspace.threads;
+            let main = threads.main_id();
+            if main != 0 {
+                threads.finish(main);
+            }
+        }
         result.map(|entry| (self.object_id, entry))
+    }
+
+    fn report_startup_exception(&mut self, id: u32) {
+        // 入口初始化失败时还没进入 run_entry。保活原异常，交给 JDK 打印完整原因链。
+        let class = self.vm.heap.get_class(id) as usize;
+        if self.object_id != 0 {
+            self.vm
+                .metaspace
+                .threads
+                .set_pending(self.object_id, Some(id));
+            eprint!("Exception in thread \"main\" ");
+            if self
+                .vm
+                .boot_call("java/lang/Throwable", "printStackTrace", "()V", &[id])
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let name = &self.vm.metaspace.classes[class].class_name;
+        eprintln!("JVM startup failed: {}", name.replace('/', "."));
     }
 
     fn main_entry(
@@ -189,12 +224,7 @@ impl JavaThread {
         main_class_path: String,
         args: Vec<String>,
     ) -> Result<StackFrame, Throwable> {
-        self.object_id = self.vm.bootstrap().inspect_err(|error| {
-            if let Throwable::JavaObject(id) = error {
-                let class = &self.vm.metaspace.classes[self.vm.heap.get_class(*id) as usize];
-                eprintln!("JVM startup failed: {}", class.class_name.replace('/', "."));
-            }
-        })?;
+        self.object_id = self.vm.bootstrap()?;
         let mut bootstrap = Vec::new();
         let Vm { heap, metaspace } = &mut self.vm;
         // 先校验入口，避免无效的启动请求执行应用的静态初始化代码。
@@ -257,6 +287,10 @@ impl JavaThread {
                 eprintln!("Uncaught exception handler failed: {error:?}");
             }
         }
+        result.and(self.exit_thread())
+    }
+
+    fn exit_thread(&mut self) -> Result<(), Throwable> {
         let exit = self.thread_method("exit", &[]);
         // 线程表移除记录后，Java 仍靠此字段区分 TERMINATED 和 NEW。
         let vm = &mut self.vm;
@@ -265,7 +299,7 @@ impl JavaThread {
         let offset = class.field_info["threadStatus"].offset;
         vm.heap.put_field_i32(self.object_id, offset, 0x0002);
         vm.heap.roots.finish();
-        result.and(exit)
+        exit
     }
 
     pub fn run(&mut self, mut entry: StackFrame) -> Result<(), Throwable> {

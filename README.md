@@ -81,7 +81,11 @@ PGO 需要 `llvm-profdata`。脚本会查找 Rust 工具链、PATH 和 macOS 的
 
 启动器读取清单主段，支持续行。缺少 JAR 路径、无法打开文件或读不到主类声明时，启动器以状态码 2 退出。Tomato 从应用 JAR 加载业务类和依赖类。JDK 8 的资源查找可以使用清单的 `Class-Path`，例如让 Spring 从目录扫描组件。
 
-**Spring Boot 2 嵌套 JAR**　遇到 `org.springframework.boot.loader.JarLauncher` 时，Tomato 读取 `Start-Class` 并直接调用应用的 `main`。[启动器](src/classloader/boot_jar.rs) 自动在私有临时目录展开 `BOOT-INF/classes` 和各个依赖 JAR，按 `BOOT-INF/classpath.idx` 排序，未指定时沿用包内顺序。依赖保持独立，原包不变。程序正常退出时清理临时目录，强制终止可能留下临时文件。
+**Spring Boot 2 嵌套 JAR**　遇到 `org.springframework.boot.loader.JarLauncher` 时，Tomato 读取 `Start-Class` 并直接调用应用的 `main`。[启动器](src/classloader/boot_jar.rs) 自动在私有临时目录展开 `BOOT-INF/classes` 和各个依赖 JAR，按 `BOOT-INF/classpath.idx` 排序，未指定时沿用包内顺序。依赖保持独立，原包不变。正常退出、启动失败和解包中途出错都会触发清理。强制终止仍可能留下临时文件。
+
+**启动失败时**，先看标准错误。主类静态初始化失败会打印 Java 异常栈和原因链，退出码为 1。若 JVM 初始化时就耗尽了堆，错误中的 `heap` 和 `requested` 分别表示堆容量和本次申请的字节数。
+
+**启动器的资源上限** 独立于 `-Xmx`。应用 JAR 的清单和 Boot 的 `classpath.idx` 各限 4 MiB。Boot 外层最多 10 万条目，展开到磁盘的应用文件与依赖 JAR 合计最多 2 GiB，依赖 JAR 内部合计最多 100 万条目。超限时以状态码 2 退出。这些限制只覆盖启动器处理的内容，仍应使用可信的应用包。
 
 可选的同名 `<jar>.d/` 目录在类路径最前面，能覆盖类和资源，只使用可信目录。嵌套包启动时，由 Spring Boot 自己决定是否在后台预热。这个启动方式把解包后的类和依赖交给系统类加载器，仍未接入 Boot 专用的加载器和嵌套 URL 协议。
 
@@ -375,9 +379,9 @@ python3 -B tests/frameworks/ruoyi.py ruoyi-admin.jar --local-config ../RuoYi/.lo
 
 | 复测命令 | 本地结果与范围 |
 | --- | --- |
-| `./test.sh --only rust rust-release` | 调试版和发布版各通过 134 项 Rust 测试 |
+| `./test.sh --only rust rust-release` | 调试版和发布版各通过 139 项 Rust 测试 |
 | `./test.sh --only java` | `Test` 通过 1,565 项，`Test0` 通过 148 项。[独立程序](tests/test_reports.py)默认检查 207 个，批量脚本加上 6 个本机网络程序，共 213 个 |
-| `./test.sh --only diff` | [OpenJDK 差分](docs/testing.md#与-openjdk-做差分测试)基础 2,380 项，本机另有 Gson 5 项、Spring IoC 13 项，共 2,398 项结果一致。需要完整的 Java 8 类库 |
+| `./test.sh --only diff` | [OpenJDK 差分](docs/testing.md#与-openjdk-做差分测试)基础 2,413 项，本机另有 Gson 5 项、Spring IoC 13 项，共 2,431 项结果一致。需要完整的 Java 8 类库 |
 | `./test.sh --only classloader` | [8 项检查](tests/classloader/LoaderProbe.java)在解释器、普通 JIT 和分层 JIT 下均与 OpenJDK 一致，覆盖父子委派、同名类隔离和并发加载 |
 | `./test.sh --only concurrency` | 12 种线程数与执行模式组合、6 次引用测试、18 次[内存模型与类初始化测试](docs/runtime-hardening.md#验证范围)通过 |
 | `./test.sh --only concurrent-gc` | 三种执行模式共通过 51 次运行，覆盖内存可见性、类初始化、[跨线程传递引用](tests/concurrency/ConcurrentGcProbe.java)、跨块数组、堆耗尽后恢复、引用队列和直接缓冲区 |

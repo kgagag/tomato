@@ -187,7 +187,21 @@ def compare_main(work, binary, timeout):
                     or b"java.lang.UnsatisfiedLinkError" not in proc.stderr
                     or b"MainProbe$Native.main(Native Method)" not in proc.stderr):
                 raise RuntimeError(f"{name}: unexpected native launch result: {proc!r}")
-    count = len(cases) + len(native)
+    # The launcher reports <clinit> failures before main, then wakes joiners.
+    failures = ("Broken", "FailingWithWorker")
+    for suffix in failures:
+        name = "tomato.test.MainProbe$" + suffix
+        expected = subprocess.run(["java", "-cp", "tomato-tests.jar", name], cwd=work,
+                                  capture_output=True, timeout=timeout)
+        if expected.returncode != 1 or b"<clinit>" not in expected.stderr:
+            raise RuntimeError(f"{name}: unexpected OpenJDK failure: {expected!r}")
+        for options in (["-Xint"], ["-Xjit-tiered", "-Xgc:concurrent"]):
+            proc = subprocess.run([binary, *options, name], cwd=work,
+                                  capture_output=True, timeout=timeout)
+            if (proc.returncode != 1 or proc.stdout.splitlines() != expected.stdout.splitlines()
+                    or proc.stderr.splitlines() != expected.stderr.splitlines()):
+                raise RuntimeError(f"{name}: OpenJDK={expected!r}, Tomato={proc!r}")
+    count = len(cases) + len(native) + len(failures)
     print(f"MainProbe: {count} matched")
     return count
 

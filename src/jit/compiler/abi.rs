@@ -3,6 +3,9 @@ use super::*;
 use cranelift_codegen::ir::Signature;
 use cranelift_module::FuncId;
 
+// 高位表示已通过 Java 返回值检查。解释器适配器仍只返回原退出编号。
+pub(super) const RETURNED: u32 = 1 << 31;
+
 pub(super) fn signature(conv: CallConv, kinds: impl Iterator<Item = Kind>) -> Signature {
     let mut sig = Signature::new(conv);
     sig.params.extend([I64, I64, I64].map(AbiParam::new));
@@ -43,6 +46,7 @@ pub(super) fn adapter(
     }
     let call = f.ins().call(callee, &args);
     let exit = f.inst_results(call)[0];
+    let exit = f.ins().band_imm(exit, i64::from(!RETURNED));
     let value = f.inst_results(call)[1];
     f.ins().store(MemFlagsData::new(), value, slots, 0);
     f.ins().return_(&[exit]);
@@ -83,23 +87,53 @@ impl Output<'_> {
         target: MethodIndex,
         join: Block,
     ) -> Option<()> {
-        use crate::jit::calls;
-        let index = f.ins().iconst(I32, self.operations.len() as i64);
-        self.operations.push(Operation::Link(
-            target,
-            child.locals.iter().map(|v| v.0).collect(),
-        ));
-        let entry = helper(
-            f,
-            calls::begin as *const () as usize,
-            &[(I64, self.table), (I32, index)],
-            I64,
-        );
-        let hit = f.ins().icmp_imm(IntCC::NotEqual, entry, 0);
+        use crate::jit::{
+            calls::{self, Direct},
+            Runtime,
+        };
+        use std::mem::offset_of;
+        let Some(shape) = Direct::shape(child.locals.iter().map(|r| r.0)) else {
+            return Some(());
+        };
+        let flags = MemFlagsData::new();
+        let table = f
+            .ins()
+            .load(I64, flags, self.table, offset_of!(Runtime, direct) as i32);
+        let base = (Direct::index(target) * std::mem::size_of::<Direct>()) as i32;
+        let key = f
+            .ins()
+            .load(I64, flags, table, base + offset_of!(Direct, key) as i32);
+        let input = f
+            .ins()
+            .load(I64, flags, table, base + offset_of!(Direct, shape) as i32);
+        let method = f
+            .ins()
+            .icmp_imm(IntCC::Equal, key, Direct::key(target) as i64);
+        let params = f.ins().icmp_imm(IntCC::Equal, input, shape as i64);
+        let hit = f.ins().band(method, params);
+        let depth = offset_of!(Runtime, links_left) as i32;
+        let budget = offset_of!(Runtime, calls_left) as i32;
+        let count = offset_of!(Runtime, typed_calls) as i32;
+        let links = f.ins().load(I64, flags, self.table, depth);
+        let calls = f.ins().load(I32, flags, self.table, budget);
+        let room = f.ins().icmp_imm(IntCC::NotEqual, links, 0);
+        let fuel = f.ins().icmp_imm(IntCC::UnsignedGreaterThan, calls, 1);
+        let room = f.ins().band(room, fuel);
+        let hit = f.ins().band(hit, room);
         let direct = f.create_block();
         let slow = f.create_block();
         f.ins().brif(hit, direct, &[], slow, &[]);
         f.switch_to_block(direct);
+        let left = f.ins().iadd_imm(links, -1);
+        f.ins().store(flags, left, self.table, depth);
+        let left = f.ins().iadd_imm(calls, -1);
+        f.ins().store(flags, left, self.table, budget);
+        let n = f.ins().load(I64, flags, self.table, count);
+        let n = f.ins().iadd_imm(n, 1);
+        f.ins().store(flags, n, self.table, count);
+        let entry = f
+            .ins()
+            .load(I64, flags, table, base + offset_of!(Direct, entry) as i32);
         let sig = f.import_signature(signature(
             f.func.signature.call_conv,
             child.locals.iter().map(|r| r.0),
@@ -115,19 +149,29 @@ impl Output<'_> {
         let call = f.ins().call_indirect(sig, entry, &args);
         let exit = f.inst_results(call)[0];
         let bits = f.inst_results(call)[1];
-        let status = helper(
+        f.ins().store(flags, links, self.table, depth);
+        let success = f.ins().icmp_imm(IntCC::SignedLessThan, exit, 0);
+        let done = f.create_block();
+        let suspend = f.create_block();
+        f.ins().brif(success, done, &[], suspend, &[]);
+        f.switch_to_block(suspend);
+        f.set_cold_block(suspend);
+        let slot = f
+            .ins()
+            .load(I64, flags, table, base + offset_of!(Direct, slot) as i32);
+        helper(
             f,
-            calls::end as *const () as usize,
+            calls::suspend as *const () as usize,
             &[
                 (I64, self.table),
-                (I64, self.heap),
+                (I64, slot),
                 (I64, self.slots),
                 (I32, exit),
-                (I64, bits),
             ],
             I32,
         );
-        self.guard(f, status, r, pc);
+        self.spill(f, r, pc, ResumeKind::Guard);
+        f.switch_to_block(done);
         let method = &self.classes[target.class_id as usize].method_info[target.method_id as usize];
         let ty = method.descriptor.rsplit_once(')')?.1;
         let mut args = vec![BlockArg::Value(r.fuel)];

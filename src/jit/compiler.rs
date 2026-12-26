@@ -7,6 +7,7 @@ mod guards;
 mod heap;
 mod liveness;
 mod loops;
+mod objects;
 mod recursion;
 mod scalars;
 use super::{
@@ -32,7 +33,7 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use Kind::*;
 
 #[derive(Clone, Copy)]
@@ -132,12 +133,13 @@ struct Output<'a> {
     last_array: Option<heap::ArrayCheck>,
     loop_arrays: HashMap<Value, heap::ArrayHeader>,
     known_types: HashMap<Value, String>,
+    fresh: HashMap<Value, objects::Allocation>,
 
     recursive: Option<recursion::DirectCall>,
     slots: Value,
     heap: Value,
     table: Value,
-    operations: Vec<Operation>,
+    operations: Vec<Arc<Operation>>,
     parents: Vec<Parent>,
     remaining: usize,
     returns: continuation::Returns,
@@ -185,6 +187,7 @@ impl Output<'_> {
             .rev()
             .filter_map(|p| p.receiver)
             .find(|this| this.id == id)
+            .or_else(|| self.fresh.get(&id).map(|o| o.receiver))
     }
 
     // 只用已通过接收者检查的实际类。接口和未知类型仍走运行时检查。
@@ -263,7 +266,11 @@ impl Output<'_> {
     }
 
     fn finish(&mut self, f: &mut FunctionBuilder, exit: Exit, value: Option<Value>) {
-        let id = f.ins().iconst(I32, self.exits.len() as i64);
+        let mut index = self.exits.len() as u32;
+        if self.typed && self.optimized && matches!(exit, Exit::Return(..)) {
+            index |= abi::RETURNED;
+        }
+        let id = f.ins().iconst(I32, i64::from(index));
         self.exits.push(exit);
         if self.typed {
             let bits =
@@ -320,6 +327,15 @@ impl Output<'_> {
         self.checked(f, ok, fail, r, pc);
     }
 
+    // 机器码嵌入本版本的只读操作地址。Arc 的分配位置固定，生命周期覆盖编译、
+    // 后台发布、运行和挂起恢复，调用时不需要切换解释器的操作表。
+    fn operation(&mut self, f: &mut FunctionBuilder, op: Operation) -> Value {
+        let op = Arc::new(op);
+        let address = Arc::as_ptr(&op) as usize;
+        self.operations.push(op);
+        f.ins().iconst(I64, address as i64)
+    }
+
     fn access(
         &mut self,
         f: &mut FunctionBuilder,
@@ -368,21 +384,35 @@ impl Output<'_> {
                 }
             }
         }
-        let index = f.ins().iconst(I32, self.operations.len() as i64);
-        self.operations.push(op);
-        let mut sig = cranelift_codegen::ir::Signature::new(f.func.signature.call_conv);
-        sig.params
-            .extend([I64, I64, I32, I32, I64].map(AbiParam::new));
-        sig.returns.push(AbiParam::new(I32));
-        let sig = f.import_signature(sig);
-        let func = f
-            .ins()
-            .iconst(I64, super::runtime::access as *const () as usize as i64);
-        let call =
-            f.ins()
-                .call_indirect(sig, func, &[self.heap, self.table, index, id, self.slots]);
-        let ok = f.inst_results(call)[0];
+        let ptr = self.operation(f, op);
+        let done = if self.optimized && cached.is_none() {
+            match self.operations.last().unwrap().as_ref() {
+                Operation::Descriptor(check) if check.loader.namespace() == 0 => {
+                    let last = std::ptr::from_ref(&check.last) as usize;
+                    Some(self.type_guard(f, id, last))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let ok = abi::helper(
+            f,
+            super::runtime::access as *const () as usize,
+            &[
+                (I64, self.heap),
+                (I64, self.table),
+                (I64, ptr),
+                (I32, id),
+                (I64, self.slots),
+            ],
+            I32,
+        );
         self.guard(f, ok, r, pc);
+        if let Some(block) = done {
+            f.ins().jump(block, &[]);
+            f.switch_to_block(block);
+        }
         if let Some((site, version)) = cached {
             site.remember(f, id, version);
         }
@@ -1499,7 +1529,13 @@ fn inline_return(
     Some(())
 }
 
-type Translation = (Vec<Exit>, Vec<Operation>, Vec<super::continuation::Point>);
+struct Translation {
+    exits: Vec<Exit>,
+    operations: Vec<Arc<Operation>>,
+    continuations: Vec<super::continuation::Point>,
+    eliminated: usize,
+    unresolved: Option<Arc<[Dependency]>>,
+}
 
 fn translate(
     f: &mut FunctionBuilder,
@@ -1535,6 +1571,7 @@ fn translate(
         last_array: None,
         loop_arrays: HashMap::new(),
         known_types: HashMap::new(),
+        fresh: HashMap::new(),
 
         recursive,
         slots: f.block_params(entry)[0],
@@ -1607,10 +1644,21 @@ fn translate(
     out.scalars.initialize(f);
     out.returns.dispatch(f, start, out.table);
     f.seal_all_blocks();
+    let eliminated = if out.loops.has_volatile {
+        0
+    } else {
+        objects::eliminate(f.func, &out.fresh, out.classes)
+    };
     if program.optimized {
         out.loops.optimize(f.func, &out.guards.versions);
     }
-    Ok((out.exits, out.operations, out.returns.points))
+    Ok(Translation {
+        exits: out.exits,
+        operations: out.operations,
+        continuations: out.returns.points,
+        eliminated,
+        unresolved: (out.optimized && !out.waiting.is_empty()).then(|| out.waiting.into()),
+    })
 }
 
 fn backward(i: &Instruction) -> bool {
@@ -1876,6 +1924,16 @@ fn emit_body(
                     live = false;
                     continue;
                 };
+                if out.optimized && !out.concurrent_gc {
+                    if let Operation::Object(class) = operation {
+                        let result = out.new_instance(f, &r, pc, class);
+                        r.stack.push(result);
+                        if r.depth() > body.max_stack as usize {
+                            return None;
+                        }
+                        continue;
+                    }
+                }
                 let before = r.clone();
                 let len = if op == 0xbb {
                     f.ins().iconst(I32, 0)
@@ -2008,6 +2066,29 @@ fn emit_body(
                     inline_return(f, out, &r, ins, join, ret, class.loader)?;
                     live = false;
                     continue;
+                }
+                // 直接返回不再经过 Rust。先验证实际返回种类和引用，失败则在 return 恢复。
+                if out.typed && out.optimized {
+                    let method = class.method_info.get(body.method_id as usize)?;
+                    let ret = method.descriptor.rsplit_once(')')?.1;
+                    if op == 0xb1 {
+                        if ret != "V" {
+                            return None;
+                        }
+                    } else if Kind::descriptor(ret)? != TYPES[(op - 0xac) as usize] {
+                        return None;
+                    } else if op == 0xb0 {
+                        let Reg(Ref, value) = *r.stack.last()? else {
+                            return None;
+                        };
+                        out.access(
+                            f,
+                            &r,
+                            pc,
+                            Operation::Descriptor(TypeCheck::new(ret, class.loader)),
+                            value,
+                        );
+                    }
                 }
                 let (result, value) = if op == 0xb1 {
                     (None, None)
@@ -2212,7 +2293,7 @@ fn compile_method(
     } else {
         None
     };
-    let (exits, operations, continuations) = translate(
+    let translation = translate(
         &mut f,
         frame,
         &Program {
@@ -2250,7 +2331,7 @@ fn compile_method(
             frame.descriptor.rsplit_once(')').map_or("", |(_, ret)| ret),
             classes[frame.class].loader,
         ),
-        translation: (exits, operations, continuations),
+        translation,
     })
 }
 
@@ -2265,7 +2346,14 @@ impl Prepared {
             input,
             preserve_locals,
             return_type,
-            translation: (exits, operations, continuations),
+            translation:
+                Translation {
+                    exits,
+                    operations,
+                    continuations,
+                    eliminated,
+                    unresolved,
+                },
         } = self;
         let module = memory.0.get_mut().unwrap().as_mut().ok_or("backend")?;
         module
@@ -2291,7 +2379,9 @@ impl Prepared {
             entry,
             typed,
             lock_receiver,
-            operations,
+            _operations: operations,
+            unresolved,
+            eliminated,
             input,
             preserve_locals,
             return_type,

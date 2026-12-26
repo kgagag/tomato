@@ -199,6 +199,14 @@ impl Heap {
         }
     }
 
+    // 仅供 Full GC 的机器码使用。分配失败即返回，不在持有偏移时收集或移动对象。
+    pub(crate) fn jit_instance(&mut self, space: &Metaspace, class: usize) -> Option<(u32, u32)> {
+        let mut alloc = self.jit_alloc(space);
+        let id = alloc.object(class).ok()? as u32;
+        debug_assert_eq!(alloc.pending_entry & SPLIT, 0);
+        Some((id, alloc.pending_entry as u32))
+    }
+
     fn standalone(&mut self) -> Allocator<'_> {
         Allocator {
             heap: self,

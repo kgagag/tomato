@@ -51,6 +51,7 @@ def main():
                         SOURCE.with_name("OptimizationProbe.java"), SOURCE.with_name("InitProbe.java"),
                         SOURCE.with_name("RetryProbe.java"), SOURCE.with_name("SafepointProbe.java"),
                         SOURCE.with_name("DirectCallProbe.java"), SOURCE.with_name("ExceptionProbe.java"),
+                        SOURCE.with_name("VirtualProbe.java"),
                         SOURCE.with_name("TieredProbe.java"), SOURCE.with_name("GuardProbe.java"),
                         SOURCE.with_name("CollectionProbe.java"), SOURCE.with_name("ArrayTypeProbe.java")], check=True)
         classes = sorted(p.name for p in Path(temp).glob("*.class"))
@@ -406,6 +407,22 @@ def main():
                 if sum(map(int, misses)) > 8:
                     raise SystemExit("Cold virtual target repeatedly fell back after resolution")
         print("CollectionProbe passed, virtual dispatch, synchronized calls, CAS, resize and OSR verified")
+
+        subprocess.run(["jar", "cfe", jar, "VirtualProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        result = run(vm, "-Xjit-tiered", "-Xjit-sync", "-Xjit-threshold=3", "-Xjit-stats",
+                     "-verbose:jit", "-Xmx16m")
+        check_stats(result.stderr)
+        if result.stdout != expected:
+            raise SystemExit(f"VirtualProbe mismatch: {result.stdout!r}")
+        for method in ("local", "escape", "recover", "overwritten", "ordered", "narrow"):
+            eliminated = int(method == "local" and not concurrent)
+            if not re.search(rf"promoted VirtualProbe\.{method}\(.*eliminated={eliminated}\b", result.stderr):
+                raise SystemExit(f"Unexpected scalar replacement in VirtualProbe.{method}")
+        if (result.stderr.count("promoted VirtualProbe.choose(") != 2 or
+                not re.search(r"tier .*refreshed=[1-9]", result.stderr)):
+            raise SystemExit("Expected a single refresh of VirtualProbe.choose")
+        print("VirtualProbe passed, scalar replacement, escape, recovery and late resolution verified")
 
         # Use deterministic thresholds for coverage. Also run the real worker.
         subprocess.run(["jar", "cfe", jar, "TieredProbe", *classes], cwd=temp, check=True)

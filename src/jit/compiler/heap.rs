@@ -249,18 +249,13 @@ impl Output<'_> {
         f: &mut FunctionBuilder,
         field: crate::jit::runtime::StaticField,
     ) -> Value {
-        let mut sig = cranelift_codegen::ir::Signature::new(f.func.signature.call_conv);
-        sig.params.extend([I64, I32].map(AbiParam::new));
-        sig.returns.push(AbiParam::new(I64));
-        let sig = f.import_signature(sig);
-        let index = f.ins().iconst(I32, self.operations.len() as i64);
-        self.operations.push(Operation::Static(field));
-        let func = f.ins().iconst(
+        let ptr = self.operation(f, Operation::Static(field));
+        abi::helper(
+            f,
+            crate::jit::runtime::read_static as *const () as usize,
+            &[(I64, ptr)],
             I64,
-            crate::jit::runtime::read_static as *const () as usize as i64,
-        );
-        let call = f.ins().call_indirect(sig, func, &[self.table, index]);
-        f.inst_results(call)[0]
+        )
     }
 
     pub(super) fn checked(
@@ -326,6 +321,77 @@ impl Output<'_> {
             offset_of!(Runtime, memory) as i32,
         );
         f.ins().iadd(base, offset)
+    }
+
+    // new 的类号和偏移已经确定。重入时 SSA 值会重新定义，不传播 GC 前的偏移。
+    pub(super) fn new_instance(
+        &mut self,
+        f: &mut FunctionBuilder,
+        r: &Registers,
+        pc: usize,
+        class: usize,
+    ) -> Reg {
+        let cid = f.ins().iconst(I64, class as i64);
+        let pair = abi::helper(
+            f,
+            crate::jit::runtime::allocate as *const () as usize,
+            &[(I64, self.heap), (I64, self.table), (I64, cid)],
+            I64,
+        );
+        let id = f.ins().ireduce(I32, pair);
+        self.guard(f, id, r, pc);
+        let offset = f.ins().ushr_imm(pair, 32);
+        let call = f.func.dfg.value_def(pair).inst().unwrap();
+        self.fresh.insert(
+            id,
+            objects::Allocation {
+                receiver: Receiver {
+                    id,
+                    offset,
+                    class: class as u32,
+                },
+                call,
+                fields: vec![],
+            },
+        );
+        if self.optimize_loop {
+            self.scalars.start(f, &self.classes[class], id);
+        }
+        Reg(Ref, id)
+    }
+
+    // 只内联最近一次普通实例检查通过的情况。类号、版本或形状变化仍查运行时。
+    pub(super) fn type_guard(&mut self, f: &mut FunctionBuilder, id: Value, last: usize) -> Block {
+        let done = f.create_block();
+        let slow = f.create_block();
+        let nonnull = f.create_block();
+        f.ins().brif(id, nonnull, &[], done, &[]);
+        f.switch_to_block(nonnull);
+        let start = self.offset(f, id, slow);
+        let ptr = self.address(f, start);
+        let (object, class) = object_header(f, ptr);
+        let flags = MemFlagsData::new();
+        let versions = f.ins().load(
+            I64,
+            flags,
+            self.table,
+            offset_of!(Runtime, definitions) as i32,
+        );
+        let version = f.ins().atomic_load(I64, flags, versions);
+        self.guards.versions.push(version);
+        let high = f.ins().ishl_imm(version, 32);
+        let low = f.ins().ishl_imm(class, 1);
+        let low = f.ins().iadd_imm(low, 3);
+        let low = f.ins().uextend(I64, low);
+        let key = f.ins().bor(high, low);
+        let cell = f.ins().iconst(I64, last as i64);
+        let value = f.ins().atomic_load(I64, flags, cell);
+        let same = f.ins().icmp(IntCC::Equal, key, value);
+        let pass = f.ins().band(object, same);
+        f.ins().brif(pass, done, &[], slow, &[]);
+        f.switch_to_block(slow);
+        f.set_cold_block(slow);
+        done
     }
 
     pub(super) fn receiver(
@@ -532,6 +598,14 @@ impl Output<'_> {
                 v
             };
             store(f, ptr, offset, width, Reg(k, v));
+            if let Some(object) = self
+                .fresh
+                .get_mut(&id)
+                .filter(|_| width.bytes() >= 4 && scalar.is_none())
+            {
+                let inst = f.func.layout.last_inst(f.current_block()?)?;
+                object.record(f.func, ptr, position, inst);
+            }
             if let Some((same, var)) = scalar {
                 if k == Int && width == I32 {
                     let store = f.func.layout.last_inst(f.current_block()?)?;
@@ -557,6 +631,14 @@ impl Output<'_> {
             } else {
                 load(f, ptr, offset, width)
             };
+            if let Some(object) = self
+                .fresh
+                .get_mut(&id)
+                .filter(|_| width.bytes() >= 4 && scalar.is_none())
+            {
+                let inst = f.func.dfg.value_def(raw).inst()?;
+                object.record(f.func, ptr, position, inst);
+            }
             // 例如内部类指向外部对象的 final 字段。每次仍读字段，只复用相同编号的检查。
             if self.optimize_loop && final_ref && self.guards.stable.contains(&id) {
                 self.guards.stable.insert(raw);

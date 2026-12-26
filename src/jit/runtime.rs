@@ -28,19 +28,18 @@ pub(super) struct Runtime<'a> {
     pub methods: &'a [Vec<State>],
     pub pending: Vec<Pending<'a>>,
     pub links_left: usize,
-    pub active: [Option<super::calls::Active<'a>>; super::MAX_LINKS],
+    pub direct: &'a [super::calls::Direct; super::calls::ENTRIES],
     pub typed_calls: u64,
     pub missed: Option<&'static str>,
     pub promote: Option<usize>,
     pub space: &'a Metaspace,
-    pub operations: &'a [Operation],
     pub tier: Option<&'a super::tiered::Tier>,
     pub polls: u64,
     pub safepoint: bool,
 }
 
 impl<'a> Runtime<'a> {
-    pub fn new(heap: &mut Heap, space: &'a Metaspace, operations: &'a [Operation]) -> Self {
+    pub fn new(heap: &mut Heap, space: &'a Metaspace) -> Self {
         Self {
             memory: heap.jit_memory(),
             map: heap.address_map.jit_pages(),
@@ -55,12 +54,11 @@ impl<'a> Runtime<'a> {
             methods: &[],
             pending: Vec::new(),
             links_left: 0,
-            active: [None; super::MAX_LINKS],
+            direct: &super::calls::EMPTY,
             typed_calls: 0,
             missed: None,
             promote: None,
             space,
-            operations,
             tier: None,
             polls: 0,
             safepoint: false,
@@ -69,14 +67,15 @@ impl<'a> Runtime<'a> {
 }
 
 // 循环预算耗尽时只查询请求。此时父调用还可能持有堆地址，绝不能在这里暂停。
-pub(super) extern "C" fn poll(heap: &Heap, runtime: &mut Runtime<'_>) -> i32 {
+pub(super) extern "C" fn poll(heap: &Heap, runtime: &mut Runtime<'_>, optimized: i32) -> i32 {
     runtime.polls += 1;
     runtime.safepoint = heap.roots.needs_poll();
     i32::from(
         runtime.safepoint
-            || runtime
-                .tier
-                .is_some_and(|tier| tier.hot(super::LOOP_BUDGET as u32)),
+            || optimized == 0
+                && runtime
+                    .tier
+                    .is_some_and(|tier| tier.hot(super::LOOP_BUDGET as u32)),
     )
 }
 
@@ -131,7 +130,7 @@ impl CallTarget {
 pub(super) struct TypeCheck {
     pub text: Box<str>,
     pub loader: Loader,
-    last: std::sync::atomic::AtomicU64,
+    pub last: std::sync::atomic::AtomicU64,
 }
 
 impl TypeCheck {
@@ -189,7 +188,6 @@ impl TypeCheck {
 }
 
 pub(super) enum Operation {
-    Link(MethodIndex, Box<[Kind]>),
     Call(CallTarget, Box<[Kind]>, Option<Kind>),
     Object(usize),
     Lambda(usize),
@@ -395,7 +393,7 @@ impl Operation {
         thread: u32,
     ) -> Option<u64> {
         match self {
-            Self::Link(..) | Self::Call(..) => unreachable!("handled by Runtime::call"),
+            Self::Call(..) => unreachable!("handled by Runtime::call"),
             Self::Lambda(id) => {
                 let object = heap.jit_alloc(space).object(*id).ok()? as u32;
                 for (field, &bits) in space.classes[*id].field_info.values().zip(slots) {
@@ -523,17 +521,23 @@ impl Operation {
 }
 
 // Field::resolve 已确认字段存在且类已初始化。已加载类的字段表不会删除条目。
-pub(super) extern "C" fn read_static(runtime: &Runtime<'_>, index: u32) -> u64 {
-    let Operation::Static(field) = &runtime.operations[index as usize] else {
+pub(super) extern "C" fn read_static(op: &Operation) -> u64 {
+    let Operation::Static(field) = op else {
         unreachable!()
     };
     pack(*field.lock().unwrap())
 }
 
+// 低位是稳定对象编号，高位只在本次机器码执行内表示堆偏移。
+pub(super) extern "C" fn allocate(heap: &mut Heap, runtime: &Runtime<'_>, class: usize) -> u64 {
+    heap.jit_instance(runtime.space, class)
+        .map_or(0, |(id, offset)| (u64::from(offset) << 32) | u64::from(id))
+}
+
 pub(super) unsafe extern "C" fn access(
     heap: *mut Heap,
     runtime: *mut Runtime<'_>,
-    index: u32,
+    op: &Operation,
     id: u32,
     out: *mut u64,
 ) -> i32 {
@@ -541,9 +545,6 @@ pub(super) unsafe extern "C" fn access(
     let (heap, runtime) = unsafe { (&mut *heap, &mut *runtime) };
     // SAFETY: out 是本次 JIT 入口持有的完整参数区，最后一槽保存循环预算。
     let slots = unsafe { &mut *out.cast::<[u64; SLOTS + 1]>() };
-    let Some(op) = runtime.operations.get(index as usize) else {
-        return 0;
-    };
     if let Operation::Call(target, input, result) = op {
         let Some(target) = target.resolve(runtime.space, heap, slots[0] as u32) else {
             runtime.missed = Some("dispatch");

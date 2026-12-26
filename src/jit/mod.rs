@@ -100,7 +100,9 @@ struct Compiled {
     entry: Entry,
     typed: Option<usize>,
     lock_receiver: bool,
-    operations: Vec<Operation>,
+    _operations: Vec<Arc<Operation>>,
+    eliminated: usize,
+    unresolved: Option<Arc<[Dependency]>>,
     input: Vec<Kind>,
     preserve_locals: bool,
     return_type: runtime::TypeCheck,
@@ -308,6 +310,7 @@ pub(crate) struct Jit {
     capacity: usize,
     hand: usize,
     cache: Vec<Cached>,
+    direct: Option<Box<[calls::Direct; calls::ENTRIES]>>,
     verbose: bool,
     stats: Option<Arc<Mutex<Stats>>>,
     methods: Vec<Vec<State>>,
@@ -384,6 +387,7 @@ impl Metaspace {
             }),
             hand: 0,
             cache: Vec::new(),
+            direct: None,
             verbose: options.iter().any(|s| s == "-verbose:jit"),
             methods: Vec::new(),
             loops: HashMap::new(),
@@ -426,6 +430,9 @@ impl Jit {
                 stats.lock().unwrap().evicted += 1;
             }
             let evicted = old.site;
+            if let (Some(table), Site::Method(method)) = (&mut self.direct, evicted) {
+                calls::Direct::invalidate(table, method);
+            }
             *old = entry;
             // 淘汰后重新统计热度。只有不支持编译的代码才永久留在解释器。
             *self.state_mut(evicted) = State::Counting(0);
@@ -708,7 +715,10 @@ fn enter(
     } else {
         None
     };
-    let mut context = Runtime::new(heap, space, &compiled.operations);
+    let mut context = Runtime::new(heap, space);
+    if let Some(table) = &jit.direct {
+        context.direct = table;
+    }
     context.thread_object = frame.thread_object;
     // 入口和每次直接调用都可能额外内联一层，留足恢复 Java 栈帧的空间。
     let room = crate::common::stack_frame::MAX_STACK_FRAMES - stack_depth;
@@ -790,6 +800,19 @@ fn enter(
     // 机器码之间的调用和长循环也能升级。等这一批机器码全部退出后再发布。
     let mut promote = context.promote;
     let exit = &compiled.exits[exit as usize];
+    // 首次优化可能早于某个分支的解析。只计真正退出的方法，不把整条调用链记为失配。
+    if jit.tiered && promote.is_none() {
+        let origin = if let Some(call) = context.pending.first() {
+            Some((call.slot, call.exit))
+        } else {
+            (resume == 0).then_some((slot, exit))
+        };
+        if let Some((i, Exit::Resume(_, ResumeKind::Unsupported))) = origin {
+            if jit.cache[i].tier.as_ref().is_some_and(|t| t.unsupported()) {
+                promote = Some(i);
+            }
+        }
+    }
     if jit.tiered && resume == 0 {
         let iterations = (LOOP_BUDGET as u64).saturating_sub(slots[SLOTS]) as u32;
         if iterations > 0
@@ -985,7 +1008,7 @@ mod tests {
             .unwrap();
             let mut slots = [0u64; SLOTS + 1];
             slots[260] = 1234;
-            let mut context = Runtime::new(&mut heap, &space, &code.operations);
+            let mut context = Runtime::new(&mut heap, &space);
             // SAFETY: slots includes the wide local and code owns the live module.
             let id = unsafe { (code.entry)(slots.as_mut_ptr(), &mut heap, &mut context) };
             assert!(matches!(
@@ -1123,11 +1146,11 @@ mod tests {
         )
         .unwrap();
         // iaload 应当只用机器指令，不需要调用运行时函数。
-        assert!(code.operations.is_empty());
+        assert!(code._operations.is_empty());
         let run = |heap: &mut Heap, id: usize| {
             let mut slots = [0u64; SLOTS + 1];
             slots[0] = id as u64;
-            let mut context = Runtime::new(heap, &space, &code.operations);
+            let mut context = Runtime::new(heap, &space);
             // SAFETY: code 持有机器码，当前调用独占堆和临时槽。
             let exit = unsafe { (code.entry)(slots.as_mut_ptr(), heap, &mut context) };
             match &code.exits[exit as usize] {
@@ -1210,7 +1233,7 @@ mod tests {
         let mut slots = [0u64; SLOTS + 1];
         slots[0] = i32::MAX as u64;
         // SAFETY: the module is live and the slot buffer matches the compiled signature.
-        let mut context = Runtime::new(&mut heap, &space, &c.operations);
+        let mut context = Runtime::new(&mut heap, &space);
         let exit = unsafe { (c.entry)(slots.as_mut_ptr(), &mut heap, &mut context) };
         assert!(matches!(
             c.exits[exit as usize],

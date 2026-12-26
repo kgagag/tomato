@@ -18,9 +18,11 @@ pub(super) struct Stats {
     pub poll_deopts: u64,
     pub misses: BTreeMap<&'static str, u64>,
     pub promoted: u64,
+    pub refreshed: u64,
     pub queued: u64,
     pub shared: u64,
     pub code_bytes: usize,
+    pub eliminated: usize,
     executions: u64,
     returns: u64,
     loop_ends: u64,
@@ -169,8 +171,8 @@ impl Stats {
         );
         if self.queued > 0 {
             eprintln!(
-                "[jit-stats] tier queued={} promoted={} shared={} generated_bytes={}",
-                self.queued, self.promoted, self.shared, self.code_bytes
+                "[jit-stats] tier queued={} promoted={} shared={} generated_bytes={} eliminated={} refreshed={}",
+                self.queued, self.promoted, self.shared, self.code_bytes, self.eliminated, self.refreshed
             );
         }
         if self.continued != 0 || self.typed_calls != 0 {

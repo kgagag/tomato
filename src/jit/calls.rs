@@ -14,6 +14,7 @@ use crate::{
 // 正常返回只传值。退出到解释器时，父方法也要使用临时槽，先保存子方法的有效部分。
 pub(super) struct Pending<'a> {
     pub target: MethodIndex,
+    pub slot: usize,
     code: &'a std::sync::Arc<super::Compiled>,
     pub exit: &'a Exit,
     pub fuel: u64,
@@ -161,8 +162,7 @@ impl Runtime<'_> {
         } else {
             None
         };
-        // 被调方法有自己的字段、分配和调用记录。跨方法时暂时关闭独立的自递归路径。
-        let previous = std::mem::replace(&mut self.operations, &code.operations);
+        // 跨方法时暂时关闭独立的自递归路径。
         let previous_tier = std::mem::replace(&mut self.tier, cached.tier.as_ref());
         let depth = std::mem::take(&mut self.recursion_left);
         self.links_left -= 1;
@@ -171,7 +171,6 @@ impl Runtime<'_> {
         let id = unsafe { (code.entry)(slots.as_mut_ptr(), heap, self) } as usize;
         self.links_left += 1;
         self.recursion_left = depth;
-        self.operations = previous;
         self.tier = previous_tier;
         self.count_link(slot, slots[SLOTS]);
 
@@ -187,6 +186,7 @@ impl Runtime<'_> {
             }
         };
         self.pending.push(Pending {
+            slot,
             target,
             code,
             exit,
@@ -321,94 +321,145 @@ pub(super) fn return_to_caller(
     true
 }
 
-// 固定目标的机器码通道。只在当前线程缓存保持只读的这一批机器码内有效。
+// 只在当前线程安装优化版时发布入口。编译任务以及其他线程不持有表中地址。
+// 哈希冲突只损失一次快路径，机器码必须精确核对目标和所有参数槽。
+pub(super) const ENTRIES: usize = 2048;
+#[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct Active<'a> {
-    slot: usize,
-    code: &'a std::sync::Arc<super::Compiled>,
-    target: MethodIndex,
-    operations: &'a [super::Operation],
-    tier: Option<&'a super::tiered::Tier>,
-    depth: u32,
+pub(super) struct Direct {
+    pub key: u64,
+    pub shape: u64,
+    pub entry: usize,
+    pub slot: usize,
 }
 
-pub(super) extern "C" fn begin(runtime: &mut Runtime<'_>, index: u32) -> usize {
-    if runtime.links_left == 0 || runtime.calls_left < 2 {
-        return 0;
+pub(super) static EMPTY: [Direct; ENTRIES] = [Direct {
+    key: 0,
+    shape: 0,
+    entry: 0,
+    slot: 0,
+}; ENTRIES];
+
+impl Direct {
+    pub fn key(m: MethodIndex) -> u64 {
+        ((u64::from(m.class_id) << 16) | u64::from(m.method_id)) + 1
     }
-    let Some(super::Operation::Link(target, input)) = runtime.operations.get(index as usize) else {
-        return 0;
-    };
-    let Some(State::Compiled(slot)) = runtime
-        .methods
-        .get(target.class_id as usize)
-        .and_then(|c| c.get(target.method_id as usize))
-    else {
-        return 0;
-    };
-    let Some(cached) = runtime.cache.get(*slot) else {
-        return 0;
-    };
-    let code = &cached.code;
-    let Some(entry) = code.typed else { return 0 };
-    if cached.site != Site::Method(*target)
-        || !code.input.starts_with(input)
-        || code.input[input.len()..].iter().any(|k| *k != Kind::Empty)
-    {
-        return 0;
+
+    pub fn index(m: MethodIndex) -> usize {
+        (m.class_id as usize)
+            .wrapping_mul(31)
+            .wrapping_add(m.method_id as usize)
+            % ENTRIES
     }
-    runtime.links_left -= 1;
-    runtime.calls_left -= 1;
-    runtime.active[runtime.links_left] = Some(Active {
-        slot: *slot,
-        code,
-        target: *target,
-        operations: runtime.operations,
-        tier: runtime.tier,
-        depth: runtime.recursion_left,
-    });
-    runtime.recursion_left = 0;
-    runtime.operations = &code.operations;
-    runtime.tier = cached.tier.as_ref();
-    runtime.typed_calls += 1;
-    entry
+
+    // 3 位无损编码一个槽。过长或不连续的参数表仍用通用调用路径。
+    pub fn shape(kinds: impl Iterator<Item = Kind>) -> Option<u64> {
+        let mut shape = 0;
+        for (i, kind) in kinds.enumerate() {
+            if i >= 21 || kind == Kind::Empty || kind as u64 >= 7 {
+                return None;
+            }
+            shape = (shape << 3) | (kind as u64 + 1);
+        }
+        Some(shape)
+    }
+
+    pub fn publish(
+        table: &mut Option<Box<[Self; ENTRIES]>>,
+        slot: usize,
+        target: MethodIndex,
+        code: &super::Compiled,
+    ) {
+        let Some(entry) = code.typed else { return };
+        let n = code
+            .input
+            .iter()
+            .rposition(|k| *k != Kind::Empty)
+            .map_or(0, |i| i + 1);
+        let Some(shape) = Self::shape(code.input[..n].iter().copied()) else {
+            return;
+        };
+        let table = table.get_or_insert_with(|| Box::new(EMPTY));
+        table[Self::index(target)] = Self {
+            key: Self::key(target),
+            shape,
+            entry,
+            slot,
+        };
+    }
+
+    pub fn invalidate(table: &mut [Self; ENTRIES], target: MethodIndex) {
+        let record = &mut table[Self::index(target)];
+        if record.key == Self::key(target) {
+            record.key = 0;
+        }
+    }
 }
 
-pub(super) extern "C" fn end(
+// 只有非正常返回需要进入运行时，立即复制临时槽，在父调用者恢复前保留子帧。
+pub(super) extern "C" fn suspend(
     runtime: &mut Runtime<'_>,
-    heap: &Heap,
+    slot: usize,
     slots: &[u64; SLOTS + 1],
     id: u32,
-    value: u64,
 ) -> i32 {
-    // begin 成功后无论子方法是否正常返回都必须恢复调用者的上下文。
-    let call = runtime.active[runtime.links_left].take().unwrap();
-    runtime.links_left += 1;
-    runtime.operations = call.operations;
-    runtime.tier = call.tier;
-    runtime.recursion_left = call.depth;
-    runtime.count_link(call.slot, slots[SLOTS]);
-    let exit = &call.code.exits[id as usize];
-    let values = match exit {
-        Exit::Return(_, _, kind) => {
-            let expected = Kind::descriptor(&call.code.return_type.text);
-            if *kind == expected && runtime.valid_return(call.code, *kind, value, heap) {
-                return 1;
-            }
-            vec![value]
-        }
-        Exit::Resume(frames, _) => {
-            let len: usize = frames.iter().map(|f| f.kinds.len()).sum();
-            slots[..len].to_vec()
-        }
+    let cached = &runtime.cache[slot];
+    let code = &cached.code;
+    let exit = &code.exits[id as usize];
+    let Exit::Resume(frames, _) = exit else {
+        unreachable!()
     };
+    let len: usize = frames.iter().map(|f| f.kinds.len()).sum();
     runtime.pending.push(Pending {
-        target: call.target,
-        code: call.code,
+        slot,
+        target: cached.site.method(),
+        code,
         exit,
         fuel: slots[SLOTS],
         guard: None,
-        values,
+        values: slots[..len].to_vec(),
     });
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Direct, Kind::*, MethodIndex, EMPTY, ENTRIES};
+
+    #[test]
+    fn exact_argument_shape() {
+        assert_eq!(Direct::shape([].into_iter()), Some(0));
+        assert_ne!(
+            Direct::shape([Long, Tail].into_iter()),
+            Direct::shape([Double, Tail].into_iter())
+        );
+        assert_ne!(
+            Direct::shape([Int, Ref].into_iter()),
+            Direct::shape([Ref].into_iter())
+        );
+        assert!(Direct::shape([Long, Tail, Empty, Int].into_iter()).is_none());
+        assert!(Direct::shape([Int; 21].into_iter()).is_some());
+        assert!(Direct::shape([Int; 22].into_iter()).is_none());
+    }
+
+    #[test]
+    fn collision_does_not_invalidate_another_method() {
+        let a = MethodIndex {
+            class_id: 0,
+            method_id: 0,
+        };
+        let b = MethodIndex {
+            class_id: ENTRIES as u32,
+            method_id: 0,
+        };
+        let index = Direct::index(a);
+        assert_eq!(index, Direct::index(b));
+        assert_ne!(Direct::key(a), Direct::key(b));
+        let mut table = EMPTY;
+        table[index].key = Direct::key(a);
+        Direct::invalidate(&mut table, b);
+        assert_eq!(table[index].key, Direct::key(a));
+        Direct::invalidate(&mut table, a);
+        assert_eq!(table[index].key, 0);
+    }
 }

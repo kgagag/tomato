@@ -1,4 +1,4 @@
-//! Java 线程建立只含值和编号的 IR。每台 VM 共享一个后台编译线程。
+//! Java 线程建立只含值和编号的 IR。各 Java 线程共用后台编译队列。
 //! 基础版在优化期间仍能执行，版本只在下一次进入机器码前替换。
 use super::*;
 use crate::common::stack_frame::create_stack_frame;
@@ -36,13 +36,23 @@ pub(super) struct Tier {
     count: Cell<u32>,
     threshold: u32,
     done: bool,
+    refresh: bool,
 }
 
 impl Tier {
+    // 优化后仍反复走未解析分支时，最多再生成一个版本。失败和依赖未就绪时冷却。
+    pub(super) fn unsupported(&self) -> bool {
+        if self.done && self.waiting.is_some() {
+            self.count.set(self.count.get().saturating_add(1));
+            return self.hot(0);
+        }
+        self.refresh && !self.done && self.hot(1)
+    }
+
     // 只读缓存中的本线程计数。仍在执行机器码时不能替换缓存入口。
     pub(super) fn hot(&self, weight: u32) -> bool {
         if self.done {
-            return false;
+            return self.waiting.is_some() && self.count.get() >= 128;
         }
         if let Some(task) = &self.pending {
             return task.result.get().is_some();
@@ -85,15 +95,21 @@ impl Task {
 }
 
 // OSR 只有入口槽类型一致才能共用同一份机器码。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Level {
+    Base,
+    Optimized,
+    Refresh,
+}
 #[derive(PartialEq, Eq, Hash)]
 struct Key {
     site: Site,
-    optimized: bool,
+    level: Level,
     input: Vec<Kind>,
 }
 pub(super) struct Worker {
-    sender: Option<mpsc::SyncSender<Box<Task>>>,
-    thread: Option<thread::JoinHandle<()>>,
+    baseline: Queue,
+    optimizer: Option<Queue>,
     tasks: Mutex<HashMap<Key, Weak<Ticket>>>,
     live: Arc<AtomicUsize>,
 }
@@ -106,22 +122,42 @@ impl fmt::Debug for Worker {
     }
 }
 
-impl Worker {
-    pub fn start() -> Result<Self, String> {
+// 基础版首次编译不排在耗时较高的优化任务后面。两层仍共享机器码预算。
+struct Queue {
+    sender: Option<mpsc::SyncSender<Box<Task>>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Queue {
+    fn start(name: &str, live: Arc<AtomicUsize>) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel::<Box<Task>>(64);
-        let live = Arc::new(AtomicUsize::new(0));
-        let usage = live.clone();
         let thread = thread::Builder::new()
-            .name("tomato-jit".into())
+            .name(name.into())
             .spawn(move || {
                 while let Ok(task) = rx.recv() {
-                    task.finish(&usage);
+                    task.finish(&live);
                 }
             })
             .map_err(|e| format!("JIT worker: {e}"))?;
         Ok(Self {
             sender: Some(tx),
             thread: Some(thread),
+        })
+    }
+}
+
+impl Worker {
+    pub fn start() -> Result<Self, String> {
+        let live = Arc::new(AtomicUsize::new(0));
+        let baseline = Queue::start("tomato-jit", live.clone())?;
+        let optimizer = if thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
+            Queue::start("tomato-jit-opt", live.clone()).ok()
+        } else {
+            None
+        };
+        Ok(Self {
+            baseline,
+            optimizer,
             tasks: Mutex::default(),
             live,
         })
@@ -131,14 +167,14 @@ impl Worker {
         &self,
         jit: &Jit,
         site: Site,
-        optimized: bool,
+        level: Level,
         frame: &StackFrame,
         space: &Metaspace,
         heap: &Heap,
     ) -> Arc<Ticket> {
         let key = Key {
             site,
-            optimized,
+            level,
             input: frame
                 .local
                 .iter()
@@ -162,6 +198,7 @@ impl Worker {
             Site::Loop(l) => l.end,
             Site::Method(_) => frame.code.len(),
         };
+        let optimized = level != Level::Base;
         let mode = if optimized {
             compiler::Backend::new(false, true).map_err(|_| CompileError::Unsupported("backend"))
         } else {
@@ -187,9 +224,14 @@ impl Worker {
                     ticket: ticket.clone(),
                     frontend: start.elapsed(),
                 };
+                let queue = if optimized {
+                    self.optimizer.as_ref().unwrap_or(&self.baseline)
+                } else {
+                    &self.baseline
+                };
                 if jit.sync {
                     task.finish(&self.live)
-                } else if self
+                } else if queue
                     .sender
                     .as_ref()
                     .unwrap()
@@ -209,7 +251,7 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
+impl Drop for Queue {
     fn drop(&mut self) {
         self.sender.take();
         if let Some(thread) = self.thread.take() {
@@ -233,6 +275,7 @@ impl Ticket {
                 );
                 if let Ok(code) = result {
                     stats.code_bytes += code.size;
+                    stats.eliminated += code.eliminated;
                 }
             }
         }
@@ -253,7 +296,7 @@ impl Jit {
         heap: &Heap,
     ) -> Option<usize> {
         if matches!(self.state_mut(site), State::Counting(_)) {
-            let ticket = worker(space).request(self, site, false, frame, space, heap);
+            let ticket = worker(space).request(self, site, Level::Base, frame, space, heap);
             *self.state_mut(site) = State::Queued(ticket);
         }
         let State::Queued(ticket) = self.state_mut(site) else {
@@ -271,6 +314,7 @@ impl Jit {
                     count: Cell::new(0),
                     threshold: self.upgrade,
                     done: false,
+                    refresh: false,
                 });
                 Some(slot)
             }
@@ -298,6 +342,10 @@ impl Jit {
             tier.count.set(0);
             return;
         }
+        if tier.done {
+            tier.done = false;
+            tier.refresh = true;
+        }
         tier.waiting = None;
         if tier.pending.is_none() {
             let Some(mut frame) = create_stack_frame(space.method_at(site.method())) else {
@@ -309,7 +357,12 @@ impl Jit {
             for (v, &kind) in frame.local.iter_mut().zip(&entry.code.input) {
                 *v = kind.unpack(0);
             }
-            let ticket = worker(space).request(self, site, true, &frame, space, heap);
+            let level = if tier.refresh {
+                Level::Refresh
+            } else {
+                Level::Optimized
+            };
+            let ticket = worker(space).request(self, site, level, &frame, space, heap);
             self.cache[slot].tier.as_mut().unwrap().pending = Some(ticket);
         }
         let tier = self.cache[slot].tier.as_ref().unwrap();
@@ -325,14 +378,31 @@ impl Jit {
                 if self.verbose {
                     let m = space.method_at(site.method());
                     eprintln!(
-                        "[jit] promoted {}.{}{} bytes={} -> {}",
-                        m.class_name, m.method_name, m.descriptor, entry.code.size, code.size
+                        "[jit] promoted {}.{}{} bytes={} -> {} eliminated={}",
+                        m.class_name,
+                        m.method_name,
+                        m.descriptor,
+                        entry.code.size,
+                        code.size,
+                        code.eliminated
                     );
+                }
+                if let Site::Method(method) = site {
+                    if let Some(table) = &mut self.direct {
+                        calls::Direct::invalidate(table, method);
+                    }
+                    calls::Direct::publish(&mut self.direct, slot, method, &code);
+                }
+                if !tier.refresh {
+                    tier.waiting = code.unresolved.clone();
+                    tier.count.set(0);
                 }
                 entry.code = code;
                 tier.current = ticket;
                 if let Some(stats) = &self.stats {
-                    stats.lock().unwrap().promoted += 1;
+                    let mut stats = stats.lock().unwrap();
+                    stats.promoted += 1;
+                    stats.refreshed += u64::from(tier.refresh);
                 }
             }
             Err(error) => {

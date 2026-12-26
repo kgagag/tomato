@@ -150,10 +150,12 @@ impl Output<'_> {
         };
         f.switch_to_block(check);
         f.set_cold_block(check);
+        // 直接调用的优化版不参与上层调用者的升级计数。
+        let optimized = f.ins().iconst(I32, i64::from(self.optimized));
         let stop = abi::helper(
             f,
             crate::jit::runtime::poll as *const () as usize,
-            &[(I64, self.heap), (I64, self.table)],
+            &[(I64, self.heap), (I64, self.table), (I32, optimized)],
             I32,
         );
         // 单独标冷，避免后端把重置预算的跳转放进每一轮的正常路径。

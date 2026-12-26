@@ -179,13 +179,19 @@ fn resolve_instance_field(
         return Err(frame.verify_error("Truncated field instruction"));
     };
     let index = u16::from_be_bytes([hi, lo]) as usize;
-    if let Some(Some(_)) = space.classes.cache(caller).instance_fields.get(index) {
+    if space
+        .classes
+        .cache(caller)
+        .instance_fields
+        .get(index)
+        .is_some()
+    {
         return Ok(index);
     }
 
     let (owner_id, declaring, name) = lookup_field(stack, heap, space)?;
     let field = &space.classes[declaring].field_info[&name];
-    let resolved = Box::new(InstanceField {
+    let resolved = InstanceField {
         owner_id,
         declaring,
         field_name: name,
@@ -193,13 +199,12 @@ fn resolve_instance_field(
         access_flag: field.access_flag,
         data_type: field.data_type.clone(),
         offset: field.offset,
-    });
-    let pool_len = space.classes[caller].constant_pool.len();
-    let class = space.classes.cache_mut(caller);
-    if class.instance_fields.is_empty() {
-        class.instance_fields.resize_with(pool_len, || None);
-    }
-    class.instance_fields[index] = Some(resolved);
+    };
+    space
+        .classes
+        .cache_mut(caller)
+        .instance_fields
+        .insert(index, resolved);
     Ok(index)
 }
 
@@ -212,8 +217,11 @@ fn instance_field<'a>(
     index: usize,
     write: bool,
 ) -> Result<(u32, &'a InstanceField), Throwable> {
-    let field = metaspace.classes.cache(frame.class).instance_fields[index]
-        .as_deref()
+    let field = metaspace
+        .classes
+        .cache(frame.class)
+        .instance_fields
+        .get(index)
         .expect("resolve_instance_field has populated this entry");
     let owner = &metaspace.classes[field.owner_id].class_name;
     let name = &field.field_name;

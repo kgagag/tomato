@@ -9,7 +9,7 @@ use crate::classfile::class::FieldInfo;
 use crate::classfile::class::{AttributeInfo, BootstrapMethod};
 use crate::classfile::class::{Class, InitState};
 use crate::classfile::class::{FieldAccessFlag, MethodAccessFlag, MethodIndex, MethodInfo};
-use crate::classloader::zip_reader::ZipReader;
+use crate::classloader::zip_reader::{LocalArchive, ZipReader};
 use crate::common::error::{ClassChangeType, JvmError, Throwable};
 use crate::common::param::DataType;
 use crate::common::stack_frame::*;
@@ -28,7 +28,7 @@ use std::io;
 use std::io::Cursor;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use zip::read::ZipArchive;
 
 // 读一个字段或形参类型，返回尚未消费的描述符。维数在转换为 u8 之前检查。
@@ -80,6 +80,7 @@ fn parse_descriptor(desc: &str) -> Option<Vec<DataType>> {
     if result != "V" && !read_type(result)?.1.is_empty() {
         return None;
     }
+    parameters.shrink_to_fit();
     Some(parameters)
 }
 
@@ -91,28 +92,21 @@ pub(crate) fn parse_field_descriptor(descriptor: &str) -> Result<DataType, Throw
 }
 
 thread_local! {
-    static ARCHIVE_CACHE: Mutex<HashMap<String, ZipArchive<ZipReader>>> = Mutex::new(HashMap::new());
+    static ARCHIVE_CACHE: std::cell::RefCell<HashMap<String, LocalArchive>> = Default::default();
 }
 
 fn with_archive<T>(
     jar_path: &str,
     read: impl FnOnce(&mut ZipArchive<ZipReader>) -> Option<T>,
 ) -> Option<T> {
-    ARCHIVE_CACHE.with(|cache| {
-        let mut cache_lock = cache.lock().unwrap();
-
-        // 获取或创建 ZipArchive
-        let archive = match cache_lock.entry(jar_path.to_string()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let file = std::fs::File::open(jar_path).ok()?;
-                let reader = ZipReader::new(file);
-                let zip_archive = ZipArchive::new(reader).ok()?;
-                entry.insert(zip_archive)
-            }
+    ARCHIVE_CACHE.with_borrow_mut(|cache| {
+        let archive = match cache.get_mut(jar_path) {
+            Some(archive) => archive,
+            None => cache
+                .entry(jar_path.to_owned())
+                .or_insert(LocalArchive::open(jar_path)?),
         };
-
-        read(archive)
+        read(&mut archive.reader)
     })
 }
 
@@ -543,19 +537,22 @@ pub fn parse_method_field(
             )
             .into());
         }
-        method.method_name = name.to_owned();
-        method.descriptor = descriptor.to_owned();
-        method.class_name = class.class_name.clone();
         method.class_id = class.id as u32;
         method.method_id = slot as u16;
-        for attr in &mut method.attributes {
-            if let AttributeInfo::Code(code) = attr {
-                let body = std::sync::Arc::make_mut(&mut code.body);
-                body.class_name = class.class_name.clone();
-                body.method_name = name.to_owned();
-                body.descriptor = descriptor.to_owned();
-            }
-        }
+        // Native 和抽象方法没有 Code，仍然需要名称和描述符。
+        let body = method
+            .attributes
+            .iter_mut()
+            .find_map(|a| match a {
+                AttributeInfo::Code(code) => Some(&mut code.body),
+                _ => None,
+            })
+            .unwrap_or(&mut method.body);
+        let info = std::sync::Arc::make_mut(body);
+        info.class_name = class.class_name.clone();
+        info.method_name = name.to_owned();
+        info.descriptor = descriptor.to_owned();
+        method.body = body.clone();
     }
 
     // 声明顺序和反射编号保持不变，只有实例内的存放位置按宽度排列。
@@ -672,7 +669,11 @@ fn get_method(
     cursor: &mut Cursor<Vec<u8>>,
     class_name: &str,
 ) -> Result<Vec<MethodInfo>, Throwable> {
-    let mut methods = Vec::new();
+    let remaining = cursor
+        .get_ref()
+        .len()
+        .saturating_sub(cursor.position() as usize);
+    let mut methods = Vec::with_capacity(usize::from(count).min(remaining / 8));
     for _ in 0..count {
         let access_flag = read_u16(cursor, class_name)?;
         let name_index = read_u16(cursor, class_name)?;
@@ -700,9 +701,7 @@ fn get_method(
             attributes_count,
             attributes,
             param: Vec::new(),
-            class_name: String::new(),
-            method_name: String::new(),
-            descriptor: String::new(),
+            body: Default::default(),
             method_id: 0,
             class_id: 0,
         });
@@ -812,7 +811,11 @@ pub fn get_attribute(
     cnt: u16,
     cursor: &mut Cursor<Vec<u8>>,
 ) -> Result<Vec<AttributeInfo>, Throwable> {
-    let mut ans: Vec<AttributeInfo> = Vec::new();
+    let remaining = cursor
+        .get_ref()
+        .len()
+        .saturating_sub(cursor.position() as usize);
+    let mut ans: Vec<AttributeInfo> = Vec::with_capacity(usize::from(cnt).min(remaining / 6));
     for _i in 0..cnt {
         let invalid = || JvmError::class_format("class", "Invalid attribute", None);
         let attribute_name_index = cursor.read_u16::<BigEndian>().map_err(|_| invalid())?;
@@ -883,6 +886,7 @@ pub fn get_attribute(
             ans.push(AttributeInfo::Code(read_code(&attr_info, constant_pool)?));
         }
     }
+    ans.shrink_to_fit();
     Ok(ans)
 }
 
@@ -945,7 +949,12 @@ fn read_constant_pool_info(
         return Err(JvmError::class_format(name, "Empty constant pool", Some(8)).into());
     }
     // 索引 0 和 long/double 后面的槽不可引用。
-    let mut pool = vec![Cp::Unusable];
+    let remaining = reader
+        .get_ref()
+        .len()
+        .saturating_sub(reader.position() as usize);
+    let mut pool = Vec::with_capacity(usize::from(count).min(remaining / 3 + 1));
+    pool.push(Cp::Unusable);
     while pool.len() < usize::from(count) {
         let entry = read_constant(reader).map_err(|e| {
             JvmError::class_format(

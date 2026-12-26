@@ -39,9 +39,7 @@ fn repeated_call_uses_cached_location_but_still_checks_initialization() {
         param: vec![],
         method_id: 0,
         class_id: 0,
-        class_name: String::new(),
-        method_name: String::new(),
-        descriptor: String::new(),
+        body: Arc::default(),
     });
     parse_method_field(&mut class, &mut space.method_area.write().unwrap()).unwrap();
     space
@@ -104,9 +102,7 @@ fn parent_and_child() -> Vm {
             param: vec![],
             method_id: 0,
             class_id: 0,
-            class_name: String::new(),
-            method_name: String::new(),
-            descriptor: String::new(),
+            body: Arc::default(),
         });
         parse_method_field(&mut class, &mut space.method_area.write().unwrap()).unwrap();
         space
@@ -117,6 +113,20 @@ fn parent_and_child() -> Vm {
         space.classes.push(class);
     }
     vm
+}
+
+#[test]
+fn method_and_frames_share_names_and_bytecode() {
+    let vm = parent_and_child();
+    for class in vm.metaspace.classes.iter() {
+        let method = &class.method_info[0];
+        let frame = tomato::common::stack_frame::create_stack_frame(method).unwrap();
+        assert!(Arc::ptr_eq(&method.body, &frame.body));
+        assert_eq!(frame.class_name, class.class_name);
+        assert_eq!(frame.method_name, "run");
+        assert_eq!(frame.descriptor, "()V");
+        assert_eq!(frame.code, [0xb1]);
+    }
 }
 
 #[test]

@@ -252,25 +252,29 @@ fn invoke(
     }
     let cp_index = u16::from_be_bytes([hi, lo]) as usize;
     // 同一常量池项的参数布局固定，接收者和实际传入的引用仍需逐次检查。
-    if !matches!(
+    let layout = if let Some(layout) = metaspace
+        .classes
+        .cache(caller)
+        .parameter_layouts
+        .get(cp_index)
+    {
+        layout
+    } else {
+        let (_, _, descriptor, _) = method_ref(frame, metaspace, kind, cp_index)?;
+        let layout = parameter_layout(descriptor)
+            .ok_or_else(|| frame.verify_error("Invalid invocation descriptor"))?;
+        metaspace
+            .classes
+            .cache_mut(caller)
+            .parameter_layouts
+            .insert(cp_index, layout);
         metaspace
             .classes
             .cache(caller)
             .parameter_layouts
-            .get(cp_index),
-        Some(Some(_))
-    ) {
-        let (_, _, descriptor, _) = method_ref(frame, metaspace, kind, cp_index)?;
-        let layout = parameter_layout(descriptor)
-            .ok_or_else(|| frame.verify_error("Invalid invocation descriptor"))?;
-        let pool_len = metaspace.classes[caller].constant_pool.len();
-        let class = metaspace.classes.cache_mut(caller);
-        class.parameter_layouts.resize_with(pool_len, || None);
-        class.parameter_layouts[cp_index] = Some(Box::new(layout));
-    }
-    let layout = metaspace.classes.cache(caller).parameter_layouts[cp_index]
-        .as_ref()
-        .unwrap();
+            .get(cp_index)
+            .unwrap()
+    };
     let is_static = kind == Kind::Static;
     // invokeinterface 的计数还包含 this 和 long、double 占用的第二个槽。
     if kind == Kind::Interface && usize::from(frame.code[frame.pc + 3]) != layout.slots + 1 {
@@ -340,8 +344,11 @@ fn invoke(
         heap,
         metaspace,
     )?;
-    let layout = metaspace.classes.cache_mut(caller).parameter_layouts[cp_index]
-        .as_mut()
+    let layout = metaspace
+        .classes
+        .cache_mut(caller)
+        .parameter_layouts
+        .get_mut(cp_index)
         .unwrap();
     if is_static {
         layout.static_target = Some(target);
@@ -399,8 +406,11 @@ fn resolve_target(
 ) -> Result<MethodIndex, Throwable> {
     let frame = stack.last().unwrap();
     let caller = frame.class;
-    let layout = metaspace.classes.cache(caller).parameter_layouts[cp_index]
-        .as_ref()
+    let layout = metaspace
+        .classes
+        .cache(caller)
+        .parameter_layouts
+        .get(cp_index)
         .unwrap();
     let (owner, name, descriptor, interface) = method_ref(frame, metaspace, kind, cp_index)?;
     check_reference_arguments(frame, layout, descriptor, heap, metaspace)?;
@@ -412,12 +422,11 @@ fn resolve_target(
     // 反序列化时，JDK 生成的访问器会调用第一个非 Serializable 父类的无参构造器。
     let serialization_init =
         name == "<init>" && descriptor == "()V" && metaspace.classes[caller].serialization_accessor;
-    let cache = &metaspace.classes.cache(caller).resolved_methods;
     let known_interface = kind == Kind::Interface && layout.interface_resolved;
     let symbols;
     let (owner, name, descriptor, resolved) = if known_interface {
         (owner, name, descriptor, None)
-    } else if let Some(&Some(index)) = cache.get(cp_index) {
+    } else if let Some(index) = layout.declared {
         (owner, name, descriptor, Some(index))
     } else {
         symbols = (owner.clone(), name.clone(), descriptor.clone());
@@ -460,8 +469,11 @@ fn resolve_target(
         if index.is_none() && !is_static && name != "<init>" {
             resolve_interface_method(class_id, name, descriptor, stack, heap, metaspace)?;
             if kind == Kind::Interface {
-                metaspace.classes.cache_mut(caller).parameter_layouts[cp_index]
-                    .as_mut()
+                metaspace
+                    .classes
+                    .cache_mut(caller)
+                    .parameter_layouts
+                    .get_mut(cp_index)
                     .unwrap()
                     .interface_resolved = true;
             }
@@ -473,12 +485,13 @@ fn resolve_target(
         )?;
         // 普通 Methodref 缓存声明位置，重写方法仍按接收者选择。
         if !interface && index.is_some() {
-            let pool_len = metaspace.classes[caller].constant_pool.len();
-            let class = metaspace.classes.cache_mut(caller);
-            if class.resolved_methods.is_empty() {
-                class.resolved_methods.resize(pool_len, None);
-            }
-            class.resolved_methods[cp_index] = index;
+            metaspace
+                .classes
+                .cache_mut(caller)
+                .parameter_layouts
+                .get_mut(cp_index)
+                .unwrap()
+                .declared = index;
         }
         (owner, name, descriptor, index)
     };
@@ -735,6 +748,7 @@ pub(crate) fn parameter_layout(descriptor: &str) -> Option<ParameterLayout> {
         last_call: None,
         previous_call: None,
         static_target: None,
+        declared: None,
         interface_resolved: false,
     })
 }

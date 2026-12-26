@@ -153,11 +153,8 @@ impl Worker {
                 }
                 return ticket;
             }
-            if tasks.len() >= 8192 {
-                tasks.retain(|_, v| v.strong_count() > 0);
-            }
             let ticket = Arc::new(Ticket::default());
-            tasks.insert(key, Arc::downgrade(&ticket));
+            remember(&mut tasks, key, &ticket);
             ticket
         };
         let start = Instant::now();

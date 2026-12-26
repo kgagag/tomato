@@ -665,9 +665,13 @@ mod tests {
         let mut stack = vec![frame()];
         stack[0].op_stack.push(Reference(id));
         let clone = MethodInfo {
-            class_name: "java/lang/Object".into(),
-            method_name: "clone".into(),
-            descriptor: "()Ljava/lang/Object;".into(),
+            body: crate::classfile::class::MethodBody {
+                class_name: "java/lang/Object".into(),
+                method_name: "clone".into(),
+                descriptor: "()Ljava/lang/Object;".into(),
+                ..Default::default()
+            }
+            .into(),
             access_flag: MethodAccessFlag::Native as u16,
             method_id: 0,
             class_id: 0,

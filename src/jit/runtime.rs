@@ -90,12 +90,7 @@ impl CallTarget {
             return None;
         }
         let class = heap.instance_class(receiver)?;
-        let layout = space
-            .classes
-            .cache(caller)
-            .parameter_layouts
-            .get(index)?
-            .as_ref()?;
+        let layout = space.classes.cache(caller).parameter_layouts.get(index)?;
         let matches = |(op, id, target)| (kind == op && id == class).then_some(target);
         layout
             .last_call
@@ -230,30 +225,30 @@ impl Field {
         };
         let owner = caller.class_name_at(*owner)?;
         // 尚未走过的分支也可以读取已加载类直接声明的字段。继承字段仍依赖解释器的解析结果。
-        let (owner_id, declaring) =
-            if owner == &caller.class_name && caller.field_info.contains_key(name) {
-                (caller.id, caller)
-            } else if let Some(Some(resolved)) =
-                classes.cache(caller.id).instance_fields.get(index as usize)
-            {
-                let declaring = &classes[resolved.declaring];
-                (resolved.owner_id, declaring)
-            } else {
-                if caller.loader.namespace() != 0 {
-                    waiting.push(Dependency::InstanceField(caller.id, index));
-                    return None;
-                }
-                let Some(class) = classes
-                    .iter()
-                    .find(|c| c.loader.namespace() == 0 && c.class_name == *owner)
-                    .filter(|c| c.field_info.contains_key(name))
-                else {
-                    waiting.push(Dependency::InstanceField(caller.id, index));
-                    return None;
-                };
-                crate::interpreter::instructions::access::check_class(caller, class).ok()?;
-                (class.id, class)
+        let (owner_id, declaring) = if owner == &caller.class_name
+            && caller.field_info.contains_key(name)
+        {
+            (caller.id, caller)
+        } else if let Some(resolved) = classes.cache(caller.id).instance_fields.get(index as usize)
+        {
+            let declaring = &classes[resolved.declaring];
+            (resolved.owner_id, declaring)
+        } else {
+            if caller.loader.namespace() != 0 {
+                waiting.push(Dependency::InstanceField(caller.id, index));
+                return None;
+            }
+            let Some(class) = classes
+                .iter()
+                .find(|c| c.loader.namespace() == 0 && c.class_name == *owner)
+                .filter(|c| c.field_info.contains_key(name))
+            else {
+                waiting.push(Dependency::InstanceField(caller.id, index));
+                return None;
             };
+            crate::interpreter::instructions::access::check_class(caller, class).ok()?;
+            (class.id, class)
+        };
         let field = declaring.field_info.get(name)?;
         // 跨包 protected 还要检查实际接收者，保留给解释器处理。
         if declaring.id != caller.id

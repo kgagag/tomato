@@ -185,13 +185,12 @@ impl Dependency {
                 .cache(id)
                 .instance_fields
                 .get(index as usize)
-                .is_some_and(Option::is_some),
+                .is_some(),
             Self::Allocation(id, index) => classes.cache(id).new_classes.contains_key(&index),
             Self::Call(id, index) => classes
                 .cache(id)
                 .parameter_layouts
                 .get(index as usize)
-                .and_then(Option::as_ref)
                 .is_some_and(|layout| layout.static_target.is_some() || layout.last_call.is_some()),
         }
     }
@@ -248,6 +247,16 @@ struct Cached {
     reused: bool,
     tier: Option<tiered::Tier>,
     code: Arc<Compiled>,
+}
+
+// 只在共享表将要扩容时清理，命中机器码时不扫描。保留少量空位，
+// 避免每次只回收一个失效入口、下一次插入又要扫描整张表。
+fn remember<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, Weak<V>>, key: K, value: &Arc<V>) {
+    if map.len() == map.capacity() {
+        map.retain(|_, entry| entry.strong_count() != 0);
+        map.reserve(map.len() / 8);
+    }
+    map.insert(key, Arc::downgrade(value));
 }
 
 // 线程的 CLOCK 缓存持有强引用。共享表只用于查找，最后一个线程淘汰入口后才释放机器码。
@@ -575,9 +584,10 @@ fn execute(
             let mut cache = space.shared.code.entries.lock().unwrap();
             let code = cache.get(&site).and_then(Weak::upgrade).unwrap_or_else(|| {
                 let code = Arc::new(c);
-                cache.insert(site, Arc::downgrade(&code));
+                remember(&mut cache, site, &code);
                 code
             });
+            drop(cache);
             jit.install(site, code)
         }
     } else if let State::Compiled(slot) = *state {
@@ -801,6 +811,22 @@ mod tests {
     use crate::common::value::StackFrameValue;
 
     #[test]
+    fn shared_code_table_reclaims_only_dead_entries_before_growth() {
+        let mut map = HashMap::with_capacity(8);
+        let capacity = map.capacity();
+        let live = Arc::new(42);
+        remember(&mut map, 0, &live);
+        for key in 1..capacity {
+            remember(&mut map, key, &Arc::new(0));
+        }
+        remember(&mut map, capacity, &live);
+        assert_eq!(map.len(), 2);
+        assert!(map.capacity() <= capacity);
+        assert!(Arc::ptr_eq(&map[&0].upgrade().unwrap(), &live));
+        assert_eq!(Arc::strong_count(&live), 1);
+    }
+
+    #[test]
     fn jit_is_opt_in_and_threshold_must_be_positive() {
         let mut space = Metaspace::create();
         space.configure_jit(&[]).unwrap();
@@ -925,9 +951,13 @@ mod tests {
             0x84, 0, 0xff, 0x1a, 0x9d, 0xff, 0xfc, 0xb1, // do { --i; } while (i > 0)
         ];
         let method = MethodInfo {
-            class_name: "Test".into(),
-            method_name: "loops".into(),
-            descriptor: "(I)V".into(),
+            body: crate::classfile::class::MethodBody {
+                class_name: "Test".into(),
+                method_name: "loops".into(),
+                descriptor: "(I)V".into(),
+                ..Default::default()
+            }
+            .into(),
             class_id: 0,
             method_id: 0,
             access_flag: crate::classfile::class::MethodAccessFlag::Static as u16,

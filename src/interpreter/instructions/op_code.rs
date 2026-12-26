@@ -458,9 +458,13 @@ mod tests {
             attributes: vec![],
             method_id: 0,
             class_id: 0,
-            class_name: owner.into(),
-            method_name: name.into(),
-            descriptor: desc.into(),
+            body: crate::classfile::class::MethodBody {
+                class_name: owner.into(),
+                method_name: name.into(),
+                descriptor: desc.into(),
+                ..Default::default()
+            }
+            .into(),
             param: if is_static {
                 vec![DataType::Reference("java/lang/Object".into())]
             } else {

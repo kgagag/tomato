@@ -32,11 +32,42 @@ pub(crate) struct ParameterLayout {
     pub last_call: Option<(InvocationKind, u32, MethodIndex)>,
     pub previous_call: Option<(InvocationKind, u32, MethodIndex)>,
     pub static_target: Option<MethodIndex>,
+    pub declared: Option<MethodIndex>,
     // 接口声明只需解析一次，具体实现仍取决于接收者。
     pub interface_resolved: bool,
     pub slots: usize,
     // 每个参数在原始描述符中的字节范围，避免复制类名。
     pub parameters: Vec<std::ops::Range<usize>>,
+}
+
+// 保留按常量池下标直接访问。仅扩展到本线程实际用过的最大下标。
+#[derive(Debug)]
+pub(crate) struct ResolutionCache<T> {
+    slots: Vec<Option<Box<T>>>,
+}
+
+impl<T> Default for ResolutionCache<T> {
+    fn default() -> Self {
+        Self { slots: Vec::new() }
+    }
+}
+
+impl<T> ResolutionCache<T> {
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.slots.get(index)?.as_deref()
+    }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        self.slots.get_mut(index)?.as_deref_mut()
+    }
+
+    pub fn insert(&mut self, index: usize, value: T) {
+        if index >= self.slots.len() {
+            self.slots.resize_with(index + 1, || None);
+        }
+        self.slots[index] = Some(Box::new(value));
+    }
 }
 
 #[derive(Debug, Default)]
@@ -47,16 +78,15 @@ pub(crate) struct Resolution {
     pub(crate) lambdas: HashMap<(u16, usize), usize>,
     // 同一常量池项可以被多条字节码复用，优化决策按方法和指令位置统计。
     pub(crate) profiles: HashMap<(u16, usize), crate::jit::profile::Receivers>,
-    // 按调用方的常量池下标，缓存声明方法的位置。
-    pub(crate) resolved_methods: Vec<Option<MethodIndex>>,
-    pub(crate) parameter_layouts: Vec<Option<Box<ParameterLayout>>>,
+    // 声明方法和参数布局使用同一个常量池下标。
+    pub(crate) parameter_layouts: ResolutionCache<ParameterLayout>,
     // 按调用类的常量池下标缓存 new 的目标类，以及静态字段的声明类和字段名。
     // 用户加载器可能委派给任意父加载器，JIT 只使用已完成访问检查的解析结果。
     pub(crate) resolved_types: HashMap<String, usize>,
     pub(crate) new_classes: HashMap<u16, usize>,
     pub(crate) static_fields: HashMap<u16, (usize, Arc<str>)>,
     // Fieldref 下标 -> 引用的类和解析到的实例字段（可能声明在父类）。
-    pub(crate) instance_fields: Vec<Option<Box<InstanceField>>>,
+    pub(crate) instance_fields: ResolutionCache<InstanceField>,
 }
 
 #[derive(Debug, Clone)]
@@ -251,11 +281,18 @@ pub struct MethodInfo {
     pub attributes_count: u16,
     pub param: Vec<DataType>,
     pub attributes: Vec<AttributeInfo>,
-    pub class_name: String,
     pub class_id: u32,
     pub method_id: u16,
-    pub method_name: String,
-    pub descriptor: String,
+    // 与 Code 属性和执行中的栈帧共用名称、描述符和字节码。
+    pub body: Arc<MethodBody>,
+}
+
+impl std::ops::Deref for MethodInfo {
+    type Target = MethodBody;
+
+    fn deref(&self) -> &MethodBody {
+        &self.body
+    }
 }
 
 // 实例字段只缓存定位和访问检查需要的信息。字段值始终从当前对象读取。
@@ -389,4 +426,24 @@ pub enum ConstantPoolInfo {
     InvokeDynamic(u16, u16),
     Module(u16),
     Package(u16),
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+
+    #[test]
+    fn cached_slots_only_grow_as_far_as_needed() {
+        let mut cache = ResolutionCache::default();
+        assert!(cache.get(1000).is_none());
+        assert_eq!(cache.slots.capacity(), 0);
+        cache.insert(2, 12);
+        assert_eq!(cache.slots.len(), 3);
+        cache.insert(100, 110);
+        cache.insert(1, 11);
+        *cache.get_mut(2).unwrap() = 13;
+        assert_eq!(cache.get(2), Some(&13));
+        assert_eq!(cache.get(99), None);
+        assert_eq!(cache.get(100), Some(&110));
+    }
 }

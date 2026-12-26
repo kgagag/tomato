@@ -281,7 +281,7 @@ impl Output<'_> {
         if self.recursive.is_some() {
             self.stop_recursion(f);
         }
-        let mut frames = Vec::new();
+        let mut frames = Vec::with_capacity(self.parents.len() + 1);
         let mut slot = 0;
         // 从最外层调用者到当前帧。父帧已弹出参数，返回后从 invoke 的下一条继续。
         for (regs, pc, instruction_pc, callee) in self
@@ -758,7 +758,13 @@ struct Program<'a> {
 impl Program<'_> {
     // 数组没有普通接收者的类编号。Object.getClass 是 final，可直接使用已解析的声明。
     fn object_get_class(&self, caller: &Class, index: usize) -> bool {
-        let Some(Some(target)) = self.classes.cache(caller.id).resolved_methods.get(index) else {
+        let Some(target) = self
+            .classes
+            .cache(caller.id)
+            .parameter_layouts
+            .get(index)
+            .and_then(|layout| layout.declared)
+        else {
             return false;
         };
         let method = &self.classes[target.class_id as usize].method_info[target.method_id as usize];
@@ -893,8 +899,7 @@ fn inline(
         .classes
         .cache(body.class.id)
         .parameter_layouts
-        .get(index)
-        .and_then(Option::as_deref);
+        .get(index);
     let candidate = if cached.is_none() && op == 0xb6 {
         local_virtual(body.class, index)
     } else {

@@ -216,7 +216,7 @@ pub fn call(
     if MethodAccessFlag::Abstract.is_set(method.access_flag) {
         return Err(JvmError::AbstractMethodError {
             class_name: name,
-            method_name: method.method_name,
+            method_name: method.method_name.clone(),
             message: "Abstract method".into(),
         }
         .into());

@@ -30,7 +30,7 @@ COLLECTIONS = {
 
 
 def build(work, gson, generic=False, access=False, hashmap=False, collections=False,
-          heap_paths=False, byte_io=False):
+          heap_paths=False, byte_io=False, concurrent_paths=False):
     sources = [HERE / "Benchmark.java", HERE / "Compare.java"]
     main = "Compare"
     if gson:
@@ -51,11 +51,17 @@ def build(work, gson, generic=False, access=False, hashmap=False, collections=Fa
     if byte_io:
         sources.append(HERE / "ByteTransfers.java")
         main = "ByteTransfers"
+    if concurrent_paths:
+        sources.append(HERE / "ConcurrentPaths.java")
+        main = "ConcurrentPaths"
     if collections:
         sources.append(HERE / "CollectionsBench.java")
         main = "CollectionsBench"
     classpath = ["-cp", gson] if gson else []
-    subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", *classpath,
+    # --release hides sun.misc.Unsafe. Use the same Java 8 API as the Unsafe tests.
+    api = (["-source", "8", "-target", "8", "-bootclasspath", ROOT / "jre/lib/rt.jar"]
+           if concurrent_paths else ["--release", "8"])
+    subprocess.run(["javac", *api, "-encoding", "UTF-8", *classpath,
                     "-d", work, *sources], check=True)
     jar = work / "compare.jar"
     with ZipFile(jar, "w") as out:
@@ -70,7 +76,7 @@ def build(work, gson, generic=False, access=False, hashmap=False, collections=Fa
     return jar
 
 
-def run(jar, cases, tomato, jit, report="benchmark", groups=("run",)):
+def run(jar, cases, tomato, jit, report="benchmark", groups=("run",), operations=None):
     vms = {"Tomato": [tomato], "Xint": ["java", "-Xint"], "OpenJDK": ["java"]}
     if jit:
         vms["TomatoJIT"] = [tomato, "-Xjit"]
@@ -122,25 +128,31 @@ def run(jar, cases, tomato, jit, report="benchmark", groups=("run",)):
         writer.writerow(["vm", "case", "process", "sample", "elapsed_ns", "tasks", "checksum"])
         writer.writerows(rows)
     print("Raw samples:", path)
+
+    def medians(case, timings):
+        divisor = operations if operations and case != "startup" else 1e6
+        return [median(timings[vm]) / divisor for vm in names]
+
+    unit = "ns per operation (startup in ms)" if operations else "ms per task"
     width = max(14, max(map(len, cases)))
     if jit == "tiered":
-        print("Median ms per task. Speedup = -Xjit time / -Xjit-tiered time")
+        print(f"Median {unit}. Speedup = -Xjit time / -Xjit-tiered time")
         print(f"{'case':{width}} {'Tomato':>11} {'TomatoJIT':>11} {'TieredJIT':>11} {'speedup':>9} {'JDK -Xint':>11} {'OpenJDK':>11}")
         for case, timings in results.items():
-            t, x, j, compiled, tiered = [median(timings[vm]) / 1e6 for vm in names]
+            t, x, j, compiled, tiered = medians(case, timings)
             print(f"{case:{width}} {t:11.6f} {compiled:11.6f} {tiered:11.6f} {compiled/tiered:8.2f}x {x:11.6f} {j:11.6f}")
         return
     if jit:
-        print("Median ms per task. Speedup = Tomato interpreter time / Tomato JIT time")
+        print(f"Median {unit}. Speedup = Tomato interpreter time / Tomato JIT time")
         print(f"{'case':{width}} {'Tomato':>11} {'TomatoJIT':>11} {'speedup':>9} {'JDK -Xint':>11} {'OpenJDK':>11}")
         for case, timings in results.items():
-            t, x, j, compiled = [median(timings[vm]) / 1e6 for vm in names]
+            t, x, j, compiled = medians(case, timings)
             print(f"{case:{width}} {t:11.6f} {compiled:11.6f} {t/compiled:8.2f}x {x:11.6f} {j:11.6f}")
         return
-    print("Median time per task (ms), ratios are Tomato time divided by HotSpot time")
+    print(f"Median {unit}, ratios are Tomato time divided by HotSpot time")
     print(f"{'case':{width}} {'Tomato':>11} {'Xint':>11} {'OpenJDK':>11} {'vs Xint':>10} {'vs JIT':>10}")
     for case, timings in results.items():
-        t, x, j = [median(timings[vm]) / 1e6 for vm in names]
+        t, x, j = medians(case, timings)
         print(f"{case:{width}} {t:11.6f} {x:11.6f} {j:11.6f} {t/x:9.2f}x {t/j:9.2f}x")
 
 
@@ -160,6 +172,8 @@ def main():
                           help="compare mixed array access, allocation and unaligned byte copies")
     scenario.add_argument("--byte-io", action="store_true",
                           help="compare CRC32 and temporary file round trips on unaligned byte buffers")
+    scenario.add_argument("--concurrent-paths", action="store_true",
+                          help="isolate bucket access, CAS, monitors and ConcurrentHashMap growth")
     scenario.add_argument("--collections", nargs="?", const="all", metavar="CLASS",
                           choices=["all", *COLLECTIONS],
                           help="benchmark all collections or one of " + ", ".join(COLLECTIONS))
@@ -173,7 +187,8 @@ def main():
     subprocess.run(["java", "-version"], check=True)
     with tempfile.TemporaryDirectory() as temp:
         jar = build(Path(temp), args.gson, args.generic, args.access, args.hashmap,
-                    collections=bool(args.collections), heap_paths=args.heap_paths, byte_io=args.byte_io)
+                    collections=bool(args.collections), heap_paths=args.heap_paths, byte_io=args.byte_io,
+                    concurrent_paths=args.concurrent_paths)
         if args.collections:
             groups = list(COLLECTIONS) if args.collections == "all" else [args.collections]
             cases = [f"{group}.{op}" for group in groups for op in COLLECTIONS[group].split()]
@@ -181,6 +196,10 @@ def main():
             if args.collections != "all":
                 report += "-" + args.collections
             run(jar, cases, tomato, args.jit, report, groups)
+        elif args.concurrent_paths:
+            run(jar, ["plain_read", "static_read", "tab_at", "set_tab", "cas_tab_pair", "cas_count", "monitor",
+                      "mark_moved", "transfer", "put_sized", "put_grow"], tomato, args.jit,
+                "benchmark-concurrent-paths", operations=4096)
         elif args.byte_io:
             run(jar, ["crc", "file"], tomato, args.jit, "benchmark-byte-io", (Path(temp) / "bytes.bin",))
         elif args.heap_paths:

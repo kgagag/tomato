@@ -21,6 +21,16 @@ pub enum StackFrameValue {
 }
 
 impl StackFrameValue {
+    pub(crate) fn slot_bits(self) -> u64 {
+        match self {
+            Self::Long(x) => x as u64,
+            Self::Float(x) => x.to_bits() as u64,
+            Self::Double(x) => x.to_bits(),
+            Self::Reference(id) => id as u64,
+            _ => self.int_value().unwrap_or(0) as u64,
+        }
+    }
+
     // JVM 的窄整数在操作数栈中按 int 计算。
     #[inline]
     pub fn int_value(self) -> Option<i32> {

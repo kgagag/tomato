@@ -2,6 +2,7 @@
 //! Cranelift 负责合并来自不同路径的值、分配物理寄存器和生成机器码。
 use crate::classloader::loader::Loader;
 mod abi;
+mod atomic;
 mod concat;
 mod continuation;
 mod guards;
@@ -390,6 +391,9 @@ impl Output<'_> {
         let ptr = self.operation(f, op);
         let done = if self.optimized && cached.is_none() {
             match self.operations.last().unwrap().as_ref() {
+                Operation::ArrayDescriptor(rank, 12, Some(name)) => {
+                    self.exact_array(f, id, *rank, name)
+                }
                 Operation::Descriptor(check) if check.loader.namespace() == 0 => {
                     let last = std::ptr::from_ref(&check.last) as usize;
                     Some(self.type_guard(f, id, last))
@@ -1090,11 +1094,13 @@ fn inline(
                 else {
                     return None;
                 };
+                if out.optimize_loop {
+                    out.guards.stable.insert(this);
+                }
                 out.receiver(f, r, pc, this, receiver?, None);
-                f.ins().store(MemFlagsData::new(), offset, out.slots, 0);
-                out.access(f, r, pc, Operation::ReadReference, array);
+                let v = out.read_reference(f, r, pc, array, offset);
                 r.stack.truncate(receiver_slot);
-                r.stack.push(read(f, out.slots, 0, Ref));
+                r.stack.push(Reg(Ref, v));
             }
             LeafNative::AtomicWrite => {
                 let receiver_slot = start.checked_sub(1)?;
@@ -1103,24 +1109,15 @@ fn inline(
                 else {
                     return None;
                 };
-                let kind = values.first()?.0;
-                let cas = values.len() == 2;
-                out.receiver(f, r, pc, *this, receiver?, None);
-                f.ins().store(MemFlagsData::new(), *offset, out.slots, 0);
-                for (i, &reg) in values.iter().enumerate() {
-                    let v = bits(f, reg);
-                    f.ins()
-                        .store(MemFlagsData::new(), v, out.slots, ((i + 1) * 8) as i32);
+                let op = atomic::Write::new(*object, *offset, values, &method.method_name)?;
+                if out.optimize_loop {
+                    out.guards.stable.insert(*this);
                 }
-                let op = Operation::AtomicWrite {
-                    name: method.method_name.as_str().into(),
-                    kind,
-                    cas,
-                };
-                out.access(f, r, pc, op, *object);
+                out.receiver(f, r, pc, *this, receiver?, None);
+                let result = out.atomic_write(f, r, pc, op);
                 r.stack.truncate(receiver_slot);
-                if cas {
-                    r.stack.push(read(f, out.slots, 0, Int));
+                if let Some(v) = result {
+                    r.stack.push(Reg(Int, v));
                 }
             }
             LeafNative::BitCast(_) => {
@@ -1912,7 +1909,7 @@ fn emit_body(
                 let before = r.clone();
                 let id = r.pop(Ref)?;
                 let enter = op == 0xc2;
-                out.access(f, &before, pc, Operation::Monitor { enter }, id);
+                out.monitor(f, &before, pc, id, enter);
                 if enter && can_resume {
                     out.after_instruction(f, class, ins, &mut r, &before, true)?;
                     out.last_array = None;
@@ -1998,9 +1995,9 @@ fn emit_body(
                         let slow = f.create_block();
                         let done = f.create_block();
                         let checked = out.receiver(f, &before, pc, id, target, Some(slow));
-                        // 例如 (Integer) value 后紧跟 intValue()。其他强转无需传递偏移。
+                        // 强转后紧跟字段读取或实例调用时传递偏移。
                         let reuse = instructions.get(pos + 1).is_some_and(|next| {
-                            matches!(next.op, 0xb6 | 0xb9) && !labels.contains(&next.pc)
+                            matches!(next.op, 0xb4 | 0xb6 | 0xb9) && !labels.contains(&next.pc)
                         });
                         if reuse {
                             let offset = f.append_block_param(done, I64);

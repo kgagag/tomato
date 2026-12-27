@@ -117,6 +117,7 @@ Tomato [按需创建解析缓存](../src/classfile/class.rs)，同一方法的�
 - [字符串键 HashMap](../tests/benchmark/HashMapBench.java)每批处理 4,096 个键，分开测查询、默认容量插入、预设容量插入和覆盖。键的哈希已计算，值已装箱。计时包含首次分配桶数组，逐键读回校验在计时结束后进行。
 - [访问开销](../tests/benchmark/AccessCost.java)比较局部变量、字段、getter 和数组读取，以及普通和 `volatile` 字段更新。[自定义类](../tests/benchmark/GenericBench.java)另测链表查询、缓冲区写入和接口调用。
 - 用 `python3 -B tests/benchmark/compare.py --tiered --heap-paths` 单独测[数组操作](../tests/benchmark/HeapPaths.java)。每批有 1,024 次迭代，四项分别测混合数组读写、分配并保存 `int[]`、分配并保存 `Object[]` 和每次复制 65 字节。计时结束后检查数组内容。
+- 用 `python3 -B tests/benchmark/compare.py --tiered --concurrent-paths` 单线程测[并发容器的基础操作](../tests/benchmark/ConcurrentPaths.java)。每批 4,096 次，启动耗时用毫秒，其余按 ns/次输出。`cas_tab_pair` 每次清空并恢复一个桶，包含两次成功 CAS。`mark_moved` 写入子类标记，`transfer` 模拟单节点桶迁移，用独立数组接收标记。`put_sized` 和 `put_grow` 用连续整数键，包含建表和读取大小。用 `--collections ConcurrentHashMap` 另测乱序键。以上结果不反映多线程竞争。
 - 用 `python3 -B tests/benchmark/compare.py --tiered --byte-io` 测[字节缓冲区](../tests/benchmark/ByteTransfers.java)。每次对 65,537 字节计算 CRC32，或将相同区间写入临时文件后读回。读写偏移不同，计时包含文件打开和关闭，未强制刷盘，结果受文件系统缓存影响。
 - [集合基准](../tests/benchmark/CollectionsBench.java)覆盖 14 种集合的 33 项操作。每种集合单独启动 JVM，每批处理 4,096 个提前装箱的整数。插入计入扩容，Set 查询一半命中，队列每批入队、出队各 4,096 次。
 

@@ -82,7 +82,7 @@ pub(super) fn layout(
 }
 
 // 偏移只在目标对象内有效。沿继承链核对实例字段，不能越过对象边界。
-fn field_at_offset(
+pub(crate) fn field_at_offset(
     space: &Metaspace,
     class_id: usize,
     offset: u32,

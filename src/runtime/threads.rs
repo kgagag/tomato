@@ -1,12 +1,16 @@
-//! Java 监视器和线程状态共用一把短时锁。等待条件时释放它，
-//! 唤醒后重新检查各自的条件。
+//! 空闲时用一个原子槽记录首个监视器。重入或并存多把锁时，
+//! 在管理线程状态的互斥锁下转入监视器表。等待唤醒后重新检查所有权。
 use std::{
-    collections::{HashMap, VecDeque},
-    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    collections::{btree_map::Entry, BTreeMap, HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicU64, Ordering::SeqCst},
+        Arc, Condvar, Mutex, OnceLock, Weak,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use super::vm::{JavaThread, Runtime, SharedRuntime};
+use crate::classfile::static_value::StaticValue;
 use crate::common::{
     error::{Exception, JvmError, Throwable},
     stack_frame::StackFrame,
@@ -18,6 +22,9 @@ pub struct Threads {
     runtime: OnceLock<Weak<Runtime>>,
     pub(crate) marker: OnceLock<Arc<crate::memory::gc::Marker>>,
     main: OnceLock<u32>,
+    // 0 为空，INFLATED 表示必须走锁表，其他值为线程编号和对象编号。
+    // 只在没有其它活动监视器且没有待交接引用时允许直接 CAS。
+    thin: AtomicU64,
     table: Mutex<Table>,
     changed: Condvar,
 }
@@ -25,7 +32,7 @@ pub struct Threads {
 #[derive(Default, Debug)]
 struct Table {
     live: HashMap<u32, Thread>,
-    monitors: HashMap<u32, Monitor>,
+    monitors: BTreeMap<u32, Monitor>,
     references: Option<PendingReferences>,
 }
 
@@ -33,7 +40,7 @@ struct Table {
 #[derive(Debug)]
 struct PendingReferences {
     lock: u32,
-    pending: Arc<Mutex<StackFrameValue>>,
+    pending: Arc<StaticValue>,
     heads: VecDeque<u32>,
 }
 
@@ -88,20 +95,21 @@ impl Table {
     }
 
     fn try_enter(&mut self, id: u32, object: u32) -> bool {
-        if let Some(lock) = self.monitors.get_mut(&object) {
-            if lock.owner != id {
-                return false;
+        match self.monitors.entry(object) {
+            Entry::Occupied(mut entry) => {
+                let lock = entry.get_mut();
+                if lock.owner != id {
+                    return false;
+                }
+                lock.depth += 1;
             }
-            lock.depth += 1;
-        } else {
-            self.monitors.insert(
-                object,
-                Monitor {
+            Entry::Vacant(entry) => {
+                entry.insert(Monitor {
                     owner: id,
                     depth: 1,
                     contended: false,
-                },
-            );
+                });
+            }
         }
         true
     }
@@ -131,22 +139,47 @@ impl Table {
         if self.monitors.get(&object).is_some_and(|m| m.owner == id) {
             Ok(())
         } else {
-            Err(
-                Exception::IllegalMonitorStateException("Current thread is not owner".into())
-                    .into(),
-            )
+            Err(Self::not_owner())
         }
+    }
+
+    #[cold]
+    fn not_owner() -> Throwable {
+        Exception::IllegalMonitorStateException("Current thread is not owner".into()).into()
     }
 }
 
+// 非零且对象编号为零，不可能与真实监视器键重叠。
+const INFLATED: u64 = 1 << 32;
+
+fn monitor_key(id: u32, object: u32) -> u64 {
+    (u64::from(id) << 32) | u64::from(object)
+}
+
 impl Threads {
-    pub(crate) fn pending_references(
-        &self,
-        lock: u32,
-        pending: Arc<Mutex<StackFrameValue>>,
-        head: u32,
-    ) {
+    pub(crate) fn monitor_slot(&self) -> &AtomicU64 {
+        &self.thin
+    }
+
+    // 持有 table 锁时封住快路径。与解锁 CAS 竞争时，只有成功取走锁的
+    // 一方处理它。此后所有竞争者和原持有者都在 table 锁下观察同一条目。
+    fn inflate(&self, table: &mut Table) {
+        let key = self.thin.swap(INFLATED, SeqCst);
+        if key != 0 && key != INFLATED {
+            debug_assert!(table.monitors.is_empty());
+            table.try_enter((key >> 32) as u32, key as u32);
+        }
+    }
+
+    fn reopen(&self, table: &Table) {
+        if table.monitors.is_empty() && table.references.is_none() {
+            self.thin.store(0, SeqCst);
+        }
+    }
+
+    pub(crate) fn pending_references(&self, lock: u32, pending: Arc<StaticValue>, head: u32) {
         let mut table = self.table.lock().unwrap();
+        self.inflate(&mut table);
         let refs = table.references.get_or_insert_with(|| PendingReferences {
             lock,
             pending,
@@ -156,6 +189,7 @@ impl Threads {
         if table.publish_references(lock) {
             self.changed.notify_all();
         }
+        self.reopen(&table);
     }
 
     pub(crate) fn gc_roots(&self, roots: &mut Vec<u32>) {
@@ -164,6 +198,10 @@ impl Threads {
             roots.extend(&refs.heads);
         }
         roots.extend(table.live.keys().copied());
+        let key = self.thin.load(SeqCst);
+        if key != 0 && key != INFLATED {
+            roots.push(key as u32);
+        }
         roots.extend(table.monitors.keys().copied());
         for thread in table.live.values() {
             roots.extend(thread.pending);
@@ -259,6 +297,7 @@ impl Threads {
         // join 在 Thread 对象锁内检查 isAlive 并调用 wait。终止通知也必须
         // 等待该锁可用，否则可能恰好发生在这两个操作之间。
         let mut table = self.table.lock().unwrap();
+        self.inflate(&mut table);
         table.monitors.retain(|_, lock| lock.owner != id);
         if let Some(key) = table.references.as_ref().map(|refs| refs.lock) {
             table.publish_references(key);
@@ -267,7 +306,9 @@ impl Threads {
         while let Some(lock) = table.monitors.get_mut(&id) {
             lock.contended = true;
             table = self.changed.wait(table).unwrap();
+            self.inflate(&mut table);
         }
+        self.reopen(&table);
         table.live.remove(&id);
         table.notify(id, true);
         self.changed.notify_all();
@@ -319,7 +360,8 @@ impl Threads {
     }
 
     pub(crate) fn holds(&self, id: u32, object: u32) -> bool {
-        self.table.lock().unwrap().check_owner(id, object).is_ok()
+        let table = self.table.lock().unwrap();
+        self.thin.load(SeqCst) == monitor_key(id, object) || table.check_owner(id, object).is_ok()
     }
 
     // 无竞争和同线程重入时直接返回。确实需要等待才交出 GC 根。
@@ -327,12 +369,25 @@ impl Threads {
         if let Some(marker) = self.marker.get() {
             marker.protect(object);
         }
-        self.table.lock().unwrap().try_enter(id, object)
+        if self
+            .thin
+            .compare_exchange(0, monitor_key(id, object), SeqCst, SeqCst)
+            .is_ok()
+        {
+            return true;
+        }
+        let mut table = self.table.lock().unwrap();
+        self.inflate(&mut table);
+        table.try_enter(id, object)
     }
 
     pub(crate) fn wait_enter(&self, id: u32, object: u32) {
         let mut table = self.table.lock().unwrap();
-        while !table.try_enter(id, object) {
+        loop {
+            self.inflate(&mut table);
+            if table.try_enter(id, object) {
+                break;
+            }
             table.monitors.get_mut(&object).unwrap().contended = true;
             table.set_state(id, State::Blocked { object });
             table = self.changed.wait(table).unwrap();
@@ -341,23 +396,38 @@ impl Threads {
     }
 
     pub(crate) fn exit(&self, id: u32, object: u32) -> Result<(), Throwable> {
+        if self
+            .thin
+            .compare_exchange(monitor_key(id, object), 0, SeqCst, SeqCst)
+            .is_ok()
+        {
+            return Ok(());
+        }
         let mut table = self.table.lock().unwrap();
-        table.check_owner(id, object)?;
-        let lock = table.monitors.get_mut(&object).unwrap();
+        // 校验、减计数与最后一次释放共用同一条目。
+        let Entry::Occupied(mut entry) = table.monitors.entry(object) else {
+            return Err(Table::not_owner());
+        };
+        let lock = entry.get_mut();
+        if lock.owner != id {
+            return Err(Table::not_owner());
+        }
         lock.depth -= 1;
         if lock.depth == 0 {
-            let contended = lock.contended;
-            table.monitors.remove(&object);
+            let contended = entry.remove().contended;
             if table.publish_references(object) || contended {
                 self.changed.notify_all();
             }
+            self.reopen(&table);
         }
         Ok(())
     }
 
     pub(crate) fn notify(&self, id: u32, object: u32, all: bool) -> Result<(), Throwable> {
         let mut table = self.table.lock().unwrap();
-        table.check_owner(id, object)?;
+        if self.thin.load(SeqCst) != monitor_key(id, object) {
+            table.check_owner(id, object)?;
+        }
         table.notify(object, all);
         self.changed.notify_all();
         Ok(())
@@ -419,6 +489,9 @@ impl Threads {
     ) -> Result<(), Throwable> {
         let mut table = self.table.lock().unwrap();
         if let Some(key) = object {
+            if self.thin.load(SeqCst) == monitor_key(id, key) {
+                self.inflate(&mut table);
+            }
             table.check_owner(id, key)?;
         }
         if millis < 0 {
@@ -444,6 +517,7 @@ impl Threads {
                 self.changed.notify_all();
                 lock.contended = false;
             }
+            self.reopen(&table);
             Some(lock)
         } else {
             thread.state = State::Sleeping;
@@ -468,7 +542,11 @@ impl Threads {
         };
         if let (Some(key), Some(lock)) = (object, held) {
             table.set_state(id, State::Blocked { object: key });
-            while let Some(owner) = table.monitors.get_mut(&key) {
+            loop {
+                self.inflate(&mut table);
+                let Some(owner) = table.monitors.get_mut(&key) else {
+                    break;
+                };
                 owner.contended = true;
                 table = self.changed.wait(table).unwrap();
             }
@@ -496,6 +574,59 @@ impl Drop for OnExit {
 mod tests {
     use super::*;
     use StackFrameValue::{Null, Reference};
+
+    #[test]
+    fn thin_monitor_survives_gc_inflation_and_owner_exit() {
+        let threads = Threads::default();
+        assert!(threads.try_enter(7, 11));
+        assert_eq!(threads.thin.load(SeqCst), monitor_key(7, 11));
+        let mut roots = Vec::new();
+        threads.gc_roots(&mut roots);
+        assert_eq!(roots, [11]);
+        assert!(threads.exit(8, 11).is_err());
+        assert!(threads.holds(7, 11));
+        assert!(threads.try_enter(7, 12));
+        assert_eq!(threads.thin.load(SeqCst), INFLATED);
+        assert!(!threads.try_enter(8, 11));
+        threads.exit(7, 12).unwrap();
+        assert!(threads.holds(7, 11));
+        threads.exit(7, 11).unwrap();
+        assert_eq!(threads.thin.load(SeqCst), 0);
+        assert!(threads.try_enter(7, 11));
+        threads.finish(7);
+        assert!(threads.try_enter(8, 11));
+        threads.exit(8, 11).unwrap();
+    }
+
+    #[test]
+    fn racing_monitor_transitions_preserve_exclusion_and_depth() {
+        let threads = Threads::default();
+        let start = std::sync::Barrier::new(4);
+        let inside = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for id in 1..=4 {
+                let (threads, start, inside) = (&threads, &start, &inside);
+                scope.spawn(move || {
+                    start.wait();
+                    for i in 0..2000 {
+                        if !threads.try_enter(id, 17) {
+                            threads.wait_enter(id, 17);
+                        }
+                        assert_eq!(inside.swap(id.into(), SeqCst), 0);
+                        if i % 8 == 0 {
+                            assert!(threads.try_enter(id, 17));
+                            threads.exit(id, 17).unwrap();
+                            assert!(threads.holds(id, 17));
+                        }
+                        assert_eq!(inside.swap(0, SeqCst), u64::from(id));
+                        threads.exit(id, 17).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(threads.thin.load(SeqCst), 0);
+        assert!(threads.table.lock().unwrap().monitors.is_empty());
+    }
 
     #[test]
     fn pre_interrupted_wait_checks_ownership_and_keeps_the_monitor() {
@@ -556,7 +687,7 @@ mod tests {
     #[test]
     fn reference_batches_wait_for_the_handler_and_survive_another_gc() {
         let threads = Threads::default();
-        let pending = Arc::new(Mutex::new(Reference(10)));
+        let pending = Arc::new(StaticValue::new(Reference(10)));
         assert!(threads.try_enter(1, 2));
         threads.pending_references(2, pending.clone(), 20);
         threads.pending_references(2, pending.clone(), 30);
@@ -578,7 +709,7 @@ mod tests {
     fn gc_between_pending_check_and_wait_wakes_the_handler() {
         let threads = Threads::default();
         threads.register(1, true);
-        let pending = Arc::new(Mutex::new(Null));
+        let pending = Arc::new(StaticValue::new(Null));
         assert!(threads.try_enter(1, 2));
         threads.pending_references(2, pending.clone(), 10);
         assert_eq!(*pending.lock().unwrap(), Null);

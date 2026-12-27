@@ -59,13 +59,7 @@ impl Kind {
 }
 
 pub(super) fn pack(v: Java) -> u64 {
-    match v {
-        Java::Long(x) => x as u64,
-        Java::Float(x) => x.to_bits() as u64,
-        Java::Double(x) => x.to_bits(),
-        Java::Reference(id) => id as u64,
-        _ => v.int_value().unwrap_or(0) as u64,
-    }
+    v.slot_bits()
 }
 
 // Java 栈中 long/double 是一个值，在局部变量表里占两个位置。

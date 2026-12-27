@@ -674,7 +674,9 @@ pub fn get_field(
             descriptor_index,
             attribute_count,
             attributes: get_attribute(pool, attribute_count, cursor)?,
-            value: std::sync::Arc::new(std::sync::Mutex::new(StackFrameValue::Null)),
+            value: std::sync::Arc::new(crate::classfile::static_value::StaticValue::new(
+                StackFrameValue::Null,
+            )),
             field_name: name.to_owned(),
             data_type: parse_field_descriptor(descriptor)?,
             descriptor: descriptor.to_owned(),

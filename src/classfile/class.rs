@@ -1,7 +1,7 @@
 use linked_hash_map::LinkedHashMap;
 use std::{collections::HashMap, sync::Arc};
 
-use crate::common::{param::DataType, value::StackFrameValue};
+use crate::common::param::DataType;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InitState {
@@ -323,7 +323,7 @@ pub struct FieldInfo {
     pub attribute_count: u16,
     pub attributes: Vec<AttributeInfo>,
     pub field_name: String,
-    pub value: Arc<std::sync::Mutex<StackFrameValue>>,
+    pub value: Arc<super::static_value::StaticValue>,
     pub data_type: DataType,
     pub descriptor: String,
     pub field_index: u16,

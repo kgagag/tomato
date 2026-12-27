@@ -67,6 +67,22 @@ def compare(binary, jar, label, java8_only=False):
             if run([*flags, *args, defined]) != ["monitors passed", "defineClass passed"]:
                 raise SystemExit(f"Java 8 checks failed in {mode}")
         print(f"PASS {label} {mode}", flush=True)
+    return expected
+
+
+def atomic_access(binary, work):
+    jar = build(work, "AtomicAccessProbe", ["AtomicAccessProbe.java", "UnsafeProbe.java", "MonitorProbe.java"])
+    expected = compare(binary, jar, "Atomic access")
+    for gc in ("full", "concurrent"):
+        flags = [binary, "-Xjit-tiered", "-Xjit-sync", "-Xjit-threshold=3", "-verbose:jit",
+                 "-Xgc:" + gc, "-Xmx8m", "-jar", jar]
+        p = subprocess.run(flags, cwd=ROOT, capture_output=True, timeout=45, encoding="utf-8")
+        if p.returncode or p.stdout.splitlines() != expected:
+            raise SystemExit(f"Atomic access {gc} failed\n{p.stdout}\n{p.stderr}")
+        for method in ("cycle", "count", "read", "root", "buckets"):
+            if f"promoted AtomicAccessProbe.{method}(" not in p.stderr:
+                raise SystemExit(f"Atomic access {gc} did not promote {method}")
+        print(f"PASS Atomic access optimized -Xgc:{gc}", flush=True)
 
 
 def main():
@@ -84,6 +100,7 @@ def main():
         if not args.fastjson_only:
             jar = build(work, "UnsafeProbe", ["UnsafeProbe.java", "MonitorProbe.java"])
             compare(binary, jar, "Unsafe + Java 8 monitors and defineClass", java8_only=True)
+            atomic_access(binary, work)
         for path in args.fastjson:
             lib = fastjson(work, path)
             jar = build(work, "FastjsonProbe", ["FastjsonProbe.java"], lib)

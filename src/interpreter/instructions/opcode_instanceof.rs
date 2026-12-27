@@ -392,11 +392,16 @@ pub(crate) fn check_store(
     space: &Metaspace,
 ) -> Result<(), Throwable> {
     let (cid, atype, rank) = heap.get_array_info(array);
-    // 已加载的一维引用数组，精确类型命中时无需查类名和继承关系。
-    if rank == 1
-        && cid.is_some_and(|c| c != UNRESOLVED_COMPONENT && heap.instance_class(value) == Some(c))
-    {
-        return Ok(());
+    // 类编号区分加载器。沿父类链即可确认子类写入，接口和数组协变仍走通用检查。
+    if rank == 1 {
+        if let Some(component) = cid.filter(|&c| c != UNRESOLVED_COMPONENT) {
+            if heap
+                .instance_class(value)
+                .is_some_and(|actual| space.extends(actual as usize, component as usize))
+            {
+                return Ok(());
+            }
+        }
     }
     let base = cid
         .map(|cid| array_base(array, cid, heap, space))

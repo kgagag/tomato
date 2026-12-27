@@ -21,6 +21,7 @@ pub(super) struct Runtime<'a> {
     pub epoch: usize,
     pub definitions: &'a std::sync::atomic::AtomicUsize,
 
+    pub monitor: &'a std::sync::atomic::AtomicU64,
     pub thread_object: u32,
     pub resume: u32,
     pub recursion_left: u32,
@@ -48,6 +49,7 @@ impl<'a> Runtime<'a> {
             epoch: heap.collection_count(),
             definitions: &space.definitions,
 
+            monitor: space.threads.monitor_slot(),
             thread_object: 0,
             resume: 0,
             recursion_left: 0,
@@ -82,8 +84,7 @@ pub(super) extern "C" fn poll(heap: &Heap, runtime: &mut Runtime<'_>, optimized:
 }
 
 // 缓存静态字段的存储位置，每次执行 getstatic 仍读当前值。
-pub(super) type StaticField =
-    std::sync::Arc<std::sync::Mutex<crate::common::value::StackFrameValue>>;
+pub(super) type StaticField = std::sync::Arc<crate::classfile::static_value::StaticValue>;
 
 pub(super) enum CallTarget {
     Fixed(MethodIndex),
@@ -216,6 +217,7 @@ pub(super) enum Operation {
         name: Box<str>,
         kind: Kind,
         cas: bool,
+        field: Option<Box<std::sync::atomic::AtomicU64>>,
     },
     TypeQuery {
         instance: bool,
@@ -299,7 +301,7 @@ impl Field {
                     volatile,
                 ));
             }
-            let immutable = Flag::Final.is_set(field.access_flag) && !volatile && k != Kind::Ref;
+            let immutable = Flag::Final.is_set(field.access_flag) && !volatile;
             return Some((
                 Self::Static {
                     field: field.value.clone(),
@@ -479,7 +481,12 @@ impl Operation {
             Self::ReadReference => {
                 crate::native::native_unsafe::read_array_reference(heap, id, slots[0])
             }
-            Self::AtomicWrite { name, kind, cas } => {
+            Self::AtomicWrite {
+                name,
+                kind,
+                cas,
+                field,
+            } => {
                 let offset = u32::try_from(slots[0]).ok()?;
                 let expected = cas.then(|| kind.unpack(slots[1]));
                 let new = kind.unpack(slots[if *cas { 2 } else { 1 }]);
@@ -487,6 +494,23 @@ impl Operation {
                     heap, space, id, offset, name, expected, new,
                 )
                 .ok()?;
+                // 同一个调用点的操作和类型固定。只缓存经过完整校验的实例布局，
+                // final 字段继续走带冻结屏障的路径。缓存中不含对象编号或地址。
+                if let Some(cache) = field {
+                    if let Some(class) = heap.instance_class(id) {
+                        if crate::native::native_unsafe::field_at_offset(
+                            space,
+                            class as usize,
+                            offset,
+                        )
+                        .is_ok_and(|f| !Flag::Final.is_set(f.access_flag))
+                        {
+                            let tag = class << crate::runtime::heap::CLASS_SHIFT;
+                            let key = (u64::from(tag) << 32) | u64::from(offset);
+                            cache.store(key, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                }
                 // CAS 未命中也是正常执行，不能让解释器重试。
                 Some(u64::from(result.unwrap_or(false)))
             }

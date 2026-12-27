@@ -103,7 +103,7 @@ pub(super) struct ArrayCheck {
 }
 
 // Object[] 也能接收 String[] 和 int[][]，它们的元素都是引用。
-fn reference_array(f: &mut FunctionBuilder, tag: Value) -> Value {
+pub(super) fn reference_array(f: &mut FunctionBuilder, tag: Value) -> Value {
     let shape = f.ins().band_imm(tag, i64::from(SHAPE_MASK));
     let refs = f
         .ins()
@@ -118,7 +118,7 @@ fn primitive_array(f: &mut FunctionBuilder, tag: Value, atype: u8) -> Value {
         .icmp_imm(IntCC::Equal, tag, (i64::from(atype) << 8) | 1)
 }
 
-enum ArrayAccess {
+pub(super) enum ArrayAccess {
     Primitive(u8),
     Reference,
     StringStore(usize),
@@ -222,6 +222,33 @@ impl Output<'_> {
         }
     }
 
+    // 已解析的引用数组按类编号和维数精确匹配。不同类加载器、协变、
+    // 未解析元素和分段数组仍走完整的运行时检查。
+    pub(super) fn exact_array(
+        &self,
+        f: &mut FunctionBuilder,
+        id: Value,
+        rank: u8,
+        base: &str,
+    ) -> Option<Block> {
+        let class = self
+            .classes
+            .iter()
+            .find(|c| c.loader.namespace() == 0 && c.class_name == base)?;
+        let expected = crate::runtime::heap::reference_array_tag(class.id as u32, rank, 12);
+        let done = f.create_block();
+        let test = f.create_block();
+        let slow = f.create_block();
+        f.ins().brif(id, test, &[], done, &[]);
+        f.switch_to_block(test);
+        let ptr = self.pointer(f, id, slow);
+        let tag = f.ins().load(I32, MemFlagsData::new(), ptr, 0);
+        let exact = f.ins().icmp_imm(IntCC::Equal, tag, i64::from(expected));
+        f.ins().brif(exact, done, &[], slow, &[]);
+        f.switch_to_block(slow);
+        Some(done)
+    }
+
     pub(super) fn check_array_type(
         &mut self,
         f: &mut FunctionBuilder,
@@ -248,7 +275,7 @@ impl Output<'_> {
         f.switch_to_block(done);
     }
 
-    // 保留带锁读取，只有已初始化的静态 final 基本类型允许在循环内复用。
+    // Operation 保持 Arc 存活。机器码嵌入槽的地址，每次读取实际的值。
     fn static_field(
         &mut self,
         f: &mut FunctionBuilder,
@@ -445,7 +472,7 @@ impl Output<'_> {
                 return this;
             }
         }
-        let cached = self.guards.offset(f, id);
+        let cached = self.guards.shared(f, id, guards::Check::Receiver(class));
         let fail = alternate.unwrap_or_else(|| f.create_block());
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
@@ -482,7 +509,28 @@ impl Output<'_> {
                 return self.address(f, this.offset);
             }
         }
-        let cached = self.guards.offset(f, id);
+        // 紧邻 checkcast 的 getfield 可以沿用精确匹配时的偏移。
+        // null、子类和分段对象保留原有的字段检查。
+        let reuse = self
+            .last_cast
+            .filter(|(block, this)| {
+                Some(*block) == f.current_block()
+                    && this.id == id
+                    && self.inherits(this.class, owner)
+            })
+            .map(|(_, this)| {
+                let ok = f
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, this.offset, UNKNOWN_OFFSET);
+                let done = f.create_block();
+                f.append_block_param(done, I64);
+                let other = f.create_block();
+                let ptr = self.address(f, this.offset);
+                f.ins().brif(ok, done, &[ptr.into()], other, &[]);
+                f.switch_to_block(other);
+                done
+            });
+        let cached = self.guards.shared(f, id, guards::Check::Field(owner));
         let fail = f.create_block();
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
@@ -500,6 +548,13 @@ impl Output<'_> {
         let ptr = if let Some(site) = cached {
             let offset = site.remember(f, id, start);
             self.address(f, offset)
+        } else {
+            ptr
+        };
+        let ptr = if let Some(done) = reuse {
+            f.ins().jump(done, &[ptr.into()]);
+            f.switch_to_block(done);
+            f.block_params(done)[0]
         } else {
             ptr
         };
@@ -542,8 +597,14 @@ impl Output<'_> {
                 return Some(());
             }
             Field::Static { field, immutable } => {
-                let raw = self.static_field(f, field);
-                if self.optimize_loop && immutable {
+                let raw = if immutable {
+                    let ptr = f.ins().iconst(I64, field.slot() as i64);
+                    self.operations.push(Arc::new(Operation::Static(field)));
+                    f.ins().atomic_load(I64, MemFlagsData::new(), ptr)
+                } else {
+                    self.static_field(f, field)
+                };
+                if self.optimize_loop && immutable && k != Ref {
                     self.loops
                         .final_reads
                         .insert(f.func.dfg.value_def(raw).inst()?);
@@ -696,17 +757,19 @@ impl Output<'_> {
         Some(())
     }
 
-    fn check_reference_store(
+    pub(super) fn check_reference_store(
         &mut self,
         f: &mut FunctionBuilder,
         before: &Registers,
         pc: usize,
-        array: ArrayCheck,
+        array: Value,
+        array_tag: Value,
         value: Value,
     ) {
         let ready = f.create_block();
         let slow = f.create_block();
 
+        let cache = self.guards.store(f, array, value);
         // 已核对数组类型和下标。null 可写入任何引用数组。
         let non_null = f.create_block();
         f.ins().brif(value, non_null, &[], ready, &[]);
@@ -718,16 +781,16 @@ impl Output<'_> {
             if tag as u8 != u8::MAX {
                 let exact = f
                     .ins()
-                    .icmp_imm(IntCC::Equal, array.tag, i64::from(tag + 1));
+                    .icmp_imm(IntCC::Equal, array_tag, i64::from(tag + 1));
                 let other = f.create_block();
                 f.ins().brif(exact, ready, &[], other, &[]);
                 f.switch_to_block(other);
             }
         }
-        let shape = f.ins().band_imm(array.tag, i64::from(SHAPE_MASK));
+        let shape = f.ins().band_imm(array_tag, i64::from(SHAPE_MASK));
         let one_dim = f.ins().icmp_imm(IntCC::Equal, shape, (12 << 8) | 1);
         check(f, one_dim, slow);
-        let component = f.ins().ushr_imm(array.tag, i64::from(CLASS_SHIFT));
+        let component = f.ins().ushr_imm(array_tag, i64::from(CLASS_SHIFT));
         // 看实际数组的元素类。Object[] 变量也可能指向 String[]。
         if let Some(object) = self
             .classes
@@ -772,14 +835,22 @@ impl Output<'_> {
         f.switch_to_block(slow);
         let bits = f.ins().uextend(I64, value);
         f.ins().store(MemFlagsData::new(), bits, self.slots, 0);
-        self.access(f, before, pc, Operation::ArrayStore, array.id);
+        self.access(f, before, pc, Operation::ArrayStore, array);
         f.ins().jump(ready, &[]);
         f.switch_to_block(ready);
+        if let Some((site, key)) = cache {
+            // 未解析组件和多维数组继续按运行时的加载器规则检查。
+            let shape = f.ins().band_imm(array_tag, i64::from(SHAPE_MASK));
+            let resolved = f.ins().icmp_imm(IntCC::Equal, shape, (12 << 8) | 1);
+            let zero = f.ins().iconst(I32, 0);
+            let valid = f.ins().select(resolved, array, zero);
+            site.remember(f, valid, key);
+        }
     }
 
     // Full GC 下，循环里同一访问点只复用通过类型检查的数组头。每轮重读对象编号，
     // 仍检查当前下标。普通入口、OSR 和 GC 后恢复都会重新初始化 guards。
-    fn guarded_array(
+    pub(super) fn guarded_array(
         &mut self,
         f: &mut FunctionBuilder,
         r: &Registers,
@@ -998,7 +1069,7 @@ impl Output<'_> {
         };
         if let (Ref, Some(value)) = (k, value) {
             self.scalars.publish(f, value);
-            self.check_reference_store(f, before, pc, array, value);
+            self.check_reference_store(f, before, pc, array.id, array.tag, value);
             if self.concurrent_gc {
                 let v = f.ins().uextend(I64, value);
                 let i = f.ins().uextend(I64, index);

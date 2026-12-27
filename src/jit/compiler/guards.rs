@@ -9,6 +9,14 @@ pub(super) struct Guards {
     pub stable: HashSet<Value>,
     pub versions: Vec<Value>,
     sites: Vec<(Variable, Variable)>,
+    shared: HashMap<Check, (Variable, Variable)>,
+}
+
+// 同一种检查才可共享。字段允许子类，调用接收者要求精确匹配。
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(super) enum Check {
+    Field(usize),
+    Receiver(u32),
 }
 
 pub(super) struct Site {
@@ -21,8 +29,9 @@ impl Guards {
     // 普通入口、OSR 和解释器返回都经过这里。GC 后不能沿用上次的堆偏移。
     pub fn initialize(&self, f: &mut FunctionBuilder) {
         for &(id, data) in &self.sites {
-            let zero = f.ins().iconst(I32, 0);
-            f.def_var(id, zero);
+            // 用 32 位对象编号之外的哨兵，命中时只需一次比较。
+            let empty = f.ins().iconst(I64, -1);
+            f.def_var(id, empty);
             let zero = f.ins().iconst(I64, 0);
             f.def_var(data, zero);
         }
@@ -49,8 +58,39 @@ impl Guards {
         Some((self.begin(f, id, Some(version)), version))
     }
 
+    pub fn shared(&mut self, f: &mut FunctionBuilder, id: Value, check: Check) -> Option<Site> {
+        if !self.stable.contains(&id) {
+            return None;
+        }
+        let vars = if let Some(&vars) = self.shared.get(&check) {
+            vars
+        } else {
+            if !self.eligible(id) {
+                return None;
+            }
+            let vars = self.allocate(f);
+            self.shared.insert(check, vars);
+            vars
+        };
+        Some(Site::open(f, id, None, vars))
+    }
+
     pub fn offset(&mut self, f: &mut FunctionBuilder, id: Value) -> Option<Site> {
         self.eligible(id).then(|| self.begin(f, id, None))
+    }
+
+    // 数组本身已验证非空。只复用同一个数组、同一个值的成功存储检查。
+    pub fn store(
+        &mut self,
+        f: &mut FunctionBuilder,
+        array: Value,
+        value: Value,
+    ) -> Option<(Site, Value)> {
+        if !self.eligible(array) || !self.stable.contains(&value) {
+            return None;
+        }
+        let key = f.ins().uextend(I64, value);
+        Some((self.begin(f, array, Some(key)), key))
     }
 
     fn eligible(&self, id: Value) -> bool {
@@ -59,18 +99,33 @@ impl Guards {
     }
 
     fn begin(&mut self, f: &mut FunctionBuilder, id: Value, version: Option<Value>) -> Site {
-        let saved = f.declare_var(I32);
-        let data = f.declare_var(I64);
-        self.sites.push((saved, data));
+        let vars = self.allocate(f);
+        Site::open(f, id, version, vars)
+    }
+
+    fn allocate(&mut self, f: &mut FunctionBuilder) -> (Variable, Variable) {
+        let vars = (f.declare_var(I64), f.declare_var(I64));
+        self.sites.push(vars);
+        vars
+    }
+}
+
+impl Site {
+    fn open(
+        f: &mut FunctionBuilder,
+        id: Value,
+        version: Option<Value>,
+        (saved, data): (Variable, Variable),
+    ) -> Self {
         let last = f.use_var(saved);
+        let id = f.ins().uextend(I64, id);
         let same = f.ins().icmp(IntCC::Equal, id, last);
         let hit = if let Some(version) = version {
             let previous = f.use_var(data);
             let valid = f.ins().icmp(IntCC::Equal, version, previous);
             f.ins().band(same, valid)
         } else {
-            let non_null = f.ins().icmp_imm(IntCC::NotEqual, id, 0);
-            f.ins().band(same, non_null)
+            same
         };
         let pass = f.create_block();
         let check = f.create_block();
@@ -82,10 +137,9 @@ impl Guards {
             pass,
         }
     }
-}
 
-impl Site {
     pub fn remember(self, f: &mut FunctionBuilder, id: Value, data: Value) -> Value {
+        let id = f.ins().uextend(I64, id);
         f.def_var(self.id, id);
         f.def_var(self.data, data);
         f.ins().jump(self.pass, &[]);

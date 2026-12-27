@@ -288,7 +288,9 @@ impl Builder {
             attributes: Vec::new(),
             field_name: name.clone(),
             class_name: self.class.class_name.clone(),
-            value: std::sync::Arc::new(std::sync::Mutex::new(StackFrameValue::Null)),
+            value: std::sync::Arc::new(crate::classfile::static_value::StaticValue::new(
+                StackFrameValue::Null,
+            )),
             descriptor: desc.into(),
             data_type: parse_field_descriptor(desc)?,
             field_index: 0,

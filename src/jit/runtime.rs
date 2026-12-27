@@ -16,8 +16,9 @@ use crate::{
 #[repr(C)]
 pub(super) struct Runtime<'a> {
     pub memory: *const std::sync::atomic::AtomicU64,
-    pub map: *const std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicU32>,
+    pub map: *const std::sync::atomic::AtomicU32,
     pub count: usize,
+    pub epoch: usize,
     pub definitions: &'a std::sync::atomic::AtomicUsize,
 
     pub thread_object: u32,
@@ -42,8 +43,9 @@ impl<'a> Runtime<'a> {
     pub fn new(heap: &mut Heap, space: &'a Metaspace) -> Self {
         Self {
             memory: heap.jit_memory(),
-            map: heap.address_map.jit_pages(),
+            map: heap.address_map.jit_slots(),
             count: heap.address_map.len(),
+            epoch: heap.collection_count(),
             definitions: &space.definitions,
 
             thread_object: 0,
@@ -191,6 +193,9 @@ pub(super) enum Operation {
     Call(CallTarget, Box<[Kind]>, Option<Kind>),
     Object(usize),
     Lambda(usize),
+    Concat(super::concat::Plan),
+    Reuse(super::concat::Plan, usize, u32, u32),
+    StringConcat(usize, u32),
     BasicArray(u8),
     ReferenceArray {
         class: u32,
@@ -199,7 +204,6 @@ pub(super) enum Operation {
     },
     ArrayStore,
     Subclass(usize),
-    ArrayCopy,
     GetClass,
     Monitor {
         enter: bool,
@@ -230,7 +234,10 @@ pub(super) enum Operation {
 }
 
 pub(super) enum Field {
-    Static(StaticField),
+    Static {
+        field: StaticField,
+        immutable: bool,
+    },
     WriteStatic(StaticField, String, crate::classloader::loader::Loader),
     Instance {
         owner: usize,
@@ -292,7 +299,15 @@ impl Field {
                     volatile,
                 ));
             }
-            return Some((Self::Static(field.value.clone()), k, volatile));
+            let immutable = Flag::Final.is_set(field.access_flag) && !volatile && k != Kind::Ref;
+            return Some((
+                Self::Static {
+                    field: field.value.clone(),
+                    immutable,
+                },
+                k,
+                volatile,
+            ));
         }
         let Cp::NameAndType(name, desc) = caller.constant_pool.get(*sig as usize)? else {
             return None;
@@ -394,6 +409,30 @@ impl Operation {
     ) -> Option<u64> {
         match self {
             Self::Call(..) => unreachable!("handled by Runtime::call"),
+            Self::StringConcat(class, value) => {
+                let result = super::concat::join(heap, space, *class, *value, id, slots[0] as u32);
+                Some(u64::from(result.unwrap_or(0)))
+            }
+            Self::Reuse(plan, class, value, count) => {
+                if id == 0
+                    || heap.instance_class(id)? as usize != *class
+                    || heap.get_field_i32(id, *count) != 0
+                {
+                    return None;
+                }
+                let buf = heap.raw_reference(id, *value)?;
+                let capacity = heap.char_array(buf)?.len;
+                let result = plan.build(heap, space, slots)?;
+                let src = heap.raw_reference(result, plan.value)?;
+                let n = heap.char_array(src)?.len;
+                if n > capacity {
+                    return None;
+                }
+                heap.copy_array(src, 0, buf, 0, n);
+                heap.put_field_i32(id, *count, n as i32);
+                Some(u64::from(result))
+            }
+            Self::Concat(plan) => plan.build(heap, space, slots).map(u64::from),
             Self::Lambda(id) => {
                 let object = heap.jit_alloc(space).object(*id).ok()? as u32;
                 for (field, &bits) in space.classes[*id].field_info.values().zip(slots) {
@@ -463,23 +502,6 @@ impl Operation {
                     space.threads.exit(thread, id).ok().map(|_| 0)
                 }
             }
-            Self::ArrayCopy => {
-                let (src, src_pos) = (slots[0] as u32, slots[1] as i32);
-                let (dst, dst_pos, len) = (slots[2] as u32, slots[3] as i32, slots[4] as i32);
-                if len > 65536 {
-                    return None;
-                }
-                let direct = crate::native::native_system::check_array_copy(
-                    heap, src, src_pos, dst, dst_pos, len,
-                )
-                .ok()?;
-                // 不同元素类型可能在写入一部分后抛异常，交回原生实现。
-                if !direct {
-                    return None;
-                }
-                heap.copy_array(src, src_pos as usize, dst, dst_pos as usize, len as usize);
-                Some(0)
-            }
             Self::Subclass(owner) => {
                 space.classes.get(id as usize)?;
                 space.extends(id as usize, *owner).then_some(0)
@@ -532,6 +554,31 @@ pub(super) extern "C" fn read_static(op: &Operation) -> u64 {
 pub(super) extern "C" fn allocate(heap: &mut Heap, runtime: &Runtime<'_>, class: usize) -> u64 {
     heap.jit_instance(runtime.space, class)
         .map_or(0, |(id, offset)| (u64::from(offset) << 32) | u64::from(id))
+}
+
+// 直接接收机器码的五个参数。失败时尚未写入，由解释器抛异常或执行引用数组的部分复制。
+pub(super) extern "C" fn array_copy(
+    heap: &Heap,
+    src: u32,
+    from: i32,
+    dst: u32,
+    to: i32,
+    len: i32,
+) -> i32 {
+    if len as u32 > 65536 || src == 0 || dst == 0 {
+        return 0;
+    }
+    if heap.try_copy_primitive(src, from as u32, dst, to as u32, len as u32) {
+        return 1;
+    }
+    if !matches!(
+        crate::native::native_system::check_array_copy(heap, src, from, dst, to, len),
+        Ok(true)
+    ) {
+        return 0;
+    }
+    heap.copy_array(src, from as usize, dst, to as usize, len as usize);
+    1
 }
 
 pub(super) unsafe extern "C" fn access(

@@ -38,9 +38,7 @@ fn array(
     let id = heap
         .alloc(stack, space)
         .basic_array(8, data.len() as u32, 1)? as u32;
-    for (i, b) in data.iter().enumerate() {
-        heap.put_basic_array_element(id, i, (*b).into());
-    }
+    heap.write_bytes(id, 0, data)?;
     Ok(Reference(id))
 }
 
@@ -145,9 +143,7 @@ pub(super) fn run(
             let slash = desc == "(J[BZ)J" && frame.pop_int()? != 0;
             let bytes = pop_ref(frame)?;
             let id = frame.pop_long()? as u32;
-            let name = (0..heap.get_array_length(bytes) as usize)
-                .map(|i| heap.get_basic_array_element(bytes, i).1.unwrap() as u8)
-                .collect();
+            let name = heap.read_bytes(bytes, 0..heap.get_array_length(bytes) as usize)?;
             let name = String::from_utf8(name).map_err(|_| invalid())?;
             let archives = heap.archives.lock().unwrap();
             let zip = &archives.get(&id).ok_or_else(invalid)?.zip;
@@ -182,9 +178,7 @@ pub(super) fn run(
             raw.seek(SeekFrom::Start(start)).map_err(io_error)?;
             let mut bytes = vec![0; range.len().min(65536).min(remaining as usize)];
             let count = raw.read(&mut bytes).map_err(io_error)?;
-            for (i, b) in range.zip(&bytes[..count]) {
-                heap.put_basic_array_element(dest, i, (*b).into());
-            }
+            heap.write_bytes(dest, range.start, &bytes[..count])?;
             Int(count as i32)
         }
         _ => {

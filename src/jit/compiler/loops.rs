@@ -1,4 +1,4 @@
-//! 把一条没有外部副作用的循环路径分成首轮和后续轮次。
+//! 把一条可在提交写入前重试的循环路径分成首轮和后续轮次。
 //! 首轮按原顺序检查并读取不变量。后续轮次复用它们，遇到分支变化就从本轮开头重走原代码。
 mod bounds;
 
@@ -17,8 +17,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub(super) struct Loops {
     pub backedges: Vec<Inst>,
     pub has_volatile: bool,
-    pub private: HashMap<Inst, Value>, // 写入点 -> 是否仍是未逃逸的新对象
-    pub misses: Vec<Block>,            // 从堆读取跟踪字段的慢路径不能和延迟写入混用
+    pub final_reads: HashSet<Inst>, // 已初始化类的非 volatile 静态 final 基本类型读取
+    pub null_edges: HashMap<Block, usize>,
+    pub int_fields: HashMap<Inst, u32>, // 普通 int 实例字段的读写位置
+    pub private: HashMap<Inst, Value>,  // 写入点 -> 是否仍是未逃逸的新对象
+    pub misses: Vec<Block>,             // 从堆重读跟踪字段或直接返回 null 的分支
 }
 
 fn branches(f: &Function, block: Block) -> Option<&[BlockCall]> {
@@ -28,6 +31,33 @@ fn branches(f: &Function, block: Block) -> Option<&[BlockCall]> {
         InstructionData::Brif { blocks, .. } => Some(blocks),
         _ => None,
     }
+}
+
+// 在找路径时就跳过不能复制的指令，避免较短的慢路径挤掉可优化的路径。
+fn computation(op: Opcode) -> bool {
+    use Opcode::*;
+    matches!(
+        op,
+        Iconst
+            | Icmp
+            | Iadd
+            | Isub
+            | Imul
+            | Band
+            | Bor
+            | Bxor
+            | Ishl
+            | Ushr
+            | Sshr
+            | Uextend
+            | Sextend
+            | Ireduce
+            | Select
+            | Smin
+            | Smax
+            | Load
+            | AtomicLoad
+    )
 }
 
 impl Loops {
@@ -67,10 +97,10 @@ impl Loops {
                 continue;
             };
             if f.layout.block_insts(b).any(|i| {
-                matches!(
-                    f.dfg.insts[i].opcode(),
-                    Opcode::Store | Opcode::CallIndirect | Opcode::Call | Opcode::Fence
-                )
+                let op = f.dfg.insts[i].opcode();
+                !matches!(op, Opcode::Jump | Opcode::Brif | Opcode::AtomicStore)
+                    && !computation(op)
+                    && !self.final_reads.contains(&i)
             }) {
                 continue;
             }
@@ -80,6 +110,10 @@ impl Loops {
                 order.reverse();
             }
             for &side in &order[..exits.len()] {
+                // 空引用分支往往最短，却跳过真正的元素访问。仍由原循环处理空值。
+                if self.null_edges.get(&b) == Some(&side) {
+                    continue;
+                }
                 let next = dest(side);
                 if next != head && !from.contains_key(&next) && !self.misses.contains(&next) {
                     from.insert(next, (b, side));
@@ -107,6 +141,9 @@ impl Loops {
         let mut known = HashMap::new();
         let mut steps = Vec::new();
         let mut stores = Vec::new();
+        let mut write = None;
+        let mut reads = HashSet::new();
+        let mut forwarded = false;
         let mut next = Vec::new();
         for &(block, side) in &path {
             // 消去路径中间的块参数。循环外的值在原入口和新入口都必须可用。
@@ -126,7 +163,7 @@ impl Loops {
                 .then_some(v)
             };
             for inst in f.layout.block_insts(block) {
-                if steps.len() >= 320 {
+                if steps.len() >= 512 {
                     return None;
                 }
                 use Opcode::*;
@@ -147,15 +184,38 @@ impl Loops {
                         let value = if known[&args[0]] { args[1] } else { args[2] };
                         aliases.insert(f.dfg.first_result(inst), value);
                     }
+                    AtomicStore if self.int_fields.contains_key(&inst) => {
+                        let pos = self.int_fields[&inst];
+                        // 只接纳单次覆盖写。先读后写或还可能命中局部对象缓存时保留原循环。
+                        if write.is_some()
+                            || reads.contains(&pos)
+                            || !self.misses.is_empty()
+                            || !self.private.is_empty()
+                        {
+                            return None;
+                        }
+                        write = Some((inst, pos, args[0], args[1]));
+                    }
                     AtomicStore => {
                         let same = resolve(*self.private.get(&inst)?, &aliases)?;
                         known.insert(same, true);
                         steps.push(Step::Guard(same, true));
                         stores.push((inst, args[0], args[1]));
                     }
-                    Iconst | Icmp | Iadd | Isub | Imul | Band | Bor | Bxor | Ishl | Ushr | Sshr
-                    | Uextend | Sextend | Ireduce | Select | Load | AtomicLoad => {
+                    _ if computation(op) || self.final_reads.contains(&inst) => {
                         let result = f.dfg.first_result(inst);
+                        if let Some(&pos) = self.int_fields.get(&inst).filter(|_| op == AtomicLoad)
+                        {
+                            reads.insert(pos);
+                            if let Some((_, field, value, ptr)) = write {
+                                if field == pos {
+                                    steps.push(Step::SameAddress(ptr, args[0]));
+                                    aliases.insert(result, value);
+                                    forwarded = true;
+                                    continue;
+                                }
+                            }
+                        }
                         if versions.contains(&result) && version.is_none() {
                             version = Some((inst, args[0]));
                         }
@@ -204,6 +264,20 @@ impl Loops {
                 }
             }
         }
+        if let Some((inst, _, val, ptr)) = write {
+            // 版本变化需要整段回滚，不能与已经逐轮提交的写入混用。
+            // 同偏移的读取必须实际命中同一地址，且读写地址均为本轮循环不变量。
+            if version.is_some() || !self.final_reads.is_empty() || !forwarded {
+                return None;
+            }
+            if steps.iter().any(|s| {
+                matches!(s, Step::SameAddress(a, b) if changing.contains(a) || changing.contains(b))
+            }) {
+                return None;
+            }
+            // 直到本轮所有检查成功才提交。失败分支可以从本轮开头重试，不重放写入。
+            steps.push(Step::Write(inst, val, ptr));
+        }
         // 只读路径必须真的逐项读取。否则容易选中返回空值的短分支，每轮都检查失败。
         if stores.is_empty() && (!reads_elements || lifted < 3) {
             return None;
@@ -237,6 +311,8 @@ enum Step {
     Compute(Inst, Vec<Value>),
     Guard(Value, bool),
     Range(Value, Value),
+    SameAddress(Value, Value),
+    Write(Inst, Value, Value),
 }
 
 struct Plan {
@@ -378,6 +454,23 @@ impl Plan {
                     continue;
                 }
                 Step::Guard(v, yes) => (mapped(values, *v), *yes),
+                Step::SameAddress(a, b) => {
+                    let mut cur = FuncCursor::new(f).at_bottom(at);
+                    (
+                        cur.ins()
+                            .icmp(IntCC::Equal, mapped(values, *a), mapped(values, *b)),
+                        true,
+                    )
+                }
+                Step::Write(inst, value, ptr) => {
+                    copy(
+                        f,
+                        at,
+                        *inst,
+                        [mapped(values, *value), mapped(values, *ptr)].into_iter(),
+                    );
+                    continue;
+                }
                 Step::Range(index, limit) => {
                     let mut cur = FuncCursor::new(f).at_bottom(at);
                     (

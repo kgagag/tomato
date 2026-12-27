@@ -42,6 +42,35 @@ public final class OptimizationProbe {
 
     static Base cast(Object x) { return (Base) x; }
 
+    static void shortCopies() {
+        char[] src = new char[70], dst = new char[70];
+        for (int i = 0; i < src.length; i++) src[i] = (char)(0x8001 + i);
+        for (int n : new int[]{0, 1, 2, 3, 16, 17, 63, 64, 65}) {
+            for (int i = 0; i < 4; i++) {
+                for (int j = 0; j < 4; j++) {
+                    java.util.Arrays.fill(dst, '!');
+                    move(src, i, dst, j, n);
+                    for (int k = 0; k < dst.length; k++) {
+                        char expected = k >= j && k < j + n ? src[i + k - j] : '!';
+                        if (dst[k] != expected) throw new AssertionError("packed copy");
+                    }
+                }
+            }
+        }
+        char[] saved = dst.clone();
+        for (int bad : new int[]{-1, 7, Integer.MAX_VALUE}) {
+            try { move(src, bad, dst, 0, 64); throw new AssertionError("bad source"); }
+            catch (ArrayIndexOutOfBoundsException expected) {}
+            try { move(src, 0, dst, bad, 64); throw new AssertionError("bad destination"); }
+            catch (ArrayIndexOutOfBoundsException expected) {}
+        }
+        try { move(src, 0, dst, 0, -1); throw new AssertionError("negative length"); }
+        catch (ArrayIndexOutOfBoundsException expected) {}
+        try { move(new short[70], 0, dst, 0, 64); throw new AssertionError("different types"); }
+        catch (ArrayStoreException expected) {}
+        if (!java.util.Arrays.equals(dst, saved)) throw new AssertionError("write before exception");
+    }
+
     static void arrays() {
         Object[] data = {new int[0], new Base[1], new int[1][2], new Counter()};
         Class<?>[] types = {int[].class, Base[].class, int[][].class, Counter.class};
@@ -119,5 +148,6 @@ public final class OptimizationProbe {
         try { move(new Object[] {a, table}, 0, dest, 0, 2); }
         catch (ArrayStoreException expected) { System.out.println(dest[0] == a && dest[1] == null); }
         arrays();
+        shortCopies();
     }
 }

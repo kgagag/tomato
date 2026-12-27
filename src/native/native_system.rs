@@ -248,6 +248,9 @@ pub fn array_copy(
     let (StackFrameValue::Reference(src), StackFrameValue::Reference(dst)) = (src, dst) else {
         return Err(Exception::null_pointer("arraycopy on null").into());
     };
+    if heap.try_copy_primitive(src, src_pos as u32, dst, dst_pos as u32, len as u32) {
+        return Ok(());
+    }
     if check_array_copy(heap, src, src_pos, dst, dst_pos, len)? {
         heap.copy_array(src, src_pos as usize, dst, dst_pos as usize, len as usize);
         return Ok(());

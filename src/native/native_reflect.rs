@@ -93,9 +93,7 @@ pub fn define_class(
         .to_vec()
     } else {
         let (id, range) = super::native_io::byte_range(frame, heap)?;
-        range
-            .map(|i| heap.get_basic_array_element(id, i).1.unwrap() as u8)
-            .collect()
+        heap.read_bytes(id, range)?
     };
     let name = frame.pop_reference()?;
     let receiver = frame.pop_reference()?;
@@ -215,9 +213,7 @@ fn annotation_bytes(
     let array = heap
         .alloc(stack, space)
         .basic_array(8, data.len() as u32, 1)? as u32;
-    for (i, b) in data.iter().enumerate() {
-        heap.put_array_element(array, i, *b as u64);
-    }
+    heap.write_bytes(array, 0, data)?;
     Ok(array)
 }
 

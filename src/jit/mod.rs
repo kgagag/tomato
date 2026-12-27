@@ -1,6 +1,7 @@
 //! 方法级 JIT。执行上下文和计数属于当前线程，已发布的机器码可由多个线程复用。
 mod calls;
 mod compiler;
+mod concat;
 mod continuation;
 pub(crate) use continuation::ReturnAddress;
 mod decode;
@@ -748,8 +749,9 @@ fn enter(
         context.safepoint = false;
         context.resume = *entry;
         context.memory = heap.jit_memory();
-        context.map = heap.address_map.jit_pages();
+        context.map = heap.address_map.jit_slots();
         context.count = heap.address_map.len();
+        context.epoch = heap.collection_count();
         resumed += 1;
     };
     if let Some(stats) = &mut jit.stats {

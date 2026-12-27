@@ -51,7 +51,8 @@ def main():
                         SOURCE.with_name("OptimizationProbe.java"), SOURCE.with_name("InitProbe.java"),
                         SOURCE.with_name("RetryProbe.java"), SOURCE.with_name("SafepointProbe.java"),
                         SOURCE.with_name("DirectCallProbe.java"), SOURCE.with_name("ExceptionProbe.java"),
-                        SOURCE.with_name("VirtualProbe.java"),
+                        SOURCE.with_name("VirtualProbe.java"), SOURCE.with_name("ConcatProbe.java"),
+                        SOURCE.with_name("DirectConcatProbe.java"),
                         SOURCE.with_name("TieredProbe.java"), SOURCE.with_name("GuardProbe.java"),
                         SOURCE.with_name("CollectionProbe.java"), SOURCE.with_name("ArrayTypeProbe.java")], check=True)
         classes = sorted(p.name for p in Path(temp).glob("*.class"))
@@ -167,7 +168,7 @@ def main():
             if result.stdout != expected:
                 raise SystemExit(f"ArrayTypeProbe mismatch {options}: {result.stdout!r}")
             if "-Xjit" in options or "-Xjit-sync" in options:
-                for method in ("cast", "replace"):
+                for method in ("cast", "replace", "putInts", "putParents", "putRows"):
                     if not re.search(rf"executed method ArrayTypeProbe\.{method}\(.* exit=return", result.stderr):
                         raise SystemExit(f"Missing compiled ArrayTypeProbe.{method} {options}")
         print("ArrayTypeProbe passed, covariant arrays, stores, casts, clone and partial copies verified")
@@ -377,6 +378,38 @@ def main():
                     raise SystemExit("Repeated fallback on super() with a known receiver")
         print("Tiered JIT passed all 10 existing Java entry points")
 
+        subprocess.run(["jar", "cfe", jar, "ConcatProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        for options in (["-Xjit-tiered", "-Xjit-sync"], ["-Xjit-tiered"]):
+            result = run(vm, *options, "-Xjit-threshold=3", "-Xmx2m", "-verbose:jit", "-verbose:gc")
+            if result.stdout != expected or gc_label not in result.stderr:
+                raise SystemExit(f"ConcatProbe output or GC mismatch {options}: {result.stdout!r}")
+            if "-Xjit-sync" in options:
+                joined = re.search(r"promoted ConcatProbe\.\w+\(.*string_join=[1-9]", result.stderr)
+                if bool(joined) != (not concurrent):
+                    raise SystemExit("Unexpected String.concat fast path")
+                for method, count in (("path", 1), ("fields", 1), ("interrupted", 1),
+                                      ("sized", 1), ("sizedPartial", 1), ("indexed", 1),
+                                      ("existing", 0), ("branch", 0)):
+                    if not re.search(rf"promoted ConcatProbe\.{method}\(.*concat={count}\b", result.stderr):
+                        raise SystemExit(f"Unexpected StringBuilder fusion in ConcatProbe.{method}")
+        print("ConcatProbe passed, UTF-16, capacity, exceptions, guards and GC verified")
+
+        subprocess.run(["jar", "cfe", jar, "DirectConcatProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        for options in (["-Xjit-tiered", "-Xjit-sync"], ["-Xjit-tiered"]):
+            result = run(vm, *options, "-Xjit-threshold=3", "-Xmx2m", "-verbose:jit", "-verbose:gc")
+            if result.stdout != expected or gc_label not in result.stderr:
+                raise SystemExit(f"DirectConcatProbe output or GC mismatch {options}")
+            if "-Xjit-sync" in options:
+                for method, counter in (("store", "concat"), ("three", "concat"),
+                                        ("other", "builder_reuse"), ("reuseStore", "builder_reuse"),
+                                        ("join", "string_join")):
+                    found = re.search(rf"promoted DirectConcatProbe\.{method}\(.*{counter}=[1-9]", result.stderr)
+                    if bool(found) != (counter == "concat" or not concurrent):
+                        raise SystemExit(f"Unexpected {counter} in DirectConcatProbe.{method}")
+        print("DirectConcatProbe passed, alignment, array stores, builder reuse and identity verified")
+
         subprocess.run(["jar", "cfe", jar, "GuardProbe", *classes], cwd=temp, check=True)
         expected = run("java", "-Xint").stdout
         for options in (["-Xjit"], ["-Xjit-tiered", "-Xjit-sync"], ["-Xjit-tiered"]):
@@ -384,7 +417,8 @@ def main():
             if result.stdout != expected or gc_label not in result.stderr:
                 raise SystemExit(f"GuardProbe output or GC mismatch {options}: {result.stdout!r}")
             if "-Xjit-sync" in options:
-                for name in ("repeat", "indexed", "nested", "resume", "walk", "traverse", "scan", "readList", "locate"):
+                for name in ("repeat", "indexed", "nested", "resume", "walk", "traverse", "scan", "readList", "locate",
+                             "transfer", "afterWrite", "itemSum", "extremes"):
                     if f"promoted GuardProbe.{name}(" not in result.stderr:
                         raise SystemExit(f"Missing optimized loop in GuardProbe.{name}")
                 if "continued GuardProbe.resume(" not in result.stderr:

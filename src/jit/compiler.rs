@@ -2,6 +2,7 @@
 //! Cranelift 负责合并来自不同路径的值、分配物理寄存器和生成机器码。
 use crate::classloader::loader::Loader;
 mod abi;
+mod concat;
 mod continuation;
 mod guards;
 mod heap;
@@ -10,6 +11,7 @@ mod loops;
 mod objects;
 mod recursion;
 mod scalars;
+mod tlab;
 use super::{
     decode::{decode, Instruction},
     runtime::{CallTarget, Field, TypeCheck},
@@ -133,6 +135,7 @@ struct Output<'a> {
     last_array: Option<heap::ArrayCheck>,
     loop_arrays: HashMap<Value, heap::ArrayHeader>,
     known_types: HashMap<Value, String>,
+    array_tags: HashMap<Value, u32>,
     fresh: HashMap<Value, objects::Allocation>,
 
     recursive: Option<recursion::DirectCall>,
@@ -1128,13 +1131,26 @@ fn inline(
                 *reg = Reg(k, f.ins().bitcast(k.ty(), MemFlagsData::new(), reg.1));
             }
             LeafNative::ArrayCopy => {
-                for (i, &reg) in r.stack[start..].iter().enumerate() {
-                    let v = bits(f, reg);
-                    f.ins()
-                        .store(MemFlagsData::new(), v, out.slots, (i * 8) as i32);
-                }
-                let zero = f.ins().iconst(I32, 0);
-                out.access(f, r, pc, Operation::ArrayCopy, zero);
+                let [Reg(Ref, src), Reg(Int, from), Reg(Ref, dst), Reg(Int, to), Reg(Int, len)] =
+                    r.stack[start..]
+                else {
+                    return None;
+                };
+                out.scalars.forget(f);
+                let ok = abi::helper(
+                    f,
+                    super::runtime::array_copy as *const () as usize,
+                    &[
+                        (I64, out.heap),
+                        (I32, src),
+                        (I32, from),
+                        (I32, dst),
+                        (I32, to),
+                        (I32, len),
+                    ],
+                    I32,
+                );
+                out.guard(f, ok, r, pc);
                 r.stack.truncate(start);
             }
         }
@@ -1349,6 +1365,32 @@ struct InlineCall {
     join: Block,
 }
 
+// 识别 javac 编译的 a >= b ? a : b 及其最小值形式。只匹配完整整数方法体，
+// 不依赖类名，也不改变浮点数的 NaN 和带符号零规则。
+fn integer_extreme(
+    f: &mut FunctionBuilder,
+    args: &Registers,
+    desc: &str,
+    code: &[u8],
+) -> Option<Value> {
+    let (a, b, max) = match (desc, code) {
+        // iload_0, iload_1, if_icmplt/gt, iload_0, goto, iload_1, ireturn
+        ("(II)I", [0x1a, 0x1b, op @ (0xa1 | 0xa3), 0, 7, 0x1a, 0xa7, 0, 4, 0x1b, 0xac]) => {
+            (args.get(0, Int)?, args.get(1, Int)?, *op == 0xa1)
+        }
+        // lload_0, lload_2, lcmp, iflt/gt, lload_0, goto, lload_2, lreturn
+        ("(JJ)J", [0x1e, 0x20, 0x94, op @ (0x9b | 0x9d), 0, 7, 0x1e, 0xa7, 0, 4, 0x20, 0xad]) => {
+            (args.get(0, Long)?, args.get(2, Long)?, *op == 0x9b)
+        }
+        _ => return None,
+    };
+    Some(if max {
+        f.ins().smax(a, b)
+    } else {
+        f.ins().smin(a, b)
+    })
+}
+
 fn inline_java(
     f: &mut FunctionBuilder,
     r: &Registers,
@@ -1428,7 +1470,29 @@ fn inline_java(
     if args.locals.len() > code.max_locals as usize {
         return None;
     }
+    if program.optimized
+        && receiver.is_none()
+        && code.exception_table.is_empty()
+        && code.max_stack as usize >= args.locals.len()
+    {
+        if let Some(value) = integer_extreme(f, args, &method.descriptor, bytes) {
+            f.ins().jump(join, &[r.fuel.into(), value.into()]);
+            return Some(Inline::Continue);
+        }
+    }
     let checked = receiver.map(|class| out.receiver(f, r, pc, args.locals[0].1, class, alternate));
+    if out.optimized
+        && !out.concurrent_gc
+        && !synchronized
+        && op == 0xb6
+        && receiver == Some(class.id as u32)
+        && class.loader == Loader::Bootstrap
+        && class.class_name == "java/lang/String"
+        && method.method_name == "concat"
+        && method.descriptor == "(Ljava/lang/String;)Ljava/lang/String;"
+    {
+        concat::string_call(f, out, r, pc, class, args, join);
+    }
     if link {
         linked_call(f, out, r, pc, args, CallTarget::Fixed(target), (join, ret))?;
         return Some(Inline::Continue);
@@ -1571,6 +1635,7 @@ fn translate(
         last_array: None,
         loop_arrays: HashMap::new(),
         known_types: HashMap::new(),
+        array_tags: HashMap::new(),
         fresh: HashMap::new(),
 
         recursive,
@@ -1730,7 +1795,11 @@ fn emit_body(
     let mut returns = false;
     let mut backedge = false;
 
+    let mut skip = 0;
     for (pos, ins) in instructions.iter().enumerate() {
+        if pos < skip {
+            continue;
+        }
         let pc = ins.pc;
         let op = ins.op;
         if labels.contains(&pc) {
@@ -1767,9 +1836,47 @@ fn emit_body(
             backedge |= ins.dest == Some(body.start);
             out.loop_poll(f, &mut r, ins, restart(ins), needed[pc - body.start])?;
         }
+        if op == 0xb6
+            && out.optimized
+            && !out.concurrent_gc
+            && instructions
+                .get(pos + 1)
+                .is_some_and(|next| next.op == 0x53 && !labels.contains(&next.pc))
+            && concat::store_join(f, out, program, body, &mut r, ins).is_some()
+        {
+            skip = pos + 2;
+            continue;
+        }
+        if op == 0xb6
+            && out.optimized
+            && !out.concurrent_gc
+            && pos >= 2
+            && concat::after_reset(
+                program,
+                body.class,
+                &instructions[pos.saturating_sub(14)..pos],
+            )
+        {
+            if let Some(count) =
+                concat::emit(f, out, program, body, &mut r, &instructions[pos..], &labels)
+            {
+                skip = pos + count;
+                continue;
+            }
+        }
         match op {
             0 => {}
             1..=0x14 => {
+                // 内联方法直接返回 null 的分支通常比正常数据路径短。留给原循环处理。
+                if out.optimize_loop
+                    && op == 1
+                    && body.join.is_some()
+                    && instructions
+                        .get(pos + 1)
+                        .is_some_and(|next| next.op == 0xb0)
+                {
+                    out.loops.misses.push(f.current_block()?);
+                }
                 if let Some(reg) = constant(f, ins, class, program) {
                     if reg.0 == Ref && matches!(op, 0x12 | 0x13) {
                         let ty = match class.constant_pool.get(ins.arg as usize)? {
@@ -1912,6 +2019,10 @@ fn emit_body(
                             f.ins().jump(done, &[]);
                         }
                         f.switch_to_block(done);
+                    } else if out.optimized && rank == 0 && class.loader.namespace() == 0 {
+                        // 接口无法按单个目标类号判断。沿用引用参数的带版本正向缓存。
+                        let check = TypeCheck::new(format!("L{name};"), class.loader);
+                        out.access(f, &before, pc, Operation::Descriptor(check), id);
                     } else {
                         out.access(f, &before, pc, cast, id);
                     }
@@ -1919,6 +2030,14 @@ fn emit_body(
                 }
             }
             0xbb..=0xbd => {
+                if op == 0xbb && out.optimized {
+                    if let Some(count) =
+                        concat::emit(f, out, program, body, &mut r, &instructions[pos..], &labels)
+                    {
+                        skip = pos + count;
+                        continue;
+                    }
+                }
                 let Some(operation) = program.allocation(class, ins, &mut out.waiting) else {
                     out.spill(f, &r, pc, ResumeKind::Unsupported);
                     live = false;
@@ -1944,8 +2063,15 @@ fn emit_body(
                     Operation::Object(class) if out.optimize_loop => Some(class),
                     _ => None,
                 };
+                let done = tlab::array(f, out, &operation, len);
                 out.access(f, &before, pc, operation, len);
-                let result = read(f, out.slots, 0, Ref);
+                let mut result = read(f, out.slots, 0, Ref);
+                if let Some((done, tag)) = done {
+                    f.ins().jump(done, &[result.1.into()]);
+                    f.switch_to_block(done);
+                    result = Reg(Ref, f.block_params(done)[0]);
+                    out.array_tags.insert(result.1, tag);
+                }
                 if let Some(class) = fresh {
                     out.scalars.start(f, &out.classes[class], result.1);
                 }
@@ -2022,6 +2148,11 @@ fn emit_body(
                 let target = ins.dest?;
                 let (taken, args) = out.edge(f, target, &r, needed[target - body.start])?;
                 let next = f.create_block();
+                if out.optimize_loop && matches!(op, 0xc6 | 0xc7) {
+                    out.loops
+                        .null_edges
+                        .insert(f.current_block()?, usize::from(op == 0xc7));
+                }
                 f.ins().brif(test, taken, &args, next, &[]);
                 f.switch_to_block(next);
             }

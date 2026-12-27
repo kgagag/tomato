@@ -95,9 +95,7 @@ pub fn run(
     {
         return Err(invalid().into());
     }
-    let input: Vec<u8> = (off..off + len)
-        .map(|i| heap.get_basic_array_element(buf, i as usize).1.unwrap() as u8)
-        .collect();
+    let input = heap.read_bytes(buf, off as usize..(off + len) as usize)?;
     let mut output = vec![0; range.len()];
     let mut stream = heap
         .zip_streams
@@ -122,9 +120,7 @@ pub fn run(
     if status == Status::StreamEnd {
         heap.put_field_i8(id, fields["finished"].offset, 1);
     }
-    for (i, &byte) in range.zip(&output[..written]) {
-        heap.put_basic_array_element(dst, i, byte.into());
-    }
+    heap.write_bytes(dst, range.start, &output[..written])?;
     frame.op_stack.push(Int(written as i32));
     Ok(())
 }

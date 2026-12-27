@@ -466,9 +466,7 @@ pub fn socket(
                     .map_err(io_error)?;
                 BlockingIo::defer_socket(frame, move || IoResult::read(stream, a, range));
             } else {
-                let bytes: Vec<u8> = range
-                    .map(|i| heap.get_array_element(a, i).1.unwrap() as u8)
-                    .collect();
+                let bytes: Vec<u8> = heap.read_bytes(a, range)?;
                 BlockingIo::defer_socket(frame, move || {
                     stream.write_all(&bytes)?;
                     Ok(IoResult::Written)

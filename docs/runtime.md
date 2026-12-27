@@ -106,8 +106,9 @@ JavaThread B → 栈 B、Vm B ─┘
 
 这个实例占 24 字节，字符串本身另计。只有一个 `long` 的对象仍会在头部后留 4 字节对齐空隙。
 
-- 引用 0 表示 `null`。[地址表](../src/runtime/heap/address_map.rs)每页最多放 4096 个编号，每项 4 字节，记录堆内偏移和标记。GC 从类布局或数组长度计算分配大小。[宽度位图](../src/memory/bitmap.rs)每 8 字节堆空间用 1 位标记是否按 64 位访问。这些辅助表的目录在初始化时创建，数据页按需分配，在堆销毁前保留供复用，空间另计在 `-Xmx` 之外。
+- 引用 0 表示 `null`。[地址表](../src/runtime/heap/address_map.rs)按对象编号直接寻址，每项 4 字节，记录堆内偏移和标记。每 4096 个编号为一组按需发布。地址表在启动时连续预留约 `-Xmx` 一半的虚拟地址空间，实际驻留量取决于分配器和操作系统。GC 从类布局或数组长度计算分配大小。[宽度位图](../src/memory/bitmap.rs)每 8 字节堆空间用 1 位标记是否按 64 位访问。宽度位图按需分配数据页。两张表的空间都另计在 `-Xmx` 之外。
 - 每个线程用自己的分配区（TLAB）分配小对象，最大 16 KiB。补充分配区或批量领取对象编号时才锁住共享分配池。分配区预留的空间也算已使用。Full GC 压缩后旧分配区失效，并发 GC 保留工作线程仍在使用的分配区。
+- 解释器和反射通过[数组视图](../src/runtime/heap.rs)在单次操作中复用数组位置、类型和长度。文件、套接字和压缩模块通过[字节缓冲区接口](../src/runtime/heap/bytes.rs)成批读写连续的 `byte[]`，跨段数组逐元素访问。阻塞期间只保留独立缓冲区和对象编号，返回后重新查找数组。
 - 解释器和 JIT 都按对齐后的宽度进行原子读写。`int` 和引用占 32 位，`long` 和 `double` 占 64 位。更新较窄的值时用 CAS 保留相邻字段。Java 里的 `i++` 仍分成读、加、写三步，多线程共享计数器需要自己同步。
 - [类加载器](../src/classloader/class_loader.rs) 从父类的 `instance_size` 开始为子类分配字段偏移，保留父类私有字段的空间。静态字段的值保存在类元数据中。
 - [元空间](../src/runtime/metaspace.rs) 从 `Fieldref` 指定的类开始，沿继承链匹配字段名和描述符。可以用 [FieldHidingTest](../jre/src/tomato/test/FieldHidingTest.java) 和 [FieldDescriptorTest](../jre/src/tomato/test/FieldDescriptorTest.java) 分别观察同名字段和同名异型字段的行为。

@@ -22,7 +22,7 @@
 
 为了让两版都能跑完，表中实测使用 `-Xmx512m`。在 macOS arm64 上用 release 构建、默认解释器和 Full GC，交替运行两版各 5 次，取中位数。这组用例的进程 CPU 时间从 1.939 秒变为 1.962 秒。
 
-进程峰值还包括 Java 堆外的辅助数据。[地址表](../src/runtime/heap/address_map.rs)改为按需分页，每项从 8 字节降到 4 字节。每 8 字节堆空间对应的[宽度标记](../src/memory/bitmap.rs)从 1 字节压缩到 1 位。
+进程峰值还包括 Java 堆外的辅助数据。[地址表](../src/runtime/heap/address_map.rs)每项 4 字节，连续预留的虚拟地址空间约为 `-Xmx` 的一半。每 8 字节堆空间对应的[宽度标记](../src/memory/bitmap.rs)从 1 字节压缩到 1 位。
 
 在项目根目录复测 32 MiB 堆的用例，改用 `-Xmx512m` 可查看表中的 Full GC 后堆占用。
 
@@ -116,6 +116,8 @@ Tomato [按需创建解析缓存](../src/classfile/class.rs)，同一方法的�
 - [通用任务](../tests/benchmark/Compare.java)包含整数运算、方法调用、递归、数组、对象、字符串、集合和 [Gson 解析](../tests/benchmark/GsonBench.java)，共 10 项。
 - [字符串键 HashMap](../tests/benchmark/HashMapBench.java)每批处理 4,096 个键，分开测查询、默认容量插入、预设容量插入和覆盖。键的哈希已计算，值已装箱。计时包含首次分配桶数组，逐键读回校验在计时结束后进行。
 - [访问开销](../tests/benchmark/AccessCost.java)比较局部变量、字段、getter 和数组读取，以及普通和 `volatile` 字段更新。[自定义类](../tests/benchmark/GenericBench.java)另测链表查询、缓冲区写入和接口调用。
+- 用 `python3 -B tests/benchmark/compare.py --tiered --heap-paths` 单独测[数组操作](../tests/benchmark/HeapPaths.java)。每批有 1,024 次迭代，四项分别测混合数组读写、分配并保存 `int[]`、分配并保存 `Object[]` 和每次复制 65 字节。计时结束后检查数组内容。
+- 用 `python3 -B tests/benchmark/compare.py --tiered --byte-io` 测[字节缓冲区](../tests/benchmark/ByteTransfers.java)。每次对 65,537 字节计算 CRC32，或将相同区间写入临时文件后读回。读写偏移不同，计时包含文件打开和关闭，未强制刷盘，结果受文件系统缓存影响。
 - [集合基准](../tests/benchmark/CollectionsBench.java)覆盖 14 种集合的 33 项操作。每种集合单独启动 JVM，每批处理 4,096 个提前装箱的整数。插入计入扩容，Set 查询一半命中，队列每批入队、出队各 4,096 次。
 
 只测 `ArrayList` 可运行 `python3 -B tests/benchmark/compare.py --tiered --collections ArrayList`。输出中的 `TomatoJIT` 和 `TieredJIT` 分别对应普通和分层 JIT，毫秒数乘以 1,000 得到微秒数。原始样本写入 `target/benchmark*-tiered.csv`。对比两个版本时，用 `--tomato` 分别指定已保存的可执行文件，每轮结束后另存 CSV，避免覆盖。早期解释器结果见[历史基准](#早期解释器基准)。

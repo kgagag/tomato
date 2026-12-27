@@ -8,7 +8,7 @@ use crate::{
         value::StackFrameValue,
     },
     runtime::{
-        heap::{Heap, UNRESOLVED_COMPONENT},
+        heap::{ArrayView, Heap, UNRESOLVED_COMPONENT},
         metaspace::Metaspace,
     },
 };
@@ -353,9 +353,9 @@ pub fn sastore(
     xastore(vm_stack, heap, metaspace, Element::Short)
 }
 
-pub(crate) fn checked_index(heap: &Heap, array: u32, index: i32) -> Result<usize, Throwable> {
+pub(crate) fn checked_index(length: u32, index: i32) -> Result<usize, Throwable> {
     // 先用 Java 的有符号下标检查边界，避免负数转成巨大的 usize。
-    let length = heap.get_array_length(array) as i32;
+    let length = length as i32;
     if index < 0 || index >= length {
         return Err(Exception::array_index_out_of_bounds(
             index,
@@ -367,9 +367,11 @@ pub(crate) fn checked_index(heap: &Heap, array: u32, index: i32) -> Result<usize
     Ok(index as usize)
 }
 
-fn pop_array(frame: &mut StackFrame, heap: &Heap) -> Result<u32, Throwable> {
+fn pop_array<'a>(frame: &mut StackFrame, heap: &'a Heap) -> Result<ArrayView<'a>, Throwable> {
     match frame.pop_operand()? {
-        StackFrameValue::Reference(id) if heap.is_array(id as usize) => Ok(id),
+        StackFrameValue::Reference(id) => heap
+            .array_view(id)
+            .ok_or_else(|| frame.verify_error("Expected array reference")),
         StackFrameValue::Null => Err(Exception::null_pointer("Null array").into()),
         _ => Err(frame.verify_error("Expected array reference")),
     }
@@ -386,9 +388,8 @@ fn xastore(
     let value = frame.pop_operand()?;
     let index = frame.pop_int()?;
     let array = pop_array(frame, heap)?;
-    let index = checked_index(heap, array, index)?;
-    let (_, atype, rank) = heap.get_array_info(array);
-    let atype = if rank > 1 { 12 } else { atype };
+    let index = checked_index(array.len, index)?;
+    let atype = array.kind;
     if !element.accepts(atype) {
         return Err(frame.verify_error("Store instruction does not match array type"));
     }
@@ -400,13 +401,13 @@ fn xastore(
         (7, Double(v)) => v.to_bits(),
         (11, Long(v)) => v as u64,
         (12, Reference(id)) => {
-            super::opcode_instanceof::check_store(array, id, heap, metaspace)?;
+            super::opcode_instanceof::check_store(array.id, id, heap, metaspace)?;
             id as u64
         }
         (12, Null) => 0,
         _ => return Err(invalid()),
     };
-    heap.put_array_element(array, index, bits);
+    array.put(index, bits);
     frame.pc += 1;
     Ok(())
 }
@@ -478,9 +479,7 @@ pub fn saload(
 pub fn arraylength(vm_stack: &mut [StackFrame], heap: &mut Heap) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
     let array = pop_array(frame, heap)?;
-    frame
-        .op_stack
-        .push(StackFrameValue::Int(heap.get_array_length(array) as i32));
+    frame.op_stack.push(StackFrameValue::Int(array.len as i32));
     frame.pc += 1;
     Ok(())
 }
@@ -495,12 +494,12 @@ fn xaload(
     let frame = vm_stack.last_mut().unwrap();
     let index = frame.pop_int()?;
     let array = pop_array(frame, heap)?;
-    let index = checked_index(heap, array, index)?;
-    let (atype, bits) = heap.get_array_element(array, index);
+    let index = checked_index(array.len, index)?;
+    let atype = array.kind;
     if !element.accepts(atype) {
         return Err(frame.verify_error("Load instruction does not match array type"));
     }
-    let value = match (atype, bits) {
+    let value = match (atype, array.get(index)) {
         (4, Some(v)) => Boolean(v != 0),
         // caload 零扩展 UTF-16 码元，保留未配对的代理项。
         (5, Some(v)) => Int(v as u16 as i32),

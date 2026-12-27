@@ -60,6 +60,7 @@ pub(super) fn simplify(
                 }
                 body.push(Some(Step::Guard(v, yes)));
             }
+            Step::Write(..) => body.push(Some(step)),
             _ => (),
         }
     }

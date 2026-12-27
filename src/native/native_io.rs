@@ -287,9 +287,7 @@ pub fn crc32(frame: &mut StackFrame, heap: &Heap, op: &str) -> Result<(), Throwa
         vec![frame.pop_int()? as u8]
     } else {
         let (id, range) = byte_range(frame, heap)?;
-        range
-            .map(|i| heap.get_basic_array_element(id, i).1.unwrap() as u8)
-            .collect()
+        heap.read_bytes(id, range)?
     };
     let mut crc = crc32fast::Hasher::new_with_initial(frame.pop_int()? as u32);
     crc.update(&bytes);
@@ -402,9 +400,7 @@ impl IoResult {
                 super::native_socket::addresses(stack, heap, space, host, ips)?
             }
             Self::Bytes(dst, start, bytes) => {
-                for (i, &byte) in bytes.iter().enumerate() {
-                    heap.put_array_element(dst, start + i, byte.into());
-                }
+                heap.write_bytes(dst, start, &bytes)?;
                 frame.op_stack.push(Int(if bytes.is_empty() {
                     -1
                 } else {
@@ -513,9 +509,7 @@ pub fn stream_op(
                 vec![frame.pop_int()? as u8]
             } else {
                 let (id, range) = byte_range(frame, heap)?;
-                range
-                    .map(|i| heap.get_basic_array_element(id, i).1.unwrap() as u8)
-                    .collect()
+                heap.read_bytes(id, range)?
             };
             let fd = descriptor(frame, heap, metaspace)?;
             if !buf.is_empty() {

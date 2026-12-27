@@ -378,13 +378,25 @@ impl Jit {
                 if self.verbose {
                     let m = space.method_at(site.method());
                     eprintln!(
-                        "[jit] promoted {}.{}{} bytes={} -> {} eliminated={}",
+                        "[jit] promoted {}.{}{} bytes={} -> {} eliminated={} concat={} string_join={} builder_reuse={}",
                         m.class_name,
                         m.method_name,
                         m.descriptor,
                         entry.code.size,
                         code.size,
-                        code.eliminated
+                        code.eliminated,
+                        code._operations
+                            .iter()
+                            .filter(|op| matches!(op.as_ref(), Operation::Concat(_)))
+                            .count(),
+                        code._operations
+                            .iter()
+                            .filter(|op| matches!(op.as_ref(), Operation::StringConcat(..)))
+                            .count(),
+                        code._operations
+                            .iter()
+                            .filter(|op| matches!(op.as_ref(), Operation::Reuse(..)))
+                            .count()
                     );
                 }
                 if let Site::Method(method) = site {

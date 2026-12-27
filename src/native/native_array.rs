@@ -15,12 +15,10 @@ pub fn get_length(frame: &mut StackFrame, heap: &Heap) -> Result<(), Throwable> 
     let StackFrameValue::Reference(id) = frame.pop_reference()? else {
         return Err(Exception::null_pointer("Array.getLength").into());
     };
-    if !heap.is_array(id as usize) {
-        return Err(Exception::IllegalArgumentException("Argument is not an array".into()).into());
-    }
-    frame
-        .op_stack
-        .push(StackFrameValue::Int(heap.get_array_length(id) as i32));
+    let view = heap
+        .array_view(id)
+        .ok_or_else(|| Exception::IllegalArgumentException("Argument is not an array".into()))?;
+    frame.op_stack.push(StackFrameValue::Int(view.len as i32));
     Ok(())
 }
 
@@ -132,12 +130,9 @@ pub(super) fn access(
         return Err(Exception::null_pointer("Array").into());
     };
     let invalid = || Exception::IllegalArgumentException("Array type mismatch".into());
-    if !heap.is_array(array as usize) {
-        return Err(invalid().into());
-    }
-    let i = checked_index(heap, array, i)?;
-    let (kind, bits) = heap.get_array_element(array, i);
-    let component = match kind {
+    let view = heap.array_view(array).ok_or_else(invalid)?;
+    let i = checked_index(view.len, i)?;
+    let component = match view.kind {
         4 => b'Z',
         5 => b'C',
         6 => b'F',
@@ -178,9 +173,10 @@ pub(super) fn access(
             Double(x) => x.to_bits(),
             _ => v.int_value().ok_or_else(invalid)? as u64,
         };
-        heap.put_array_element(array, i, bits);
+        view.put(i, bits);
         return Ok(());
     }
+    let bits = view.get(i);
     let n = bits.unwrap_or(0);
     let value = match component {
         b'Z' => Boolean(n != 0),

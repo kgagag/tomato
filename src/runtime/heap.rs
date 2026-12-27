@@ -1,5 +1,6 @@
 //! Heap 是线程自己的分配器和临时根。所有线程通过 SharedHeap 访问同一块对象内存。
 mod address_map;
+mod bytes;
 use crate::{
     classfile::class::{Class, FieldAccessFlag},
     classloader::loader::Loader,
@@ -16,7 +17,9 @@ use crate::{
     runtime::{classes::Classes, metaspace::Metaspace},
 };
 use address_map::AddressMap;
-pub(crate) use address_map::{PAGE_SHIFT, PAGE_SIZE, PRESENT};
+#[cfg(test)]
+pub(crate) use address_map::PAGE_SIZE;
+pub(crate) use address_map::PRESENT;
 use std::{
     collections::HashMap,
     sync::{
@@ -56,6 +59,16 @@ fn array_width(tag: u32) -> u32 {
     }
 }
 
+pub(crate) fn reference_array_tag(class_id: u32, dimension: u8, atype: u8) -> u32 {
+    let tag = match (atype, class_id) {
+        (12, UNRESOLVED_COMPONENT) => u32::from(UNRESOLVED_TYPE) << 8,
+        (12, id) => class_bits(id) | (12 << 8),
+        _ => u32::from(atype) << 8,
+    } | u32::from(dimension);
+    assert!(is_reference_array(tag));
+    tag
+}
+
 fn array_bytes(len: u32, width: u32) -> u64 {
     (u64::from(ARRAY_HEADER_SIZE) + u64::from(len) * u64::from(width)).next_multiple_of(8)
 }
@@ -64,7 +77,7 @@ fn instance_bytes(class: &Class) -> u32 {
     (OBJECT_HEADER_SIZE + class.instance_size).next_multiple_of(8)
 }
 
-fn primitive_width(atype: u8) -> u32 {
+pub(crate) fn primitive_width(atype: u8) -> u32 {
     match atype {
         4 | 8 => 1,  // boolean, byte
         5 | 9 => 2,  // char, short
@@ -74,12 +87,32 @@ fn primitive_width(atype: u8) -> u32 {
     }
 }
 
-#[derive(Default)]
-struct Tlab {
-    epoch: usize,
-    cursor: usize,
-    end: usize,
-    ids: Vec<u32>,
+// 解释器和机器码共用同一批编号，避免依赖 Vec 的内部布局。
+pub(crate) struct Tlab {
+    pub(crate) epoch: usize,
+    pub(crate) cursor: usize,
+    pub(crate) end: usize,
+    pub(crate) ids: [u32; 256],
+    pub(crate) count: usize,
+}
+
+impl Default for Tlab {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            cursor: 0,
+            end: 0,
+            ids: [0; 256],
+            count: 0,
+        }
+    }
+}
+
+impl Tlab {
+    fn pop_id(&mut self) -> u32 {
+        self.count -= 1;
+        self.ids[self.count]
+    }
 }
 
 #[derive(Default)]
@@ -116,7 +149,7 @@ impl Pool {
 pub struct Heap {
     pub(crate) shared: Arc<SharedHeap>,
     pub(crate) roots: Roots,
-    local: Tlab,
+    pub(crate) local: Tlab,
     pub trace_gc: bool,
 }
 
@@ -199,8 +232,36 @@ impl Heap {
         }
     }
 
+    // 仅在当前线程的 Full GC 分配区有足够空间和编号时提交，不进入安全点。
+    #[inline]
+    fn try_local<const N: usize>(&mut self, bytes: usize) -> Option<(usize, [u32; N])> {
+        let local = &mut self.local;
+        if self.roots.world.concurrent.get().is_some()
+            || local.epoch != self.shared.collections.load(Acquire)
+            || local.count < N
+            || local.end - local.cursor < bytes
+        {
+            return None;
+        }
+        let start = local.cursor;
+        local.cursor += bytes;
+        Some((start, std::array::from_fn(|_| local.pop_id())))
+    }
+
     // 仅供 Full GC 的机器码使用。分配失败即返回，不在持有偏移时收集或移动对象。
     pub(crate) fn jit_instance(&mut self, space: &Metaspace, class: usize) -> Option<(u32, u32)> {
+        let layout = &space.classes[class];
+        if layout.wide_offsets.is_empty() {
+            if let Some((start, [id])) = self.try_local(instance_bytes(layout) as usize) {
+                self.word32(start)
+                    .store(class_bits(layout.id as u32), Relaxed);
+                self.address_map[id as usize].store(start as u32 | PRESENT, Release);
+                if self.roots.depth != 0 {
+                    self.roots.temporary.push(id);
+                }
+                return Some((id, start as u32));
+            }
+        }
         let mut alloc = self.jit_alloc(space);
         let id = alloc.object(class).ok()? as u32;
         debug_assert_eq!(alloc.pending_entry & SPLIT, 0);
@@ -547,13 +608,15 @@ impl Heap {
 
     fn release_tlab(&mut self) {
         if self.concurrent().is_some()
-            && (!self.local.ids.is_empty() || self.local.cursor < self.local.end)
+            && (self.local.count != 0 || self.local.cursor < self.local.end)
         {
             let mut pool = self.shared.pool.lock().unwrap();
             let tail = self.local.end - self.local.cursor;
             pool.blocks.release(self.local.cursor, tail);
             pool.used -= tail;
-            pool.free.append(&mut self.local.ids);
+            pool.free
+                .extend_from_slice(&self.local.ids[..self.local.count]);
+            self.local.count = 0;
             self.local.cursor = self.local.end;
         }
     }
@@ -691,25 +754,26 @@ impl Allocator<'_> {
         let mut refill = None;
         let mut split = false;
         let mut start = local.cursor;
-        if local.ids.is_empty() || local.end - start < bytes {
+        if local.count == 0 || local.end - start < bytes {
             let mut pool = shared.pool.lock().unwrap();
             let limit = shared.limit;
             let chunk = (limit / 128).clamp(8, 16384) & !7;
-            if local.ids.is_empty() {
-                let batch = (chunk / 8).min(64);
-                for _ in 0..batch {
-                    if let Some(id) = pool.free.pop() {
-                        local.ids.push(id);
-                    } else if pool.highest < limit / 8 {
-                        pool.highest += 1;
-                        shared.address_map.reserve(pool.highest);
-                        local.ids.push(pool.highest as u32);
-                    } else {
-                        break;
+            if local.count == 0 {
+                let batch = (chunk / 8).min(local.ids.len());
+                let free = batch.min(pool.free.len());
+                let fresh = (batch - free).min(limit / 8 - pool.highest);
+                let remaining = pool.free.len() - free;
+                local.ids[fresh..fresh + free].copy_from_slice(&pool.free[remaining..]);
+                pool.free.truncate(remaining);
+                if fresh != 0 {
+                    pool.highest += fresh;
+                    shared.address_map.reserve(pool.highest);
+                    for (i, id) in local.ids[..fresh].iter_mut().enumerate() {
+                        *id = (pool.highest - i) as u32;
                     }
                 }
-                local.ids.reverse();
-                if local.ids.is_empty() {
+                local.count = fresh + free;
+                if local.count == 0 {
                     return None;
                 }
             }
@@ -759,7 +823,7 @@ impl Allocator<'_> {
         } else {
             local.cursor += bytes;
         }
-        let id = local.ids.pop().unwrap() as usize;
+        let id = local.pop_id() as usize;
         if split {
             start = heap.claim_reserved(bytes);
         }
@@ -918,12 +982,7 @@ impl Allocator<'_> {
         dimension: u8,
         atype: u8,
     ) -> Result<usize, Throwable> {
-        let tag = match (atype, class_id) {
-            (12, UNRESOLVED_COMPONENT) => u32::from(UNRESOLVED_TYPE) << 8,
-            (12, id) => class_bits(id) | (12 << 8),
-            _ => u32::from(atype) << 8,
-        } | u32::from(dimension);
-        assert!(is_reference_array(tag));
+        let tag = reference_array_tag(class_id, dimension, atype);
         let id = self.allocate_array(len, 4)?;
         self.allocated(id, tag)
     }
@@ -1015,7 +1074,12 @@ impl Heap {
 
     #[inline]
     fn header(&self, id: u32) -> u32 {
-        let start = self.address(id as usize);
+        self.header_at(self.location(id))
+    }
+
+    #[inline]
+    fn header_at(&self, key: usize) -> u32 {
+        let start = key & !SPLIT;
         debug_assert!(start.is_multiple_of(8) && !self.wide.contains(start / 8));
         let base = self.memory[start / 8].as_ptr();
         // SAFETY: 地址表指向 8 字节对齐的对象开头，首字固定为 32 位对象头。
@@ -1062,21 +1126,46 @@ impl Heap {
             .ok_or_else(|| JvmError::class_format("array", "Missing component type", None).into())
     }
 
+    // 在一次数组操作内只解析一次对象编号。跨段数组保留段表标志。
+    #[inline]
+    pub(crate) fn array_view(&self, id: u32) -> Option<ArrayView<'_>> {
+        let key = self.location(id);
+        let tag = self.header_at(key);
+        if tag & SHAPE_MASK == 0 {
+            return None;
+        }
+        let len = self.word32((key & !SPLIT) + 4).load(Relaxed);
+        let kind = if is_reference_array(tag) {
+            12
+        } else {
+            (tag >> 8) as u8
+        };
+        Some(ArrayView {
+            heap: self,
+            id,
+            key,
+            len,
+            kind,
+        })
+    }
+
     pub fn put_basic_array_element(&self, id: u32, index: usize, value: u64) {
-        let width = primitive_width((self.header(id) >> 8) as u8) as usize;
+        let key = self.location(id);
+        let width = primitive_width((self.header_at(key) >> 8) as u8) as usize;
         self.write(
-            self.at(id, ARRAY_HEADER_SIZE as usize + index * width),
+            self.position(key, ARRAY_HEADER_SIZE as usize + index * width),
             width,
             value,
         );
     }
     pub fn get_basic_array_element(&self, id: u32, index: usize) -> (u8, Option<u64>) {
-        let kind = (self.header(id) >> 8) as u8;
+        let key = self.location(id);
+        let kind = (self.header_at(key) >> 8) as u8;
         let width = primitive_width(kind) as usize;
         (
             kind,
             Some(self.read(
-                self.at(id, ARRAY_HEADER_SIZE as usize + index * width),
+                self.position(key, ARRAY_HEADER_SIZE as usize + index * width),
                 width,
             )),
         )
@@ -1110,23 +1199,15 @@ impl Heap {
         (v != 0).then_some(v)
     }
     pub fn put_array_element(&self, id: u32, index: usize, value: u64) {
-        if !is_reference_array(self.header(id)) {
-            self.put_basic_array_element(id, index, value);
-        } else {
-            self.put_reference_array_element(id, index, value);
-        }
+        self.array_view(id).expect("array").put(index, value)
     }
     pub fn get_array_element(&self, id: u32, index: usize) -> (u8, Option<u64>) {
-        if !is_reference_array(self.header(id)) {
-            self.get_basic_array_element(id, index)
-        } else {
-            (12, self.get_reference_array_element(id, index))
-        }
+        let array = self.array_view(id).expect("array");
+        (array.kind, array.get(index))
     }
 
     // 只对连续的窄数组建立视图，不包含头部。
-    fn array_words32(&self, id: u32) -> &[AtomicU32] {
-        let start = self.location(id);
+    fn array_words32(&self, start: usize) -> &[AtomicU32] {
         assert_eq!(start & SPLIT, 0);
         let tag = self.word32(start).load(Relaxed);
         let width = array_width(tag);
@@ -1179,6 +1260,122 @@ impl Heap {
         }
     }
 
+    // System.arraycopy 在解释器和 JIT 中共用的路径。失败前不修改目标。
+    #[inline]
+    pub(crate) fn try_copy_primitive(
+        &self,
+        src: u32,
+        from: u32,
+        dst: u32,
+        to: u32,
+        len: u32,
+    ) -> bool {
+        if src == dst || src == 0 || dst == 0 {
+            return false;
+        }
+        let a = self.location(src);
+        let b = self.location(dst);
+        if (a | b) & SPLIT != 0 {
+            return false;
+        }
+        let tag = self.word32(a).load(Relaxed);
+        if tag != self.word32(b).load(Relaxed)
+            || tag as u8 != 1
+            || !matches!(tag >> 8, 4..=6 | 8..=10)
+        {
+            return false;
+        }
+        // 使用宽加法防止溢出。负下标转为 u32 后也会被拒绝。
+        let fits = |base, pos: u32| {
+            let length = self.word32(base + 4).load(Relaxed);
+            u64::from(pos) + u64::from(len) <= u64::from(length)
+        };
+        if !fits(a, from) || !fits(b, to) {
+            return false;
+        }
+        let width = primitive_width((tag >> 8) as u8) as usize;
+        let from = from as usize * width;
+        let to = to as usize * width;
+        let bytes = len as usize * width;
+        let start = a + ARRAY_HEADER_SIZE as usize + from;
+        let target = b + ARRAY_HEADER_SIZE as usize + to;
+        if len == 1 {
+            self.write(target, width, self.read(start, width));
+            return true;
+        }
+        self.copy_words(a, from, b, to, bytes, width);
+        true
+    }
+
+    // 源和目标均按 4 字节对齐，末尾不足一字的部分仍需保留相邻元素。
+    #[inline]
+    fn copy_aligned(&self, a: usize, from: usize, b: usize, to: usize, bytes: usize, width: usize) {
+        let start = a + ARRAY_HEADER_SIZE as usize + from;
+        let target = b + ARRAY_HEADER_SIZE as usize + to;
+        let end = bytes & !3;
+        if end == 4 {
+            self.word32(target)
+                .store(self.word32(start).load(Acquire), Release);
+        } else if end != 0 {
+            let src = &self.array_words32(a)[from / 4..(from + end) / 4];
+            let dst = &self.array_words32(b)[to / 4..(to + end) / 4];
+            for (x, y) in src.iter().zip(dst) {
+                y.store(x.load(Acquire), Release);
+            }
+        }
+        if end < bytes {
+            self.copy_segment(start + end, target + end, bytes - end, width, false, false);
+        }
+    }
+
+    #[inline]
+    fn copy_words(&self, a: usize, from: usize, b: usize, to: usize, bytes: usize, width: usize) {
+        if (from | to) & 3 == 0 {
+            self.copy_aligned(a, from, b, to, bytes, width);
+        } else {
+            self.copy_unaligned(a, from, b, to, bytes, width);
+        }
+    }
+
+    fn copy_unaligned(
+        &self,
+        a: usize,
+        from: usize,
+        b: usize,
+        to: usize,
+        bytes: usize,
+        width: usize,
+    ) {
+        let start = a + ARRAY_HEADER_SIZE as usize + from;
+        let target = b + ARRAY_HEADER_SIZE as usize + to;
+        let head = (to.wrapping_neg() & 3).min(bytes);
+        let end = head + ((bytes - head) & !3);
+        let shift = ((from + head) & 3) * 8;
+        if head == end {
+            self.copy_segment(start, target, bytes, width, false, false);
+            return;
+        }
+        if head != 0 {
+            self.copy_segment(start, target, head, width, false, false);
+        }
+        // 首部补齐后两端可能已经同时对齐，只有仍然错位时才要合并相邻字。
+        if shift == 0 {
+            self.copy_aligned(a, from + head, b, to + head, bytes - head, width);
+            return;
+        }
+        let src = &self.array_words32(a)[(from + head) / 4..(from + end).div_ceil(4)];
+        let dst = &self.array_words32(b)[(to + head) / 4..(to + end) / 4];
+        let mut low = src[0].load(Acquire);
+        for (x, y) in src[1..].iter().zip(dst) {
+            let high = x.load(Acquire);
+            y.store((low >> shift) | (high << (32 - shift)), Release);
+            low = high;
+        }
+        if end < bytes {
+            self.copy_segment(start + end, target + end, bytes - end, width, false, false);
+        }
+    }
+
     // 调用者已确认类型和范围。只有同一数组向右重叠时才需要倒序复制。
     pub(crate) fn copy_array(
         &self,
@@ -1192,11 +1389,11 @@ impl Heap {
             return;
         }
         let reverse = src == dst && src_pos < dst_pos && dst_pos < src_pos + len;
-        let header = self.header(src);
-        let refs = is_reference_array(header);
-        let width = array_width(header) as usize;
         let source = self.location(src);
         let target = self.location(dst);
+        let header = self.header_at(source);
+        let refs = is_reference_array(header);
+        let width = array_width(header) as usize;
         if (source | target) & SPLIT != 0 {
             // 仅在源或目的跨段时重新查表。逆向复制从最后一个字节开始。
             let span = |key, offset| {
@@ -1227,10 +1424,14 @@ impl Heap {
         let from = src_pos * width;
         let to = dst_pos * width;
         let bytes = len * width;
+        if !refs && width <= 4 && src != dst {
+            self.copy_words(source, from, target, to, bytes, width);
+            return;
+        }
         // 只合并两端对齐的完整字。零散的 byte/char 仍用原来的 CAS 保留相邻元素。
         if width <= 4 && from.is_multiple_of(4) && to.is_multiple_of(4) && bytes.is_multiple_of(4) {
-            let source = &self.array_words32(src)[from / 4..(from + bytes) / 4];
-            let target = &self.array_words32(dst)[to / 4..(to + bytes) / 4];
+            let source = &self.array_words32(source)[from / 4..(from + bytes) / 4];
+            let target = &self.array_words32(target)[to / 4..(to + bytes) / 4];
             let pairs = source.iter().zip(target);
             let copy = |(a, b): (&AtomicU32, &AtomicU32)| {
                 if refs {
@@ -1247,8 +1448,8 @@ impl Heap {
             return;
         }
         if width == 8 {
-            let a = self.address(src as usize) / 8 + 1 + src_pos;
-            let b = self.address(dst as usize) / 8 + 1 + dst_pos;
+            let a = source / 8 + 1 + src_pos;
+            let b = target / 8 + 1 + dst_pos;
             let source = &self.memory[a..a + len];
             let target = &self.memory[b..b + len];
             for i in 0..len {
@@ -1269,14 +1470,69 @@ impl Heap {
         );
     }
 
+    // Full GC 下，连续分配一个 String 和它的 char[]。只有两个编号和整段
+    // 空间都已在本线程手中时才提交，不补充 TLAB，也不触发 GC。
+    pub(crate) fn try_string_pair(
+        &mut self,
+        class: &Class,
+        value: u32,
+        units: &[u16],
+    ) -> Option<u32> {
+        let len = u32::try_from(units.len()).ok()?;
+        let bytes = usize::try_from(array_bytes(len, 2)).ok()?;
+        let total = bytes + instance_bytes(class) as usize;
+        if !class.wide_offsets.is_empty() {
+            return None;
+        }
+        debug_assert!(value.is_multiple_of(4) && value + 4 <= class.instance_size);
+        let (start, [array_id, id]) = self.try_local(total)?;
+        let object = start + bytes;
+        self.word32(start).store(5 << 8 | 1, Relaxed);
+        self.word32(start + 4).store(len, Relaxed);
+        self.write_chars(start, units);
+        self.word32(object)
+            .store(class_bits(class.id as u32), Relaxed);
+        self.word32(object + (OBJECT_HEADER_SIZE + value) as usize)
+            .store(array_id, Relaxed);
+        self.address_map[array_id as usize].store(start as u32 | PRESENT, Release);
+        self.address_map[id as usize].store(object as u32 | PRESENT, Release);
+        if self.roots.depth != 0 {
+            self.roots.temporary.extend([array_id, id]);
+        }
+        Some(id)
+    }
+
+    // 只用于初始化尚未交给 Java 的新 char[]。按原子字写入，奇数长度的末尾补零。
+    pub(crate) fn init_chars(&self, id: u32, units: &[u16]) -> Option<()> {
+        let chars = self.char_array(id)?;
+        if chars.start & SPLIT != 0 || units.len() > chars.len {
+            return None;
+        }
+        self.write_chars(chars.start, units);
+        Some(())
+    }
+
+    #[inline]
+    fn write_chars(&self, start: usize, units: &[u16]) {
+        let words = self.array_words32(start);
+        for (word, pair) in words.iter().zip(units.chunks_exact(2)) {
+            word.store(u32::from(pair[0]) | (u32::from(pair[1]) << 16), Relaxed);
+        }
+        if units.len() % 2 == 1 {
+            words[units.len() / 2].store(u32::from(units[units.len() - 1]), Relaxed);
+        }
+    }
+
     pub(crate) fn char_array(&self, id: u32) -> Option<Chars<'_>> {
-        if self.get_array_info(id) != (None, 5, 1) {
+        let start = self.location(id);
+        let header = start & !SPLIT;
+        if self.word32(header).load(Relaxed) != (5 << 8 | 1) {
             return None;
         }
         Some(Chars {
             heap: self,
-            start: self.location(id),
-            len: self.get_array_length(id) as usize,
+            start,
+            len: self.word32(header + 4).load(Relaxed) as usize,
         })
     }
 
@@ -1452,6 +1708,48 @@ impl Heap {
         *current
     }
 }
+// 只在当前指令内借用，不能跨越可能移动对象的分配和安全点。
+pub(crate) struct ArrayView<'a> {
+    heap: &'a Heap,
+    key: usize,
+    pub id: u32,
+    pub len: u32,
+    pub kind: u8,
+}
+
+impl ArrayView<'_> {
+    #[inline]
+    fn element(&self, index: usize) -> (usize, usize) {
+        assert!(index < self.len as usize);
+        let width = if self.kind == 12 {
+            4
+        } else {
+            primitive_width(self.kind) as usize
+        };
+        (
+            self.heap
+                .position(self.key, ARRAY_HEADER_SIZE as usize + index * width),
+            width,
+        )
+    }
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<u64> {
+        let (pos, width) = self.element(index);
+        let bits = self.heap.read(pos, width);
+        (self.kind != 12 || bits != 0).then_some(bits)
+    }
+    #[inline]
+    pub(crate) fn put(&self, index: usize, bits: u64) {
+        let (pos, width) = self.element(index);
+        if self.kind == 12 {
+            self.heap
+                .store_reference(self.heap.word32(pos), bits as u32);
+        } else {
+            self.heap.write(pos, width, bits);
+        }
+    }
+}
+
 // 只在当前指令内借用字符数组，不把可并发修改的数据暴露成普通字节切片。
 #[derive(Clone, Copy)]
 pub(crate) struct Chars<'a> {
@@ -1461,6 +1759,23 @@ pub(crate) struct Chars<'a> {
 }
 
 impl Chars<'_> {
+    // String 内的 UTF-16 可能包含孤立代理项，不经过 Rust String 转码。
+    pub(crate) fn copy_to(&self, dest: &mut [u16]) -> Option<()> {
+        if self.start & SPLIT != 0 || dest.len() != self.len {
+            return None;
+        }
+        let words = self.heap.array_words32(self.start);
+        for (word, pair) in words.iter().zip(dest.chunks_exact_mut(2)) {
+            let bits = word.load(Acquire);
+            pair[0] = bits as u16;
+            pair[1] = (bits >> 16) as u16;
+        }
+        if self.len % 2 == 1 {
+            dest[self.len - 1] = words[self.len / 2].load(Acquire) as u16;
+        }
+        Some(())
+    }
+
     pub fn get(self, index: usize) -> Option<u16> {
         (index < self.len).then(|| {
             self.heap
@@ -1495,6 +1810,75 @@ mod tests {
     #[test]
     fn array_copy_matches_copy_within_for_every_primitive_layout() {
         check_array_copies(&mut Heap::with_limit(4096));
+    }
+
+    #[test]
+    fn primitive_copies_preserve_both_edges() {
+        const N: u32 = 140;
+        let mut heap = Heap::with_limit(8192);
+        for atype in [4, 5, 6, 8, 9, 10] {
+            let src = heap.create_basic_array(atype, N, 1).unwrap() as u32;
+            let dst = heap.create_basic_array(atype, N, 1).unwrap() as u32;
+            let mask = if atype == 4 {
+                1
+            } else {
+                (1u64 << (8 * primitive_width(atype))) - 1
+            };
+            let value = |i: u32| (u64::from(i + 1) * 0x8172_6355) & mask;
+            for i in 0..N {
+                heap.put_basic_array_element(src, i as usize, value(i));
+            }
+            for from in 0..4 {
+                for to in 0..4 {
+                    for len in [0, 1, 2, 3, 4, 5, 7, 16, 17, 63, 64, 65, 129, 137] {
+                        for i in 0..N {
+                            heap.put_basic_array_element(dst, i as usize, mask);
+                        }
+                        assert!(heap.try_copy_primitive(src, from, dst, to, len));
+                        for i in 0..N {
+                            let expected = if (to..to + len).contains(&i) {
+                                value(i - to + from)
+                            } else {
+                                mask
+                            };
+                            assert_eq!(
+                                heap.get_basic_array_element(dst, i as usize).1,
+                                Some(expected),
+                                "type={atype} from={from} to={to} len={len} index={i}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_primitive_copies_leave_the_destination_untouched() {
+        let mut heap = Heap::with_limit(4096);
+        let src = heap.create_basic_array(5, 66, 1).unwrap() as u32;
+        let dst = heap.create_basic_array(5, 66, 1).unwrap() as u32;
+        let shorts = heap.create_basic_array(9, 66, 1).unwrap() as u32;
+        for i in 0..66 {
+            heap.put_basic_array_element(dst, i, i as u64 + 1);
+        }
+        assert!(heap.try_copy_primitive(src, 66, dst, 66, 0));
+        for (from, to, len) in [
+            (0, 0, 67),
+            (3, 0, 64),
+            (0, 3, 64),
+            (67, 0, 0),
+            (0, 67, 0),
+            (u32::MAX, 0, 2),
+            (0, u32::MAX, 2),
+        ] {
+            assert!(!heap.try_copy_primitive(src, from, dst, to, len));
+        }
+        assert!(!heap.try_copy_primitive(dst, 0, dst, 1, 16));
+        assert!(!heap.try_copy_primitive(shorts, 0, dst, 0, 16));
+        for i in 0..66 {
+            assert_eq!(heap.get_basic_array_element(dst, i).1, Some(i as u64 + 1));
+        }
     }
 
     #[test]
@@ -1587,6 +1971,37 @@ mod tests {
         for other in [bytes, matrix, object] {
             assert!(heap.char_array(other).is_none());
         }
+    }
+
+    #[test]
+    fn string_pair_needs_two_ids_and_space_in_the_current_tlab() {
+        let mut heap = Heap::with_limit(256 * 1024);
+        let mut string = Class::new();
+        string.instance_size = 8;
+        string.id = 7;
+        assert_eq!(heap.try_string_pair(&string, 0, &[1]), None);
+        heap.create_basic_array(5, 3, 1).unwrap();
+        let base = heap.roots.enter();
+        for units in [&[][..], &[0xd800], &[0, 0xffff], &[1, 2, 3]] {
+            let id = heap.try_string_pair(&string, 0, units).unwrap();
+            assert_eq!(heap.instance_class(id), Some(7));
+            let array = heap.raw_reference(id, 0).unwrap();
+            assert_eq!(
+                heap.char_array(array).unwrap().iter().collect::<Vec<_>>(),
+                units
+            );
+            assert_eq!(heap.get_field_i32(id, 4), 0);
+            assert!(heap.roots.temporary.ends_with(&[array, id]));
+        }
+        heap.roots.leave(base);
+        let cursor = heap.local.cursor;
+        let count = heap.local.count;
+        assert_eq!(heap.try_string_pair(&string, 0, &[0; 2048]), None);
+        assert_eq!(heap.local.count, count);
+        heap.local.count = 1;
+        assert_eq!(heap.try_string_pair(&string, 0, &[0]), None);
+        assert_eq!(heap.local.count, 1);
+        assert_eq!(heap.local.cursor, cursor);
     }
 
     #[test]

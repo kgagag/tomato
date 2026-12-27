@@ -22,7 +22,7 @@ Each `User` holds two `int` fields, one `long` and a reference to a shared strin
 
 Both versions could finish with `-Xmx512m`, so the table uses that limit. The measurements are medians of five runs per version, alternating release builds on macOS arm64 with the default interpreter and Full GC. Median process CPU time changed from 1.939 s to 1.962 s for this workload.
 
-Peak RSS includes memory outside the Java heap. The [address table](../src/runtime/heap/address_map.rs) now allocates pages on demand and uses 4 bytes per entry, down from 8. The [width bitmap](../src/memory/bitmap.rs) uses one bit per 8 bytes of heap, down from one byte.
+Peak RSS includes memory outside the Java heap. The [address table](../src/runtime/heap/address_map.rs) uses 4 bytes per entry and reserves a contiguous virtual address range of about half of `-Xmx`. The [width bitmap](../src/memory/bitmap.rs) uses one bit per 8 bytes of heap, down from one byte.
 
 Run the 32 MiB case from the project root. Change the limit to `-Xmx512m` to compare heap usage after Full GC with the table.
 
@@ -116,6 +116,8 @@ The [comparison script](../tests/benchmark/compare.py) runs the same Java 8 byte
 - The 10 [general cases](../tests/benchmark/Compare.java) cover arithmetic, calls, recursion, arrays, objects, strings, collections and [Gson parsing](../tests/benchmark/GsonBench.java).
 - The [string-key HashMap suite](../tests/benchmark/HashMapBench.java) measures 4,096 lookups, inserts with default or preset capacity, and replacements in separate batches. Keys have cached hashes and values are preboxed. Timing includes initial bucket allocation. Readback checks follow the timed section.
 - The [access benchmark](../tests/benchmark/AccessCost.java) compares local, field, getter and array reads, plus ordinary and `volatile` field updates. [Custom classes](../tests/benchmark/GenericBench.java) exercise linked lookups, buffer writes and interface calls.
+- Run `python3 -B tests/benchmark/compare.py --tiered --heap-paths` to measure [array operations](../tests/benchmark/HeapPaths.java) separately. Each batch runs 1,024 iterations of mixed array access, allocation and storage of `int[]` or `Object[]` arrays, or 65-byte copies. The benchmark verifies array contents after timing.
+- Run `python3 -B tests/benchmark/compare.py --tiered --byte-io` to measure [byte transfers](../tests/benchmark/ByteTransfers.java). Each task computes CRC32 over 65,537 bytes or writes that range to a temporary file and reads it back at a different offset. Timings include opening and closing the file. The benchmark does not force a disk flush, so file system caching affects the results.
 - The [collections suite](../tests/benchmark/CollectionsBench.java) covers 33 operations on 14 implementations. Each runs in a separate JVM with 4,096 preboxed integers. Inserts include resizing, half the set queries hit, and each queue batch includes 4,096 enqueues and 4,096 dequeues.
 
 For `ArrayList` alone, run `python3 -B tests/benchmark/compare.py --tiered --collections ArrayList`. The `TomatoJIT` and `TieredJIT` columns show the regular and tiered JITs. Multiply the reported milliseconds by 1,000 for microseconds. Raw samples go to `target/benchmark*-tiered.csv`. To compare builds, run each saved binary with `--tomato` and copy the CSV files after each run to avoid overwriting them. See [earlier benchmarks](#earlier-interpreter-benchmarks) for interpreter results.

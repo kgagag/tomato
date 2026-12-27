@@ -215,6 +215,98 @@ public final class GuardProbe {
         return total + one.value + two.value;
     }
 
+    static final class State {
+        int current;
+        void set(int x) { current = x; }
+        int get() { return current; }
+    }
+
+    // The read is eligible for forwarding only when the actual field addresses match.
+    static int transfer(State write, State read, int[] values, int limit) {
+        int sum = 0;
+        for (int i = 0; i < limit; i++) {
+            write.set(values[i]);
+            sum += read.get();
+        }
+        return sum;
+    }
+
+    // A failing bounds check after the store must see the latest value.
+    static int afterWrite(State state, int[] values, int[] more) {
+        int sum = 0;
+        for (int i = 0; i < values.length; i++) {
+            state.set(values[i]);
+            sum += state.get() + more[i];
+        }
+        return sum;
+    }
+
+    static final int OFFSET = Integer.parseInt("11");
+    interface Item { int get(); }
+    static final class Positive implements Item { public int get() { return 3; } }
+    static final class Negative implements Item { public int get() { return -5; } }
+
+    static int itemSum(Object[] items) {
+        int sum = 0;
+        for (int i = 0; i < items.length; i++) sum += ((Item) items[i]).get() + OFFSET;
+        return sum;
+    }
+
+    static long extremes(int i, int j, long a, long b) {
+        return Math.max(i, j) * 17L + Math.min(i, j) + Math.max(a, b) * 13 + Math.min(a, b);
+    }
+
+    static synchronized long forwarding() {
+        State a = new State(), b = new State();
+        b.set(41);
+        int[] values = new int[8201];
+        for (int i = 0; i < values.length; i++) values[i] = i - 9;
+        Object[] items = new Object[32];
+        for (int i = 0; i < items.length; i++) items[i] = new Positive();
+        long total = 0;
+        int[] small = {1, 7, -3, 5, 8, 0, 42, 19};
+        for (int i = 0; i < 1800; i++) {
+            total += transfer(a, a, values, 32);
+            total += afterWrite(a, small, small);
+            total += itemSum(items);
+            total += extremes(i, -i, -10000000000L + i, i);
+        }
+        total += extremes(Integer.MIN_VALUE, Integer.MAX_VALUE, Long.MAX_VALUE, Long.MIN_VALUE);
+        total += extremes(Integer.MAX_VALUE, Integer.MIN_VALUE, Long.MIN_VALUE, Long.MAX_VALUE);
+        if (transfer(a, b, values, 8201) != 41 * 8201 || a.get() != 8191)
+            throw new AssertionError("same offset, different receivers");
+        if (transfer(a, a, values, 8201) != (4100 - 9) * 8201 || a.get() != 8191)
+            throw new AssertionError("poll or re-entry lost field write");
+        if (transfer(null, null, null, 0) != 0) throw new AssertionError("zero-trip write");
+        try {
+            transfer(a, null, values, 2);
+            throw new AssertionError("missing null read");
+        } catch (NullPointerException expected) {
+            if (a.get() != -9) throw new AssertionError("lost store before null");
+        }
+        for (int n : new int[]{1, 17, 4095, 4096, 8199}) {
+            try {
+                afterWrite(a, values, new int[n]);
+                throw new AssertionError("missing bounds check");
+            } catch (ArrayIndexOutOfBoundsException expected) {
+                if (a.get() != n - 9) throw new AssertionError("lost store before bounds");
+            }
+        }
+        items[20] = new Negative();
+        if (itemSum(items) != 32 * 14 - 8) throw new AssertionError("interface dispatch");
+        items[20] = "bad";
+        try {
+            itemSum(items);
+            throw new AssertionError("missing interface cast");
+        } catch (ClassCastException expected) {}
+        items[20] = null;
+        try {
+            itemSum(items);
+            throw new AssertionError("missing null check after cast");
+        } catch (NullPointerException expected) {}
+        return total;
+    }
+
     public static synchronized void main(String[] args) {
         Counter one = new Counter(), two = new DoubleStep();
         Counter[] counters = {one, two, one, new Counter()};
@@ -247,5 +339,6 @@ public final class GuardProbe {
         System.out.println(a[0]);
         System.out.println(iterators());
         System.out.println(fastLoops());
+        System.out.println(forwarding());
     }
 }

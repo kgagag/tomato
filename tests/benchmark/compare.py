@@ -29,7 +29,8 @@ COLLECTIONS = {
 }
 
 
-def build(work, gson, generic=False, access=False, hashmap=False, collections=False):
+def build(work, gson, generic=False, access=False, hashmap=False, collections=False,
+          heap_paths=False, byte_io=False):
     sources = [HERE / "Benchmark.java", HERE / "Compare.java"]
     main = "Compare"
     if gson:
@@ -44,6 +45,12 @@ def build(work, gson, generic=False, access=False, hashmap=False, collections=Fa
     if hashmap:
         sources.append(HERE / "HashMapBench.java")
         main = "HashMapBench"
+    if heap_paths:
+        sources.append(HERE / "HeapPaths.java")
+        main = "HeapPaths"
+    if byte_io:
+        sources.append(HERE / "ByteTransfers.java")
+        main = "ByteTransfers"
     if collections:
         sources.append(HERE / "CollectionsBench.java")
         main = "CollectionsBench"
@@ -149,6 +156,10 @@ def main():
     scenario.add_argument("--generic", action="store_true", help="measure only user-defined Java classes")
     scenario.add_argument("--access", action="store_true", help="compare reads, ordinary and volatile field updates")
     scenario.add_argument("--hashmap", action="store_true", help="compare get, insertion, growth and replacement")
+    scenario.add_argument("--heap-paths", action="store_true",
+                          help="compare mixed array access, allocation and unaligned byte copies")
+    scenario.add_argument("--byte-io", action="store_true",
+                          help="compare CRC32 and temporary file round trips on unaligned byte buffers")
     scenario.add_argument("--collections", nargs="?", const="all", metavar="CLASS",
                           choices=["all", *COLLECTIONS],
                           help="benchmark all collections or one of " + ", ".join(COLLECTIONS))
@@ -162,7 +173,7 @@ def main():
     subprocess.run(["java", "-version"], check=True)
     with tempfile.TemporaryDirectory() as temp:
         jar = build(Path(temp), args.gson, args.generic, args.access, args.hashmap,
-                    collections=bool(args.collections))
+                    collections=bool(args.collections), heap_paths=args.heap_paths, byte_io=args.byte_io)
         if args.collections:
             groups = list(COLLECTIONS) if args.collections == "all" else [args.collections]
             cases = [f"{group}.{op}" for group in groups for op in COLLECTIONS[group].split()]
@@ -170,6 +181,11 @@ def main():
             if args.collections != "all":
                 report += "-" + args.collections
             run(jar, cases, tomato, args.jit, report, groups)
+        elif args.byte_io:
+            run(jar, ["crc", "file"], tomato, args.jit, "benchmark-byte-io", (Path(temp) / "bytes.bin",))
+        elif args.heap_paths:
+            run(jar, ["array_fields", "new_ints", "new_refs", "odd_copy"],
+                tomato, args.jit, "benchmark-heap-paths")
         elif args.hashmap:
             run(jar, ["get", "put_grow", "put_presized", "put_replace"], tomato, args.jit, "benchmark-hashmap")
         elif args.access:

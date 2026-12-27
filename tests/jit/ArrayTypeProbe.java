@@ -31,7 +31,83 @@ public final class ArrayTypeProbe {
         }
     }
 
+    static void putInts(Object[] dst, int n) { dst[0] = new int[n]; }
+    static void putParents(Object[] dst, int n) { dst[0] = new Parent[n]; }
+    static void putRows(Object[] dst, int n) { dst[0] = new int[n][]; }
+
+    static final class Buffers {
+        final boolean[] flags;
+        final byte[] data;
+        final float[] floats;
+        final long[] wide;
+        final double[] doubles;
+        final short[] shorts;
+        final char[] chars;
+        Buffers(int n) {
+            flags = new boolean[n];
+            data = new byte[n];
+            floats = new float[n];
+            wide = new long[n];
+            doubles = new double[n];
+            shorts = new short[n];
+            chars = new char[n];
+        }
+        int fill(int count) {
+            int sum = 0;
+            for (int i = 0; i < count; i++) {
+                flags[i] = (i & 1) == 0;
+                data[i] = (byte)(i + 126);
+                floats[i] = i + .5f;
+                wide[i] = (1L << 40) + i;
+                doubles[i] = wide[i] + floats[i];
+                shorts[i] = (short)(32767 + i);
+                chars[i] = (char)(65535 - i);
+                sum += (flags[i] ? data[i] : shorts[i]) + chars[i] + (int)(doubles[i] - wide[i]);
+            }
+            return sum;
+        }
+    }
+
+    static void heapPaths() {
+        int[][] ints = new int[1][];
+        int[][][] rows = new int[1][][];
+        Parent[][] types = new Parent[1][];
+        int hash = 1;
+        for (int i = 0; i < 1500; i++) {
+            int n = (i * 7) & 63;
+            putInts(ints, n);
+            putParents(types, n);
+            putRows(rows, n);
+            check(ints[0].length == n && types[0].length == n && rows[0].length == n);
+            if (n != 0) {
+                check(ints[0][n-1] == 0 && types[0][n-1] == null && rows[0][n-1] == null);
+                ints[0][n-1] = 77;
+                types[0][n-1] = new Parent();
+                rows[0][n-1] = ints[0];
+            }
+            hash = hash * 31 + new Buffers(n).fill(n);
+            if (i == 800) System.gc();
+        }
+        System.out.println(hash);
+        putParents(new Object[1][], 4);
+        try { putParents(new Late[1][], 4); throw new AssertionError(); }
+        catch (ArrayStoreException expected) {}
+        try { putInts(new long[1][], 4); throw new AssertionError(); }
+        catch (ArrayStoreException expected) {}
+        try { putRows(ints, 4); throw new AssertionError(); }
+        catch (ArrayStoreException expected) {}
+        try { putInts(null, -1); throw new AssertionError(); }
+        catch (NegativeArraySizeException expected) {}
+        try { putInts(new int[0][], -1); throw new AssertionError(); }
+        catch (NegativeArraySizeException expected) {}
+        Buffers b = new Buffers(9);
+        try { b.fill(10); throw new AssertionError(); }
+        catch (ArrayIndexOutOfBoundsException expected) {}
+        check(b.chars[8] == 65527 && b.flags[8]);
+    }
+
     public static synchronized void main(String[] args) {
+        heapPaths();
         Object[] objects = new Object[1];
         String[] strings = {"first"};
         int[][] ints = {{1}};

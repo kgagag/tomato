@@ -123,7 +123,7 @@ def main():
               f"{len(hits) + len(library) + len(generic) + len(heap)} compiled entries executed")
 
         subprocess.run(["jar", "cfe", jar, "SafepointProbe", *classes], cwd=temp, check=True)
-        for args in ((), ("direct",), ("nested",), ("osr",)):
+        for args in ((), ("direct",), ("nested",), ("osr",), ("arrays",)):
             expected = run("java", "-Xint", program_args=args).stdout
             for mode in (("-Xjit",), ("-Xjit-tiered", "-Xjit-sync"), ("-Xjit-tiered",)):
                 result = run(vm, *mode, "-Xjit-threshold=3", "-Xjit-stats", "-Xmx8m",

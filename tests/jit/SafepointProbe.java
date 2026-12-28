@@ -48,6 +48,23 @@ public final class SafepointProbe extends Thread {
         return data[0] == n && data[1] == 73;
     }
 
+    // Both arrays live only in this frame. Resumption must skip the destructive
+    // setup, reload their addresses and preserve the running total and index.
+    static boolean arrays(Gate g) {
+        int[] data = g.input;
+        g.input = null;
+        int[] counts = new int[2];
+        int n = 0;
+        long sum = 0;
+        while (n < 512 || g.running) {
+            int i = n & 1;
+            sum += data[i];
+            counts[i] = counts[i] + 1;
+            g.progress = ++n;
+        }
+        return sum == (n / 2) * 73L && counts[0] == n - n / 2 && counts[1] == n / 2;
+    }
+
     public void run() {
         gate.input = new int[] {0, 73};
         if (mode.equals("osr")) {
@@ -56,6 +73,14 @@ public final class SafepointProbe extends Thread {
         }
         boolean nested = mode.equals("nested");
         Gate warm = new Gate();
+        if (mode.equals("arrays")) {
+            for (int i = 0; i < 30; ++i) {
+                warm.input = new int[] {0, 73};
+                if (!arrays(warm)) throw new AssertionError("array warmup");
+            }
+            passed = arrays(gate);
+            return;
+        }
         for (int i = 0; i < 30; ++i) {
             warm.input = new int[] {0, 73};
             if ((nested ? outer(warm) : spin(warm)) != (nested ? 2 : 1)) return;
@@ -76,9 +101,9 @@ public final class SafepointProbe extends Thread {
                 }
                 System.gc();
                 boolean found = false;
-                for (StackTraceElement element : getStackTrace()) {
-                    if (element.getMethodName().equals(mode.equals("osr") ? "once" : "spin")) found = true;
-                }
+                String method = mode.equals("osr") ? "once" : mode.equals("arrays") ? "arrays" : "spin";
+                for (StackTraceElement element : getStackTrace())
+                    if (element.getMethodName().equals(method)) found = true;
                 if (!found) throw new AssertionError("missing compiled frame");
             }
         } finally {

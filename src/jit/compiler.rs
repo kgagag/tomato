@@ -84,6 +84,14 @@ impl Registers {
     fn all(&self) -> impl Iterator<Item = &Reg> {
         self.locals.iter().chain(&self.stack)
     }
+
+    fn keep_live(&mut self, live: liveness::Live) {
+        for (i, reg) in self.locals.iter_mut().enumerate() {
+            if !live.contains(i) {
+                reg.0 = Empty;
+            }
+        }
+    }
 }
 
 // 把寄存器中的原始位写回临时槽，浮点数不能做数值转换。
@@ -239,11 +247,7 @@ impl Output<'_> {
             let b = f.create_block();
             let mut params = r.clone();
             params.fuel = f.append_block_param(b, I32);
-            for (i, local) in params.locals.iter_mut().enumerate() {
-                if !live.contains(i) {
-                    local.0 = Empty;
-                }
-            }
+            params.keep_live(live);
             for Reg(k, v) in params.locals.iter_mut().chain(&mut params.stack) {
                 if !matches!(k, Empty | Tail) {
                     *v = f.append_block_param(b, k.ty());
@@ -1771,15 +1775,27 @@ fn emit_body(
     let can_resume = program.tiered && body.join.is_none() && out.recursive.is_none();
     let restart =
         |i: &Instruction| osr && matches!(i.op, 0xa7 | 0xc8) && i.dest == Some(body.start);
-    // 只有从原入口重新执行的 OSR 才能保留入口处提前计算的数组地址。
-    let has_resume = (can_resume
+    let call_resume = can_resume
         && instructions
             .iter()
-            .any(|i| matches!(i.op, 0xb6..=0xba | 0xc2 | 0xc3)))
+            .any(|i| matches!(i.op, 0xb6..=0xba | 0xc2 | 0xc3));
+    let has_resume = call_resume
         || (body.join.is_none() && instructions.iter().any(|i| backward(i) && !restart(i)));
+    // 暂停恢复时，只有无条件回到同一循环头的回跳才能共用数组检查。
+    let can_hoist = !has_resume
+        || (!osr
+            && !call_resume
+            && out.recursive.is_none()
+            && instructions
+                .iter()
+                .filter(|i| backward(i))
+                .all(|i| matches!(i.op, 0xa7 | 0xc8) && i.dest == loop_start));
+    let mut array_entry = None;
     let mut written = Vec::new();
     if !labels.is_empty() && (!has_resume || loop_body) {
         written = last_writes(&instructions, r.locals.len())?;
+    }
+    if !labels.is_empty() && !has_resume {
         fixed.extend(
             r.locals
                 .iter()
@@ -1803,12 +1819,21 @@ fn emit_body(
             out.scalars.closed = true;
             if live
                 && loop_body
-                && !has_resume
+                && can_hoist
                 && labels.first() == Some(&pc)
                 && out.labels.is_empty()
                 && instructions[pos..].iter().any(|i| i.dest == Some(pc))
             {
-                out.hoist_arrays(f, &r, &instructions[pos..], &written, &mut fixed);
+                let mut code = &instructions[pos..];
+                if has_resume {
+                    // 循环结束后才访问的数组不需要恢复入口。
+                    code = &code[..=code.iter().rposition(backward)?];
+                }
+                let lengths = r.loop_array_lengths(code, &written);
+                if has_resume && lengths.iter().any(Option::is_some) {
+                    array_entry = Some(out.loop_entry(f, &mut r, needed[pc - body.start])?);
+                }
+                out.hoist_arrays(f, &r, pc, lengths, &mut fixed);
             }
             if live {
                 let (next, args) = out.edge(f, pc, &r, needed[pc - body.start])?;
@@ -1820,7 +1845,7 @@ fn emit_body(
             f.switch_to_block(*b);
             r = params.clone();
             for &(slot, reg) in &fixed {
-                if !has_resume && r.locals[slot].0 == Ref {
+                if r.locals[slot].0 == Ref {
                     r.locals[slot] = reg;
                 }
             }
@@ -1831,7 +1856,8 @@ fn emit_body(
         }
         if backward(ins) {
             backedge |= ins.dest == Some(body.start);
-            out.loop_poll(f, &mut r, ins, restart(ins), needed[pc - body.start])?;
+            let entry = if restart(ins) { Some(0) } else { array_entry };
+            out.loop_poll(f, &mut r, ins, entry, needed[pc - body.start])?;
         }
         if op == 0xb6
             && out.optimized

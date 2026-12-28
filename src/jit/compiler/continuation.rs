@@ -50,8 +50,9 @@ impl Output<'_> {
         direct: bool,
     ) -> Option<()> {
         let kinds = result_types(class, ins, before)?;
+        let entry = self.reload(f, r, kinds.clone(), direct)?;
         self.returns.points.push(Point {
-            entry: self.returns.entries.len() as u32 + 1,
+            entry,
             pc: ins.pc,
             next: ins.pc
                 + match ins.op {
@@ -59,9 +60,21 @@ impl Output<'_> {
                     0xc2 | 0xc3 => 1,
                     _ => 3,
                 },
-            kinds: kinds.clone().into_boxed_slice(),
+            kinds: kinds.into_boxed_slice(),
         });
-        self.reload(f, r, kinds, direct)
+        Some(())
+    }
+
+    // 正常进入和暂停恢复先汇合，再读取数组头。普通回跳跳过这里。
+    pub(super) fn loop_entry(
+        &mut self,
+        f: &mut FunctionBuilder,
+        r: &mut Registers,
+        live: liveness::Live,
+    ) -> Option<u32> {
+        r.keep_live(live);
+        let kinds = r.all().map(|v| v.0).collect();
+        self.reload(f, r, kinds, true)
     }
 
     // 调用返回与 GC 恢复共用入口分派。入口只接收 Java 值，不携带回收前的堆地址。
@@ -71,7 +84,7 @@ impl Output<'_> {
         r: &mut Registers,
         kinds: Vec<Kind>,
         direct: bool,
-    ) -> Option<()> {
+    ) -> Option<u32> {
         let entry = f.create_block();
         let join = f.create_block();
         self.returns.entries.push(entry);
@@ -117,7 +130,7 @@ impl Output<'_> {
         r.stack = regs.split_off(r.locals.len());
         r.locals = regs;
         r.fuel = fuel;
-        Some(())
+        Some(self.returns.entries.len() as u32)
     }
 
     // 热路径只递减计数。没有暂停或升级请求时在机器码中重置计数，不写回 Java 帧。
@@ -126,7 +139,7 @@ impl Output<'_> {
         f: &mut FunctionBuilder,
         r: &mut Registers,
         ins: &Instruction,
-        restart: bool,
+        loop_entry: Option<u32>,
         live: liveness::Live,
     ) -> Option<()> {
         let check = f.create_block();
@@ -177,24 +190,18 @@ impl Output<'_> {
             f.ins().jump(pass, &[BlockArg::Value(budget)]);
         }
 
-        // OSR 无条件跳回入口时可直接重用原入口。内联帧仍由解释器逐层恢复。
+        // OSR 和有准备块的循环已有恢复入口。内联帧仍由解释器逐层恢复。
+        let reload = self.parents.is_empty() && loop_entry.is_none();
         let entry = if !self.parents.is_empty() {
             None
-        } else if restart {
-            Some(0)
         } else {
-            Some(self.returns.entries.len() as u32 + 1)
+            Some(loop_entry.unwrap_or(self.returns.entries.len() as u32 + 1))
         };
         f.switch_to_block(spill);
         f.set_cold_block(spill);
         r.fuel = left;
-        for (i, reg) in r.locals.iter_mut().enumerate() {
-            if !live.contains(i) {
-                reg.0 = Empty;
-            }
-        }
+        r.keep_live(live);
         self.spill(f, r, ins.pc, ResumeKind::Poll(entry));
-        let reload = entry.is_some_and(|id| id != 0);
         if let (true, Some((head, params))) = (reload, &header) {
             let block = f.create_block();
             self.returns.entries.push(block);

@@ -154,27 +154,23 @@ impl ArrayHeader {
     }
 }
 
-impl Output<'_> {
-    // 第一个循环只有一个入口，且循环内没有可以重新进入机器码的调用点。
-    // 只提前读不可变的数组头。空引用等情况从循环头解释，零次循环也不会提前抛错。
-    pub(super) fn hoist_arrays(
-        &mut self,
-        f: &mut FunctionBuilder,
-        r: &Registers,
+impl Registers {
+    // 只考虑循环中不再改写的局部变量。多个常量下标共用一次长度检查。
+    pub(super) fn loop_array_lengths(
+        &self,
         code: &[Instruction],
         written: &[Option<usize>],
-        fixed: &mut Vec<(usize, Reg)>,
-    ) {
-        // 同一数组取多个常量下标时，按最大的下标检查一次长度。
-        let mut lengths = vec![None; r.locals.len()];
+    ) -> Vec<Option<i32>> {
+        let mut lengths = vec![None; self.locals.len()];
         for (pos, ins) in code.iter().enumerate() {
             if !matches!(ins.op, 0x19 | 0x2a..=0x2d) {
                 continue;
             }
             let (_, slot) = local_slot(ins);
-            if written
-                .get(slot)
-                .is_none_or(|last| last.is_some_and(|pc| pc >= code[0].pc))
+            if self.get(slot, Ref).is_none()
+                || written
+                    .get(slot)
+                    .is_none_or(|last| last.is_some_and(|pc| pc >= code[0].pc))
             {
                 continue;
             }
@@ -190,6 +186,20 @@ impl Output<'_> {
             };
             lengths[slot] = lengths[slot].max(Some(required));
         }
+        lengths
+    }
+}
+
+impl Output<'_> {
+    // 只提前读不可变的数组头。空引用等情况从循环头解释，零次循环也不会提前抛错。
+    pub(super) fn hoist_arrays(
+        &mut self,
+        f: &mut FunctionBuilder,
+        r: &Registers,
+        pc: usize,
+        lengths: Vec<Option<i32>>,
+        fixed: &mut Vec<(usize, Reg)>,
+    ) {
         for (slot, length) in lengths.into_iter().enumerate() {
             let (Some(min_length), reg @ Reg(Ref, id)) = (length, r.locals[slot]) else {
                 continue;
@@ -208,7 +218,7 @@ impl Output<'_> {
                 );
                 ok = f.ins().band(ok, fits);
             }
-            self.checked(f, ok, fail, r, code[0].pc);
+            self.checked(f, ok, fail, r, pc);
             self.loop_arrays.insert(
                 id,
                 ArrayHeader {

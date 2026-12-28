@@ -138,7 +138,9 @@ For repeated [`ldc`](../src/interpreter/instructions/opcode_ldc.rs) instructions
 
 ### What do allocation and field instructions cache?
 
-The first time [`new`](../src/interpreter/instructions/opcode_new.rs) executes for `new User()`, it resolves the class, checks access, and saves the class index under the caller's constant pool entry. Every execution still checks initialization and allocates a distinct object.
+Consider `User user = new User();`. The first time the interpreter executes [`new`](../src/interpreter/instructions/opcode_new.rs), it resolves the class, checks access, and caches the class ID under the caller's constant pool entry. Even on a cache hit, the interpreter checks [class initialization](../src/classloader/class_loader.rs), allocates a new object on the [heap](../src/runtime/heap.rs), and pushes its 32-bit compressed reference onto the operand stack.
+
+The constructor has yet to run. [`dup`](../src/interpreter/instructions/opcode_dup.rs) copies the reference at the top of the stack. [`invokespecial`](../src/interpreter/instructions/opcode_invoke.rs) uses one copy to call `User()`. When the constructor returns normally, `astore` saves the remaining reference in the local variable `user`.
 
 If `a.age` and `b.age` use the same constant pool entry, the [instance field instructions](../src/interpreter/instructions/opcode_field.rs) resolve the field offset once. Each access uses its own reference and checks the receiver type, access rights, and restrictions on writing `final` fields.
 

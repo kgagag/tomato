@@ -141,7 +141,9 @@ JavaThread B → 栈 B、Vm B ─┘
 
 ### 重复执行 new 和字段指令会缓存什么？
 
-以 `new User()` 为例，[new 指令](../src/interpreter/instructions/opcode_new.rs) 第一次执行时解析类并检查访问权限，把类下标记在调用类的常量池下标对应的位置。后续每次仍会检查初始化状态、分配独立的对象。
+以 `User user = new User();` 为例，解释器第一次执行 [`new`](../src/interpreter/instructions/opcode_new.rs) 时会解析类、检查访问权限，并按调用方的常量池下标缓存解析出的类编号。即使命中缓存，解释器仍会检查[类的初始化状态](../src/classloader/class_loader.rs)，在[堆](../src/runtime/heap.rs)上分配一个新对象，再把它的 32 位压缩引用压入操作数栈。
+
+此时构造器还没执行。接下来的 [`dup`](../src/interpreter/instructions/opcode_dup.rs) 复制栈顶引用，[`invokespecial`](../src/interpreter/instructions/opcode_invoke.rs) 用其中一份调用 `User()`。构造器正常返回后，`astore` 把另一份引用存入局部变量 `user`。
 
 对 `a.age` 和 `b.age`，如果两条指令引用同一个常量池项，[实例字段指令](../src/interpreter/instructions/opcode_field.rs) 只需查一次字段偏移量。每次读写仍然使用各自的对象引用，检查接收者类型、访问权限和 `final` 写入限制。
 

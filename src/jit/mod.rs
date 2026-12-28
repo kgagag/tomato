@@ -61,16 +61,16 @@ impl SavedFrame {
     fn poll(
         &self,
         heap: &Heap,
-        stack: &[StackFrame],
+        stack: &mut [StackFrame],
         method: MethodIndex,
         direct: bool,
-        slots: &[u64],
+        slots: &mut [u64],
     ) {
         let refs = self.references(slots);
         let trace = (u64::from(method.class_id) << 32)
             | (u64::from(method.method_id) << 16)
             | self.instruction_pc as u16 as u64;
-        heap.roots.poll_with(
+        let moved = heap.roots.poll_slots(
             stack,
             Some(crate::memory::gc::CompiledFrame {
                 refs: &refs,
@@ -78,6 +78,15 @@ impl SavedFrame {
                 direct,
             }),
         );
+        if !moved.is_empty() {
+            for (kind, slot) in self.kinds.iter().zip(slots) {
+                if *kind == Kind::Ref {
+                    if let Some(&new) = moved.get(&(*slot as u32)) {
+                        *slot = u64::from(new);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -333,6 +342,7 @@ impl Metaspace {
     pub fn configure_jit(&mut self, options: &[String]) -> Result<(), String> {
         self.vm_options = options.to_vec();
         self.jit = None;
+        self.classes.branches = None;
         let tiered = options.iter().any(|s| s == "-Xjit-tiered");
         let startup = tiered || options.iter().any(|s| s == "-Xjit-startup");
         if options.iter().any(|s| s == "-Xint")
@@ -395,6 +405,9 @@ impl Metaspace {
             backend: compiler::Backend::new(startup, tiered)?,
             slots: [0; SLOTS + 1],
         }));
+        if tiered || !startup {
+            self.classes.branches = Some(profile::Branches::default());
+        }
         Ok(())
     }
 }
@@ -749,8 +762,6 @@ fn enter(
         context.safepoint = false;
         context.resume = *entry;
         context.memory = heap.jit_memory();
-        context.map = heap.address_map.jit_slots();
-        context.count = heap.address_map.len();
         context.epoch = heap.collection_count();
         resumed += 1;
     };
@@ -773,6 +784,7 @@ fn enter(
             space,
         );
     }
+    let frame = stack.last().unwrap();
     // 刚安装时的首次执行，以及原地回退，均不计为复用。
     let reused = !first
         && !matches!(&compiled.exits[exit as usize], Exit::Resume(frames, _)
@@ -863,7 +875,7 @@ fn enter(
                 call.resume(stack, space)?;
             }
             if context.safepoint {
-                heap.roots.poll(stack);
+                heap.roots.poll_slots(stack, None);
             }
             Ok(())
         }
@@ -1167,15 +1179,19 @@ mod tests {
         let old = heap.address(live);
         let marked = crate::memory::bitmap::Bitmap::new(heap.id_limit());
         marked.insert(live);
-        heap.compact(&marked, 1, &heap.fields.lock().unwrap());
+        let pins = crate::memory::bitmap::Bitmap::new(heap.id_limit());
+        let moved = heap.compact(&marked, &pins, &heap.fields.lock().unwrap());
+        let previous = live;
+        let live = moved.get(live as u32) as usize;
+        assert_eq!(live, dead);
         assert_ne!(heap.address(live), old);
         heap.put_basic_array_element(live as u32, 0, 456);
         assert_eq!(run(&mut heap, live), Some(456));
-        for id in [0, dead, u32::MAX as usize] {
+        for id in [0, previous, u32::MAX as usize] {
             assert_eq!(run(&mut heap, id), None);
         }
         let reused = heap.create_basic_array(5, 1, 1).unwrap();
-        assert_eq!(reused, dead);
+        assert_eq!(heap.address(reused), 16);
         assert_eq!(run(&mut heap, reused), None);
 
         // 同一份机器码先遇到未分配的页，再从新发布的第二页读值。

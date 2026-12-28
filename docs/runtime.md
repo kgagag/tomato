@@ -90,13 +90,13 @@ JavaThread B → 栈 B、Vm B ─┘
 以 `obj.value = 42` 为例，`putfield` 需要分别确定写入哪个对象，以及写入对象内的哪一个字段。
 
 ```text
-操作数栈中的对象 ID  →  address_map[id]  →  对象在堆中的起始位置
+操作数栈中的非空引用 ref  →  (ref - 1) × 8  →  对象在堆中的字节偏移
 常量池中的 Fieldref  →  类名、字段名、描述符  →  字段偏移量
 
 字段位置 = 对象起始位置 + 4 字节对象头 + 字段偏移量
 ```
 
-[堆](../src/runtime/heap.rs)按 8 字节对齐对象。普通对象头占 4 字节，高 20 位是类编号，低 12 位为 0。数组头占 8 字节，第一个字的低 12 位保存元素类型和维度，第二个字保存长度。引用数组把元素类编号放在高 20 位，尚未加载的元素类用专门的类型标记表示。
+[堆](../src/runtime/heap.rs)按 8 字节对齐。普通对象头占 4 字节，高 28 位是类编号，低 4 位为 0。数组头占 8 字节，第二个字保存长度。低 4 位沿用基本类型编号 4 到 11，12 表示一维引用数组，13 表示元素类未解析，14 表示多维数组。一维引用数组在高 28 位保存元素类编号，多维数组在这里保存共享布局的下标。同一种布局只登记一次元素类、基本类型和维度。
 
 以 `User { int age; int score; long balance; String name; }` 为例，类加载器把 `balance` 放到对齐的位置，字段的声明顺序和反射编号保持不变。[对应测试](../src/runtime/heap/access_tests.rs)还检查克隆和两种 GC 后的字段值。
 
@@ -106,9 +106,11 @@ JavaThread B → 栈 B、Vm B ─┘
 
 这个实例占 24 字节，字符串本身另计。只有一个 `long` 的对象仍会在头部后留 4 字节对齐空隙。
 
-- 引用 0 表示 `null`。[地址表](../src/runtime/heap/address_map.rs)按对象编号直接寻址，每项 4 字节，记录堆内偏移和标记。每 4096 个编号为一组按需发布。地址表在启动时连续预留约 `-Xmx` 一半的虚拟地址空间，实际驻留量取决于分配器和操作系统。GC 从类布局或数组长度计算分配大小。[宽度位图](../src/memory/bitmap.rs)每 8 字节堆空间用 1 位标记是否按 64 位访问。宽度位图按需分配数据页。两张表的空间都另计在 `-Xmx` 之外。
-- 每个线程用自己的分配区（TLAB）分配小对象，最大 16 KiB。补充分配区或批量领取对象编号时才锁住共享分配池。分配区预留的空间也算已使用。Full GC 压缩后旧分配区失效，并发 GC 保留工作线程仍在使用的分配区。
-- 解释器和反射通过[数组视图](../src/runtime/heap.rs)在单次操作中复用数组位置、类型和长度。文件、套接字和压缩模块通过[字节缓冲区接口](../src/runtime/heap/bytes.rs)成批读写连续的 `byte[]`，跨段数组逐元素访问。阻塞期间只保留独立缓冲区和对象编号，返回后重新查找数组。
+- 引用 0 表示 `null`。堆内偏移 0 编成 1，偏移 1000 编成 126。读取这个 `User` 的 `age` 时，先算出 `(126 - 1) × 8 = 1000`，再从 1004 读 4 字节。操作数栈中的引用、实例中的引用字段和引用数组元素均使用 32 位编码。
+- [对象起始位图](../src/runtime/heap/regions.rs)每 8 字节堆空间只用 1 位记录是否有已发布的对象头。每 1 MiB 分区登记是否可能有对象头，GC 可跳过未用分区和大数组内部。另有[宽度位图](../src/memory/bitmap.rs)、分段位图和 GC 辅助数据，均在 `-Xmx` 之外。
+- 身份哈希在首次使用时登记，Full GC 会更新其索引。对象移动后，`System.identityHashCode` 和默认 `Object.hashCode` 的结果保持不变。类自定义的 `hashCode` 仍由 Java 方法决定。
+- 每个线程用自己的分配区（TLAB）分配小对象，最大 16 KiB。补充分配区时才锁住共享分配池。分配区预留的空间也算已使用。Full GC 压缩后旧分配区失效，并发 GC 保留工作线程仍在使用的分配区。
+- 解释器和反射通过[数组视图](../src/runtime/heap.rs)在单次操作中复用数组位置、类型和长度。文件、套接字和压缩模块通过[字节缓冲区接口](../src/runtime/heap/bytes.rs)成批读写连续的 `byte[]`，跨段数组逐元素访问。阻塞期间只保留独立缓冲区和固定引用，返回后重新查找数组。
 - 解释器和 JIT 都按对齐后的宽度进行原子读写。`int` 和引用占 32 位，`long` 和 `double` 占 64 位。更新较窄的值时用 CAS 保留相邻字段。Java 里的 `i++` 仍分成读、加、写三步，多线程共享计数器需要自己同步。
 - [类加载器](../src/classloader/class_loader.rs) 从父类的 `instance_size` 开始为子类分配字段偏移，保留父类私有字段的空间。静态字段的值保存在类元数据中。
 - [元空间](../src/runtime/metaspace.rs) 从 `Fieldref` 指定的类开始，沿继承链匹配字段名和描述符。可以用 [FieldHidingTest](../jre/src/tomato/test/FieldHidingTest.java) 和 [FieldDescriptorTest](../jre/src/tomato/test/FieldDescriptorTest.java) 分别观察同名字段和同名异型字段的行为。
@@ -141,7 +143,7 @@ JavaThread B → 栈 B、Vm B ─┘
 
 以 `new User()` 为例，[new 指令](../src/interpreter/instructions/opcode_new.rs) 第一次执行时解析类并检查访问权限，把类下标记在调用类的常量池下标对应的位置。后续每次仍会检查初始化状态、分配独立的对象。
 
-对 `a.age` 和 `b.age`，如果两条指令引用同一个常量池项，[实例字段指令](../src/interpreter/instructions/opcode_field.rs) 只需查一次字段偏移量。每次读写仍然使用各自的对象 ID，检查接收者类型、访问权限和 `final` 写入限制。
+对 `a.age` 和 `b.age`，如果两条指令引用同一个常量池项，[实例字段指令](../src/interpreter/instructions/opcode_field.rs) 只需查一次字段偏移量。每次读写仍然使用各自的对象引用，检查接收者类型、访问权限和 `final` 写入限制。
 
 假如 `Child.count` 继承自 `Parent`，[静态字段指令](../src/interpreter/instructions/opcode_static.rs) 会缓存 `Parent` 的类下标和字段名。`getstatic` 每次都读取当前值，`putstatic` 每次都检查 `final` 写入权限。类初始化失败后，再次命中缓存也会抛出 `NoClassDefFoundError`。
 
@@ -208,7 +210,7 @@ python3 -B tests/thread_demos.py
 
 [OddEvenPrinter](../jre/src/tomato/test/OddEvenPrinter.java) 用两个 Runnable 交替打印 1 到 100。[差分脚本](../tests/thread_demos.py) 分别运行 7 个 demo，比较 OpenJDK 和 Tomato 的输出。每个进程默认限时 10 秒，可通过 `--timeout` 调整。
 
-[线程表和监视器](../src/runtime/threads.rs) 按 Java 对象 ID 维护状态。同步方法退出时释放锁，异常导致栈帧弹出时也一样。线程争用某把对象锁时会标记这把锁。释放无人争用的锁时，解释器跳过共享条件变量的广播。下面几种调用在普通 Java 方法中对锁的影响不同。
+[线程表和监视器](../src/runtime/threads.rs) 按固定的 Java 对象引用 维护状态。同步方法退出时释放锁，异常导致栈帧弹出时也一样。线程争用某把对象锁时会标记这把锁。释放无人争用的锁时，解释器跳过共享条件变量的广播。下面几种调用在普通 Java 方法中对锁的影响不同。
 
 | 调用 | 对锁和线程的影响 |
 | --- | --- |
@@ -276,7 +278,7 @@ OpenJDK 17 和 Tomato 各运行两次同一份 [Java 客户端](../tests/https/H
 
 ## Full GC
 
-默认模式 `-Xgc:full` 使用独立线程执行 **Stop the World（STW）全堆标记与压缩**。默认 Java 堆上限为 4 MiB。`-Xmx` 接受字节数或带 `k`、`m`、`g` 的整数，后缀不区分大小写。堆地址为 32 位，上限必须小于 4 GiB。这个限制只适用于 Java 堆，Rust 侧的元空间、线程栈和 GC 辅助数据另占内存。
+默认模式 `-Xgc:full` 使用独立线程执行 **Stop the World（STW）全堆标记与压缩**。默认 Java 堆上限为 4 MiB。`-Xmx` 接受字节数或带 `k`、`m`、`g` 的整数，后缀不区分大小写。64 位宿主上可指定 `-Xmx32g`。引用 0 留给空值，最大可用容量为 32 GiB 减 8 字节。这个限制只适用于 Java 堆，Rust 侧的元空间、线程栈和 GC 辅助数据另占内存。
 
 ```sh
 cargo run --locked -- -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
@@ -297,7 +299,17 @@ cargo run --locked -- -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
 3. **等待安全点**。解释器每隔 256 条字节码在[安全点](../src/interpreter/instructions/op_code.rs)检查暂停请求。[JIT 循环](jit.md#循环遇到-gc-怎么办)定期检查请求，收到请求后按槽位映射提交引用，或先恢复多层 Java 栈帧。运行中的工作线程全部暂停后，GC 线程汇总各线程登记的引用、静态字段和其他根。
 4. **广度优先标记**。[收集器](../src/memory/gc.rs)把 GC Roots 中的引用加入队列，出队时沿实例引用字段和数组中的引用查找下一层对象。每个对象首次入队时就标记，因此循环引用不会导致重复遍历。
 5. **处理特殊引用**。显式 GC 保留软引用的目标，堆满或分配失败时按弱引用处理。先清除符合条件的弱引用，再保留所有等待终结的对象并遍历其引用图，最后处理虚引用。通过 `discovered` 将需要通知的引用连成链表，交给 Java 8 的 `Reference.pending`。两种收集器共用这段[引用处理代码](../src/memory/gc.rs)。JDK 的 `Finalizer` 线程执行回调后清空终结引用。若回调复活对象，新建立的强引用会使对象继续存活，系统不会再次为它登记终结方法。
-6. **压缩与恢复**。收集器按地址顺序把存活对象移到堆前部，更新 `address_map`，保留对象 ID，清零腾出的空间，让旧分配区失效并恢复执行。回收后仍放不下的分配会抛出 `OutOfMemoryError`。单个对象超过整个堆容量时直接抛出同一类型的异常。虚拟机启动时会预留一个异常实例，以便堆耗尽时仍能抛出异常。
+6. **压缩与恢复**。[收集器](../src/runtime/heap/compact.rs)按 1 MiB 分区临时记录搬迁距离发生变化的位置，用起始位图和标记位图筛出存活对象，按地址顺序修正实例字段、数组元素并前移对象。只有能放入固定对象之间的最大空洞时才查空闲表。有对象搬迁时，静态字段、字符串池和可写栈快照也随之更新。所有存活对象都留在原位时，跳过引用修正和复制。两种情况都清零空闲区间并清除旧的宽度标记。线程恢复时把新引用写回 Java 栈和 JIT 引用槽，整数值不会被改写。回收后放不下的分配会抛出 `OutOfMemoryError`。
+
+在 Native 或分配操作中途，Rust 代码可能还持有引用副本。这些临时根、阻塞线程借出的栈引用、类镜像、活线程、使用中的锁和关联宿主资源的对象会固定位置。压缩可以利用固定对象之间的空洞，但不能保证总空闲量等于最大连续空间。常规 `System.gc()` 和解释器、JIT 安全点可以改写当前 Java 栈。
+
+[搬迁测试](../tests/jit/RelocationProbe.java)覆盖循环引用、哈希表、监视器和数组克隆。以下可选测试需要 64 位宿主和足够的虚拟地址空间，只触碰大数组中的少量页面。
+
+```sh
+cargo test --locked --lib high_address_relocation -- --ignored
+python3 tests/jit.py --tomato target/release/tomato --large-heap
+python3 tests/jit.py --tomato target/release/tomato --large-heap --concurrent-gc
+```
 
 恢复执行后，JDK 的 `ReferenceHandler` 线程负责把引用送入 `ReferenceQueue` 或调用 `Cleaner.clean()`。若处理线程正持有 `Reference.lock` 或上一批还未取完，[线程表](../src/runtime/threads.rs)会暂存新的链头并将它们作为 GC 根。直接缓冲区的释放由 JDK 的清理回调完成。直接内存限额与 Java 堆上限取相同数值，分别计量。直接通过 `Unsafe.allocateMemory` 分配的内存仍需调用方负责释放。
 
@@ -335,7 +347,7 @@ cargo run --locked -- -Xmx256k tomato/test/FullGcRecoveryTest
 
 [分配器](../src/runtime/heap.rs)优先使用单个连续块。[空闲表](../src/memory/free_list.rs)按地址合并相邻块，按大小查找可用块。当空闲总量够、最大单块不够时，先按总字节数预留，再从多个块取得空间。比如两个 32 字节的空洞可以装下一个 48 字节对象，剩余 16 字节仍可分配。
 
-连续对象仍按偏移访问。跨块对象在地址表中设置最低位，并单独保存逻辑偏移到物理地址的映射。分段边界按 8 字节对齐，单次字段读写不会跨段。JIT 遇到不能按连续地址访问的对象时，会将相关指令交回解释器。空洞可复用，物理地址仍然分散，8 字节对齐、线程预留和段表都有成本。
+连续对象仍按偏移访问。跨块对象在单独的位图中登记，并单独保存逻辑偏移到物理地址的映射。分段边界按 8 字节对齐，单次字段读写不会跨段。JIT 遇到不能按连续地址访问的对象时，会将相关指令交回解释器。空洞可复用，物理地址仍然分散，8 字节对齐、线程预留和段表都有成本。
 
 `System.gc()` 会等待从请求后开始的一轮回收。缺少空间的分配线程可以等待预留块，仍无法分配时抛出 `OutOfMemoryError`。其他线程继续运行。线程转储仍使用原有的全局安全点。
 

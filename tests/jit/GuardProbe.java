@@ -307,6 +307,70 @@ public final class GuardProbe {
         return total;
     }
 
+    // Both accumulators depend on the preceding iteration, including at a slow exit.
+    static int fold(String[] words, int count) {
+        int a = 3, b = 7;
+        try {
+            for (int i = 0; i < count; i++) {
+                int next = a * 31 + words[i].hashCode();
+                a = b;
+                b = next;
+            }
+        } catch (NullPointerException expected) {
+            return a - b;
+        } catch (ArrayIndexOutOfBoundsException expected) {
+            return b - a;
+        }
+        return a ^ b;
+    }
+
+    // The longer branch is hot at compile time. Later it disappears for part or all of a call.
+    static int selected(int[] ids, int[] prices) {
+        int sum = 0;
+        for (int id : ids) {
+            if (id > 0) sum += 3 * prices[id] + id;
+        }
+        return sum;
+    }
+
+    static synchronized long changingBranches() {
+        int[] ids = new int[8195];
+        int[] prices = {0, 11, 23};
+        long total = 0;
+        for (int i = 0; i < ids.length; i++) ids[i] = 1 + (i & 1);
+        for (int i = 0; i < 500; i++) total += selected(ids, prices);
+        total += selected(new int[ids.length], null);
+        for (int i = 0; i < ids.length; i++) {
+            if (i % 97 < 32) ids[i] = 0;
+        }
+        total += selected(ids, prices);
+        ids[4096] = prices.length;
+        try {
+            selected(ids, prices);
+            throw new AssertionError("missing bounds check after branch change");
+        } catch (ArrayIndexOutOfBoundsException expected) {}
+        ids[4096] = 2;
+        return total + selected(ids, prices);
+    }
+
+    static synchronized long arrayLoops() {
+        String[] words = new String[8195];
+        for (int i = 0; i < words.length; i++) words[i] = (i & 1) == 0 ? "red" : "green";
+        long total = fold(null, 0);
+        for (int i = 0; i < 1000; i++) total += fold(words, 31);
+        System.gc();
+        for (int i : new int[]{0, 1, 2, 3, 4, 4094, 4095, 4096, 4097, 8193, 8194}) {
+            String saved = words[i];
+            total += fold(words, i);
+            words[i] = "\0"; // non-empty string with a zero hash, forcing the character loop
+            total += fold(words, i + 1);
+            words[i] = null;
+            total += fold(words, words.length);
+            words[i] = saved;
+        }
+        return total + fold(words, words.length + 1);
+    }
+
     public static synchronized void main(String[] args) {
         Counter one = new Counter(), two = new DoubleStep();
         Counter[] counters = {one, two, one, new Counter()};
@@ -340,5 +404,7 @@ public final class GuardProbe {
         System.out.println(iterators());
         System.out.println(fastLoops());
         System.out.println(forwarding());
+        System.out.println(arrayLoops());
+        System.out.println(changingBranches());
     }
 }

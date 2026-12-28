@@ -1,27 +1,39 @@
 use super::*;
-use crate::common::value::StackFrameValue::{Int, Long};
+use crate::common::value::StackFrameValue::{Int, Long, Reference};
 use crate::native::native_unsafe::atomic_write;
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
+
+#[test]
+fn outer_array_tags_require_exact_registered_component_and_rank() {
+    let mut heap = Heap::with_limit(512);
+    assert_eq!(heap.outer_array_tag(7, 12, 1), None);
+    let refs = heap.create_reference_array(7, 1, 2, 12).unwrap() as u32;
+    let ints = heap.create_reference_array(0, 1, 2, 10).unwrap() as u32;
+    let deeper = heap.create_reference_array(7, 1, 3, 12).unwrap() as u32;
+    assert_eq!(heap.outer_array_tag(7, 12, 1), Some(heap.header(refs)));
+    assert_eq!(heap.outer_array_tag(7, 12, 2), Some(heap.header(deeper)));
+    assert_eq!(heap.outer_array_tag(0, 10, 1), Some(heap.header(ints)));
+    assert_eq!(heap.outer_array_tag(0, 11, 1), None);
+    assert_eq!(heap.outer_array_tag(8, 12, 1), None);
+    assert_eq!(heap.outer_array_tag(UNRESOLVED_COMPONENT, 12, 1), None);
+    assert_eq!(heap.outer_array_tag(7, 12, 255), None);
+}
 
 #[test]
 fn publication_exposes_initialized_header_and_array_layout() {
     let mut writer = Heap::with_limit(512);
     let reader = writer.fork();
     let start = Barrier::new(2);
-    // 读线程只通过地址表发现新对象，不能依赖发送 ID 的锁来同步初始化。
+    // 读线程只通过起始位图发现新对象，不能依赖发送 ID 的锁来同步初始化。
     std::thread::scope(|scope| {
         let ready = &start;
         scope.spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
             ready.wait();
             loop {
-                for id in 1..reader.address_map.len() {
-                    if reader
-                        .address_map
-                        .get(id)
-                        .is_none_or(|slot| slot.load(Acquire) == 0)
-                    {
+                for id in 1..reader.reference_limit() {
+                    if !reader.is_published(id as u32) {
                         continue;
                     }
                     let id = id as u32;
@@ -62,7 +74,7 @@ fn reclaimed_word_can_change_width_in_both_collectors() {
                 heap.put_basic_array_element(id as u32, i, u64::MAX);
             }
             heap.standalone().collect().unwrap();
-            assert_eq!(heap.address_map[id].load(Acquire), 0);
+            assert!(!heap.is_published(id as u32));
             assert!(!heap.wide.contains(0) && !heap.wide.contains(1));
         }
     }
@@ -146,6 +158,7 @@ fn user_fields_fill_three_words_and_survive_clone_and_gc() {
         heap.put_field_i64(user, balance, i64::MIN);
         heap.put_field_reference(user, name, string);
         let copy = heap.clone_instance(user, &class).unwrap() as u32;
+        let hash = heap.identity_hash(string);
         heap.roots.temporary.push(copy);
         heap.standalone().collect().unwrap();
         assert_eq!(heap.capacity() - heap.free_bytes(), 24 + 8);
@@ -153,8 +166,10 @@ fn user_fields_fill_three_words_and_survive_clone_and_gc() {
         assert_eq!(heap.get_field_i32(copy, age), -1);
         assert_eq!(heap.get_field_i32(copy, score), 100);
         assert_eq!(heap.get_field_i64(copy, balance), i64::MIN);
-        assert_eq!(heap.get_field_ptr(copy, name), Some(string));
-        assert_eq!(heap.instance_class(string), Some(0));
+        let moved = heap.get_field_ptr(copy, name).unwrap();
+        assert_eq!(moved, if concurrent { string } else { user });
+        assert_eq!(heap.identity_hash(moved), hash);
+        assert_eq!(heap.instance_class(moved), Some(0));
     }
 }
 
@@ -179,28 +194,213 @@ fn packed_array_header_preserves_all_class_ids_and_dimensions() {
 }
 
 #[test]
-fn address_pages_grow_only_when_needed_and_ids_keep_working_after_gc() {
+fn starts_across_bitmap_pages_and_pinned_references_survive_gc() {
     for concurrent in [false, true] {
         let mut heap = Heap::with_limit(PAGE_SIZE * 32);
         if concurrent {
             heap.enable_concurrent_gc().unwrap();
         }
-        assert!(heap.address_map.get(1).is_none());
+        assert!(!heap.is_published(1));
         let first = heap.create_basic_array(10, 1, 1).unwrap();
         assert_eq!(heap.address(first), 0);
-        assert!(heap.address_map.get(PAGE_SIZE).is_none());
+        assert!(!heap.is_published(PAGE_SIZE as u32));
         heap.roots.temporary.push(first as u32);
         for _ in 2..PAGE_SIZE {
             heap.create_basic_array(8, 0, 1).unwrap();
         }
         let last = heap.create_basic_array(10, 1, 1).unwrap();
-        assert_eq!(last, PAGE_SIZE);
+        assert_eq!(last, PAGE_SIZE + 1);
         heap.put_basic_array_element(last as u32, 0, 42);
         heap.roots.temporary.push(last as u32);
         heap.standalone().collect().unwrap();
         assert_eq!(heap.live_ids(), [first as u32, last as u32]);
         assert_eq!(heap.get_basic_array_element(last as u32, 0).1, Some(42));
         assert_eq!(heap.address(first), 0);
-        assert!(heap.address_map.get(2 * PAGE_SIZE).is_none());
+        assert!(!heap.is_published(2 * PAGE_SIZE as u32));
     }
+}
+
+#[test]
+fn compressed_reference_uses_all_32_bits_and_reserves_null() {
+    for n in [1, 2, (1 << 29) + 1, 1 << 31, u32::MAX] {
+        let start = decode(n);
+        assert_eq!(encode(start), n);
+        assert_eq!(start, (n as usize - 1) * 8);
+    }
+    assert_eq!(decode(u32::MAX) + 8, MAX_HEAP - 8);
+}
+
+#[test]
+fn stack_rewrite_preserves_aliases_numbers_and_moved_hashes_across_regions() {
+    let mut heap = Heap::with_limit(regions::REGION * 3);
+    let space = Metaspace::create();
+    let mut stack = [StackFrame::new(
+        0,
+        2,
+        3,
+        vec![],
+        "probe".into(),
+        "()V".into(),
+        "Test".into(),
+    )];
+    heap.create_basic_array(8, regions::REGION as u32, 1)
+        .unwrap();
+    let src = heap.create_reference_array(0, 2, 1, 12).unwrap() as u32;
+    let leaf = heap.create_basic_array(11, 2, 1).unwrap() as u32;
+    heap.put_array_element(leaf, 1, 0x1234_5678_9abc_def0);
+    heap.put_reference_array_element(src, 0, src.into());
+    heap.put_reference_array_element(src, 1, leaf.into());
+    let hash = heap.identity_hash(leaf);
+    stack[0].op_stack.push(Reference(src));
+    stack[0].local = vec![Reference(src), Int(src as i32), Reference(leaf)];
+    heap.collect_stack(&mut stack, &space).unwrap();
+    let Reference(moved) = stack[0].op_stack[0] else {
+        panic!()
+    };
+    assert_ne!(src, moved);
+    assert_eq!(heap.address(moved as usize), 0);
+    let next = heap.get_reference_array_element(moved, 1).unwrap() as u32;
+    assert_eq!(
+        stack[0].local,
+        [Reference(moved), Int(src as i32), Reference(next)]
+    );
+    assert_eq!(
+        heap.get_reference_array_element(moved, 0),
+        Some(moved.into())
+    );
+    assert_eq!(heap.identity_hash(next), hash);
+    assert_eq!(
+        heap.get_array_element(next, 1).1,
+        Some(0x1234_5678_9abc_def0)
+    );
+    assert!(!heap.is_published(src));
+}
+
+#[test]
+fn fill_holes_before_pinned_roots_and_reuse_the_relocated_space() {
+    let mut heap = Heap::with_limit(128);
+    let dead = heap.create_basic_array(10, 2, 1).unwrap() as u32;
+    let fixed = heap.create_reference_array(0, 1, 1, 12).unwrap() as u32;
+    let child = heap.create_basic_array(10, 2, 1).unwrap() as u32;
+    heap.put_basic_array_element(child, 0, 73);
+    heap.put_reference_array_element(fixed, 0, child.into());
+    heap.roots.temporary.push(fixed);
+    heap.standalone().collect().unwrap();
+    assert_eq!(
+        heap.get_reference_array_element(fixed, 0),
+        Some(dead.into())
+    );
+    assert_eq!(heap.get_basic_array_element(dead, 0).1, Some(73));
+    assert!(!heap.is_published(child));
+    assert_eq!(heap.pool.lock().unwrap().blocks.largest(), 96);
+}
+
+#[test]
+fn small_hole_skips_large_array_then_fits_a_later_child() {
+    let mut heap = Heap::with_limit(256);
+    let hole = heap.create_basic_array(10, 2, 1).unwrap() as u32;
+    let root = heap.create_reference_array(0, 2, 2, 10).unwrap() as u32;
+    let large = heap.create_basic_array(10, 8, 1).unwrap() as u32;
+    let small = heap.create_basic_array(10, 2, 1).unwrap() as u32;
+    heap.put_basic_array_element(large, 7, 17);
+    heap.put_basic_array_element(small, 0, 23);
+    heap.put_reference_array_element(root, 0, large.into());
+    heap.put_reference_array_element(root, 1, small.into());
+    heap.roots.temporary.push(root);
+    // 第一次把小数组移进洞中，第二次原地保留，且必须清理刚分配的死对象。
+    for _ in 0..2 {
+        let dead = heap.create_basic_array(11, 1, 1).unwrap() as u32;
+        heap.standalone().collect().unwrap();
+        assert!(!heap.is_published(dead));
+        assert_eq!(
+            heap.get_reference_array_element(root, 0),
+            Some(large.into())
+        );
+        assert_eq!(heap.get_reference_array_element(root, 1), Some(hole.into()));
+        assert_eq!(heap.get_basic_array_element(large, 7).1, Some(17));
+        assert_eq!(heap.get_basic_array_element(hole, 0).1, Some(23));
+    }
+}
+
+#[test]
+fn reclaimed_span_between_pins_is_zeroed_without_disturbing_either_neighbor() {
+    let mut heap = Heap::with_limit(2048);
+    let left = heap.create_basic_array(11, 1, 1).unwrap() as u32;
+    let dead = heap.create_basic_array(11, 96, 1).unwrap() as u32;
+    let right = heap.create_basic_array(11, 1, 1).unwrap() as u32;
+    heap.put_basic_array_element(left, 0, 123);
+    heap.put_basic_array_element(right, 0, 456);
+    for i in 0..96 {
+        heap.put_basic_array_element(dead, i, u64::MAX);
+    }
+    heap.roots.temporary.extend([left, right]);
+    heap.standalone().collect().unwrap();
+    assert_eq!(heap.live_ids(), [left, right]);
+    let ints = heap.create_basic_array(10, 192, 1).unwrap() as u32;
+    assert_eq!(ints, dead);
+    for i in 0..192 {
+        assert_eq!(heap.get_basic_array_element(ints, i).1, Some(0));
+    }
+    assert_eq!(heap.get_basic_array_element(left, 0).1, Some(123));
+    assert_eq!(heap.get_basic_array_element(right, 0).1, Some(456));
+}
+
+#[test]
+#[ignore = "requires 32 GiB of virtual address space"]
+fn high_address_relocation_and_wide_unsafe_offsets() {
+    let mut heap = Heap::with_limit(MAX_HEAP);
+    let space = Metaspace::create();
+    let mut stack = [StackFrame::new(
+        0,
+        2,
+        1,
+        vec![],
+        "high".into(),
+        "()V".into(),
+        "Test".into(),
+    )];
+    // 给分配器只留最后一个槽，直接验证 u32::MAX。无需写满前面的 32 GiB。
+    {
+        let mut pool = heap.pool.lock().unwrap();
+        pool.blocks = FreeList::default();
+        pool.blocks.release(heap.capacity() - 8, 8);
+    }
+    let end = heap.create_basic_array(8, 0, 1).unwrap() as u32;
+    assert_eq!(end, u32::MAX);
+    assert_eq!(heap.address(end as usize), MAX_HEAP - 16);
+    let hash = heap.identity_hash(end);
+    stack[0].op_stack.push(Reference(end));
+    heap.collect_stack(&mut stack, &space).unwrap();
+    assert_eq!(stack[0].op_stack, [Reference(1)]);
+    assert_eq!(heap.identity_hash(1), hash);
+    assert!(!heap.is_published(end));
+
+    let index = 1 << 30;
+    let a = heap.create_basic_array(10, index + 1, 1).unwrap() as u32;
+    let offset = (1u64 << 32) + u64::from(ARRAY_HEADER_SIZE);
+    assert_eq!(
+        atomic_write(
+            &mut heap,
+            &space,
+            a,
+            offset,
+            "compareAndSwapInt",
+            Some(Int(0)),
+            Int(43)
+        )
+        .unwrap(),
+        Some(true)
+    );
+    assert_eq!(heap.get_basic_array_element(a, index as usize).1, Some(43));
+    assert_eq!(heap.get_basic_array_element(a, 0).1, Some(0));
+    assert!(atomic_write(
+        &mut heap,
+        &space,
+        a,
+        offset + 4,
+        "compareAndSwapInt",
+        Some(Int(0)),
+        Int(1)
+    )
+    .is_err());
 }

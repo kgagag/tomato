@@ -90,13 +90,13 @@ My first JVM was in C. I struggled with pointers and memory management, and it c
 For `obj.value = 42`, `putfield` has to find both the object and the field within it.
 
 ```text
-Object ID on the operand stack  →  address_map[id]  →  object start
+Non-null operand stack reference ref  →  (ref - 1) × 8  →  heap byte offset
 Fieldref in the constant pool   →  class, name, descriptor  →  field offset
 
 Field address = object start + 4-byte header + field offset
 ```
 
-The [heap](../src/runtime/heap.rs) aligns objects to 8 bytes. An ordinary object has a 4-byte header with a 20-bit class ID and 12 zero bits. Arrays use those 12 bits for the element type and rank, plus a second 4-byte word for the length. Reference arrays store the component class ID in the top 20 bits. A separate type code identifies unresolved components.
+The [heap](../src/runtime/heap.rs) aligns objects to 8 bytes. An ordinary object has a 4-byte header with a 28-bit class ID above four zero bits. Arrays have a second word for the length. The low four bits hold primitive kinds 4–11, reference array kind 12, unresolved kind 13 or multidimensional kind 14. The upper bits identify the component class or a shared multidimensional layout.
 
 For `User { int age; int score; long balance; String name; }`, the class loader places `balance` at an aligned offset while preserving declaration order and reflection indices. The [layout tests](../src/runtime/heap/access_tests.rs) check the values after cloning and collection with both collectors.
 
@@ -106,9 +106,10 @@ For `User { int age; int score; long balance; String name; }`, the class loader 
 
 The instance occupies 24 bytes, excluding the string itself. An instance with only one `long` still needs 4 bytes of padding after the header.
 
-- Reference 0 means `null`. The [address table](../src/runtime/heap/address_map.rs) uses direct indexing and publishes slots in groups of 4096. It reserves a contiguous virtual address range of roughly half the size of `-Xmx`. Resident memory depends on the allocator and operating system. Each entry uses 4 bytes for the heap offset and flags. GC derives allocation sizes from class layouts or array lengths. The [width bitmap](../src/memory/bitmap.rs) uses one bit per 8 bytes of heap to identify 64-bit accesses. These tables sit outside `-Xmx`. The width bitmap allocates data pages on demand.
-- Each thread allocates small objects in a local buffer (TLAB) of up to 16 KiB. It refills the buffer and reserves batches of IDs under a short lock. Reserved space counts as used. Full GC invalidates all buffers after compaction. Concurrent GC preserves active buffers.
-- The interpreter and reflection use an [array view](../src/runtime/heap.rs) to resolve the location, type and length once per operation. Files, sockets and compression use [bulk byte transfers](../src/runtime/heap/bytes.rs) for contiguous `byte[]` arrays and access segmented arrays one element at a time. Blocking operations keep a separate buffer and an object ID, then look up the array again on return.
+- Reference 0 means `null`. Reference 1 points to offset 0. Reference 126 points to offset 1000, so `age` starts at byte 1004. The [start bitmap](../src/runtime/heap/regions.rs) takes one bit per 8 bytes and records published object starts. The collector skips 1 MiB regions without possible headers. Bitmaps and GC metadata live outside the Java heap.
+- Identity hashes are assigned on demand. The collector updates the keys when objects move, so default `Object.hashCode` and `System.identityHashCode` stay stable.
+- Each thread allocates small objects in a local buffer (TLAB) of up to 16 KiB. A short lock protects refills. Reserved space counts as used. Full GC invalidates all buffers after compaction. Concurrent GC preserves active buffers.
+- The interpreter and reflection use an [array view](../src/runtime/heap.rs) to resolve the location, type and length once per operation. Files, sockets and compression use [bulk byte transfers](../src/runtime/heap/bytes.rs) for contiguous `byte[]` arrays and access segmented arrays one element at a time. Blocking operations keep a separate buffer and a pinned reference, then look up the array again on return.
 - The interpreter and JIT use aligned atomic accesses. A 32-bit word holds an `int` or a reference. A 64-bit word holds a `long` or `double`. Narrow writes use compare-and-swap to preserve adjacent fields. A Java expression such as `i++` still takes multiple operations.
 - The [class loader](../src/classloader/class_loader.rs) starts subclass field offsets at the superclass's `instance_size`, preserving space for private superclass fields. Static field values live in class metadata.
 - [Metaspace](../src/runtime/metaspace.rs) starts at the class named by `Fieldref` and searches up the hierarchy by field name and descriptor. [FieldHidingTest](../jre/src/tomato/test/FieldHidingTest.java) and [FieldDescriptorTest](../jre/src/tomato/test/FieldDescriptorTest.java) cover fields with the same name, including fields with different types.
@@ -139,7 +140,7 @@ For repeated [`ldc`](../src/interpreter/instructions/opcode_ldc.rs) instructions
 
 The first time [`new`](../src/interpreter/instructions/opcode_new.rs) executes for `new User()`, it resolves the class, checks access, and saves the class index under the caller's constant pool entry. Every execution still checks initialization and allocates a distinct object.
 
-If `a.age` and `b.age` use the same constant pool entry, the [instance field instructions](../src/interpreter/instructions/opcode_field.rs) resolve the field offset once. Each access uses its own object ID and checks the receiver type, access rights, and restrictions on writing `final` fields.
+If `a.age` and `b.age` use the same constant pool entry, the [instance field instructions](../src/interpreter/instructions/opcode_field.rs) resolve the field offset once. Each access uses its own reference and checks the receiver type, access rights, and restrictions on writing `final` fields.
 
 If `Child.count` is inherited from `Parent`, the [static field instructions](../src/interpreter/instructions/opcode_static.rs) cache the class index of `Parent` and the field name. Each `getstatic` reads the current value, and each `putstatic` checks permission to write a `final` field. A cache hit after failed class initialization still throws `NoClassDefFoundError`.
 
@@ -206,7 +207,7 @@ python3 -B tests/thread_demos.py
 
 [OddEvenPrinter](../jre/src/tomato/test/OddEvenPrinter.java) uses two `Runnable` instances to take turns printing 1 through 100. The [comparison script](../tests/thread_demos.py) runs seven demos on both OpenJDK and Tomato and compares their output. Each process has a 10-second timeout by default. Use `--timeout` to change it.
 
-The [thread and monitor tables](../src/runtime/threads.rs) track state by Java object ID. A synchronized method releases its monitor on normal return and when an exception unwinds its frame. Threads flag contested monitors so the interpreter can skip broadcasting on the shared condition variable when releasing an uncontested monitor.
+The [thread and monitor tables](../src/runtime/threads.rs) track state by pinned Java reference. A synchronized method releases its monitor on normal return and when an exception unwinds its frame. Threads flag contested monitors so the interpreter can skip broadcasting on the shared condition variable when releasing an uncontested monitor.
 
 | Call | Effect in an ordinary Java method |
 | --- | --- |
@@ -281,7 +282,7 @@ OpenJDK 17 and Tomato each ran the same [Java client](../tests/https/HttpsProbe.
 
 ## Full GC
 
-In the default `-Xgc:full` mode a dedicated thread performs **stop-the-world mark-and-compact collection** over the entire Java heap. The default heap limit is 4 MiB. Pass a byte count to `-Xmx` or use an integer with a case-insensitive `k`, `m`, or `g` suffix. Heap addresses are 32 bits, so the limit must be below 4 GiB. Rust allocates metaspace, thread stacks, and GC bookkeeping separately.
+In the default `-Xgc:full` mode a dedicated thread performs **stop-the-world mark-and-compact collection** over the entire Java heap. The default heap limit is 4 MiB. Pass a byte count to `-Xmx` or use an integer with a case-insensitive `k`, `m`, or `g` suffix. On 64-bit hosts, `-Xmx32g` allows up to 32 GiB minus 8 bytes because zero represents null. Rust allocates metaspace, thread stacks, and GC bookkeeping separately.
 
 ```sh
 cargo run --locked -- -Xmx256k -verbose:gc tomato/test/FullGcThreadTest
@@ -302,7 +303,9 @@ There were 5,088 bytes free, too little for the next allocation. The collector r
 3. **Wait for safepoints.** The interpreter checks for a pause request every 256 bytecodes. Compiled loops poll for requests. A single frame can publish references from saved slots, while nested calls first restore Java frames. Once all workers have stopped, the collector combines their references with static fields and other roots.
 4. **Mark breadth-first.** The [collector](../src/memory/gc.rs) enqueues root references. For each object it dequeues, it follows references in instance fields and arrays. It marks objects when they first enter the queue, so cycles never cause repeated traversal.
 5. **Process references.** Explicit GC retains soft targets. Under allocation pressure, eligible soft references are processed with weak references. Clear these references first, then keep all objects awaiting finalization and trace their reachable graphs before examining phantom references. Link deliveries through `discovered` and pass the list to `Reference.pending`. Both collectors use the same [reference processing code](../src/memory/gc.rs). The JDK 8 `Finalizer` thread runs the callbacks and releases the retained references. If a callback resurrects an object, its new roots keep it alive without registering it again.
-6. **Compact and resume.** In address order, the collector moves live objects toward the start of the heap, updates `address_map`, keeps object IDs stable, zeroes the freed space, and invalidates all allocation buffers. Execution resumes. An allocation that still cannot fit throws `OutOfMemoryError`. An object larger than the entire heap fails immediately. Tomato reserves an error instance at startup so it can throw even when the heap is full.
+6. **Compact and resume.** The [collector](../src/runtime/heap/compact.rs) records changes in relocation distance per 1 MiB region. It intersects the start and mark bitmaps to select live objects, updates their fields and array elements as it moves them, and clears the remaining free ranges. It searches the free list only when the object fits in the largest gap left by a pinned object. If any object moves, the collector also rewrites static roots and paused snapshots. Otherwise it skips reference updates and copying, but still clears reclaimed space and its width markers. Threads restore Java references and compiled slots before resuming. Raw values on loan to native routines, allocation paths and blocking calls stay pinned, as do class mirrors, active monitors, live threads and host resource handles. Gaps around pinned objects can be reused. A contiguous allocation can still fail with `OutOfMemoryError` even when the sum of free bytes would suffice.
+
+The [relocation test](../tests/jit/RelocationProbe.java) checks cycles, identity hashes, monitors and array clones. Add `--large-heap` to `tests/jit.py` to exercise sparse arrays beyond 16 GiB on a 64-bit host. Run `cargo test --locked --lib high_address_relocation -- --ignored` to exercise the highest encodable reference.
 
 Once execution resumes, the JDK's `ReferenceHandler` enqueues references or calls `Cleaner.clean()`. If the handler holds `Reference.lock` or the previous list is still pending, the [thread table](../src/runtime/threads.rs) retains subsequent list heads as GC roots. The JDK cleanup callback releases direct buffers. The direct memory limit equals the heap limit, with separate accounting. Callers remain responsible for freeing raw `Unsafe.allocateMemory` allocations.
 
@@ -340,7 +343,7 @@ The experimental [concurrent collector](../src/memory/concurrent_gc.rs) shares r
 
 The [allocator](../src/runtime/heap.rs) prefers contiguous blocks. The [free list](../src/memory/free_list.rs) merges adjacent blocks and indexes them by size. When the total available space is sufficient but no single block fits, the allocator reserves the byte count first and then claims multiple blocks. Two 32-byte holes can hold a 48-byte object with 16 bytes left over.
 
-A flag in the low bit of an address table entry selects a separate segment map. Segment boundaries are 8-byte aligned so individual atomic accesses stay within one segment. Compiled code hands operations that require a contiguous address back to the interpreter for split objects. Physical gaps remain usable. Alignment, thread reservations and segment metadata still cost space.
+A flag in a separate split bitmap selects a separate segment map. Segment boundaries are 8-byte aligned so individual atomic accesses stay within one segment. Compiled code hands operations that require a contiguous address back to the interpreter for split objects. Physical gaps remain usable. Alignment, thread reservations and segment metadata still cost space.
 
 Only the requesting thread waits for an explicit collection. Allocators can wait for space and can still throw `OutOfMemoryError`. Thread dumps retain their separate global safepoint.
 

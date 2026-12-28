@@ -22,7 +22,7 @@ Each `User` holds two `int` fields, one `long` and a reference to a shared strin
 
 Both versions could finish with `-Xmx512m`, so the table uses that limit. The measurements are medians of five runs per version, alternating release builds on macOS arm64 with the default interpreter and Full GC. Median process CPU time changed from 1.939 s to 1.962 s for this workload.
 
-Peak RSS includes memory outside the Java heap. The [address table](../src/runtime/heap/address_map.rs) uses 4 bytes per entry and reserves a contiguous virtual address range of about half of `-Xmx`. The [width bitmap](../src/memory/bitmap.rs) uses one bit per 8 bytes of heap, down from one byte.
+The table above measures the earlier header change. A separate five-run comparison used the same procedure for revision `dba7db6a` and the [direct reference layout](runtime.en.md#runtime-organization). Both used 24 bytes per `User` and 28,136,440 bytes of Java heap after Full GC. Median peak RSS fell from 70.94 MiB to 60.02 MiB, a **15.4%** reduction. The previous address table used 4 bytes per object. The new bitmap tracks starts with one bit per 8 bytes of heap. Identity hashes and GC metadata still contribute to RSS.
 
 Run the 32 MiB case from the project root. Change the limit to `-Xmx512m` to compare heap usage after Full GC with the table.
 

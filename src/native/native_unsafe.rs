@@ -130,7 +130,7 @@ enum Slot<'a> {
 }
 
 // 数组偏移必须落在对应类型的元素起点，禁止越界和跨类型访问。
-fn array_slot(heap: &Heap, id: u32, offset: u32, op: &str) -> Option<Slot<'static>> {
+fn array_slot(heap: &Heap, id: u32, offset: u64, op: &str) -> Option<Slot<'static>> {
     let (_, kind, depth) = heap.get_array_info(id);
     let (base, scale) = match (kind, depth) {
         (4, 1) if op.contains("Boolean") => (ARRAY_HEADER_SIZE, 1),
@@ -144,8 +144,8 @@ fn array_slot(heap: &Heap, id: u32, offset: u32, op: &str) -> Option<Slot<'stati
         _ if (kind == 12 || depth > 1) && op.contains("Object") => (ARRAY_HEADER_SIZE, 4),
         _ => return None,
     };
-    let bytes = offset.checked_sub(base)?;
-    if bytes % scale != 0 || bytes / scale >= heap.get_array_length(id) {
+    let bytes = offset.checked_sub(u64::from(base))?;
+    if bytes % scale != 0 || bytes / scale >= u64::from(heap.get_array_length(id)) {
         return None;
     }
     let index = (bytes / scale) as usize;
@@ -158,8 +158,7 @@ fn array_slot(heap: &Heap, id: u32, offset: u32, op: &str) -> Option<Slot<'stati
 
 // 机器码只处理引用数组。非数组、非法偏移和错误类型交回原 Native 指令。
 pub(crate) fn read_array_reference(heap: &Heap, id: u32, offset: u64) -> Option<u64> {
-    let offset = u32::try_from(offset).ok()?;
-    if id == 0 || offset & STATIC != 0 || !heap.is_array(id as usize) {
+    if id == 0 || !heap.is_array(id as usize) {
         return None;
     }
     let Slot::Object(index) = array_slot(heap, id, offset, "getObject")? else {
@@ -169,11 +168,16 @@ pub(crate) fn read_array_reference(heap: &Heap, id: u32, offset: u64) -> Option<
 }
 
 // 按字节访问前检查整个区间，禁止碰到对象头、引用槽或相邻对象。
-fn byte_range(heap: &Heap, id: u32, offset: u32, len: usize) -> Result<(usize, usize), Throwable> {
+fn byte_range(heap: &Heap, id: u32, offset: u64, len: usize) -> Result<(usize, usize), Throwable> {
     if !heap.is_array(id as usize) {
         return Err(invalid().into());
     }
-    let start = offset.checked_sub(ARRAY_HEADER_SIZE).ok_or_else(invalid)? as usize;
+    let start = usize::try_from(
+        offset
+            .checked_sub(u64::from(ARRAY_HEADER_SIZE))
+            .ok_or_else(invalid)?,
+    )
+    .map_err(|_| invalid())?;
     let width = match heap.get_array_info(id) {
         (None, 4 | 8, 1) => 1,
         (None, 5 | 9, 1) => 2,
@@ -187,7 +191,7 @@ fn byte_range(heap: &Heap, id: u32, offset: u32, len: usize) -> Result<(usize, u
     Ok((start, width))
 }
 
-fn put_bytes(heap: &Heap, id: u32, offset: u32, data: &[u8]) -> Result<(), Throwable> {
+fn put_bytes(heap: &Heap, id: u32, offset: u64, data: &[u8]) -> Result<(), Throwable> {
     let (start, width) = byte_range(heap, id, offset, data.len())?;
     let first = if cfg!(target_endian = "little") {
         0
@@ -215,7 +219,7 @@ fn put_bytes(heap: &Heap, id: u32, offset: u32, data: &[u8]) -> Result<(), Throw
     Ok(())
 }
 
-fn read_bytes(heap: &Heap, id: u32, offset: u32, data: &mut [u8]) -> Result<(), Throwable> {
+fn read_bytes(heap: &Heap, id: u32, offset: u64, data: &mut [u8]) -> Result<(), Throwable> {
     let (start, width) = byte_range(heap, id, offset, data.len())?;
     let first = if cfg!(target_endian = "little") {
         0
@@ -239,13 +243,13 @@ fn read_bytes(heap: &Heap, id: u32, offset: u32, data: &mut [u8]) -> Result<(), 
 }
 
 // 普通读写允许把一维基本类型数组当作连续字节。null 基址对应 VM 的堆外缓冲区。
-fn bytes<const N: usize>(heap: &Heap, id: Option<u32>, offset: u32) -> Result<[u8; N], Throwable> {
+fn bytes<const N: usize>(heap: &Heap, id: Option<u32>, offset: u64) -> Result<[u8; N], Throwable> {
     let mut data = [0; N];
     if let Some(id) = id {
         read_bytes(heap, id, offset, &mut data)?;
     } else {
         let mut buffers = heap.buffers.lock().unwrap();
-        let src = buffer(&mut buffers, offset.into())?;
+        let src = buffer(&mut buffers, offset as i64)?;
         data.copy_from_slice(src.get(..N).ok_or_else(invalid)?);
     }
     Ok(data)
@@ -255,7 +259,7 @@ fn raw_access(
     frame: &mut StackFrame,
     heap: &Heap,
     id: Option<u32>,
-    offset: u32,
+    offset: u64,
     op: &str,
     value: Option<StackFrameValue>,
 ) -> Result<(), Throwable> {
@@ -264,7 +268,7 @@ fn raw_access(
             put_bytes(heap, id, offset, data)
         } else {
             let mut buffers = heap.buffers.lock().unwrap();
-            let dst = buffer(&mut buffers, offset.into())?;
+            let dst = buffer(&mut buffers, offset as i64)?;
             dst.get_mut(..data.len())
                 .ok_or_else(invalid)?
                 .copy_from_slice(data);
@@ -323,7 +327,7 @@ pub(super) fn atomic(
         .then(|| operand(frame, op))
         .transpose()?;
     let expected = cas.then(|| operand(frame, op)).transpose()?;
-    let offset = u32::try_from(frame.pop_long()?).map_err(|_| invalid())?;
+    let offset = u64::try_from(frame.pop_long()?).map_err(|_| invalid())?;
     let target = frame.pop_reference()?;
     frame.pop_reference()?;
     let Reference(id) = target else {
@@ -333,10 +337,11 @@ pub(super) fn atomic(
         return raw_access(frame, heap, None, offset, op, update);
     };
 
-    if offset & STATIC != 0 {
-        if heap.is_array(id as usize)
-            || space.classes[heap.get_object_class_id(id as usize)? as usize].class_name
-                != "java/lang/Class"
+    // 数组基址不会和 Class 镜像混淆，位 31 也是合法的数组字节偏移。
+    if !heap.is_array(id as usize) && offset & u64::from(STATIC) != 0 {
+        let offset = u32::try_from(offset).map_err(|_| invalid())?;
+        if space.classes[heap.get_object_class_id(id as usize)? as usize].class_name
+            != "java/lang/Class"
         {
             return Err(invalid().into());
         }
@@ -385,7 +390,7 @@ pub(super) fn atomic(
     }
     let slot = checked_slot(heap, space, id, offset, op)?;
     let old = match slot {
-        Slot::Field(field) => read_value(heap, id, offset, &field.data_type),
+        Slot::Field(field) => read_value(heap, id, field.offset, &field.data_type),
         Slot::Object(i) => heap
             .get_reference_array_element(id, i)
             .map_or(Null, |v| Reference(v as u32)),
@@ -413,7 +418,7 @@ fn checked_slot<'a>(
     heap: &Heap,
     space: &'a Metaspace,
     id: u32,
-    offset: u32,
+    offset: u64,
     op: &str,
 ) -> Result<Slot<'a>, Throwable> {
     if heap.is_array(id as usize) {
@@ -422,7 +427,7 @@ fn checked_slot<'a>(
         let field = field_at_offset(
             space,
             heap.get_object_class_id(id as usize)? as usize,
-            offset,
+            u32::try_from(offset).map_err(|_| invalid())?,
         )?;
         check_kind(&field.data_type, op)?;
         Ok(Slot::Field(field))
@@ -434,12 +439,12 @@ pub(crate) fn atomic_write(
     heap: &mut Heap,
     space: &Metaspace,
     id: u32,
-    offset: u32,
+    offset: u64,
     op: &str,
     expected: Option<StackFrameValue>,
     new: StackFrameValue,
 ) -> Result<Option<bool>, Throwable> {
-    if id == 0 || offset & STATIC != 0 {
+    if id == 0 || (!heap.is_array(id as usize) && offset & u64::from(STATIC) != 0) {
         return Err(invalid().into());
     }
     let slot = checked_slot(heap, space, id, offset, op)?;
@@ -474,7 +479,7 @@ pub(crate) fn atomic_write(
         Some(true)
     } else {
         match (slot, new) {
-            (Slot::Field(field), _) => write_value(heap, id, offset, &field.data_type, new)?,
+            (Slot::Field(field), _) => write_value(heap, id, field.offset, &field.data_type, new)?,
             (Slot::Primitive(i), Int(v)) => {
                 let n = if op.contains("Boolean") { v & 1 } else { v };
                 heap.put_basic_array_element(id, i, n as u64)
@@ -542,7 +547,7 @@ pub(super) fn memory(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Resul
     };
     frame.pop_reference()?;
     if !matches!(op, "allocateMemory" | "reallocateMemory" | "freeMemory") {
-        return raw_access(frame, heap, None, arg, op, value);
+        return raw_access(frame, heap, None, arg.into(), op, value);
     }
 
     let mut buffers = heap.buffers.lock().unwrap();
@@ -633,7 +638,7 @@ pub(super) fn copy_memory(
     }
     // 在申请临时空间前先校验范围。堆外填充可以直接写入，不用再分配一份缓冲区。
     if let Reference(id) = dest {
-        byte_range(heap, id, u32::try_from(dst).map_err(|_| invalid())?, len)?;
+        byte_range(heap, id, u64::try_from(dst).map_err(|_| invalid())?, len)?;
     } else {
         let mut buffers = heap.buffers.lock().unwrap();
         let target = buffer(&mut buffers, dst)?
@@ -655,7 +660,7 @@ pub(super) fn copy_memory(
     })?;
     match source {
         Some((Reference(id), src)) => {
-            let offset = u32::try_from(src).map_err(|_| invalid())?;
+            let offset = u64::try_from(src).map_err(|_| invalid())?;
             byte_range(heap, id, offset, len)?;
             data.resize(len, 0);
             read_bytes(heap, id, offset, &mut data)?;
@@ -669,7 +674,7 @@ pub(super) fn copy_memory(
         _ => return Err(invalid().into()),
     }
     if let Reference(a) = dest {
-        put_bytes(heap, a, u32::try_from(dst).map_err(|_| invalid())?, &data)
+        put_bytes(heap, a, u64::try_from(dst).map_err(|_| invalid())?, &data)
     } else {
         buffer(&mut heap.buffers.lock().unwrap(), dst)?
             .get_mut(..len)
@@ -690,7 +695,7 @@ mod tests {
         for i in 0..9 {
             heap.put_basic_array_element(id, i, i as u64);
         }
-        let base = ARRAY_HEADER_SIZE;
+        let base = u64::from(ARRAY_HEADER_SIZE);
         assert_eq!(bytes::<4>(&heap, Some(id), base + 1).unwrap(), [1, 2, 3, 4]);
         assert_eq!(
             bytes::<8>(&heap, Some(id), base + 1).unwrap(),
@@ -744,7 +749,7 @@ mod tests {
     fn array_offsets_must_match_element_type_and_bounds() {
         let mut heap = Heap::with_limit(256);
         let id = heap.create_basic_array(11, 2, 1).unwrap() as u32;
-        let base = ARRAY_HEADER_SIZE;
+        let base = u64::from(ARRAY_HEADER_SIZE);
         assert!(matches!(
             array_slot(&heap, id, base + 8, "getLongVolatile"),
             Some(Slot::Primitive(1))

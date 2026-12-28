@@ -94,7 +94,7 @@ impl Marker {
         world.handshake(false);
         let snapshots = world.handshake(true);
         let mut roots = Vec::new();
-        let (mut references, null_queue) = world.global_roots(Some(classes), &mut roots);
+        let (mut references, null_queue) = world.global_roots(Some(classes), &mut roots, None);
         heap_roots(heap, &mut roots);
         // 只保留布局快照，遍历对象时不能阻止其他线程加载类。
         let fields = heap.fields.lock().unwrap().clone();
@@ -202,7 +202,7 @@ impl Concurrent {
             }
         })?;
         Ok(Self {
-            marker: Arc::new(Marker::new(heap.address_map.len())),
+            marker: Arc::new(Marker::new(heap.reference_limit())),
             jobs,
             threshold: AtomicUsize::new(heap.capacity() * 7 / 10),
             cycle: Mutex::default(),

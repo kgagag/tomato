@@ -73,6 +73,14 @@ impl Channels {
             .map(|c| c.socket.clone())
     }
 
+    pub(crate) fn pin_owners(&self, pin: impl Fn(&u32)) {
+        self.sockets
+            .values()
+            .filter_map(|c| c.owner.as_ref())
+            .chain(self.waiters.keys())
+            .for_each(pin);
+    }
+
     pub(crate) fn collect(&mut self, live: impl Fn(u32) -> bool) {
         self.sockets.retain(|_, c| c.owner.is_none_or(&live));
         for keys in self.selectors.values_mut() {

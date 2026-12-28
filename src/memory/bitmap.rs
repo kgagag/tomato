@@ -24,9 +24,14 @@ impl Bitmap {
 
     #[inline]
     pub fn contains(&self, bit: usize) -> bool {
-        self.pages[bit / PAGE_BITS]
+        self.mask(bit / 64) & (1 << (bit % 64)) != 0
+    }
+
+    #[inline]
+    pub fn mask(&self, word: usize) -> u64 {
+        self.pages[word / (PAGE_BITS / 64)]
             .get()
-            .is_some_and(|page| page[bit % PAGE_BITS / 64].load(Acquire) & (1 << (bit % 64)) != 0)
+            .map_or(0, |page| page[word % (PAGE_BITS / 64)].load(Acquire))
     }
 
     #[inline]
@@ -44,6 +49,19 @@ impl Bitmap {
     pub fn insert(&self, bit: usize) -> bool {
         let mask = 1 << (bit % 64);
         self.word(bit).fetch_or(mask, AcqRel) & mask == 0
+    }
+
+    // Full GC 独占自己的标记位图。&mut 保证此处没有其他读写者。
+    #[inline]
+    pub fn insert_exclusive(&mut self, bit: usize) -> bool {
+        let mask = 1 << (bit % 64);
+        let word = self.word(bit);
+        let bits = word.load(Relaxed);
+        if bits & mask != 0 {
+            return false;
+        }
+        word.store(bits | mask, Relaxed);
+        true
     }
 
     // long[] 和 double[] 的整段数据都属于当前分配，只有首尾可能和别的对象共用标记字。
@@ -64,6 +82,23 @@ impl Bitmap {
     pub fn remove(&self, bit: usize) {
         if let Some(page) = self.pages[bit / PAGE_BITS].get() {
             page[bit % PAGE_BITS / 64].fetch_and(!(1 << (bit % 64)), Relaxed);
+        }
+    }
+
+    // STW 时批量清掉空闲区的宽度标记，首尾字可能还含有存活对象。
+    pub fn remove_range(&self, mut start: usize, end: usize) {
+        while start < end {
+            let next = ((start / 64 + 1) * 64).min(end);
+            if let Some(page) = self.pages[start / PAGE_BITS].get() {
+                let word = &page[start % PAGE_BITS / 64];
+                if next - start == 64 {
+                    word.store(0, Relaxed);
+                } else {
+                    let mask = ((1u64 << (next - start)) - 1) << (start % 64);
+                    word.fetch_and(!mask, Relaxed);
+                }
+            }
+            start = next;
         }
     }
 
@@ -93,6 +128,13 @@ fn range_marks_preserve_neighbors_across_pages() {
         );
     }
     assert_eq!(bits.pages[1].get().unwrap().len(), 1);
+    bits.remove_range(7, PAGE_BITS + 2);
+    for i in 0..PAGE_BITS + 8 {
+        assert_eq!(
+            bits.contains(i),
+            matches!(i, 1 | 5 | 6) || i == PAGE_BITS + 2 || i == PAGE_BITS + 7
+        );
+    }
     bits.clear(PAGE_BITS + 8);
     assert!((0..PAGE_BITS + 8).all(|i| !bits.contains(i)));
 }

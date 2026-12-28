@@ -260,7 +260,14 @@ fn interpret(
         // 调用可能挂起 native，返回可能回到等待装箱的反射调用者。
         let result = match code {
             0x99..=0xa7 | 0xc6..=0xc8 if jit && result.is_ok() => {
-                if let Some(site) = loops.sample(&vm_stack[frame_index], code) {
+                let frame = &vm_stack[frame_index];
+                if matches!(code, 0x99..=0xa6) {
+                    if let Some(branches) = &mut runtime.1.classes.branches {
+                        let pc = frame.instruction_pc;
+                        branches.record(frame.class, frame.method_id, pc, frame.pc != pc + 3);
+                    }
+                }
+                if let Some(site) = loops.sample(frame, code) {
                     runtime.execute(vm_stack, |stack, heap, space| {
                         loops.execute(site, stack, heap, space)
                     })?;
@@ -288,8 +295,8 @@ impl RuntimeAccess<'_> {
         self.0.roots.pause(stack, wait)
     }
 
-    fn safepoint(&self, stack: &[StackFrame]) {
-        self.0.roots.poll(stack);
+    fn safepoint(&self, stack: &mut [StackFrame]) {
+        self.0.roots.poll_slots(stack, None);
     }
 
     fn execute<T>(

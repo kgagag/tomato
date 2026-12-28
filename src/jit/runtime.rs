@@ -16,7 +16,7 @@ use crate::{
 #[repr(C)]
 pub(super) struct Runtime<'a> {
     pub memory: *const std::sync::atomic::AtomicU64,
-    pub map: *const std::sync::atomic::AtomicU32,
+    pub starts: *const std::sync::atomic::AtomicU64,
     pub count: usize,
     pub epoch: usize,
     pub definitions: &'a std::sync::atomic::AtomicUsize,
@@ -44,8 +44,8 @@ impl<'a> Runtime<'a> {
     pub fn new(heap: &mut Heap, space: &'a Metaspace) -> Self {
         Self {
             memory: heap.jit_memory(),
-            map: heap.address_map.jit_slots(),
-            count: heap.address_map.len(),
+            starts: heap.jit_starts(),
+            count: heap.reference_limit(),
             epoch: heap.collection_count(),
             definitions: &space.definitions,
 
@@ -105,9 +105,7 @@ impl CallTarget {
                 kind,
             } => (caller, index, kind),
         };
-        // 类型检查未通过也可能是 null 或失效引用，读对象头前必须先检查地址表。
-        let entry = heap.address_map.get(receiver as usize)?;
-        if receiver == 0 || entry.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        if !heap.is_published(receiver) {
             return None;
         }
         let class = heap.instance_class(receiver)?;
@@ -487,7 +485,7 @@ impl Operation {
                 cas,
                 field,
             } => {
-                let offset = u32::try_from(slots[0]).ok()?;
+                let offset = slots[0];
                 let expected = cas.then(|| kind.unpack(slots[1]));
                 let new = kind.unpack(slots[if *cas { 2 } else { 1 }]);
                 let result = crate::native::native_unsafe::atomic_write(
@@ -495,9 +493,11 @@ impl Operation {
                 )
                 .ok()?;
                 // 同一个调用点的操作和类型固定。只缓存经过完整校验的实例布局，
-                // final 字段继续走带冻结屏障的路径。缓存中不含对象编号或地址。
+                // final 字段继续走带冻结屏障的路径。缓存中不含对象引用或地址。
                 if let Some(cache) = field {
                     if let Some(class) = heap.instance_class(id) {
+                        // atomic_write 已经验证过该实例偏移能放进 u32。
+                        let offset = offset as u32;
                         if crate::native::native_unsafe::field_at_offset(
                             space,
                             class as usize,
@@ -574,10 +574,16 @@ pub(super) extern "C" fn read_static(op: &Operation) -> u64 {
     pack(*field.lock().unwrap())
 }
 
-// 低位是稳定对象编号，高位只在本次机器码执行内表示堆偏移。
 pub(super) extern "C" fn allocate(heap: &mut Heap, runtime: &Runtime<'_>, class: usize) -> u64 {
-    heap.jit_instance(runtime.space, class)
-        .map_or(0, |(id, offset)| (u64::from(offset) << 32) | u64::from(id))
+    u64::from(heap.jit_instance(runtime.space, class).unwrap_or(0))
+}
+
+pub(super) extern "C" fn identity_hash(heap: &Heap, id: u32) -> i32 {
+    heap.identity_hash(id)
+}
+
+pub(super) extern "C" fn contiguous(heap: &Heap, id: u32) -> i32 {
+    i32::from(heap.contiguous(id))
 }
 
 // 直接接收机器码的五个参数。失败时尚未写入，由解释器抛异常或执行引用数组的部分复制。
@@ -645,7 +651,7 @@ mod tests {
     #[test]
     fn reused_object_id_does_not_reuse_a_type_check() {
         let mut space = Metaspace::create();
-        // 让分配区一次只领取一个对象编号，压缩后立即复用。
+        // 分配区只容纳一个对象，回收后立即复用同一位置。
         let mut heap = Heap::with_limit(256);
         let instance = |name: &str, heap: &mut Heap, space: &mut Metaspace| {
             let mut class = Class::new();
@@ -657,7 +663,7 @@ mod tests {
         let first = instance("A", &mut heap, &mut space);
         assert_eq!(check.matches(first, &heap, &space), Some(true));
         let marked = crate::memory::bitmap::Bitmap::new(heap.id_limit());
-        heap.compact(&marked, 0, &heap.fields.lock().unwrap());
+        heap.compact(&marked, &marked, &heap.fields.lock().unwrap());
         let second = instance("B", &mut heap, &mut space);
         assert_eq!(second, first);
         assert_eq!(check.matches(second, &heap, &space), Some(false));

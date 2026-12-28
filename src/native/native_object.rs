@@ -102,10 +102,10 @@ pub fn clone_object(
     Ok(())
 }
 
-pub fn hash_code(frame: &mut StackFrame) -> Result<(), Throwable> {
+pub fn hash_code(frame: &mut StackFrame, heap: &Heap) -> Result<(), Throwable> {
     // Object.hashCode 的空接收者已经由调用指令拦截，identityHashCode(null) 返回 0。
     let hash = match frame.pop_reference()? {
-        StackFrameValue::Reference(id) => id as i32,
+        StackFrameValue::Reference(id) => heap.identity_hash(id),
         _ => 0,
     };
     frame.op_stack.push(StackFrameValue::Int(hash));

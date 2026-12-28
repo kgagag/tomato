@@ -18,7 +18,7 @@ fn text(
     let array = heap::load(f, ptr, 4 + plan.value as i32, I32);
     let ptr = out.pointer(f, array, slow);
     let tag = f.ins().load(I32, MemFlagsData::new(), ptr, 0);
-    let ok = f.ins().icmp_imm(IntCC::Equal, tag, 0x501);
+    let ok = f.ins().icmp_imm(IntCC::Equal, tag, 5);
     heap::check(f, ok, slow);
     let len = f.ins().load(I32, MemFlagsData::new(), ptr, 4);
     (f.ins().iadd_imm(ptr, 8), f.ins().uextend(I64, len))
@@ -181,7 +181,7 @@ pub(super) fn emit(
         let buf = heap::load(f, ptr, value as i32 + 4, I32);
         let target = out.pointer(f, buf, slow);
         let tag = f.ins().load(I32, MemFlagsData::new(), target, 0);
-        let ok = f.ins().icmp_imm(IntCC::Equal, tag, 0x501);
+        let ok = f.ins().icmp_imm(IntCC::Equal, tag, 5);
         heap::check(f, ok, slow);
         let capacity = f.ins().load(I32, MemFlagsData::new(), target, 4);
         let ok = f
@@ -190,7 +190,7 @@ pub(super) fn emit(
         heap::check(f, ok, slow);
         (ptr, count, f.ins().iadd_imm(target, 8))
     });
-    let (result, dst, array, cursor, object) = reserve(f, out, plan, len, slow);
+    let (result, dst, array, object) = reserve(f, out, plan, len, slow);
     let mut pos = dst;
     for (part, value, width) in pieces {
         let bytes = f.ins().ishl_imm(width, 1);
@@ -210,8 +210,8 @@ pub(super) fn emit(
     let tag = f.ins().iconst(I32, (plan.string << CLASS_SHIFT) as i64);
     f.ins().store(flags, tag, b, 0);
     f.ins().store(flags, array, b, 4);
-    tlab::publish(f, out, array, cursor);
-    tlab::publish(f, out, result, object);
+    tlab::publish(f, out, array);
+    tlab::publish(f, out, result);
     if let Some((ptr, count, buf)) = reuse {
         write_back(f, dst, buf, len);
         let addr = f.ins().iadd_imm(ptr, i64::from(count) + 4);
@@ -256,26 +256,28 @@ fn write_back(f: &mut FunctionBuilder, src: Value, dst: Value, len: Value) {
     f.switch_to_block(done);
 }
 
-// 算完总长度后才从 TLAB 取两个编号。任何检查失败都不修改分配状态。
+// 算完总长度后才在 TLAB 中一次分配数组和字符串。任何检查失败都不修改分配状态。
 fn reserve(
     f: &mut FunctionBuilder,
     out: &Output,
     plan: &Plan,
     len: Value,
     slow: Block,
-) -> (Value, Value, Value, Value, Value) {
+) -> (Value, Value, Value, Value) {
     let layout = &out.classes[plan.string];
     let size = tlab::array_size(f, len, 2);
     let bytes = f.ins().iadd_imm(
         size,
         i64::from((layout.instance_size + 4).next_multiple_of(8)),
     );
-    let (cursor, [id, array]) = tlab::reserve(f, out, bytes, slow);
+    let cursor = tlab::reserve(f, out, bytes, slow);
     let object = f.ins().iadd(cursor, size);
+    let id = tlab::encode(f, object);
+    let array = tlab::encode(f, cursor);
     let flags = MemFlagsData::new();
     let a = out.address(f, cursor);
-    let tag = f.ins().iconst(I32, 0x501);
+    let tag = f.ins().iconst(I32, 5);
     f.ins().store(flags, tag, a, 0);
     f.ins().store(flags, len, a, 4);
-    (id, f.ins().iadd_imm(a, 8), array, cursor, object)
+    (id, f.ins().iadd_imm(a, 8), array, object)
 }

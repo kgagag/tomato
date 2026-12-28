@@ -37,9 +37,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tomato", type=Path, default=ROOT / "bin/tomato")
     parser.add_argument("--concurrent-gc", action="store_true")
+    parser.add_argument("--large-heap", action="store_true", help="test sparse allocations above 16 GiB")
     options = parser.parse_args()
     vm = options.tomato.resolve()
     concurrent = options.concurrent_gc
+    large_heap = options.large_heap
     gc_label = "[Concurrent GC #" if concurrent else "[Full GC #"
     with tempfile.TemporaryDirectory() as temp:
         jar = Path(temp) / "probe.jar"
@@ -52,7 +54,7 @@ def main():
                         SOURCE.with_name("RetryProbe.java"), SOURCE.with_name("SafepointProbe.java"),
                         SOURCE.with_name("DirectCallProbe.java"), SOURCE.with_name("ExceptionProbe.java"),
                         SOURCE.with_name("VirtualProbe.java"), SOURCE.with_name("ConcatProbe.java"),
-                        SOURCE.with_name("DirectConcatProbe.java"),
+                        SOURCE.with_name("DirectConcatProbe.java"), SOURCE.with_name("RelocationProbe.java"),
                         SOURCE.with_name("TieredProbe.java"), SOURCE.with_name("GuardProbe.java"),
                         SOURCE.with_name("CollectionProbe.java"), SOURCE.with_name("ArrayTypeProbe.java")], check=True)
         classes = sorted(p.name for p in Path(temp).glob("*.class"))
@@ -419,7 +421,7 @@ def main():
                 raise SystemExit(f"GuardProbe output or GC mismatch {options}: {result.stdout!r}")
             if "-Xjit-sync" in options:
                 for name in ("repeat", "indexed", "nested", "resume", "walk", "traverse", "scan", "readList", "locate",
-                             "transfer", "afterWrite", "itemSum", "extremes"):
+                             "transfer", "afterWrite", "itemSum", "extremes", "fold", "selected"):
                     if f"promoted GuardProbe.{name}(" not in result.stderr:
                         raise SystemExit(f"Missing optimized loop in GuardProbe.{name}")
                 if "continued GuardProbe.resume(" not in result.stderr:
@@ -454,9 +456,10 @@ def main():
             eliminated = int(method == "local" and not concurrent)
             if not re.search(rf"promoted VirtualProbe\.{method}\(.*eliminated={eliminated}\b", result.stderr):
                 raise SystemExit(f"Unexpected scalar replacement in VirtualProbe.{method}")
-        if (result.stderr.count("promoted VirtualProbe.choose(") != 2 or
-                not re.search(r"tier .*refreshed=[1-9]", result.stderr)):
-            raise SystemExit("Expected a single refresh of VirtualProbe.choose")
+        refreshed = re.search(r"tier .*refreshed=(\d+)", result.stderr)
+        if (result.stderr.count("promoted VirtualProbe.choose(") != 3 or
+                not refreshed or int(refreshed[1]) < 2):
+            raise SystemExit("Expected one refresh for each late branch of VirtualProbe.choose")
         print("VirtualProbe passed, scalar replacement, escape, recovery and late resolution verified")
 
         # Use deterministic thresholds for coverage. Also run the real worker.
@@ -490,6 +493,18 @@ def main():
             elif not extra and "promoted " not in result.stderr:
                 raise SystemExit("Background compilation did not publish an optimized method")
         print("TieredProbe passed, Java calls, typed ABI, GC, exceptions and eviction verified")
+
+        subprocess.run(["jar", "cfe", jar, "RelocationProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        for mode in ("-Xint", "-Xjit", "-Xjit-tiered"):
+            result = run(vm, mode, "-Xjit-threshold=8", "-Xmx2m", "-verbose:gc")
+            if result.stdout != expected or gc_label not in result.stderr:
+                raise SystemExit(f"RelocationProbe mismatch in {mode} {result.stderr[-800:]}")
+            if large_heap:
+                result = run(vm, mode, "-Xjit-threshold=8", "-Xmx32g", program_args=("large",))
+                if result.stdout != expected:
+                    raise SystemExit(f"Large heap mismatch in {mode}")
+        print("RelocationProbe passed in all 3 modes" + (", including large heap" if large_heap else ""))
 
 
 if __name__ == "__main__":

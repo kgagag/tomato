@@ -1,6 +1,7 @@
 //! Heap 是线程自己的分配器和临时根。所有线程通过 SharedHeap 访问同一块对象内存。
-mod address_map;
 mod bytes;
+mod compact;
+mod regions;
 use crate::{
     classfile::class::{Class, FieldAccessFlag},
     classloader::loader::Loader,
@@ -16,10 +17,11 @@ use crate::{
     },
     runtime::{classes::Classes, metaspace::Metaspace},
 };
-use address_map::AddressMap;
+pub(crate) use compact::Forwarding;
+pub use regions::MAX_HEAP;
+use regions::{decode, encode, Starts};
 #[cfg(test)]
-pub(crate) use address_map::PAGE_SIZE;
-pub(crate) use address_map::PRESENT;
+pub(crate) const PAGE_SIZE: usize = 4096;
 use std::{
     collections::HashMap,
     sync::{
@@ -29,15 +31,15 @@ use std::{
 };
 
 pub const DEFAULT_HEAP_SIZE: usize = 4 * 1024 * 1024;
-// 第一个 32 位字从高到低依次为类编号 20 位、元素类型 4 位、维度 8 位。
-// 普通对象的低 12 位为 0，后面直接放字段。数组第二个字保存长度。
+// 普通对象的高 28 位为类号，低 4 位为 0。数组另有一个 32 位长度。
+// 一维数组直接编码基本类型或元素类。多维数组按 (类号、维数、元素类型) 共享布局。
 pub(crate) const OBJECT_HEADER_SIZE: u32 = 4;
 pub(crate) const ARRAY_HEADER_SIZE: u32 = 8;
-pub(crate) const CLASS_SHIFT: u32 = 12;
-pub(crate) const SHAPE_MASK: u32 = (1 << CLASS_SHIFT) - 1;
+pub(crate) const CLASS_SHIFT: u32 = 4;
+pub(crate) const SHAPE_MASK: u32 = 15;
 pub(crate) const UNRESOLVED_COMPONENT: u32 = u32::MAX;
-// 保留类型 13 表示还没有加载元素类的引用数组，避免占用一个合法类编号。
-const UNRESOLVED_TYPE: u8 = 13;
+const UNRESOLVED_TYPE: u32 = 13;
+const MULTI: u32 = 14;
 
 #[inline]
 fn class_bits(id: u32) -> u32 {
@@ -47,7 +49,7 @@ fn class_bits(id: u32) -> u32 {
 
 #[inline]
 fn is_reference_array(tag: u32) -> bool {
-    tag as u8 > 1 || (tag & SHAPE_MASK) >> 8 >= 12
+    tag & SHAPE_MASK >= 12
 }
 
 #[inline]
@@ -55,18 +57,16 @@ fn array_width(tag: u32) -> u32 {
     if is_reference_array(tag) {
         4
     } else {
-        primitive_width((tag >> 8) as u8)
+        primitive_width(tag as u8)
     }
 }
 
-pub(crate) fn reference_array_tag(class_id: u32, dimension: u8, atype: u8) -> u32 {
-    let tag = match (atype, class_id) {
-        (12, UNRESOLVED_COMPONENT) => u32::from(UNRESOLVED_TYPE) << 8,
-        (12, id) => class_bits(id) | (12 << 8),
-        _ => u32::from(atype) << 8,
-    } | u32::from(dimension);
-    assert!(is_reference_array(tag));
-    tag
+pub(crate) fn reference_array_tag(class_id: u32) -> u32 {
+    if class_id == UNRESOLVED_COMPONENT {
+        UNRESOLVED_TYPE
+    } else {
+        class_bits(class_id) | 12
+    }
 }
 
 fn array_bytes(len: u32, width: u32) -> u64 {
@@ -87,40 +87,19 @@ pub(crate) fn primitive_width(atype: u8) -> u32 {
     }
 }
 
-// 解释器和机器码共用同一批编号，避免依赖 Vec 的内部布局。
+// 解释器和机器码共用游标。Full GC 会使旧分配区失效。
+#[derive(Default)]
 pub(crate) struct Tlab {
     pub(crate) epoch: usize,
     pub(crate) cursor: usize,
     pub(crate) end: usize,
-    pub(crate) ids: [u32; 256],
-    pub(crate) count: usize,
-}
-
-impl Default for Tlab {
-    fn default() -> Self {
-        Self {
-            epoch: 0,
-            cursor: 0,
-            end: 0,
-            ids: [0; 256],
-            count: 0,
-        }
-    }
-}
-
-impl Tlab {
-    fn pop_id(&mut self) -> u32 {
-        self.count -= 1;
-        self.ids[self.count]
-    }
 }
 
 #[derive(Default)]
 struct Pool {
     used: usize,
     free_after_gc: usize,
-    highest: usize,
-    free: Vec<u32>,
+    high_water: usize,
     blocks: FreeList,
     waiting: Vec<AllocationRequest>,
 }
@@ -129,18 +108,23 @@ struct Pool {
 struct AllocationRequest {
     thread: std::thread::ThreadId,
     bytes: usize,
-    reserved: Option<u32>,
+    reserved: bool,
 }
 
 impl Pool {
+    fn new(limit: usize) -> Self {
+        let mut pool = Self::default();
+        pool.blocks.release(0, limit & !7);
+        pool
+    }
     fn grant_waiters(&mut self, limit: usize) {
         for request in &mut self.waiting {
-            if request.reserved.is_some() || self.free.is_empty() {
+            if request.reserved {
                 continue;
             }
             if limit - self.used >= request.bytes {
                 self.used += request.bytes;
-                request.reserved = self.free.pop();
+                request.reserved = true;
             }
         }
     }
@@ -165,15 +149,19 @@ pub struct SharedHeap {
     memory: Box<[AtomicU64]>,
     // 一个 8 字节单元只允许一种原子宽度。对象生存期间不改变。
     wide: Bitmap,
-    // 只有跨块对象占用段表。地址表只保存首块偏移和标记位。
+    // 分段只发生在并发模式下，另存一位，不占用引用的任何位。
+    split: Bitmap,
+    starts: Starts,
+    array_types: Mutex<Vec<(Option<u32>, u8, u8)>>,
+    hashes: [Mutex<HashMap<u32, i32>>; 16],
+    next_hash: AtomicU32,
     segments: RwLock<HashMap<usize, Segments>>,
-    pub(crate) address_map: AddressMap,
     limit: usize,
     pool: Mutex<Pool>,
     pub(crate) fields: Mutex<HashMap<u32, GcFields>>,
     str_pool: Mutex<HashMap<Vec<u16>, u32>>,
     pub(crate) class_pool: Mutex<HashMap<Loader, HashMap<Arc<str>, u32>>>,
-    // Class 镜像是常驻 GC 根，反射查询可直接按对象编号取内部类名。
+    // Class 镜像是常驻 GC 根，反射查询可直接按对象引用取内部类名。
     mirror_names: Mutex<HashMap<u32, (Loader, Arc<str>)>>,
     collector: Mutex<Option<Collector>>,
     pub(crate) collections: AtomicUsize,
@@ -200,7 +188,7 @@ pub(crate) struct Allocator<'a> {
     allow_gc: bool,
     full: bool,
     pending_entry: usize,
-    reservation: Option<u32>,
+    reservation: bool,
 }
 
 fn words(count: usize) -> Box<[AtomicU64]> {
@@ -221,7 +209,7 @@ impl Heap {
             allow_gc: true,
             full: false,
             pending_entry: 0,
-            reservation: None,
+            reservation: false,
         }
     }
 
@@ -232,40 +220,36 @@ impl Heap {
         }
     }
 
-    // 仅在当前线程的 Full GC 分配区有足够空间和编号时提交，不进入安全点。
+    // 仅在当前线程的 Full GC 分配区有足够空间时提交，不进入安全点。
     #[inline]
-    fn try_local<const N: usize>(&mut self, bytes: usize) -> Option<(usize, [u32; N])> {
+    fn try_local(&mut self, bytes: usize) -> Option<usize> {
         let local = &mut self.local;
         if self.roots.world.concurrent.get().is_some()
             || local.epoch != self.shared.collections.load(Acquire)
-            || local.count < N
             || local.end - local.cursor < bytes
         {
             return None;
         }
         let start = local.cursor;
         local.cursor += bytes;
-        Some((start, std::array::from_fn(|_| local.pop_id())))
+        Some(start)
     }
 
-    // 仅供 Full GC 的机器码使用。分配失败即返回，不在持有偏移时收集或移动对象。
-    pub(crate) fn jit_instance(&mut self, space: &Metaspace, class: usize) -> Option<(u32, u32)> {
+    pub(crate) fn jit_instance(&mut self, space: &Metaspace, class: usize) -> Option<u32> {
         let layout = &space.classes[class];
         if layout.wide_offsets.is_empty() {
-            if let Some((start, [id])) = self.try_local(instance_bytes(layout) as usize) {
+            if let Some(start) = self.try_local(instance_bytes(layout) as usize) {
+                let id = encode(start);
                 self.word32(start)
                     .store(class_bits(layout.id as u32), Relaxed);
-                self.address_map[id as usize].store(start as u32 | PRESENT, Release);
+                self.starts.publish(id);
                 if self.roots.depth != 0 {
                     self.roots.temporary.push(id);
                 }
-                return Some((id, start as u32));
+                return Some(id);
             }
         }
-        let mut alloc = self.jit_alloc(space);
-        let id = alloc.object(class).ok()? as u32;
-        debug_assert_eq!(alloc.pending_entry & SPLIT, 0);
-        Some((id, alloc.pending_entry as u32))
+        self.jit_alloc(space).object(class).ok().map(|id| id as u32)
     }
 
     fn standalone(&mut self) -> Allocator<'_> {
@@ -276,7 +260,7 @@ impl Heap {
             allow_gc: true,
             full: false,
             pending_entry: 0,
-            reservation: None,
+            reservation: false,
         }
     }
 
@@ -285,13 +269,16 @@ impl Heap {
     }
 
     pub fn with_limit(limit: usize) -> Self {
-        assert!(limit <= u32::MAX as usize, "Heap address exceeds 32 bits");
+        assert!(limit <= MAX_HEAP, "Heap exceeds compressed reference range");
+        let limit = limit.min(u32::MAX as usize * 8);
         Self {
             shared: Arc::new(SharedHeap {
                 memory: words(limit.div_ceil(8)),
                 wide: Bitmap::new(limit.div_ceil(8)),
-                address_map: AddressMap::new(limit / 8 + 1),
+                starts: Starts::new(limit),
+                split: Bitmap::new(limit / 8 + 1),
                 limit,
+                pool: Mutex::new(Pool::new(limit)),
                 ..Default::default()
             }),
             roots: Roots::default(),
@@ -303,8 +290,8 @@ impl Heap {
     // 在启动任何 Java 线程、分配第一个对象之前选择收集器。
     pub fn enable_concurrent_gc(&mut self) -> std::io::Result<()> {
         let world = &self.roots.world;
-        let mut pool = self.pool.lock().unwrap();
-        if pool.highest != 0
+        let pool = self.pool.lock().unwrap();
+        if pool.high_water != 0
             || Arc::strong_count(&self.shared) != 1
             || world.concurrent.get().is_some()
         {
@@ -315,7 +302,7 @@ impl Heap {
         let gc = Concurrent::start(self)?;
         world.threads.marker.set(gc.marker.clone()).unwrap();
         world.concurrent.set(gc).unwrap();
-        pool.blocks.release(0, self.limit & !7);
+
         Ok(())
     }
 
@@ -382,7 +369,34 @@ impl Heap {
         self.collections.load(Acquire)
     }
     pub(crate) fn id_limit(&self) -> usize {
-        self.pool.lock().unwrap().highest + 1
+        self.pool.lock().unwrap().high_water / 8 + 1
+    }
+
+    pub(crate) fn reference_limit(&self) -> usize {
+        self.limit / 8 + 1
+    }
+    pub(crate) fn is_published(&self, id: u32) -> bool {
+        self.starts.contains(id)
+    }
+    pub(crate) fn contiguous(&self, id: u32) -> bool {
+        self.is_published(id) && !self.split.contains(id as usize)
+    }
+    pub(crate) fn jit_starts(&self) -> *const AtomicU64 {
+        self.starts.words.as_ptr()
+    }
+    pub(crate) fn identity_hash(&self, id: u32) -> i32 {
+        if id == 0 {
+            return 0;
+        }
+        *self.hashes[id as usize % self.hashes.len()]
+            .lock()
+            .unwrap()
+            .entry(id)
+            .or_insert_with(|| {
+                self.next_hash
+                    .fetch_add(0x9e3779b9, Relaxed)
+                    .wrapping_add(1) as i32
+            })
     }
 
     pub(crate) fn register_class(&self, class: &Class) {
@@ -427,8 +441,7 @@ impl Heap {
     }
 
     // 类的实例大小只记一次。数组大小由不会变化的类型和长度决定。
-    fn allocation_bytes(&self, start: usize, fields: &HashMap<u32, GcFields>) -> usize {
-        let tag = self.word32(start).load(Relaxed);
+    fn allocation_bytes(&self, start: usize, tag: u32, fields: &HashMap<u32, GcFields>) -> usize {
         if tag & SHAPE_MASK == 0 {
             fields[&(tag >> CLASS_SHIFT)].bytes as usize
         } else {
@@ -437,61 +450,10 @@ impl Heap {
         }
     }
 
-    // STW 期间按物理地址向前移动。TLAB 的尾部空隙不属于任何对象。
-    pub(crate) fn compact(
-        &self,
-        marked: &Bitmap,
-        live_count: usize,
-        fields: &HashMap<u32, GcFields>,
-    ) {
-        let mut pool = self.pool.lock().unwrap();
-        let mut live = Vec::with_capacity(live_count);
-        pool.free.clear();
-        for id in 1..=pool.highest {
-            let entry = &self.address_map[id];
-            if marked.contains(id) {
-                live.push((entry.load(Relaxed) & !PRESENT, id as u32));
-            } else {
-                entry.store(0, Relaxed);
-                pool.free.push(id as u32);
-            }
-        }
-        live.sort_unstable_by_key(|v| v.0);
-        let mut dest = 0;
-        for (start, id) in live {
-            let start = start as usize;
-            let size = self.allocation_bytes(start, fields);
-            if start != dest {
-                // 只有 GC 可以在所有工作线程暂停后统一按 64 位搬运。
-                for i in 0..size / 8 {
-                    let src = start / 8 + i;
-                    let dst = dest / 8 + i;
-                    self.memory[dst].store(self.memory[src].load(Relaxed), Relaxed);
-                    if self.wide.contains(src) {
-                        self.wide.insert(dst);
-                    } else if self.wide.contains(dst) {
-                        self.wide.remove(dst);
-                    }
-                }
-                self.address_map[id as usize].store(dest as u32 | PRESENT, Relaxed);
-            }
-            dest += size;
-        }
-        for word in &self.memory[dest / 8..pool.used / 8] {
-            word.store(0, Relaxed);
-        }
-        for index in dest / 8..pool.used / 8 {
-            if self.wide.contains(index) {
-                self.wide.remove(index);
-            }
-        }
-        pool.used = dest;
-        pool.free_after_gc = self.limit - dest;
-        self.clean_handles(|id| marked.contains(id as usize));
-        self.collections.fetch_add(1, Release);
-    }
-
     fn clean_handles(&self, live: impl Fn(u32) -> bool) {
+        for shard in &self.hashes {
+            shard.lock().unwrap().retain(|&id, _| live(id));
+        }
         self.str_pool.lock().unwrap().retain(|_, id| live(*id));
         self.unresolved_components
             .lock()
@@ -508,7 +470,14 @@ impl Heap {
     // 调用时已按总大小扣过账，其他线程不会挤占这份容量。
     // 每次只从共享池取一块，不在持锁时遍历所有空洞或构造整张段表。
     fn claim_reserved(&self, bytes: usize) -> usize {
-        let (first, len) = self.pool.lock().unwrap().blocks.take_part(bytes);
+        let take = |bytes| {
+            let mut pool = self.pool.lock().unwrap();
+            let (start, len) = pool.blocks.take_part(bytes);
+            pool.high_water = pool.high_water.max(start + len);
+            (start, len)
+        };
+        let (first, len) = take(bytes);
+        self.starts.reserve(first, first);
         if len == bytes {
             return first;
         }
@@ -516,7 +485,7 @@ impl Heap {
         parts.push(first, len);
         let mut remaining = bytes - len;
         while remaining > 0 {
-            let (start, len) = self.pool.lock().unwrap().blocks.take_part(remaining);
+            let (start, len) = take(remaining);
             parts.push(start, len);
             remaining -= len;
         }
@@ -527,23 +496,21 @@ impl Heap {
             );
         }
         let key = first | SPLIT;
+        self.split.insert(encode(first) as usize);
         self.segments.write().unwrap().insert(key, parts);
         key
     }
 
-    fn release_batch(&self, retired: &mut Vec<(usize, usize, u32)>) {
+    fn release_batch(&self, retired: &mut Vec<(usize, usize)>) {
         let mut pool = self.pool.lock().unwrap();
-        for (start, size, id) in retired.drain(..) {
+        for (start, size) in retired.drain(..) {
             pool.blocks.release(start, size);
             pool.used -= size;
-            if id != 0 {
-                pool.free.push(id);
-            }
         }
         pool.grant_waiters(self.limit);
     }
 
-    // 先清除以对象编号为键的弱表和宿主资源，再归还物理块，最后才能复用编号。
+    // 先清除以引用为键的弱表和宿主资源，再归还物理块，以免复用地址时串用旧状态。
     pub(crate) fn sweep(
         &self,
         end: usize,
@@ -553,22 +520,23 @@ impl Heap {
         self.clean_handles(&live);
         let mut freed = 0;
         let mut retired = Vec::with_capacity(128);
-        for id in 1..end {
-            let entry = &self.address_map[id];
-            let word = entry.load(Acquire);
-            if word == 0 || live(id as u32) {
+        for id in self.starts.iter(end) {
+            if live(id) {
                 continue;
             }
-            let key = (word & !PRESENT) as usize;
-            let size = self.allocation_bytes(key & !SPLIT, fields);
-            entry.store(0, Release);
+            let key = self.location(id);
+            let size = self.allocation_bytes(key & !SPLIT, self.header_at(key), fields);
+            self.starts.remove(id);
+            if key & SPLIT != 0 {
+                self.split.remove(id as usize);
+            }
             let parts =
                 (key & SPLIT != 0).then(|| self.segments.write().unwrap().remove(&key).unwrap());
             let single = (parts.is_none()).then_some((key, size));
             let blocks = single
                 .into_iter()
                 .chain(parts.iter().flat_map(Segments::blocks));
-            let mut remaining = size;
+
             for (start, len) in blocks {
                 // 清零在分配池锁外完成，保留原来的原子访问宽度。
                 for i in start / 8..(start + len) / 8 {
@@ -580,13 +548,12 @@ impl Heap {
                         self.word32(i * 8 + 4).store(0, Relaxed);
                     }
                 }
-                remaining -= len;
-                retired.push((start, len, if remaining == 0 { id as u32 } else { 0 }));
+                retired.push((start, len));
                 if retired.len() == 128 {
                     self.release_batch(&mut retired);
                 }
             }
-            debug_assert_eq!(remaining, 0);
+
             freed += size;
         }
         if !retired.is_empty() {
@@ -603,30 +570,22 @@ impl Heap {
             .unwrap()
             .waiting
             .iter()
-            .any(|w| w.thread == thread && w.reserved.is_some())
+            .any(|w| w.thread == thread && w.reserved)
     }
 
     fn release_tlab(&mut self) {
-        if self.concurrent().is_some()
-            && (self.local.count != 0 || self.local.cursor < self.local.end)
-        {
+        if self.concurrent().is_some() && self.local.cursor < self.local.end {
             let mut pool = self.shared.pool.lock().unwrap();
             let tail = self.local.end - self.local.cursor;
             pool.blocks.release(self.local.cursor, tail);
             pool.used -= tail;
-            pool.free
-                .extend_from_slice(&self.local.ids[..self.local.count]);
-            self.local.count = 0;
             self.local.cursor = self.local.end;
         }
     }
 
     #[cfg(test)]
     pub(crate) fn live_ids(&self) -> Vec<u32> {
-        (1..self.id_limit())
-            .filter(|&i| self.address_map[i].load(Relaxed) != 0)
-            .map(|i| i as u32)
-            .collect()
+        self.starts.iter(self.id_limit()).collect()
     }
 
     pub fn create_object(&mut self, class: &Class) -> Result<usize, Throwable> {
@@ -664,48 +623,30 @@ impl Drop for Heap {
     }
 }
 
-impl Allocator<'_> {
-    pub(crate) fn collect(&mut self) -> Result<(), Throwable> {
-        self.collect_for(None)
+impl Heap {
+    // System.gc 在 Java 调用边界，可以直接改写发起线程的栈。分配中途则固定借出的根。
+    pub(crate) fn collect_stack(
+        &mut self,
+        stack: &mut [StackFrame],
+        space: &Metaspace,
+    ) -> Result<(), Throwable> {
+        if self.concurrent().is_some() {
+            return self.alloc(stack, space).collect();
+        }
+        let request = self.full_request(Some(&space.classes), None);
+        self.roots.pause_slots(stack, None, request).0
     }
 
-    // None 表示显式 GC，Some 表示堆已满或有分配在等待空间。
-    fn collect_for(&mut self, allocation: Option<usize>) -> Result<(), Throwable> {
-        if self.heap.concurrent().is_some() {
-            self.heap.release_tlab();
-            let heap = &self.heap;
-            let classes = self.classes.map(Classes::share).unwrap_or_default();
-            let thread = std::thread::current().id();
-            if let Some(bytes) = allocation {
-                let mut pool = heap.pool.lock().unwrap();
-                pool.waiting.push(AllocationRequest {
-                    thread,
-                    bytes,
-                    reserved: None,
-                });
-                pool.grant_waiters(heap.limit);
-            }
-            heap.roots.pause(self.stack, || {
-                heap.concurrent()
-                    .unwrap()
-                    .wait(heap, &classes, allocation.is_some());
-            });
-            if allocation.is_some() {
-                let mut pool = heap.pool.lock().unwrap();
-                let index = pool
-                    .waiting
-                    .iter()
-                    .position(|w| w.thread == thread)
-                    .unwrap();
-                self.reservation = pool.waiting.remove(index).reserved;
-            }
-            return Ok(());
-        }
-        let heap = self.heap.fork();
+    fn full_request(
+        &self,
+        classes: Option<&Classes>,
+        allocation: Option<usize>,
+    ) -> impl FnOnce() -> Result<(), Throwable> + use<> {
+        let heap = self.fork();
         let epoch = heap.collection_count();
         let shared = heap.shared.clone();
-        let classes = self.classes.map(Classes::share);
-        self.heap.roots.pause(self.stack, || {
+        let classes = classes.map(Classes::share);
+        move || {
             let mut worker = shared.collector.lock().unwrap();
             // 其他线程已完成一轮 GC 时复用结果。但若它只执行了 System.gc()，
             // 保留的软引用仍可能挡住这次分配，必须按内存压力再收一次。
@@ -727,15 +668,57 @@ impl Allocator<'_> {
                     .collect(heap, classes, allocation.is_some());
             }
             Ok(())
-        })
+        }
+    }
+}
+
+impl Allocator<'_> {
+    pub(crate) fn collect(&mut self) -> Result<(), Throwable> {
+        self.collect_for(None)
     }
 
-    // 小对象在本线程的分配区内递增指针。只有补充空间或编号时才访问共享池。
+    // None 表示显式 GC，Some 表示堆已满或有分配在等待空间。
+    fn collect_for(&mut self, allocation: Option<usize>) -> Result<(), Throwable> {
+        if self.heap.concurrent().is_some() {
+            self.heap.release_tlab();
+            let heap = &self.heap;
+            let classes = self.classes.map(Classes::share).unwrap_or_default();
+            let thread = std::thread::current().id();
+            if let Some(bytes) = allocation {
+                let mut pool = heap.pool.lock().unwrap();
+                pool.waiting.push(AllocationRequest {
+                    thread,
+                    bytes,
+                    reserved: false,
+                });
+                pool.grant_waiters(heap.limit);
+            }
+            heap.roots.pause(self.stack, || {
+                heap.concurrent()
+                    .unwrap()
+                    .wait(heap, &classes, allocation.is_some());
+            });
+            if allocation.is_some() {
+                let mut pool = heap.pool.lock().unwrap();
+                let index = pool
+                    .waiting
+                    .iter()
+                    .position(|w| w.thread == thread)
+                    .unwrap();
+                self.reservation = pool.waiting.remove(index).reserved;
+            }
+            return Ok(());
+        }
+        let request = self.heap.full_request(self.classes, allocation);
+        self.heap.roots.pause(self.stack, request)
+    }
+
+    // 已经计入 used 的预留区不再重复扣除容量。
     fn reserve(&mut self, bytes: usize) -> Option<usize> {
         let heap = &mut self.heap;
-        if let Some(id) = self.reservation.take() {
+        if std::mem::take(&mut self.reservation) {
             self.pending_entry = heap.claim_reserved(bytes);
-            return Some(id as usize);
+            return Some(encode(self.pending_entry & !SPLIT) as usize);
         }
         let shared = &heap.shared;
         let local = &mut heap.local;
@@ -751,91 +734,62 @@ impl Allocator<'_> {
                 ..Default::default()
             };
         }
-        let mut refill = None;
-        let mut split = false;
-        let mut start = local.cursor;
-        if local.count == 0 || local.end - start < bytes {
-            let mut pool = shared.pool.lock().unwrap();
-            let limit = shared.limit;
-            let chunk = (limit / 128).clamp(8, 16384) & !7;
-            if local.count == 0 {
-                let batch = (chunk / 8).min(local.ids.len());
-                let free = batch.min(pool.free.len());
-                let fresh = (batch - free).min(limit / 8 - pool.highest);
-                let remaining = pool.free.len() - free;
-                local.ids[fresh..fresh + free].copy_from_slice(&pool.free[remaining..]);
-                pool.free.truncate(remaining);
-                if fresh != 0 {
-                    pool.highest += fresh;
-                    shared.address_map.reserve(pool.highest);
-                    for (i, id) in local.ids[..fresh].iter_mut().enumerate() {
-                        *id = (pool.highest - i) as u32;
-                    }
-                }
-                local.count = fresh + free;
-                if local.count == 0 {
-                    return None;
-                }
-            }
-            if local.end - start < bytes && gc.is_some() {
-                let tail = local.end - local.cursor;
-                pool.blocks.release(local.cursor, tail);
-                pool.used -= tail;
-                local.cursor = local.end;
-                let preferred = if bytes > chunk / 2 || limit - pool.used <= chunk * 2 {
-                    bytes
-                } else {
-                    chunk
-                };
-                let available = (limit & !7) - pool.used;
-                if available < bytes {
-                    return None;
-                }
-                if let Some((pos, reserved)) = pool.blocks.take(bytes, preferred.min(available)) {
-                    start = pos;
-                    pool.used += reserved;
-                    local.cursor = pos + bytes;
-                    local.end = pos + reserved;
-                } else {
-                    // 零散空闲量足够时直接预留，既不等 GC，也不搬动存活对象。
-                    pool.used += bytes;
-                    split = true;
-                }
-            } else if local.end - start < bytes {
-                let free = limit - pool.used;
-                if bytes > free || !self.allow_gc && bytes == free {
-                    return None;
-                }
-                start = pool.used;
-                // 大对象单独分配，不丢弃当前分配区剩余空间。接近上限时按需分配。
-                if bytes > chunk / 2 || free <= chunk * 2 {
-                    pool.used += bytes;
-                    self.full = pool.used == limit;
-                } else {
-                    pool.used += chunk;
-                    local.cursor = start + bytes;
-                    local.end = pool.used;
-                }
-            } else {
-                local.cursor += bytes;
-            }
-            refill = Some(pool.used);
-        } else {
+        if local.end - local.cursor >= bytes {
+            self.pending_entry = local.cursor;
             local.cursor += bytes;
+            return Some(encode(self.pending_entry) as usize);
         }
-        let id = local.pop_id() as usize;
-        if split {
-            start = heap.claim_reserved(bytes);
+        let mut pool = shared.pool.lock().unwrap();
+        let limit = shared.limit & !7;
+        let chunk = (limit / 128).clamp(8, 16384) & !7;
+        let tail = local.end - local.cursor;
+        if tail != 0 {
+            pool.blocks.release(local.cursor, tail);
+            pool.used -= tail;
+            local.cursor = local.end;
         }
-        self.pending_entry = start;
-        if let (Some(gc), Some(classes), Some(used)) = (gc, self.classes, refill) {
+        let free = limit - pool.used;
+        if bytes > free || !self.allow_gc && bytes == free {
+            return None;
+        }
+        let preferred = if bytes > chunk / 2 || free <= chunk * 2 {
+            bytes
+        } else {
+            chunk
+        };
+        let block = pool.blocks.take(bytes, preferred.min(free));
+        if let Some((pos, reserved)) = block {
+            pool.used += reserved;
+            pool.high_water = pool.high_water.max(pos + reserved);
+            shared.starts.reserve(
+                pos,
+                if reserved == bytes {
+                    pos
+                } else {
+                    pos + reserved - 8
+                },
+            );
+            local.cursor = pos + bytes;
+            local.end = pos + reserved;
+            self.pending_entry = pos;
+            self.full = gc.is_none() && pool.used == shared.limit;
+        } else if gc.is_some() {
+            pool.used += bytes;
+            drop(pool);
+            self.pending_entry = heap.claim_reserved(bytes);
+            return Some(encode(self.pending_entry & !SPLIT) as usize);
+        } else {
+            return None;
+        }
+        let used = pool.used;
+        drop(pool);
+        if let (Some(gc), Some(classes)) = (gc, self.classes) {
             gc.trigger(heap, classes, used);
         }
-        Some(id)
+        Some(encode(self.pending_entry) as usize)
     }
 
-    fn malloc(&mut self, size: u32) -> Result<usize, Throwable> {
-        let bytes = size as usize;
+    fn malloc(&mut self, bytes: usize) -> Result<usize, Throwable> {
         if let Some(id) = self.reserve(bytes) {
             return Ok(id);
         }
@@ -865,7 +819,7 @@ impl Allocator<'_> {
         if let Some(gc) = self.heap.concurrent() {
             gc.marker.allocated(id as u32);
         }
-        self.heap.address_map[id].store(self.pending_entry as u32 | PRESENT, Release);
+        self.heap.starts.publish(id as u32);
         if self.heap.roots.depth != 0 || self.full {
             self.heap.roots.temporary.push(id as u32);
         }
@@ -888,7 +842,7 @@ impl Allocator<'_> {
         if self.classes.is_none() {
             self.heap.register_class(class);
         }
-        let id = self.malloc(instance_bytes(class))?;
+        let id = self.malloc(instance_bytes(class) as usize)?;
         for &offset in &class.wide_offsets {
             let pos = self
                 .heap
@@ -933,14 +887,7 @@ impl Allocator<'_> {
     }
     fn allocate_array(&mut self, len: u32, width: u32) -> Result<usize, Throwable> {
         let aligned = array_bytes(len, width);
-        let size = u32::try_from(aligned).map_err(|_| {
-            JvmError::out_of_memory(
-                self.heap.capacity() as u64,
-                aligned,
-                "Requested array size exceeds VM limit",
-            )
-        })?;
-        let id = self.malloc(size)?;
+        let id = self.malloc(aligned as usize)?;
         let start = self.pending_entry & !SPLIT;
         self.heap.word32(start + 4).store(len, Relaxed);
         Ok(id)
@@ -972,7 +919,7 @@ impl Allocator<'_> {
                 }
             }
         }
-        self.allocated(id, u32::from(atype) << 8 | u32::from(dimension))
+        self.allocated(id, u32::from(atype))
     }
 
     pub(crate) fn reference_array(
@@ -982,7 +929,18 @@ impl Allocator<'_> {
         dimension: u8,
         atype: u8,
     ) -> Result<usize, Throwable> {
-        let tag = reference_array_tag(class_id, dimension, atype);
+        let tag = if dimension == 1 {
+            assert_eq!(atype, 12);
+            reference_array_tag(class_id)
+        } else {
+            let layout = ((atype == 12).then_some(class_id), atype, dimension);
+            let mut types = self.heap.array_types.lock().unwrap();
+            let index = types.iter().position(|x| *x == layout).unwrap_or_else(|| {
+                types.push(layout);
+                types.len() - 1
+            });
+            class_bits(index as u32) | MULTI
+        };
         let id = self.allocate_array(len, 4)?;
         self.allocated(id, tag)
     }
@@ -991,12 +949,17 @@ impl Allocator<'_> {
 impl Heap {
     #[inline]
     pub(crate) fn address(&self, id: usize) -> usize {
-        self.location(id as u32) & !SPLIT
+        decode(id as u32)
     }
 
     #[inline]
     fn location(&self, id: u32) -> usize {
-        (self.address_map[id as usize].load(Acquire) & !PRESENT) as usize
+        let pos = decode(id);
+        if self.concurrent().is_some() && self.split.contains(id as usize) {
+            pos | SPLIT
+        } else {
+            pos
+        }
     }
 
     #[inline]
@@ -1082,7 +1045,7 @@ impl Heap {
         let start = key & !SPLIT;
         debug_assert!(start.is_multiple_of(8) && !self.wide.contains(start / 8));
         let base = self.memory[start / 8].as_ptr();
-        // SAFETY: 地址表指向 8 字节对齐的对象开头，首字固定为 32 位对象头。
+        // SAFETY: 解码后的偏移指向 8 字节对齐的对象开头，首字固定为 32 位对象头。
         // 宽字段只可能位于头部之后，只访问第一个 u32，与分配时的原子写同宽。
         unsafe { AtomicU32::from_ptr(base.cast()).load(Relaxed) }
     }
@@ -1091,6 +1054,33 @@ impl Heap {
     pub(crate) fn instance_class(&self, id: u32) -> Option<u32> {
         let tag = self.header(id);
         (tag & SHAPE_MASK == 0).then_some(tag >> CLASS_SHIFT)
+    }
+
+    // GC 只需区分实例、基本类型数组和引用数组，不必解析多维数组的元素类。
+    pub(crate) fn trace_array_or_class(&self, id: u32, mut visit: impl FnMut(u32)) -> Option<u32> {
+        let key = self.location(id);
+        let tag = self.header_at(key);
+        if tag & SHAPE_MASK == 0 {
+            return Some(tag >> CLASS_SHIFT);
+        }
+        if is_reference_array(tag) {
+            let length = self.word32((key & !SPLIT) + 4).load(Relaxed) as usize;
+            if key & SPLIT == 0 {
+                for slot in &self.array_words32(key)[..length] {
+                    let child = slot.load(SeqCst);
+                    if child != 0 {
+                        visit(child);
+                    }
+                }
+            } else {
+                for i in 0..length {
+                    if let Some(child) = self.get_reference_array_element(id, i) {
+                        visit(child as u32);
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn is_array(&self, id: usize) -> bool {
@@ -1109,12 +1099,23 @@ impl Heap {
     }
     pub fn get_array_info(&self, id: u32) -> (Option<u32>, u8, u8) {
         let tag = self.header(id);
-        let depth = tag as u8;
-        match ((tag & SHAPE_MASK) >> 8) as u8 {
-            12 => (Some(tag >> CLASS_SHIFT), 12, depth),
-            UNRESOLVED_TYPE => (Some(UNRESOLVED_COMPONENT), 12, depth),
-            atype => (None, atype, depth),
+        match tag & SHAPE_MASK {
+            12 => (Some(tag >> CLASS_SHIFT), 12, 1),
+            UNRESOLVED_TYPE => (Some(UNRESOLVED_COMPONENT), 12, 1),
+            MULTI => self.array_types.lock().unwrap()[(tag >> CLASS_SHIFT) as usize],
+            atype => (None, atype as u8, 1),
         }
+    }
+
+    // 多维数组布局只追加，编号在本 VM 内不变。JIT 只查询已经登记的布局。
+    pub(crate) fn outer_array_tag(&self, class: u32, atype: u8, rank: u8) -> Option<u32> {
+        if atype == 12 && class == UNRESOLVED_COMPONENT {
+            return None;
+        }
+        let layout = ((atype == 12).then_some(class), atype, rank.checked_add(1)?);
+        let types = self.array_types.lock().unwrap();
+        let index = types.iter().position(|x| *x == layout)?;
+        Some(class_bits(index as u32) | MULTI)
     }
 
     pub(crate) fn unresolved_component(&self, id: u32) -> Result<String, Throwable> {
@@ -1126,7 +1127,7 @@ impl Heap {
             .ok_or_else(|| JvmError::class_format("array", "Missing component type", None).into())
     }
 
-    // 在一次数组操作内只解析一次对象编号。跨段数组保留段表标志。
+    // 在一次数组操作内只解析一次数组引用。跨段数组保留段表标志。
     #[inline]
     pub(crate) fn array_view(&self, id: u32) -> Option<ArrayView<'_>> {
         let key = self.location(id);
@@ -1138,7 +1139,7 @@ impl Heap {
         let kind = if is_reference_array(tag) {
             12
         } else {
-            (tag >> 8) as u8
+            tag as u8
         };
         Some(ArrayView {
             heap: self,
@@ -1151,7 +1152,7 @@ impl Heap {
 
     pub fn put_basic_array_element(&self, id: u32, index: usize, value: u64) {
         let key = self.location(id);
-        let width = primitive_width((self.header_at(key) >> 8) as u8) as usize;
+        let width = primitive_width(self.header_at(key) as u8) as usize;
         self.write(
             self.position(key, ARRAY_HEADER_SIZE as usize + index * width),
             width,
@@ -1160,7 +1161,7 @@ impl Heap {
     }
     pub fn get_basic_array_element(&self, id: u32, index: usize) -> (u8, Option<u64>) {
         let key = self.location(id);
-        let kind = (self.header_at(key) >> 8) as u8;
+        let kind = self.header_at(key) as u8;
         let width = primitive_width(kind) as usize;
         (
             kind,
@@ -1279,10 +1280,7 @@ impl Heap {
             return false;
         }
         let tag = self.word32(a).load(Relaxed);
-        if tag != self.word32(b).load(Relaxed)
-            || tag as u8 != 1
-            || !matches!(tag >> 8, 4..=6 | 8..=10)
-        {
+        if tag != self.word32(b).load(Relaxed) || !matches!(tag, 4..=6 | 8..=10) {
             return false;
         }
         // 使用宽加法防止溢出。负下标转为 u32 后也会被拒绝。
@@ -1293,7 +1291,7 @@ impl Heap {
         if !fits(a, from) || !fits(b, to) {
             return false;
         }
-        let width = primitive_width((tag >> 8) as u8) as usize;
+        let width = primitive_width(tag as u8) as usize;
         let from = from as usize * width;
         let to = to as usize * width;
         let bytes = len as usize * width;
@@ -1470,8 +1468,8 @@ impl Heap {
         );
     }
 
-    // Full GC 下，连续分配一个 String 和它的 char[]。只有两个编号和整段
-    // 空间都已在本线程手中时才提交，不补充 TLAB，也不触发 GC。
+    // Full GC 下，连续分配一个 String 和它的 char[]。只有本线程的分配区
+    // 能装下两者时才提交，不补充 TLAB，也不触发 GC。
     pub(crate) fn try_string_pair(
         &mut self,
         class: &Class,
@@ -1485,18 +1483,20 @@ impl Heap {
             return None;
         }
         debug_assert!(value.is_multiple_of(4) && value + 4 <= class.instance_size);
-        let (start, [array_id, id]) = self.try_local(total)?;
+        let start = self.try_local(total)?;
+        let array_id = encode(start);
+        let id = encode(start + bytes);
         let object = start + bytes;
-        self.word32(start).store(5 << 8 | 1, Relaxed);
+        self.word32(start).store(5, Relaxed);
         self.word32(start + 4).store(len, Relaxed);
-        // 复制操作按编号访问数组。写完全部内容后才发布引用它的 String。
-        self.address_map[array_id as usize].store(start as u32 | PRESENT, Release);
+        // 复制操作按引用访问数组。写完全部内容后才发布引用它的 String。
+        self.starts.publish(array_id);
         fill(self, array_id);
         self.word32(object)
             .store(class_bits(class.id as u32), Relaxed);
         self.word32(object + (OBJECT_HEADER_SIZE + value) as usize)
             .store(array_id, Relaxed);
-        self.address_map[id as usize].store(object as u32 | PRESENT, Release);
+        self.starts.publish(id);
         if self.roots.depth != 0 {
             self.roots.temporary.extend([array_id, id]);
         }
@@ -1532,7 +1532,7 @@ impl Heap {
     pub(crate) fn char_array(&self, id: u32) -> Option<Chars<'_>> {
         let start = self.location(id);
         let header = start & !SPLIT;
-        if self.word32(header).load(Relaxed) != (5 << 8 | 1) {
+        if self.word32(header).load(Relaxed) != (5) {
             return None;
         }
         Some(Chars {
@@ -1991,18 +1991,10 @@ mod tests {
         }
         heap.roots.leave(base);
         let cursor = heap.local.cursor;
-        let count = heap.local.count;
         assert_eq!(
             heap.try_string_pair(&string, 0, 2048, |_, _| unreachable!()),
             None
         );
-        assert_eq!(heap.local.count, count);
-        heap.local.count = 1;
-        assert_eq!(
-            heap.try_string_pair(&string, 0, 1, |_, _| unreachable!()),
-            None
-        );
-        assert_eq!(heap.local.count, 1);
         assert_eq!(heap.local.cursor, cursor);
     }
 
@@ -2022,7 +2014,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_removes_tlab_gaps_and_discards_cached_ids_on_all_threads() {
+    fn compaction_reclaims_tlab_gaps_between_pinned_objects_on_all_threads() {
         let mut a = Heap::with_limit(256 * 1024);
         let mut b = a.fork();
         let first = a.create_basic_array(10, 2, 1).unwrap() as u32;
@@ -2031,14 +2023,16 @@ mod tests {
         assert!(a.address(third as usize) < a.address(second as usize));
         b.put_array_element(second, 0, u64::MAX);
         a.put_array_element(third, 1, 99);
+        let old = b.address(second as usize);
         a.roots.temporary.extend([second, third]);
         a.standalone().collect().unwrap();
         assert_eq!(a.capacity() - a.free_bytes(), 32);
-        assert_eq!(a.address(third as usize), 0);
-        assert_eq!(b.address(second as usize), 16);
+        assert_eq!(a.address(third as usize), 16);
+        assert_eq!(b.address(second as usize), old);
         let x = a.create_basic_array(10, 2, 1).unwrap() as u32;
         let y = b.create_basic_array(10, 2, 1).unwrap() as u32;
         assert_ne!(x, y);
+        assert_eq!(x, first);
         assert_ne!(first, second);
         assert_eq!(a.live_ids().len(), 4);
         assert_eq!(b.get_array_element(second, 0).1, Some(u64::MAX));

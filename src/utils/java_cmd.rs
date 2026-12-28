@@ -76,14 +76,11 @@ impl JavaCommand {
             _ => (size, 1),
         };
         number
-            .parse::<u32>()
+            .parse::<usize>()
             .ok()
             .and_then(|n| n.checked_mul(unit))
-            .filter(|&bytes| bytes >= 8)
-            .map(|bytes| bytes as usize)
-            .ok_or_else(|| {
-                format!("Invalid maximum heap size: -Xmx{size} (8 bytes .. 4 GiB exclusive)")
-            })
+            .filter(|bytes| (8..=crate::runtime::heap::MAX_HEAP).contains(bytes))
+            .ok_or_else(|| format!("Invalid maximum heap size: -Xmx{size} (8 bytes .. 32 GiB)"))
     }
 
     pub fn get_entry_point(&self) -> Option<String> {
@@ -119,11 +116,14 @@ mod tests {
         assert_eq!(limit("-Xmx64K").unwrap(), 65536);
         assert_eq!(limit("-Xmx1m").unwrap(), 1048576);
         assert_eq!(limit("-Xmx2g").unwrap(), 2 << 30);
+        assert_eq!(limit("-Xmx4g").unwrap(), 4 << 30);
+        assert_eq!(limit("-Xmx32g").unwrap(), 32 << 30);
+        assert!(limit("-Xmx34359738369").is_err());
         for invalid in [
             "-Xmx",
             "-Xmx0",
             "-Xmx-1",
-            "-Xmx4g",
+            "-Xmx33g",
             "-Xmx999999999999",
             "-Xmx100kb",
         ] {

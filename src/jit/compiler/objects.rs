@@ -1,5 +1,5 @@
-//! 以 Java 对象编号对应的 SSA 值为键。地址只在原机器码路径内有效，
-//! 把编号传给其他调用、分支参数或恢复槽都视为逃逸。
+//! 以 Java 对象引用对应的 SSA 值为键。地址只在原机器码路径内有效，
+//! 把引用传给其他调用、分支参数或恢复槽都视为逃逸。
 use super::*;
 use cranelift_codegen::{
     dominator_tree::DominatorTree,
@@ -76,7 +76,7 @@ pub(super) fn eliminate(
     let mut eliminated = 0;
     for object in objects.values() {
         let this = object.receiver;
-        // id 只有分配成功检查这一次使用。高半部只允许进入已登记字段的地址计算。
+        // id 只有分配成功检查这一次使用。解码后的偏移只允许进入已登记字段的地址计算。
         if uses[this.id.as_u32() as usize] != 1
             || uses[this.offset.as_u32() as usize] != object.fields.len()
             || classes[this.class as usize].has_finalizer

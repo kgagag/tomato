@@ -274,10 +274,13 @@ fn native_arguments_distinguish_missing_wrong_and_null_values() {
     let mut vm = Vm::create();
     for values in [&[][..], &[Int(0)]] {
         let mut f = frame(&[], values);
-        assert_eq!(hash_code(&mut f).unwrap_err().type_name(), "VerifyError");
+        assert_eq!(
+            hash_code(&mut f, &vm.heap).unwrap_err().type_name(),
+            "VerifyError"
+        );
     }
     let mut f = frame(&[], &[Null]);
-    hash_code(&mut f).unwrap();
+    hash_code(&mut f, &vm.heap).unwrap();
     assert_eq!(f.op_stack, [Int(0)]);
     for (args, expected) in [
         (&[Int(0), Null, Int(0), Int(0)][..], "VerifyError"),

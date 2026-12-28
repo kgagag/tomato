@@ -19,6 +19,7 @@ struct Table {
 pub struct Classes {
     table: Arc<Table>,
     caches: Vec<Option<Box<Resolution>>>,
+    pub(crate) branches: Option<crate::jit::profile::Branches>,
 }
 
 impl Default for Classes {
@@ -30,6 +31,7 @@ impl Default for Classes {
                 publish: Mutex::new(()),
             }),
             caches: Vec::new(),
+            branches: None,
         }
     }
 }
@@ -39,6 +41,7 @@ impl Classes {
         Self {
             table: self.table.clone(),
             caches: Vec::new(),
+            branches: None,
         }
     }
 

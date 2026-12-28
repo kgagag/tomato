@@ -31,7 +31,7 @@ Tomato defaults to the interpreter, Full GC and a 4 MiB heap limit. To run your 
 
 I'm a Java developer. I started Tomato **to prepare for job interviews**. If someone asked what happens when the JVM executes `new`, I wanted to walk them through my own code.
 
-Take `new ThreadCounterDemo()` from the example. The [interpreter](src/interpreter/instructions/opcode_new.rs) resolves the class, checks that [class initialization](src/classloader/class_loader.rs) has completed, allocates space on the [heap](src/runtime/heap.rs) and pushes the object ID onto the operand stack. The next instruction, `dup`, copies the reference. Then [`invokespecial`](src/interpreter/instructions/opcode_invoke.rs) calls the constructor.
+Take `new ThreadCounterDemo()` from the example. The [interpreter](src/interpreter/instructions/opcode_new.rs) resolves the class, checks that [class initialization](src/classloader/class_loader.rs) has completed, allocates space on the [heap](src/runtime/heap.rs) and pushes a 32-bit [compressed reference](docs/runtime.en.md#runtime-organization) onto the operand stack. The next instruction, `dup`, copies the reference. Then [`invokespecial`](src/interpreter/instructions/opcode_invoke.rs) calls the constructor.
 
 Read more about [class loading, exceptions, threads and GC](docs/runtime.en.md) or [how the JIT generates machine code](docs/usage.en.md#running-with-the-jit). The [full JIT walkthrough](docs/jit.md) is in Chinese.
 

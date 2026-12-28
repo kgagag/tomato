@@ -63,6 +63,7 @@ impl Runtime<'_> {
                 crate::native::native::leaf_native(method),
                 Some(crate::native::native::LeafNative::IdentityHash)
             ) {
+                slots[0] = u64::from(heap.identity_hash(slots[0] as u32) as u32);
                 return Some(());
             }
             if method.class_name == "java/lang/Object"

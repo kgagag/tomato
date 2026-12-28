@@ -52,11 +52,13 @@ public final class VirtualProbe {
 
     static int writes;
     static int late(int x) { return x ^ 101; }
+    static int later(int x) { return x ^ 202; }
 
-    // Resolve the second branch only after an optimized version is already installed.
+    // Resolve two branches separately, each after the previous version was installed.
     static int choose(int x) {
         writes++;
-        return x < 800 ? x : late(x);
+        if (x < 800) return x;
+        return x < 1400 ? late(x) : later(x);
     }
 
     public static synchronized void main(String[] args) {

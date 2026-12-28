@@ -29,7 +29,7 @@ impl<'a> Write<'a> {
 }
 
 impl Output<'_> {
-    // 与 native_unsafe::array_slot 一致。偏移高位不能截断，bit 31 保留给静态字段。
+    // 与 native_unsafe::array_slot 一致。数组使用完整 64 位偏移，静态标记只适用于 Class 对象。
     fn reference_slot(
         &self,
         f: &mut FunctionBuilder,
@@ -45,7 +45,7 @@ impl Output<'_> {
     }
 
     fn slot(f: &mut FunctionBuilder, ptr: Value, len: Value, offset: Value) -> (Value, Value) {
-        let flags = f.ins().band_imm(offset, !0x7fff_fffc_i64);
+        let flags = f.ins().band_imm(offset, 3);
         let aligned = f.ins().icmp_imm(IntCC::Equal, flags, 0);
         let bytes = f.ins().iadd_imm(offset, -i64::from(ARRAY_HEADER_SIZE));
         let len = f.ins().uextend(I64, len);
@@ -129,7 +129,7 @@ impl Output<'_> {
             }
 
             // 先排除静态、负数及高位溢出偏移，确保拼出的键不会与另一个类冲突。
-            // 地址表已经以 acquire 读取。缓存精确匹配对象头和偏移才允许跳过字段表。
+            // 起始位已经以 acquire 读取。缓存精确匹配对象头和偏移才允许跳过字段表。
             let in_range =
                 f.ins()
                     .icmp_imm(IntCC::UnsignedLessThanOrEqual, offset, i32::MAX as i64);

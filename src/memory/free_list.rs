@@ -8,6 +8,14 @@ pub(crate) struct FreeList {
 }
 
 impl FreeList {
+    pub fn ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.addresses.iter().map(|(&pos, &len)| pos..pos + len)
+    }
+
+    pub fn largest(&self) -> usize {
+        self.sizes.last().map_or(0, |p| p.0)
+    }
+
     fn remove(&mut self, start: usize, size: usize) {
         self.addresses.remove(&start);
         self.sizes.remove(&(size, start));
@@ -62,13 +70,13 @@ pub(crate) const SPLIT: usize = 1;
 // 任何一次原子字段读写都只涉及一段。发布之后直到对象死亡，映射不变。
 #[derive(Default)]
 pub(crate) struct Segments {
-    ends: Vec<(u32, u32)>,
+    ends: Vec<(usize, usize)>,
 }
 
 impl Segments {
     pub fn push(&mut self, start: usize, len: usize) {
         let offset = self.ends.last().map_or(0, |p| p.0);
-        self.ends.push((offset + len as u32, (start + len) as u32));
+        self.ends.push((offset + len, start + len));
     }
 
     pub fn position(&self, offset: usize) -> usize {
@@ -77,30 +85,28 @@ impl Segments {
 
     // 返回起始物理地址以及沿复制方向可连续访问的字节数（含当前字节）。
     pub fn span(&self, offset: usize, reverse: bool) -> (usize, usize) {
-        let index = self
-            .ends
-            .partition_point(|&(end, _)| end as usize <= offset);
+        let index = self.ends.partition_point(|&(end, _)| end <= offset);
         let (end, physical_end) = self.ends[index];
-        let remaining = end as usize - offset;
+        let remaining = end - offset;
         let length = if reverse {
             let begin = if index == 0 {
                 0
             } else {
-                self.ends[index - 1].0 as usize
+                self.ends[index - 1].0
             };
             offset + 1 - begin
         } else {
             remaining
         };
-        (physical_end as usize - remaining, length)
+        (physical_end - remaining, length)
     }
 
     pub fn blocks(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         let mut previous = 0;
         self.ends.iter().map(move |&(end, physical_end)| {
-            let len = (end - previous) as usize;
+            let len = end - previous;
             previous = end;
-            (physical_end as usize - len, len)
+            (physical_end - len, len)
         })
     }
 }

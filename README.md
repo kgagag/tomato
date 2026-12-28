@@ -31,7 +31,7 @@ cd tomato
 
 我是个 Java 程序员，最初写 JVM 是**为了面试找工作**。如果面试官问“执行一条 `new` 指令时，JVM 做了什么？”，我想顺着自己写的代码讲清楚。
 
-拿刚才的 `new ThreadCounterDemo()` 来说，[解释器](src/interpreter/instructions/opcode_new.rs)先解析类并确认它已[完成初始化](src/classloader/class_loader.rs)，再向[堆](src/runtime/heap.rs)申请空间，把对象 ID 压入操作数栈。接下来的 `dup` 复制引用，[`invokespecial`](src/interpreter/instructions/opcode_invoke.rs) 才调用构造器。
+拿刚才的 `new ThreadCounterDemo()` 来说，[解释器](src/interpreter/instructions/opcode_new.rs)先解析类并确认它已[完成初始化](src/classloader/class_loader.rs)，再向[堆](src/runtime/heap.rs)申请空间，把 32 位[压缩引用](docs/runtime.md#运行时怎么组织)压入操作数栈。接下来的 `dup` 复制引用，[`invokespecial`](src/interpreter/instructions/opcode_invoke.rs) 才调用构造器。
 
 更多实现细节见[类加载、异常、线程与 GC](docs/runtime.md)和[从操作数栈到机器码](docs/jit.md)。
 

@@ -178,7 +178,7 @@ fn invoke_native(
                 frame.op_stack.push(StackFrameValue::Reference(id));
                 Ok(())
             }
-            LeafNative::IdentityHash => hash_code(frame),
+            LeafNative::IdentityHash => hash_code(frame, heap),
             LeafNative::ReadReference | LeafNative::AtomicWrite => {
                 super::native_unsafe::atomic(frame, heap, metaspace, &method.method_name)
             }
@@ -620,7 +620,7 @@ fn invoke_native(
         }
         ("java/lang/Runtime", "gc", "()V") => {
             vm_stack.last_mut().unwrap().pop_reference()?;
-            heap.alloc(vm_stack, metaspace).collect()
+            heap.collect_stack(vm_stack, metaspace)
         }
         ("java/lang/Runtime", "runFinalization0", "()V") => {
             super::native_object::call_finalizer(vm_stack, heap, metaspace, "runFinalization", "()V")

@@ -144,7 +144,8 @@ struct Output<'a> {
     last_array: Option<heap::ArrayCheck>,
     loop_arrays: HashMap<Value, heap::ArrayHeader>,
     known_types: HashMap<Value, String>,
-    array_tags: HashMap<Value, u32>,
+    // 成功分配的数组，附带已登记的上一层数组类型（若有）。
+    fresh_arrays: HashMap<Value, Option<u32>>,
     fresh: HashMap<Value, objects::Allocation>,
 
     recursive: Option<recursion::DirectCall>,
@@ -1086,11 +1087,17 @@ fn inline(
                 let Reg(Ref, id) = *r.stack.last()? else {
                     return None;
                 };
-                // 哈希值就是稳定的对象编号。虚调用仍需排除重写 hashCode 的子类。
+                // 与解释器共享按需创建、随对象搬迁的身份哈希。
                 if let Some(class) = receiver {
                     out.receiver(f, r, pc, id, class, None);
                 }
-                *r.stack.last_mut()? = Reg(Int, id);
+                let hash = abi::helper(
+                    f,
+                    crate::jit::runtime::identity_hash as *const () as usize,
+                    &[(I64, out.heap), (I32, id)],
+                    I32,
+                );
+                *r.stack.last_mut()? = Reg(Int, hash);
             }
             LeafNative::ReadReference => {
                 let receiver_slot = start.checked_sub(1)?;
@@ -1238,7 +1245,8 @@ fn inline(
     // 只给入口附近的小包装方法放宽首选目标的限制，避免复制两份大方法。
     // 未执行过的虚调用只尝试短方法，避免为冷分支展开大量代码。
     let limit = if program.tiered && !out.optimize_loop && out.recursive.is_none() {
-        if program.optimized {
+        // 一个入口只优化一个循环。包装方法已有循环后，后续调用沿用基础层的小方法预算。
+        if program.optimized && out.loops.backedges.is_empty() {
             96
         } else {
             32
@@ -1636,7 +1644,7 @@ fn translate(
         last_array: None,
         loop_arrays: HashMap::new(),
         known_types: HashMap::new(),
-        array_tags: HashMap::new(),
+        fresh_arrays: HashMap::new(),
         fresh: HashMap::new(),
 
         recursive,
@@ -2086,14 +2094,23 @@ fn emit_body(
                     Operation::Object(class) if out.optimize_loop => Some(class),
                     _ => None,
                 };
+                let outer = match operation {
+                    Operation::BasicArray(atype) => program.heap.outer_array_tag(0, atype, 1),
+                    Operation::ReferenceArray { class, rank, atype } => {
+                        program.heap.outer_array_tag(class, atype, rank)
+                    }
+                    _ => None,
+                };
                 let done = tlab::array(f, out, &operation, len);
                 out.access(f, &before, pc, operation, len);
                 let mut result = read(f, out.slots, 0, Ref);
-                if let Some((done, tag)) = done {
+                if let Some(done) = done {
                     f.ins().jump(done, &[result.1.into()]);
                     f.switch_to_block(done);
                     result = Reg(Ref, f.block_params(done)[0]);
-                    out.array_tags.insert(result.1, tag);
+                }
+                if op != 0xbb {
+                    out.fresh_arrays.insert(result.1, outer);
                 }
                 if let Some(class) = fresh {
                     out.scalars.start(f, &out.classes[class], result.1);
@@ -2108,7 +2125,7 @@ fn emit_body(
                 local(&mut r, ins)?;
                 if loop_body && !out.labels.is_empty() && matches!(op, 0x19 | 0x2a..=0x2d) {
                     let (_, slot) = local_slot(ins);
-                    // 只给检查缓存提供候选，重入和分支合并后仍使用当前的对象编号。
+                    // 只给检查缓存提供候选，重入和分支合并后仍使用当前的对象引用。
                     if written[slot].is_none()
                         || loop_start.is_some_and(|head| pc >= head && written[slot] < Some(head))
                     {
@@ -2171,10 +2188,18 @@ fn emit_body(
                 let target = ins.dest?;
                 let (taken, args) = out.edge(f, target, &r, needed[target - body.start])?;
                 let next = f.create_block();
-                if out.optimize_loop && matches!(op, 0xc6 | 0xc7) {
-                    out.loops
-                        .null_edges
-                        .insert(f.current_block()?, usize::from(op == 0xc7));
+                if out.optimize_loop {
+                    let block = f.current_block()?;
+                    if matches!(op, 0xc6 | 0xc7) {
+                        out.loops.null_edges.insert(block, usize::from(op == 0xc7));
+                    } else if let Some(side) = program
+                        .classes
+                        .branches
+                        .as_ref()
+                        .and_then(|p| p.cold_side(class.id, body.method_id, pc))
+                    {
+                        out.loops.cold_edges.insert(block, side);
+                    }
                 }
                 f.ins().brif(test, taken, &args, next, &[]);
                 f.switch_to_block(next);
@@ -2194,7 +2219,7 @@ fn emit_body(
                 let (dest, args) = out.edge(f, target, &r, needed[target - body.start])?;
                 let edge = f.ins().jump(dest, &args);
                 if target < pc && matches!(op, 0xa7 | 0xc8) {
-                    out.loops.backedges.push(edge);
+                    out.loops.backedges.push((out.parents.len(), edge));
                 }
                 live = false;
             }

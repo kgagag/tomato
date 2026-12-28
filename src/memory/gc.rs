@@ -141,6 +141,7 @@ impl<'a> References<'a> {
 struct Parked {
     thread: u32,
     refs: Vec<u32>,
+    fixed: Option<Vec<u32>>,
     trace: Vec<u64>,
 }
 
@@ -166,20 +167,21 @@ pub(crate) struct World {
 }
 
 impl World {
-    fn resume(&self, active: bool) {
+    fn resume(&self, active: bool) -> Option<Parked> {
         let mut state = self.state.lock().unwrap();
         while self.requested.load(Ordering::Acquire) {
             state = self.changed.wait(state).unwrap();
         }
-        state.parked.remove(&thread::current().id());
+        let parked = state.parked.remove(&thread::current().id());
         state.running += usize::from(active);
         if active && self.concurrent.get().is_some() {
             state.active.insert(thread::current().id());
         }
+        parked
     }
 
     // GC 和 Thread.dumpThreads 共享安全点，一次只允许一个请求暂停所有线程。
-    fn with_parked<T>(&self, action: impl FnOnce(&State) -> T) -> T {
+    fn with_parked<T>(&self, action: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.state.lock().unwrap();
         while self.requested.load(Ordering::Acquire) {
             state = self.changed.wait(state).unwrap();
@@ -188,7 +190,7 @@ impl World {
         while state.running != 0 {
             state = self.changed.wait(state).unwrap();
         }
-        let result = action(&state);
+        let result = action(&mut state);
         self.requested.store(false, Ordering::Release);
         self.changed.notify_all();
         result
@@ -198,6 +200,7 @@ impl World {
         &self,
         classes: Option<&'a Classes>,
         refs: &mut Vec<u32>,
+        mut statics: Option<&mut Vec<Arc<crate::classfile::static_value::StaticValue>>>,
     ) -> (Option<References<'a>>, Option<u32>) {
         // 等待中的线程可能把暂存的引用链交给 Reference.pending，先读线程根。
         self.threads.gc_roots(refs);
@@ -213,7 +216,17 @@ impl World {
                 }
                 for field in class.field_info.values() {
                     if FieldAccessFlag::Static.is_set(field.access_flag) {
-                        if let StackFrameValue::Reference(id) = *field.value.lock().unwrap() {
+                        // Reference.pending 可能在后面的引用处理阶段由 null 变成链头。
+                        if let Some(slots) = statics.as_deref_mut() {
+                            if matches!(
+                                field.data_type,
+                                crate::common::param::DataType::Reference(_)
+                                    | crate::common::param::DataType::Array { .. }
+                            ) {
+                                slots.push(field.value.clone());
+                            }
+                        } else if let StackFrameValue::Reference(id) = *field.value.lock().unwrap()
+                        {
                             refs.push(id);
                         }
                     }
@@ -226,11 +239,46 @@ impl World {
     fn stop(&self, heap: &Heap, classes: Option<&Classes>, clear_soft: bool) {
         self.with_parked(|state| {
             let mut refs = Vec::new();
+            let mut statics = Vec::new();
+            let (references, null_queue) =
+                self.global_roots(classes, &mut refs, Some(&mut statics));
+            heap_roots(heap, &mut refs);
+            // 类镜像、加载器、活线程与监视器还被 VM 用作稳定键。
+            let pins = Bitmap::new(heap.id_limit());
+            if let Some(r) = &references {
+                pins.insert(r.lock as usize);
+            }
+            for &id in &refs {
+                pins.insert(id as usize);
+            }
             for parked in state.parked.values() {
+                for &id in parked.fixed.as_ref().unwrap_or(&parked.refs) {
+                    pins.insert(id as usize);
+                }
                 refs.extend_from_slice(&parked.refs);
             }
-            let (references, null_queue) = self.global_roots(classes, &mut refs);
-            full_gc(heap, refs, references, null_queue, clear_soft);
+            for slot in &statics {
+                if let StackFrameValue::Reference(id) = *slot.lock().unwrap() {
+                    refs.push(id);
+                }
+            }
+            let moved = full_gc(heap, refs, &pins, references, null_queue, clear_soft);
+            if moved.is_empty() {
+                return;
+            }
+            for parked in state.parked.values_mut() {
+                if parked.fixed.is_some() {
+                    for id in &mut parked.refs {
+                        *id = moved.get(*id);
+                    }
+                }
+            }
+            for slot in statics {
+                let mut value = slot.lock().unwrap();
+                if let StackFrameValue::Reference(id) = *value {
+                    *value = StackFrameValue::Reference(moved.get(id));
+                }
+            }
         });
     }
 }
@@ -339,6 +387,57 @@ impl Roots {
             || self.world.handshake.load(Ordering::Acquire) != self.seen.get()
     }
 
+    // 在指令之间暂停时，只有当前线程能写自己的帧。让 GC 改写快照，
+    // 等所有搬迁完成后，由原线程把结果写回。Native 和阻塞调用始终固定引用。
+    pub(crate) fn poll_slots(
+        &self,
+        stack: &mut [StackFrame],
+        compiled: Option<CompiledFrame>,
+    ) -> HashMap<u32, u32> {
+        if !self.world.requested.load(Ordering::Acquire) || self.world.concurrent.get().is_some() {
+            self.poll_with(stack, compiled);
+            return HashMap::new();
+        }
+        self.pause_slots(stack, compiled, || ()).1
+    }
+
+    pub(crate) fn pause_slots<T>(
+        &self,
+        stack: &mut [StackFrame],
+        compiled: Option<CompiledFrame>,
+        wait: impl FnOnce() -> T,
+    ) -> (T, HashMap<u32, u32>) {
+        let old = self.snapshot(stack, compiled);
+        let mut fixed = self.temporary.clone();
+        for f in stack.iter() {
+            fixed.extend_from_slice(&f.native_roots);
+            fixed.push(f.throwable_id);
+        }
+        for caller in &self.callers {
+            scan(caller, &mut fixed);
+        }
+        let (result, updated) = self.park(stack, compiled, Some(fixed), wait);
+        let moved: HashMap<_, _> = old
+            .into_iter()
+            .zip(updated)
+            .filter(|(a, b)| a != b)
+            .collect();
+        if !moved.is_empty() {
+            let len = stack.len() - usize::from(compiled.is_some_and(|c| !c.direct));
+            for frame in &mut stack[..len] {
+                for slot in frame.local.iter_mut().chain(&mut frame.op_stack) {
+                    if let StackFrameValue::Reference(id) = slot {
+                        if let Some(&new) = moved.get(id) {
+                            *id = new;
+                        }
+                    }
+                }
+            }
+        }
+        (result, moved)
+    }
+
+    #[cfg(test)]
     pub(crate) fn poll(&self, stack: &[StackFrame]) {
         self.poll_with(stack, None);
     }
@@ -377,6 +476,16 @@ impl Roots {
         compiled: Option<CompiledFrame>,
         wait: impl FnOnce() -> T,
     ) -> T {
+        self.park(stack, compiled, None, wait).0
+    }
+
+    fn park<T>(
+        &self,
+        stack: &[StackFrame],
+        compiled: Option<CompiledFrame>,
+        fixed: Option<Vec<u32>>,
+        wait: impl FnOnce() -> T,
+    ) -> (T, Vec<u32>) {
         let refs = self.snapshot(stack, compiled);
         // 已经阻塞的线程不能再响应采样请求，只保留每帧的类、方法和调用位置。
         let thread = stack.last().map_or(0, |f| f.thread_object);
@@ -415,6 +524,7 @@ impl Roots {
                 Parked {
                     thread,
                     refs,
+                    fixed,
                     trace,
                 },
             );
@@ -422,14 +532,17 @@ impl Roots {
             self.world.changed.notify_all();
         }
         // 即使宿主 I/O 发生 panic，也要先恢复计数，避免 Roots::drop 重复扣减。
-        struct Resume<'a>(&'a Roots);
+        struct Resume<'a>(&'a Roots, &'a mut Vec<u32>);
         impl Drop for Resume<'_> {
             fn drop(&mut self) {
-                self.0.world.resume(self.0.active);
+                *self.1 = self.0.world.resume(self.0.active).unwrap().refs;
             }
         }
-        let _resume = Resume(self);
-        wait()
+        let mut refs = Vec::new();
+        let resume = Resume(self, &mut refs);
+        let result = wait();
+        drop(resume);
+        (result, refs)
     }
     pub fn enter(&mut self) -> usize {
         let base = self.temporary.len();
@@ -532,17 +645,8 @@ fn trace(
     clear_soft: bool,
     mut visit: impl FnMut(u32),
 ) {
-    if heap.is_array(id as usize) {
-        let (_, atype, rank) = heap.get_array_info(id);
-        if rank > 1 || atype == 12 {
-            for i in 0..heap.get_array_length(id) as usize {
-                if let Some(child) = heap.get_reference_array_element(id, i) {
-                    visit(child as u32);
-                }
-            }
-        }
-    } else {
-        let layout = &fields[&heap.get_class(id)];
+    if let Some(class) = heap.trace_array_or_class(id, &mut visit) {
+        let layout = &fields[&class];
         let mut skip = None;
         if let Some(refs) = references {
             let pending = match layout.kind {
@@ -577,22 +681,22 @@ fn trace(
 
 fn full_gc(
     heap: &Heap,
-    mut roots: Vec<u32>,
+    roots: Vec<u32>,
+    pins: &Bitmap,
     mut references: Option<References<'_>>,
     null_queue: Option<u32>,
     clear_soft: bool,
-) {
+) -> crate::runtime::heap::Forwarding {
     let before = heap.capacity() - heap.free_bytes();
     let mut queue = VecDeque::new();
-    let marked = Bitmap::new(heap.id_limit());
+    let mut marked = Bitmap::new(heap.id_limit());
     let mut live = 0;
     let mut enqueue = |id: u32, queue: &mut VecDeque<u32>| {
-        if id != 0 && marked.insert(id as usize) {
+        if id != 0 && marked.insert_exclusive(id as usize) {
             live += 1;
             queue.push_back(id);
         }
     };
-    heap_roots(heap, &mut roots);
     let fields = heap.fields.lock().unwrap();
     for root in roots {
         enqueue(root, &mut queue);
@@ -612,7 +716,13 @@ fn full_gc(
         live += refs.process(heap, &fields, &marked, null_queue, clear_soft);
     }
     drop(queue);
-    heap.compact(&marked, live, &fields);
+    // 引用处理可能刚在监视器表挂上新的一批 pending 链。
+    let mut pending = Vec::new();
+    heap.roots.world.threads.gc_roots(&mut pending);
+    for id in pending {
+        pins.insert(id as usize);
+    }
+    let moved = heap.compact(&marked, pins, &fields);
     if heap.trace_gc {
         eprintln!(
             "[Full GC #{}] {} -> {} bytes, Xmx={}, live={}, thread={}",
@@ -624,6 +734,7 @@ fn full_gc(
             thread::current().name().unwrap_or("unknown")
         );
     }
+    moved
 }
 
 #[cfg(test)]
@@ -842,7 +953,8 @@ mod tests {
         assert_eq!(heap.collection_count(), 0);
         let last = heap.create_basic_array(10, 2, 1).unwrap() as u32;
         assert_eq!(heap.collection_count(), 1);
-        assert_eq!(heap.address(live as usize), 0);
+        // Rust 临时根仍在使用 live 的数值，压缩时保留它并复用前面的小洞。
+        assert_eq!(heap.address(live as usize), 16);
         assert_eq!(heap.get_array_element(live, 0).1, Some(42));
         assert_eq!(heap.get_array_length(last), 2);
         assert_eq!(heap.free_bytes(), 16);

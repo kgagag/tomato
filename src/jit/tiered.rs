@@ -36,17 +36,17 @@ pub(super) struct Tier {
     count: Cell<u32>,
     threshold: u32,
     done: bool,
-    refresh: bool,
+    refresh_budget: Option<usize>, // 首次优化后，每个未解析依赖最多提供一次刷新机会
 }
 
 impl Tier {
-    // 优化后仍反复走未解析分支时，最多再生成一个版本。失败和依赖未就绪时冷却。
+    // 只在仍反复走未解析分支时尝试刷新，失败和依赖未就绪时冷却。
     pub(super) fn unsupported(&self) -> bool {
         if self.done && self.waiting.is_some() {
             self.count.set(self.count.get().saturating_add(1));
             return self.hot(0);
         }
-        self.refresh && !self.done && self.hot(1)
+        self.refresh_budget.is_some() && !self.done && self.hot(1)
     }
 
     // 只读缓存中的本线程计数。仍在执行机器码时不能替换缓存入口。
@@ -99,7 +99,7 @@ impl Task {
 enum Level {
     Base,
     Optimized,
-    Refresh,
+    Refresh(usize), // 剩余次数区分不同版本，避免复用自己正在执行的旧任务
 }
 #[derive(PartialEq, Eq, Hash)]
 struct Key {
@@ -314,7 +314,7 @@ impl Jit {
                     count: Cell::new(0),
                     threshold: self.upgrade,
                     done: false,
-                    refresh: false,
+                    refresh_budget: None,
                 });
                 Some(slot)
             }
@@ -334,17 +334,16 @@ impl Jit {
         if !tier.hot(1) {
             return;
         }
-        if tier
-            .waiting
-            .as_ref()
-            .is_some_and(|deps| !deps.iter().any(|d| d.ready(&space.classes, heap)))
-        {
-            tier.count.set(0);
-            return;
-        }
-        if tier.done {
-            tier.done = false;
-            tier.refresh = true;
+        if let Some(deps) = &tier.waiting {
+            if !deps.iter().any(|d| d.ready(&space.classes, heap)) {
+                tier.count.set(0);
+                return;
+            }
+            if tier.done {
+                // 内联后可能发现新的依赖，但不能因此无限增加刷新次数。
+                tier.refresh_budget.get_or_insert(deps.len());
+                tier.done = false;
+            }
         }
         tier.waiting = None;
         if tier.pending.is_none() {
@@ -357,11 +356,7 @@ impl Jit {
             for (v, &kind) in frame.local.iter_mut().zip(&entry.code.input) {
                 *v = kind.unpack(0);
             }
-            let level = if tier.refresh {
-                Level::Refresh
-            } else {
-                Level::Optimized
-            };
+            let level = tier.refresh_budget.map_or(Level::Optimized, Level::Refresh);
             let ticket = worker(space).request(self, site, level, &frame, space, heap);
             self.cache[slot].tier.as_mut().unwrap().pending = Some(ticket);
         }
@@ -405,16 +400,20 @@ impl Jit {
                     }
                     calls::Direct::publish(&mut self.direct, slot, method, &code);
                 }
-                if !tier.refresh {
-                    tier.waiting = code.unresolved.clone();
-                    tier.count.set(0);
+                if let Some(left) = &mut tier.refresh_budget {
+                    *left -= 1;
                 }
+                tier.waiting = code
+                    .unresolved
+                    .clone()
+                    .filter(|_| tier.refresh_budget != Some(0));
+                tier.count.set(0);
                 entry.code = code;
                 tier.current = ticket;
                 if let Some(stats) = &self.stats {
                     let mut stats = stats.lock().unwrap();
                     stats.promoted += 1;
-                    stats.refreshed += u64::from(tier.refresh);
+                    stats.refreshed += u64::from(tier.refresh_budget.is_some());
                 }
             }
             Err(error) => {

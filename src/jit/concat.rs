@@ -1,6 +1,8 @@
 //! 只构造当前直线片段的结果。所有输入只读，分配失败可以从 new 重新解释。
 use crate::runtime::{heap::Heap, metaspace::Metaspace};
 
+pub(super) const MAX_PARTS: usize = 12;
+
 #[derive(Clone, Copy)]
 pub(super) enum Part {
     Capacity,
@@ -17,68 +19,98 @@ pub(super) struct Plan {
     pub builder: Option<(usize, u32, u32)>,
 }
 
-fn decimal(n: i32, buf: &mut [u16]) -> Option<usize> {
+// 保存 Java 数组编号，不跨分配持有堆地址。i32 连同负号最多 11 个码元。
+#[derive(Clone, Copy)]
+enum Piece {
+    Text(u32),
+    Inline([u16; 11]),
+}
+
+pub(super) extern "C" fn decimal_len(n: i32) -> usize {
+    n.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1 + usize::from(n < 0)
+}
+
+fn decimal(n: i32, buf: &mut [u16; 11]) -> usize {
     if (n as u32) < 10 {
-        *buf.first_mut()? = u16::from(b'0') + n as u16;
-        return Some(1);
+        buf[0] = u16::from(b'0') + n as u16;
+        return 1;
     }
     let mut x = n.unsigned_abs();
-    let digits = x.checked_ilog10().unwrap_or(0) as usize + 1;
-    let size = digits + usize::from(n < 0);
-    let out = buf.get_mut(..size)?;
+    let size = decimal_len(n);
+    let out = &mut buf[..size];
     if n < 0 {
         out[0] = u16::from(b'-');
     }
-    for unit in out.iter_mut().rev().take(digits) {
+    for unit in out[usize::from(n < 0)..].iter_mut().rev() {
         *unit = u16::from(b'0') + (x % 10) as u16;
         x /= 10;
     }
-    Some(size)
+    size
 }
 
 impl Plan {
     pub fn build(&self, heap: &mut Heap, space: &Metaspace, args: &[u64]) -> Option<u32> {
-        let mut buf = [0u16; 256];
-        let mut used = 0;
-        let mut capacity = 16;
-        for (input, &arg) in self.inputs.iter().zip(args) {
+        let mut pieces = [(Piece::Text(0), 0); MAX_PARTS];
+        let mut count = 0;
+        let mut used = 0usize;
+        let mut capacity = 16usize;
+        for (input, &arg) in self.inputs.iter().zip(args.get(..self.inputs.len())?) {
             let v = arg as u32;
-            let tail = &mut buf[used..];
-            used += match input {
+            let mut buf = [0; 11];
+            let (piece, len) = match input {
                 Part::Capacity => {
                     // 负数和大容量走原构造器，保留 NegativeArraySizeException 和分配行为。
-                    if v as usize > tail.len() {
+                    if v > 256 {
                         return None;
                     }
                     capacity = v as usize;
                     continue;
                 }
                 Part::Unit => {
-                    *tail.first_mut()? = v as u16;
-                    1
+                    buf[0] = v as u16;
+                    (Piece::Inline(buf), 1)
                 }
-                Part::Decimal => decimal(v as i32, tail)?,
+                Part::Decimal => {
+                    let len = decimal(v as i32, &mut buf);
+                    (Piece::Inline(buf), len)
+                }
                 Part::Text if v == 0 => {
-                    tail.get_mut(..4)?
-                        .copy_from_slice(&(*b"null").map(u16::from));
-                    4
+                    buf[..4].copy_from_slice(&(*b"null").map(u16::from));
+                    (Piece::Inline(buf), 4)
                 }
                 Part::Text => {
                     if heap.instance_class(v)? as usize != self.string {
                         return None;
                     }
-                    let text = heap.char_array(heap.raw_reference(v, self.value)?)?;
-                    text.copy_to(tail.get_mut(..text.len)?)?;
-                    text.len
+                    let array = heap.raw_reference(v, self.value)?;
+                    (Piece::Text(array), heap.char_array(array)?.len)
                 }
             };
+            used = used.checked_add(len)?;
+            *pieces.get_mut(count)? = (piece, len);
+            count += 1;
             if used > capacity {
                 capacity = used.max(2 * capacity + 2);
+                // 接近 JDK 8 的数组上限时交给原构造器处理扩容和异常。
+                if capacity > i32::MAX as usize - 8 {
+                    return None;
+                }
             }
         }
+        // 所有输入校验完后才分配。每段只写一次，长前缀不再经过临时缓冲区。
+        let fill = |heap: &Heap, array| {
+            let mut pos = 0;
+            for (piece, len) in &pieces[..count] {
+                match piece {
+                    Piece::Text(src) => heap.copy_array(*src, 0, array, pos, *len),
+                    Piece::Inline(buf) => heap.init_chars(array, pos, &buf[..*len]),
+                }
+                pos += len;
+            }
+        };
         if self.builder.is_none() {
             if let Some(id) =
-                heap.try_string_pair(&space.classes[self.string], self.value, &buf[..used])
+                heap.try_string_pair(&space.classes[self.string], self.value, used as u32, fill)
             {
                 return Some(id);
             }
@@ -91,7 +123,7 @@ impl Plan {
             .jit_alloc(space)
             .basic_array(5, length as u32, 1)
             .ok()? as u32;
-        heap.init_chars(array, &buf[..used])?;
+        fill(heap, array);
         let object = heap.jit_alloc(space).object(class).ok()? as u32;
         heap.put_field_reference(object, value, array);
         if let Some((_, _, count)) = self.builder {

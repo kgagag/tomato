@@ -390,6 +390,7 @@ def main():
                     raise SystemExit("Unexpected String.concat fast path")
                 for method, count in (("path", 1), ("fields", 1), ("interrupted", 1),
                                       ("sized", 1), ("sizedPartial", 1), ("indexed", 1),
+                                      ("appendPart", 1),
                                       ("existing", 0), ("branch", 0)):
                     if not re.search(rf"promoted ConcatProbe\.{method}\(.*concat={count}\b", result.stderr):
                         raise SystemExit(f"Unexpected StringBuilder fusion in ConcatProbe.{method}")

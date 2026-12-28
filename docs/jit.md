@@ -65,14 +65,16 @@ static synchronized long middle(int n) {
 
 ### 连续拼接字符串
 
-优化层会[识别](../src/jit/compiler/concat.rs) `new StringBuilder()` 或 `new StringBuilder(capacity)` 后连续的 2 至 12 次 `append(String)`、`append(char)` 和 `append(int)`。参数可以来自常量、局部变量、普通实例字段或引用数组元素。匹配在跳转目标、其他方法调用、未解析的指令或 `volatile` 字段前停止。若片段结束时还需要构建器，就保留它的内容和可观察的容量。
+优化层会[识别](../src/jit/compiler/concat.rs) `new StringBuilder()` 或 `new StringBuilder(capacity)` 后连续的 2 至 12 次 `append(String)`、`append(char)` 和 `append(int)`。参数可以来自常量、局部变量、普通实例字段或引用数组元素。已初始化类的 `static final` 引用也可以作为输入，例如 `text + PARTS[i]` 仍在每次执行时读取数组元素。匹配在跳转目标、其他方法调用、未解析的指令或 `volatile` 字段前停止。若片段结束时还需要构建器，就保留它的内容和可观察的容量。
 
-使用 Full GC 时，形如 `left + '(' + n + ')' + right` 的短拼接可以[直接生成机器码](../src/jit/compiler/concat/direct.rs)。两端是字符串，中间最多六项，可以是字符、0 到 99 的整数，或至多一个额外的字符串。例如把上式的数字换成提前生成的数字字符串，也能直接拼接。单个 UTF-16 码元的字符串字面量也可按字符处理。机器码用 64 位整数累加长度，检查总长后，在当前线程的分配区中为字符数组和字符串预留两个编号及连续空间，直接写入目标字符数组。对象头和内容就绪后再发布地址。一次分配和写入之间没有安全点。GC 后先检查分配区是否过期。
+以 `text = text + "id=" + i + ','` 为例，JIT 先计算每一段的 UTF-16 长度，再分配最终的 `char[]`，把旧字符串、标签、整数和逗号依次写入。结果长度不再受 256 个码元的限制。每轮仍会创建新字符串和复制已有内容。只需要最终结果时，在循环外复用一个 `StringBuilder` 可以省掉这些重复复制。
+
+使用 Full GC 时，首项是字符串、总共不超过八项且其中至多三个字符串的拼接可以[直接生成机器码](../src/jit/compiler/concat/direct.rs)。机器码按 64 位累加长度，为结果和字符数组预留线程本地空间。整数从个位向前写入，包括负数和 `Integer.MIN_VALUE`。对象头和内容就绪后再发布地址。一次分配和写入之间没有安全点。GC 后先检查分配区是否过期。
 
 - 若片段以 `toString()` 结束且后接数组存储，可以提前核对目标数组和下标。失败时从片段起点恢复，按原顺序产生异常。复用构建器时，即便最终的数组写入抛出异常，此前成功追加的内容仍然可见。
 - 若附近有 `setLength(0)`，JIT 会尝试合并已有构建器的追加。它在执行时重新检查接收者、当前长度和容量。成功时直接生成写回原构建器的指令，按 32 位原子字复制。长度为奇数时，最后一个字符用 CAS 更新，保留相邻字符。结果字符串持有独立数组。
 - `String.concat` 对空后缀返回原对象。对非空后缀，两个字符串可走同一条直接写入路径。
-- 分配区不足、负数、长整数、空引用或形状不匹配时，按情况使用[通用拼接实现](../src/jit/concat.rs)或回到原指令。构建器快速路径最多处理 256 个 UTF-16 码元。并发 GC 保留普通分配与写屏障。
+- 分配区不足、空引用、并发 GC 等情况使用[通用拼接实现](../src/jit/concat.rs)，沿用堆分配器和引用写屏障。显式指定负数或大于 256 的构造器初始容量时，回到原指令以保留分配和异常行为。分配失败也回到原指令处理 GC 或异常。
 
 `-verbose:jit` 的 `promoted` 日志中，`concat`、`builder_reuse`、`string_join` 分别统计新建构建器、复用构建器和 `String.concat` 的编译片段数。它们不代表运行时命中次数。[ConcatProbe](../tests/jit/ConcatProbe.java) 和 [DirectConcatProbe](../tests/jit/DirectConcatProbe.java) 对照 OpenJDK 检查字符内容、对象身份、容量、数组存储、异常顺序和 GC 后的结果。
 

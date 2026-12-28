@@ -3,7 +3,8 @@
 mod direct;
 use super::*;
 use crate::common::param::DataType;
-use crate::jit::concat::{Part, Plan};
+use crate::jit::concat::{Part, Plan, MAX_PARTS};
+use crate::jit::runtime::StaticField;
 use std::collections::BTreeSet;
 
 fn method<'a>(
@@ -40,8 +41,13 @@ fn method<'a>(
     Some((&m.method_name, &m.descriptor))
 }
 
+enum Base {
+    Register(Value),
+    Static(StaticField),
+}
+
 struct Source {
-    base: Value,
+    base: Base,
     fields: Vec<(u32, u32)>,
     kind: Kind,
 }
@@ -60,15 +66,39 @@ fn source(
     code: &[Instruction],
 ) -> Option<(Source, usize)> {
     let first = code.first()?;
-    let arg = match first.op {
-        0x01..=0x08 | 0x10..=0x13 => constant(f, first, body.class, program)?,
+    let (base, mut k) = match first.op {
+        0x01..=0x08 | 0x10..=0x13 => {
+            let Reg(kind, value) = constant(f, first, body.class, program)?;
+            (Base::Register(value), kind)
+        }
         0x15 | 0x19 | 0x1a..=0x1d | 0x2a..=0x2d => {
             let (kind, slot) = local_slot(first);
-            Reg(kind, r.get(slot, kind)?)
+            (Base::Register(r.get(slot, kind)?), kind)
+        }
+        // 仅接受已初始化类的 static final 引用。数组元素仍在执行时按下标读取。
+        0xb2 => {
+            let (
+                Field::Static {
+                    field,
+                    immutable: true,
+                },
+                Ref,
+                false,
+            ) = Field::resolve(
+                program.classes,
+                body.class,
+                first.arg as u16,
+                first.op,
+                body.constructor,
+                &mut Vec::new(),
+            )?
+            else {
+                return None;
+            };
+            (Base::Static(field), Ref)
         }
         _ => return None,
     };
-    let mut k = arg.0;
     let mut fields = Vec::new();
     let mut i = 1;
     while code.get(i)?.op == 0xb4 {
@@ -111,7 +141,7 @@ fn source(
     }
     Some((
         Source {
-            base: arg.1,
+            base,
             fields,
             kind: k,
         },
@@ -162,7 +192,7 @@ fn input(
                 let mut units = s.encode_utf16();
                 if let (Some(ch), None) = (units.next(), units.next()) {
                     part = Part::Unit;
-                    src.base = f.ins().iconst(I32, i64::from(ch));
+                    src.base = Base::Register(f.ins().iconst(I32, i64::from(ch)));
                 }
             }
         }
@@ -274,7 +304,7 @@ pub(super) fn emit(
         ));
         inputs.push(Input {
             source: Source {
-                base,
+                base: Base::Register(base),
                 fields: Vec::new(),
                 kind: Ref,
             },
@@ -293,7 +323,7 @@ pub(super) fn emit(
         2 + consumed
     };
     let first = if reuse { 0 } else { inputs.len() };
-    while inputs.len() - first < 12 {
+    while inputs.len() - first < MAX_PARTS {
         let Some((input, consumed)) = input(f, r, program, body, builder, &code[end..], false)
         else {
             break;
@@ -353,7 +383,13 @@ pub(super) fn emit(
     let mut checked = Vec::new();
     let pc = code[0].pc;
     let mut read_source = |f: &mut FunctionBuilder, out: &mut Output, src: &Source| {
-        let mut id = src.base;
+        let mut id = match &src.base {
+            Base::Register(value) => *value,
+            Base::Static(field) => {
+                let raw = out.static_field(f, field.clone(), true);
+                f.ins().ireduce(I32, raw)
+            }
+        };
         for &(class, offset) in &src.fields {
             let ptr = match checked.iter().find(|&&(key, _)| key == (id, class)) {
                 Some(&(_, ptr)) => ptr,

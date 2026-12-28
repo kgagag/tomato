@@ -7,7 +7,45 @@ public final class ConcatProbe {
     }
     static final class Other extends Item { Other() { super("sub", -42); } }
     static volatile String suffix = "end";
+    static final String[] PARTS = {"", "a", "中", "🍅", null};
     static int calls;
+
+    static String appendPart(String prefix, int index) {
+        return prefix + PARTS[index];
+    }
+
+    static String appendId(String prefix, int n) {
+        return prefix + "id=" + n + ',';
+    }
+
+    static void growingStrings() {
+        String actual = "";
+        StringBuilder expected = new StringBuilder();
+        for (int i = 0; i < 500; i++) {
+            actual = appendId(actual, i);
+            expected.append("id=").append(i).append(',');
+        }
+        if (!actual.contentEquals(expected)) throw new AssertionError("growing string");
+        System.out.println(actual.hashCode());
+
+        // Includes both sides of the previous limit and a result larger than the TLAB.
+        for (int len : new int[]{255, 256, 257, 4097, 9001}) {
+            char[] chars = new char[len - 7];
+            java.util.Arrays.fill(chars, '\ud800');
+            String prefix = new String(chars);
+            String s = appendId(prefix, 123);
+            if (s.length() != len || !s.startsWith(prefix) || !s.endsWith("id=123,"))
+                throw new AssertionError("long prefix");
+            PARTS[1] = prefix;
+            String joined = appendPart("中", 1);
+            if (joined.length() != prefix.length() + 1 || !joined.endsWith(prefix))
+                throw new AssertionError("updated array");
+        }
+        PARTS[1] = null;
+        if (!"xnull".equals(appendPart("x", 1))) throw new AssertionError("null part");
+        try { appendPart("x", PARTS.length); throw new AssertionError("bounds"); }
+        catch (ArrayIndexOutOfBoundsException expectedException) {}
+    }
 
     static String path(String prefix, int index, char unit, String name) {
         return prefix + '.' + "(" + index + ")" + unit + name;
@@ -84,6 +122,8 @@ public final class ConcatProbe {
             b.setLength(0);
             b.append('x');
             digest += path("agent", i, '.', item.name).hashCode();
+            digest += appendId("key", i == 9000 ? Integer.MIN_VALUE : i - 9000).hashCode();
+            digest += appendPart("part", i % PARTS.length).hashCode();
             digest += concat(item.name, "🍅").hashCode();
             String suffixText = suffixes[i & 3];
             String joined = item.name.concat(suffixText);
@@ -104,7 +144,9 @@ public final class ConcatProbe {
             digest += existing(b, "added", i).hashCode();
         }
         System.out.println(digest);
+        growingStrings();
         for (int n : new int[]{0, -1, 9, -10, 100, Integer.MIN_VALUE, Integer.MAX_VALUE}) {
+            System.out.println(appendId("n", n));
             check(null, n, (char)0, null);
             // Construct the lone surrogate at runtime so this tests concatenation independently of class-file decoding.
             check("中\ud83c\udf45", n, '\ud800', new String(new char[]{'!', '\udfff'}));

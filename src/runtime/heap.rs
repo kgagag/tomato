@@ -1476,9 +1476,9 @@ impl Heap {
         &mut self,
         class: &Class,
         value: u32,
-        units: &[u16],
+        len: u32,
+        fill: impl FnOnce(&Heap, u32),
     ) -> Option<u32> {
-        let len = u32::try_from(units.len()).ok()?;
         let bytes = usize::try_from(array_bytes(len, 2)).ok()?;
         let total = bytes + instance_bytes(class) as usize;
         if !class.wide_offsets.is_empty() {
@@ -1489,12 +1489,13 @@ impl Heap {
         let object = start + bytes;
         self.word32(start).store(5 << 8 | 1, Relaxed);
         self.word32(start + 4).store(len, Relaxed);
-        self.write_chars(start, units);
+        // 复制操作按编号访问数组。写完全部内容后才发布引用它的 String。
+        self.address_map[array_id as usize].store(start as u32 | PRESENT, Release);
+        fill(self, array_id);
         self.word32(object)
             .store(class_bits(class.id as u32), Relaxed);
         self.word32(object + (OBJECT_HEADER_SIZE + value) as usize)
             .store(array_id, Relaxed);
-        self.address_map[array_id as usize].store(start as u32 | PRESENT, Release);
         self.address_map[id as usize].store(object as u32 | PRESENT, Release);
         if self.roots.depth != 0 {
             self.roots.temporary.extend([array_id, id]);
@@ -1502,19 +1503,24 @@ impl Heap {
         Some(id)
     }
 
-    // 只用于初始化尚未交给 Java 的新 char[]。按原子字写入，奇数长度的末尾补零。
-    pub(crate) fn init_chars(&self, id: u32, units: &[u16]) -> Option<()> {
-        let chars = self.char_array(id)?;
-        if chars.start & SPLIT != 0 || units.len() > chars.len {
-            return None;
+    // 只从左到右填充新 char[]，奇数起点保留前一段末尾的字符。
+    pub(crate) fn init_chars(&self, id: u32, offset: usize, mut units: &[u16]) {
+        let start = self.location(id);
+        debug_assert!(offset + units.len() <= self.char_array(id).unwrap().len);
+        if start & SPLIT != 0 {
+            for (i, &unit) in units.iter().enumerate() {
+                self.put_basic_array_element(id, offset + i, unit.into());
+            }
+            return;
         }
-        self.write_chars(chars.start, units);
-        Some(())
-    }
-
-    #[inline]
-    fn write_chars(&self, start: usize, units: &[u16]) {
         let words = self.array_words32(start);
+        if offset % 2 == 1 && !units.is_empty() {
+            let word = &words[offset / 2];
+            let low = word.load(Relaxed) & 0xffff;
+            word.store(low | (u32::from(units[0]) << 16), Relaxed);
+            units = &units[1..];
+        }
+        let words = &words[offset.div_ceil(2)..];
         for (word, pair) in words.iter().zip(units.chunks_exact(2)) {
             word.store(u32::from(pair[0]) | (u32::from(pair[1]) << 16), Relaxed);
         }
@@ -1759,23 +1765,6 @@ pub(crate) struct Chars<'a> {
 }
 
 impl Chars<'_> {
-    // String 内的 UTF-16 可能包含孤立代理项，不经过 Rust String 转码。
-    pub(crate) fn copy_to(&self, dest: &mut [u16]) -> Option<()> {
-        if self.start & SPLIT != 0 || dest.len() != self.len {
-            return None;
-        }
-        let words = self.heap.array_words32(self.start);
-        for (word, pair) in words.iter().zip(dest.chunks_exact_mut(2)) {
-            let bits = word.load(Acquire);
-            pair[0] = bits as u16;
-            pair[1] = (bits >> 16) as u16;
-        }
-        if self.len % 2 == 1 {
-            dest[self.len - 1] = words[self.len / 2].load(Acquire) as u16;
-        }
-        Some(())
-    }
-
     pub fn get(self, index: usize) -> Option<u16> {
         (index < self.len).then(|| {
             self.heap
@@ -1979,11 +1968,18 @@ mod tests {
         let mut string = Class::new();
         string.instance_size = 8;
         string.id = 7;
-        assert_eq!(heap.try_string_pair(&string, 0, &[1]), None);
+        assert_eq!(
+            heap.try_string_pair(&string, 0, 1, |_, _| unreachable!()),
+            None
+        );
         heap.create_basic_array(5, 3, 1).unwrap();
         let base = heap.roots.enter();
         for units in [&[][..], &[0xd800], &[0, 0xffff], &[1, 2, 3]] {
-            let id = heap.try_string_pair(&string, 0, units).unwrap();
+            let id = heap
+                .try_string_pair(&string, 0, units.len() as u32, |heap, array| {
+                    heap.init_chars(array, 0, units);
+                })
+                .unwrap();
             assert_eq!(heap.instance_class(id), Some(7));
             let array = heap.raw_reference(id, 0).unwrap();
             assert_eq!(
@@ -1996,10 +1992,16 @@ mod tests {
         heap.roots.leave(base);
         let cursor = heap.local.cursor;
         let count = heap.local.count;
-        assert_eq!(heap.try_string_pair(&string, 0, &[0; 2048]), None);
+        assert_eq!(
+            heap.try_string_pair(&string, 0, 2048, |_, _| unreachable!()),
+            None
+        );
         assert_eq!(heap.local.count, count);
         heap.local.count = 1;
-        assert_eq!(heap.try_string_pair(&string, 0, &[0]), None);
+        assert_eq!(
+            heap.try_string_pair(&string, 0, 1, |_, _| unreachable!()),
+            None
+        );
         assert_eq!(heap.local.count, 1);
         assert_eq!(heap.local.cursor, cursor);
     }

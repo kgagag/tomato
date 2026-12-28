@@ -276,11 +276,17 @@ impl Output<'_> {
     }
 
     // Operation 保持 Arc 存活。机器码嵌入槽的地址，每次读取实际的值。
-    fn static_field(
+    pub(super) fn static_field(
         &mut self,
         f: &mut FunctionBuilder,
         field: crate::jit::runtime::StaticField,
+        immutable: bool,
     ) -> Value {
+        if immutable {
+            let ptr = f.ins().iconst(I64, field.slot() as i64);
+            self.operations.push(Arc::new(Operation::Static(field)));
+            return f.ins().atomic_load(I64, MemFlagsData::new(), ptr);
+        }
         let ptr = self.operation(f, Operation::Static(field));
         abi::helper(
             f,
@@ -597,13 +603,7 @@ impl Output<'_> {
                 return Some(());
             }
             Field::Static { field, immutable } => {
-                let raw = if immutable {
-                    let ptr = f.ins().iconst(I64, field.slot() as i64);
-                    self.operations.push(Arc::new(Operation::Static(field)));
-                    f.ins().atomic_load(I64, MemFlagsData::new(), ptr)
-                } else {
-                    self.static_field(f, field)
-                };
+                let raw = self.static_field(f, field, immutable);
                 if self.optimize_loop && immutable && k != Ref {
                     self.loops
                         .final_reads

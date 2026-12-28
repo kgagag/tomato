@@ -1,4 +1,4 @@
-//! 为短拼接直接生成长度计算和 UTF-16 复制指令。
+//! 在当前线程分配区内直接生成长度计算和 UTF-16 复制指令。
 use super::*;
 use crate::runtime::heap::CLASS_SHIFT;
 
@@ -70,6 +70,32 @@ fn copy(f: &mut FunctionBuilder, src: Value, dst: Value, len: Value) {
     f.switch_to_block(next);
 }
 
+// 从末尾向前填十进制数字。正数覆盖开头的负号，负数保留它。
+// 对绝对值使用无符号除法，Integer.MIN_VALUE 同样可表示。
+fn write_decimal(f: &mut FunctionBuilder, dst: Value, end: Value, v: Value) {
+    let head = f.create_block();
+    let done = f.create_block();
+    f.append_block_param(head, I32);
+    f.append_block_param(head, I64);
+    let minus = f.ins().iconst(I32, i64::from(b'-'));
+    f.ins().istore16(MemFlagsData::new(), minus, dst, 0);
+    let magnitude = f.ins().iabs(v);
+    f.ins().jump(head, &[magnitude.into(), end.into()]);
+    f.switch_to_block(head);
+    let value = f.block_params(head)[0];
+    let pos = f.block_params(head)[1];
+    let prev = f.ins().iadd_imm(pos, -2);
+    let ten = f.ins().iconst(I32, 10);
+    let rest = f.ins().udiv(value, ten);
+    let base = f.ins().imul_imm(rest, 10);
+    let digit = f.ins().isub(value, base);
+    let unit = f.ins().iadd_imm(digit, i64::from(b'0'));
+    f.ins().istore16(MemFlagsData::new(), unit, prev, 0);
+    f.ins()
+        .brif(rest, head, &[rest.into(), prev.into()], done, &[]);
+    f.switch_to_block(done);
+}
+
 pub(super) fn supported(out: &Output, plan: &Plan) -> bool {
     if out.concurrent_gc
         || !out.classes[plan.string].wide_offsets.is_empty()
@@ -80,12 +106,10 @@ pub(super) fn supported(out: &Output, plan: &Plan) -> bool {
         return false;
     }
     let first = usize::from(matches!(plan.inputs.first(), Some(Part::Capacity)));
-    let [Part::Text, middle @ .., Part::Text] = &plan.inputs[first..] else {
-        return false;
-    };
-    middle.len() <= 6
-        && middle.iter().all(|p| !matches!(p, Part::Capacity))
-        && middle.iter().filter(|p| matches!(p, Part::Text)).count() <= 1
+    let parts = &plan.inputs[first..];
+    matches!(parts.first(), Some(Part::Text))
+        && parts.len() <= 8
+        && parts.iter().filter(|p| matches!(p, Part::Text)).count() <= 3
 }
 
 pub(super) fn emit(
@@ -99,7 +123,6 @@ pub(super) fn emit(
         return None;
     }
     let first = usize::from(matches!(plan.inputs.first(), Some(Part::Capacity)));
-    let middle = &plan.inputs[first + 1..plan.inputs.len() - 1];
     let slow = f.create_block();
     f.set_cold_block(slow);
     let done = f.create_block();
@@ -110,59 +133,39 @@ pub(super) fn emit(
             .icmp_imm(IntCC::UnsignedLessThanOrEqual, args[0], 256);
         heap::check(f, ok, slow);
     }
-    enum Piece {
-        Char(Value),
-        Digits {
-            high: Value,
-            low: Value,
-            extra: Value,
-        },
-        Text {
-            src: Value,
-            len: Value,
-        },
-    }
+    // 先读取并检查全部输入。总长度用 64 位累加，预留成功后不能再回退。
     let mut pieces = Vec::new();
-    let mut fixed = 0;
-    for (i, p) in middle.iter().enumerate() {
-        let v = args[first + i + 1];
-        if matches!(p, Part::Text) {
-            let (src, len) = text(f, out, plan, v, slow);
-            pieces.push(Piece::Text { src, len });
-            continue;
-        }
-        fixed += 1;
-        let piece = if matches!(p, Part::Decimal) {
-            let ok = f.ins().icmp_imm(IntCC::UnsignedLessThan, v, 100);
-            heap::check(f, ok, slow);
-            let two = f.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, v, 10);
-            let extra = f.ins().uextend(I64, two);
-            // 0..99 范围内 floor(x * 205 / 2048) 等于 floor(x / 10)。
-            let scaled = f.ins().imul_imm(v, 205);
-            let tens = f.ins().ushr_imm(scaled, 11);
-            let base = f.ins().imul_imm(tens, 10);
-            let ones = f.ins().isub(v, base);
-            let high = f.ins().iadd_imm(tens, 48);
-            let low = f.ins().iadd_imm(ones, 48);
-            Piece::Digits { high, low, extra }
-        } else {
-            Piece::Char(v)
+    let mut len = f.ins().iconst(I64, 0);
+    for (i, &part) in plan.inputs.iter().enumerate().skip(first) {
+        let arg = args[i];
+        let (value, width) = match part {
+            Part::Text => {
+                let (src, n) = text(f, out, plan, arg, slow);
+                // 两个字符串也可能来自 String.concat，空后缀应返回原对象。
+                if i == 1 && plan.inputs.len() == 2 {
+                    heap::check(f, n, slow);
+                }
+                (src, n)
+            }
+            Part::Unit => (arg, f.ins().iconst(I64, 1)),
+            Part::Decimal => {
+                let width = abi::helper(
+                    f,
+                    crate::jit::concat::decimal_len as *const () as usize,
+                    &[(I32, arg)],
+                    I64,
+                );
+                (arg, width)
+            }
+            Part::Capacity => unreachable!("capacity handled before appends"),
         };
-        pieces.push(piece);
+        len = f.ins().iadd(len, width);
+        pieces.push((part, value, width));
     }
-    let (a, n) = text(f, out, plan, args[first], slow);
-    let (b, m) = text(f, out, plan, *args.last().unwrap(), slow);
-    // 空后缀的 String.concat 必须保留原对象身份。
-    heap::check(f, m, slow);
-    // 最多三段 u32 长度在 64 位上求和，一次检查总长后再缩窄。
-    let len = f.ins().iadd(n, m);
-    let mut len = f.ins().iadd_imm(len, fixed);
-    for piece in &pieces {
-        if let Piece::Digits { extra: width, .. } | Piece::Text { len: width, .. } = piece {
-            len = f.ins().iadd(len, *width);
-        }
-    }
-    let ok = f.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, len, 256);
+    // 在缩窄前检查数组长度，实际空间是否足够由 reserve 检查。
+    let ok = f
+        .ins()
+        .icmp_imm(IntCC::UnsignedLessThanOrEqual, len, i64::from(i32::MAX - 8));
     heap::check(f, ok, slow);
     let len = f.ins().ireduce(I32, len);
     let reuse = existing.map(|(id, class, value, count)| {
@@ -188,29 +191,20 @@ pub(super) fn emit(
         (ptr, count, f.ins().iadd_imm(target, 8))
     });
     let (result, dst, array, cursor, object) = reserve(f, out, plan, len, slow);
-    copy(f, a, dst, n);
-    let size = f.ins().ishl_imm(n, 1);
-    let mut mid = f.ins().iadd(dst, size);
-    for piece in pieces {
-        let ch = match piece {
-            Piece::Text { src, len } => {
-                copy(f, src, mid, len);
-                let bytes = f.ins().ishl_imm(len, 1);
-                mid = f.ins().iadd(mid, bytes);
-                continue;
+    let mut pos = dst;
+    for (part, value, width) in pieces {
+        let bytes = f.ins().ishl_imm(width, 1);
+        let end = f.ins().iadd(pos, bytes);
+        match part {
+            Part::Text => copy(f, value, pos, width),
+            Part::Unit => {
+                f.ins().istore16(MemFlagsData::new(), value, pos, 0);
             }
-            Piece::Digits { high, low, extra } => {
-                f.ins().istore16(MemFlagsData::new(), high, mid, 0);
-                let step = f.ins().ishl_imm(extra, 1);
-                mid = f.ins().iadd(mid, step);
-                low
-            }
-            Piece::Char(v) => v,
-        };
-        f.ins().istore16(MemFlagsData::new(), ch, mid, 0);
-        mid = f.ins().iadd_imm(mid, 2);
+            Part::Decimal => write_decimal(f, pos, end, value),
+            Part::Capacity => unreachable!("capacity handled before appends"),
+        }
+        pos = end;
     }
-    copy(f, b, mid, m);
     let flags = MemFlagsData::new();
     let b = out.address(f, object);
     let tag = f.ins().iconst(I32, (plan.string << CLASS_SHIFT) as i64);

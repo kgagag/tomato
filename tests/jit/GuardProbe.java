@@ -324,6 +324,53 @@ public final class GuardProbe {
         return a ^ b;
     }
 
+    // Include the index in the checksum so a repeated or skipped element changes the result.
+    static int rangeSum(Counter[] items, int start, int end) {
+        int sum = 17;
+        try {
+            for (int i = start; i < end; i++) sum = 31 * sum + items[i].value + i;
+        } catch (NullPointerException expected) {
+            return ~sum;
+        } catch (ArrayIndexOutOfBoundsException expected) {
+            return sum ^ 0x40000000;
+        }
+        return sum;
+    }
+
+    static long wideSum(Counter[] items) {
+        long sum = 1L << 40;
+        for (Counter item : items) sum += item.value;
+        return sum;
+    }
+
+    static synchronized long countedLoops() {
+        Counter a = new Counter(), b = new Counter();
+        a.value = 0x7fffffff;
+        b.value = -13;
+        Counter[] items = new Counter[8201];
+        for (int i = 0; i < items.length; i++) items[i] = (i & 1) == 0 ? a : b;
+        long total = 0;
+        for (int i = 0; i < 200; i++) {
+            total += rangeSum(items, 7, 128);
+            total ^= wideSum(items);
+        }
+        System.gc();
+        total += wideSum(items);
+        total += rangeSum(null, 1, 0);
+        total += rangeSum(items, -1, 3);
+        total += rangeSum(items, 7, items.length + 1);
+        // Stop before either half of a pair, on both sides of a poll, and at an odd tail.
+        for (int n : new int[]{0, 1, 2, 3, 4, 5, 4094, 4095, 4096, 4097, 8192, 8193}) {
+            int i = 7 + n;
+            total += rangeSum(items, 7, i);
+            Counter saved = items[i];
+            items[i] = null;
+            total += rangeSum(items, 7, items.length);
+            items[i] = saved;
+        }
+        return total;
+    }
+
     // The longer branch is hot at compile time. Later it disappears for part or all of a call.
     static int selected(int[] ids, int[] prices) {
         int sum = 0;
@@ -405,6 +452,7 @@ public final class GuardProbe {
         System.out.println(fastLoops());
         System.out.println(forwarding());
         System.out.println(arrayLoops());
+        System.out.println(countedLoops());
         System.out.println(changingBranches());
     }
 }

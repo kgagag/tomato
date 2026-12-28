@@ -1,6 +1,7 @@
 //! 把一条可在提交写入前重试的循环路径分成首轮和后续轮次。
 //! 首轮按原顺序检查并读取不变量。后续轮次复用它们，遇到分支变化就从本轮开头重走原代码。
 mod bounds;
+mod kernel;
 
 use cranelift_codegen::{
     cursor::{Cursor, FuncCursor},
@@ -11,7 +12,10 @@ use cranelift_codegen::{
         InstructionData, Opcode, StackSlot, StackSlotData, StackSlotKind, Value, ValueDef,
     },
 };
+use cranelift_jit::JITModule;
 use std::collections::{HashMap, HashSet, VecDeque};
+
+pub(super) type Kernel = (cranelift_module::FuncId, Box<cranelift_codegen::Context>);
 
 const SHORT_LOOP: usize = 64;
 
@@ -64,24 +68,25 @@ fn computation(op: Opcode) -> bool {
     )
 }
 
+fn integer(f: &Function, v: Value) -> Option<i64> {
+    let ValueDef::Result(inst, _) = f.dfg.value_def(v) else {
+        return None;
+    };
+    match f.dfg.insts[inst] {
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } => Some(
+            imm.sign_extend_from_width(f.dfg.value_type(v).bits())
+                .bits(),
+        ),
+        _ => None,
+    }
+}
+
 // 内联参数可能经过多个块才被比较。此时 args 已经沿候选路径还原到来源。
 fn constant_comparison(f: &Function, cond: IntCC, args: &[Value]) -> Option<bool> {
-    let integer = |v| {
-        let ValueDef::Result(inst, _) = f.dfg.value_def(v) else {
-            return None;
-        };
-        match f.dfg.insts[inst] {
-            InstructionData::UnaryImm {
-                opcode: Opcode::Iconst,
-                imm,
-            } => Some(
-                imm.sign_extend_from_width(f.dfg.value_type(v).bits())
-                    .bits(),
-            ),
-            _ => None,
-        }
-    };
-    let (a, b) = (integer(args[0])?, integer(args[1])?);
+    let (a, b) = (integer(f, args[0])?, integer(f, args[1])?);
     use IntCC::*;
     Some(match cond {
         Equal => a == b,
@@ -98,9 +103,14 @@ fn constant_comparison(f: &Function, cond: IntCC, args: &[Value]) -> Option<bool
 }
 
 impl Loops {
-    pub fn optimize(&mut self, f: &mut Function, versions: &[Value]) {
+    pub fn optimize(
+        &mut self,
+        f: &mut Function,
+        versions: &[Value],
+        module: &mut JITModule,
+    ) -> Option<Kernel> {
         if self.has_volatile || self.backedges.is_empty() {
-            return;
+            return None;
         }
         let dom = DominatorTree::with_function(f, &ControlFlowGraph::with_function(f));
         // 内联进来的慢分支也可能有循环。先找调用者自己的路径，找不到再看子方法。
@@ -122,13 +132,14 @@ impl Loops {
                 } else {
                     None
                 };
-                let retry = plan.emit(f, edge);
+                let (retry, kernel) = plan.emit(f, edge, module);
                 if let Some(short) = fallback {
-                    short.emit(f, retry);
+                    short.emit(f, retry, module);
                 }
-                break;
+                return kernel;
             }
         }
+        None
     }
 
     // 找到从循环头回到跳转点的最短路径，优先选顺序执行的分支。限制编译时间和代码大小。
@@ -474,7 +485,12 @@ fn limit_retries(f: &mut Function, edge: Inst, first: Block, retry: Block) -> (S
 
 impl Plan {
     // 返回首轮失败时的回跳。它携带原始参数，尚未提交任何写入，可接一条只读备选路径。
-    fn emit(mut self, f: &mut Function, edge: Inst) -> Inst {
+    fn emit(
+        mut self,
+        f: &mut Function,
+        edge: Inst,
+        module: &mut JITModule,
+    ) -> (Inst, Option<Kernel>) {
         let params = f.dfg.block_params(self.head).to_vec();
         let mut values: Values = params
             .iter()
@@ -510,6 +526,18 @@ impl Plan {
         }
         let steps = std::mem::take(&mut self.steps);
         self.steps = bounds::simplify(f, end, steps, &values, &self.changing);
+        // x86-64 可用的整数寄存器少。把只读热循环单独编译，冷分支需要的值留在调用方。
+        if cfg!(target_arch = "x86_64")
+            && self.limit_retries
+            && self.read_only_array
+            && self.steps.len() <= SHORT_LOOP
+        {
+            if let Some(kernel) = self.outline(f, end, &values, module) {
+                f.layout.remove_block(repeat);
+                f.layout.remove_block(exit);
+                return (retry_edge, Some(kernel));
+            }
+        }
         let mut carried = Vec::new();
         let mut inputs = Vec::new();
         for (&param, &next) in params.iter().zip(&self.next) {
@@ -567,7 +595,7 @@ impl Plan {
             end = self.iteration(f, end, fail, &mut values);
         }
         back(f, end, &values);
-        retry_edge
+        (retry_edge, None)
     }
 
     // 类定义版本只增不减。若别的线程在此期间定义了类，丢弃寄存器中的结果，按原路径重试。

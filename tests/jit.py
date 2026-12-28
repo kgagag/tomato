@@ -421,7 +421,8 @@ def main():
                 raise SystemExit(f"GuardProbe output or GC mismatch {options}: {result.stdout!r}")
             if "-Xjit-sync" in options:
                 for name in ("repeat", "indexed", "nested", "resume", "walk", "traverse", "scan", "readList", "locate",
-                             "transfer", "afterWrite", "itemSum", "extremes", "fold", "selected"):
+                             "transfer", "afterWrite", "itemSum", "extremes", "fold", "selected",
+                             "rangeSum", "wideSum"):
                     if f"promoted GuardProbe.{name}(" not in result.stderr:
                         raise SystemExit(f"Missing optimized loop in GuardProbe.{name}")
                 if "continued GuardProbe.resume(" not in result.stderr:

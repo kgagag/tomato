@@ -1603,6 +1603,7 @@ fn inline_return(
 }
 
 struct Translation {
+    kernel: Option<loops::Kernel>,
     exits: Vec<Exit>,
     operations: Vec<Arc<Operation>>,
     continuations: Vec<super::continuation::Point>,
@@ -1615,8 +1616,8 @@ fn translate(
     frame: &StackFrame,
     program: &Program,
     recursive: Option<recursion::DirectCall>,
-    end: usize,
-    osr: bool,
+    (end, osr): (usize, bool),
+    module: &mut JITModule,
     input: &mut [Kind],
 ) -> Result<Translation, CompileError> {
     let class = program.classes.get(frame.class).ok_or("missing-class")?;
@@ -1723,10 +1724,13 @@ fn translate(
     } else {
         objects::eliminate(f.func, &out.fresh, out.classes)
     };
-    if program.optimized {
-        out.loops.optimize(f.func, &out.guards.versions);
-    }
+    let kernel = if program.optimized {
+        out.loops.optimize(f.func, &out.guards.versions, module)
+    } else {
+        None
+    };
     Ok(Translation {
+        kernel,
         exits: out.exits,
         operations: out.operations,
         continuations: out.returns.points,
@@ -2485,8 +2489,8 @@ fn compile_method(
             handlers,
         },
         recursive,
-        end,
-        osr,
+        (end, osr),
+        module,
         &mut input,
     )?;
     f.finalize();
@@ -2527,6 +2531,7 @@ impl Prepared {
             return_type,
             translation:
                 Translation {
+                    mut kernel,
                     exits,
                     operations,
                     continuations,
@@ -2535,10 +2540,21 @@ impl Prepared {
                 },
         } = self;
         let module = memory.0.get_mut().unwrap().as_mut().ok_or("backend")?;
+        let mut size = 0;
+        if let Some((loop_id, loop_ctx)) = &mut kernel {
+            module
+                .define_function(*loop_id, loop_ctx)
+                .map_err(|_| "loop-body")?;
+            size += loop_ctx
+                .compiled_code()
+                .ok_or("loop-body")?
+                .code_buffer()
+                .len();
+        }
         module
             .define_function(id, &mut ctx)
             .map_err(|_| "backend")?;
-        let mut size = ctx.compiled_code().ok_or("backend")?.code_buffer().len();
+        size += ctx.compiled_code().ok_or("backend")?.code_buffer().len();
         if let Some(entry) = adapter {
             size += abi::adapter(module, id, entry, &input)?;
         }

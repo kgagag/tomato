@@ -83,8 +83,7 @@ fn write_decimal(f: &mut Function, dst: Value, end: Value, v: Value) {
 }
 
 pub(super) fn supported(out: &Output, plan: &Plan) -> bool {
-    if out.concurrent_gc
-        || !out.classes[plan.string].wide_offsets.is_empty()
+    if !out.classes[plan.string].wide_offsets.is_empty()
         || plan.builder.is_some()
         || plan.value != 0
         || cfg!(target_endian = "big")
@@ -187,8 +186,7 @@ pub(super) fn emit(
     let tag = f.iconst(I32, (plan.string << CLASS_SHIFT) as i64);
     f.store(tag, b, 0);
     f.store(array, b, 4);
-    tlab::publish(f, out, array);
-    tlab::publish(f, out, result);
+    tlab::publish_pair(f, out, array, result);
     if let Some((ptr, count, buf)) = reuse {
         write_back(f, dst, buf, len);
         let addr = f.iadd_imm(ptr, i64::from(count) + 4);

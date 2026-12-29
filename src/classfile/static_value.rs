@@ -1,4 +1,4 @@
-//! 静态字段保留解释器的带类型值。JIT 读取已初始化的 final 字段时，
+//! 静态字段保留解释器的带类型值。JIT 读取已初始化类的非 volatile 字段时，
 //! 使用同一把写锁下发布的槽值，Unsafe 和反射修改也必须可见。
 use crate::common::value::StackFrameValue;
 use std::{

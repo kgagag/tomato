@@ -74,7 +74,7 @@ fn array_bytes(len: u32, width: u32) -> u64 {
     (u64::from(ARRAY_HEADER_SIZE) + u64::from(len) * u64::from(width)).next_multiple_of(8)
 }
 
-fn instance_bytes(class: &Class) -> u32 {
+pub(crate) fn instance_bytes(class: &Class) -> u32 {
     (OBJECT_HEADER_SIZE + class.instance_size).next_multiple_of(8)
 }
 
@@ -152,6 +152,7 @@ pub struct SharedHeap {
     wide: Bitmap,
     // 分段只发生在并发模式下，另存一位，不占用引用的任何位。
     split: Bitmap,
+    pub(crate) split_count: AtomicU32,
     starts: Starts,
     array_types: Mutex<Vec<(Option<u32>, u8, u8)>>,
     hashes: [Mutex<HashMap<u32, i32>>; 16],
@@ -221,14 +222,31 @@ impl Heap {
         }
     }
 
-    // 仅在当前线程的 Full GC 分配区有足够空间时提交，不进入安全点。
+    // 只有移动对象的收集才会使 TLAB 失效。与 Allocator::reserve 共用这个版本号。
+    #[inline]
+    pub(crate) fn tlab_epoch(&self) -> usize {
+        if self.concurrent().is_some() {
+            0
+        } else {
+            self.collection_count()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn register_new(&self, first: u32, stride: u32, count: u32) {
+        if let Some(gc) = self.concurrent() {
+            gc.marker.allocated(first, stride, count);
+        }
+    }
+
+    // 分配区已清零。提交者负责在发布起始位前登记对象。
     #[inline]
     fn try_local(&mut self, bytes: usize) -> Option<usize> {
+        if self.local.epoch != self.tlab_epoch() {
+            return None;
+        }
         let local = &mut self.local;
-        if self.roots.world.concurrent.get().is_some()
-            || local.epoch != self.shared.collections.load(Acquire)
-            || local.end - local.cursor < bytes
-        {
+        if local.end - local.cursor < bytes {
             return None;
         }
         let start = local.cursor;
@@ -243,6 +261,7 @@ impl Heap {
                 let id = encode(start);
                 self.word32(start)
                     .store(class_bits(layout.id as u32), Relaxed);
+                self.register_new(id, 0, 1);
                 self.starts.publish(id);
                 if self.roots.depth != 0 {
                     self.roots.temporary.push(id);
@@ -497,6 +516,8 @@ impl Heap {
             );
         }
         let key = first | SPLIT;
+        // 在发布起始位之前计数。计数为零时 JIT 可以省去逐对象查分段表。
+        self.split_count.fetch_add(1, Release);
         self.split.insert(encode(first) as usize);
         self.segments.write().unwrap().insert(key, parts);
         key
@@ -520,16 +541,30 @@ impl Heap {
     ) -> usize {
         self.clean_handles(&live);
         let mut freed = 0;
-        let mut retired = Vec::with_capacity(128);
+        let mut retired: Vec<(usize, usize)> = Vec::with_capacity(128);
+        let mut pending = 0;
+        // 同类实例的大小固定。数组长度仍逐个读取。
+        let mut layout = None;
         for id in self.starts.iter(end) {
             if live(id) {
                 continue;
             }
             let key = self.location(id);
-            let size = self.allocation_bytes(key & !SPLIT, self.header_at(key), fields);
+            let tag = self.header_at(key);
+            let size = match layout {
+                Some((last, size)) if tag == last => size,
+                _ => {
+                    let size = self.allocation_bytes(key & !SPLIT, tag, fields);
+                    if tag & SHAPE_MASK == 0 {
+                        layout = Some((tag, size));
+                    }
+                    size
+                }
+            };
             self.starts.remove(id);
             if key & SPLIT != 0 {
                 self.split.remove(id as usize);
+                self.split_count.fetch_sub(1, Release);
             }
             let parts =
                 (key & SPLIT != 0).then(|| self.segments.write().unwrap().remove(&key).unwrap());
@@ -549,9 +584,16 @@ impl Heap {
                         self.word32(i * 8 + 4).store(0, Relaxed);
                     }
                 }
-                retired.push((start, len));
-                if retired.len() == 128 {
+                // 按物理地址清扫，先合并相邻空间，避免为每个小对象更新两棵空闲树。
+                // 定期归还可用空间，让分配线程不必等待整段清扫完成。
+                match retired.last_mut() {
+                    Some((prev, bytes)) if *prev + *bytes == start => *bytes += len,
+                    _ => retired.push((start, len)),
+                }
+                pending += len;
+                if retired.len() == 128 || pending >= 64 * 1024 {
                     self.release_batch(&mut retired);
+                    pending = 0;
                 }
             }
 
@@ -721,14 +763,10 @@ impl Allocator<'_> {
             self.pending_entry = heap.claim_reserved(bytes);
             return Some(encode(self.pending_entry & !SPLIT) as usize);
         }
+        let epoch = heap.tlab_epoch();
         let shared = &heap.shared;
         let local = &mut heap.local;
         let gc = heap.roots.world.concurrent.get();
-        let epoch = if gc.is_some() {
-            0
-        } else {
-            shared.collections.load(Acquire)
-        };
         if local.epoch != epoch {
             *local = Tlab {
                 epoch,
@@ -774,7 +812,9 @@ impl Allocator<'_> {
             local.end = pos + reserved;
             self.pending_entry = pos;
             self.full = gc.is_none() && pool.used == shared.limit;
-        } else if gc.is_some() {
+        } else if gc.is_some() && self.allow_gc {
+            // JIT 会复用刚分配的对象地址。没有连续空间时，在分配前回到解释器，
+            // 由它处理分段分配。已有的分段对象仍按原规则访问。
             pool.used += bytes;
             drop(pool);
             self.pending_entry = heap.claim_reserved(bytes);
@@ -817,9 +857,7 @@ impl Allocator<'_> {
         let start = self.pending_entry & !SPLIT;
         self.heap.word32(start).store(tag, Relaxed);
         // 宽度、数组元素类和对象头全部就绪，并保护本轮新对象后才发布地址。
-        if let Some(gc) = self.heap.concurrent() {
-            gc.marker.allocated(id as u32);
-        }
+        self.heap.register_new(id as u32, 0, 1);
         self.heap.starts.publish(id as u32);
         if self.heap.roots.depth != 0 || self.full {
             self.heap.roots.temporary.push(id as u32);
@@ -1190,6 +1228,17 @@ impl Heap {
         slot.store(value, SeqCst);
     }
 
+    // JIT 已验证连续布局、数组类型和范围。取一次视图，对每个旧值执行同一写屏障。
+    pub(crate) fn store_refs(&self, id: u32, index: u32, first: u32, stride: u32, count: u32) {
+        let words = self.array_words32(self.location(id));
+        for (n, slot) in words[index as usize..(index + count) as usize]
+            .iter()
+            .enumerate()
+        {
+            self.store_reference(slot, first + n as u32 * stride);
+        }
+    }
+
     pub fn put_reference_array_element(&self, id: u32, index: usize, value: u64) {
         self.store_reference(
             self.word32(self.at(id, ARRAY_HEADER_SIZE as usize + index * 4)),
@@ -1507,7 +1556,7 @@ impl Heap {
         );
     }
 
-    // Full GC 下，连续分配一个 String 和它的 char[]。只有本线程的分配区
+    // 连续分配一个 String 和它的 char[]。只有本线程的分配区
     // 能装下两者时才提交，不补充 TLAB，也不触发 GC。
     pub(crate) fn try_string_pair(
         &mut self,
@@ -1529,6 +1578,7 @@ impl Heap {
         self.word32(start).store(5, Relaxed);
         self.word32(start + 4).store(len, Relaxed);
         // 复制操作按引用访问数组。写完全部内容后才发布引用它的 String。
+        self.register_new(array_id, id - array_id, 2);
         self.starts.publish(array_id);
         fill(self, array_id);
         self.word32(object)
@@ -1926,6 +1976,14 @@ mod tests {
             }
         }
         heap.standalone().collect().unwrap();
+        // 剩下的空洞只有 8 字节。JIT 在分配前退出，解释器仍能使用分段空间。
+        let free = heap.free_bytes();
+        assert!(heap
+            .jit_alloc(&Metaspace::create())
+            .basic_array(10, 2, 1)
+            .is_err());
+        assert_eq!(heap.free_bytes(), free);
+        assert_eq!(heap.split_count.load(Acquire), 0);
         check_array_copies(&mut heap);
         let mut class = Class::new();
         class.instance_size = 24;
@@ -1936,12 +1994,14 @@ mod tests {
         heap.put_field_i16(obj, 20, -200);
         let copy = heap.clone_instance(obj, &class).unwrap() as u32;
         assert_ne!(heap.location(copy) & SPLIT, 0);
+        assert!(heap.split_count.load(Acquire) > 0);
         assert_eq!(heap.get_field_i32(copy, 4), -13);
         assert_eq!(heap.get_field_i64(copy, 12), i64::MIN);
         assert_eq!(heap.get_field_i16(copy, 20), -200);
         heap.roots.temporary.clear();
         heap.standalone().collect().unwrap();
         assert!(heap.segments.read().unwrap().is_empty());
+        assert_eq!(heap.split_count.load(Acquire), 0);
         assert_eq!(heap.free_bytes(), 1024);
     }
 
@@ -2041,6 +2101,58 @@ mod tests {
             None
         );
         assert_eq!(heap.local.cursor, cursor);
+    }
+
+    #[test]
+    fn concurrent_sweep_joins_free_ranges_without_crossing_live_objects() {
+        let mut heap = Heap::with_limit(512 * 1024);
+        heap.enable_concurrent_gc().unwrap();
+        let mut class = Class::new();
+        class.id = 7;
+        class.instance_size = 4;
+        for _ in 0..2 {
+            for _ in 0..9000 {
+                heap.create_object(&class).unwrap();
+            }
+            // 同种数组的实际大小不同。保留中间的对象，检查两边的空闲段。
+            for len in [1, 9, 17] {
+                heap.create_basic_array(8, len, 1).unwrap();
+            }
+            let id = heap.create_object(&class).unwrap() as u32;
+            heap.put_field_i32(id, 0, 42);
+            heap.roots.temporary.push(id);
+        }
+        heap.standalone().collect().unwrap();
+        assert_eq!(heap.free_bytes(), heap.capacity() - 16);
+        assert_eq!(heap.live_ids(), heap.roots.temporary);
+        for &id in &heap.roots.temporary {
+            assert_eq!(heap.get_field_i32(id, 0), 42);
+        }
+        heap.roots.temporary.clear();
+        heap.standalone().collect().unwrap();
+        assert_eq!(heap.pool.lock().unwrap().blocks.largest(), heap.capacity());
+    }
+
+    #[test]
+    fn concurrent_sweep_preserves_unallocated_space_in_the_tlab() {
+        let mut heap = Heap::with_limit(256 * 1024);
+        heap.enable_concurrent_gc().unwrap();
+        heap.create_basic_array(5, 3, 1).unwrap();
+        let next = encode(heap.local.cursor);
+        // 显式请求回收的线程会归还自己的空闲空间，其他线程的分配区应继续有效。
+        heap.fork().standalone().collect().unwrap();
+        assert_eq!(heap.collection_count(), 1);
+        let mut string = Class::new();
+        string.instance_size = 8;
+        string.id = 7;
+        let id = heap
+            .try_string_pair(&string, 0, 1, |heap, array| {
+                assert_eq!(array, next);
+                heap.init_chars(array, 0, &[42]);
+            })
+            .unwrap();
+        assert_eq!(heap.raw_reference(id, 0), Some(next));
+        assert_eq!(heap.char_array(next).unwrap().iter().next(), Some(42));
     }
 
     #[test]

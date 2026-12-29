@@ -137,7 +137,7 @@ pub enum Op {
     Load16(i32),
     Store16(i32),
     AtomicLoad,
-    StartBit, // Full GC 对象起始位。只返回掩码选中的位，不能缓存整个位图字。
+    StartBit, // 对象起始位。只返回掩码选中的位，不能缓存整个位图字。
     AtomicStore,
     AtomicCas,
     AtomicMaskedStore,

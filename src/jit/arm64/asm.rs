@@ -261,6 +261,12 @@ impl Asm {
     }
 
     pub fn atomic_or(&mut self, ptr: u32, mask: u32) {
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("lse") {
+            // stsetl xMask, [xPtr]，发布对象起始位，无需取回旧值。
+            self.rrr(0xf8603000, 31, ptr, mask);
+            return;
+        }
         self.rr(0xc85ffc00, 4, ptr);
         self.rrr(0xaa000000, 4, 4, mask);
         self.rrr(0xc800fc00, 4, ptr, 5);

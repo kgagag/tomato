@@ -5,6 +5,7 @@ mod abi;
 mod atomic;
 mod concat;
 mod continuation;
+mod fill;
 mod guards;
 mod heap;
 mod intrinsics;
@@ -1493,7 +1494,6 @@ fn inline_java(
         return Some(Inline::Continue);
     }
     if out.optimized
-        && !out.concurrent_gc
         && !synchronized
         && op == 0xb6
         && receiver == Some(class.id as u32)
@@ -1874,6 +1874,17 @@ fn emit_body(
             };
             f.switch_to_block(*b);
             r = params.clone();
+            if loop_body && matches!(op, 0x15 | 0x1a..=0x1d) {
+                fill::emit(
+                    f,
+                    out,
+                    program,
+                    body.class,
+                    &r,
+                    &instructions[pos..],
+                    needed[pc - body.start],
+                )?;
+            }
             for &(slot, reg) in &fixed {
                 if r.locals[slot].0 == reg.0 {
                     r.locals[slot] = reg;
@@ -1891,7 +1902,6 @@ fn emit_body(
         }
         if op == 0xb6
             && out.optimized
-            && !out.concurrent_gc
             && instructions
                 .get(pos + 1)
                 .is_some_and(|next| next.op == 0x53 && !labels.contains(&next.pc))
@@ -1902,7 +1912,6 @@ fn emit_body(
         }
         if op == 0xb6
             && out.optimized
-            && !out.concurrent_gc
             && pos >= 2
             && concat::after_reset(
                 program,
@@ -2035,7 +2044,7 @@ fn emit_body(
                 if volatile {
                     out.loops.mark_sync(f);
                 }
-                out.field(f, &mut r, ins, field, k)?;
+                out.field(f, &mut r, ins, field, k, volatile)?;
             }
             0xc0 | 0xc1 => {
                 let name = class.class_name_at(ins.arg as u16)?;
@@ -2130,7 +2139,7 @@ fn emit_body(
                     live = false;
                     continue;
                 };
-                if out.optimized && !out.concurrent_gc {
+                if out.optimized {
                     if let Operation::Object(class) = operation {
                         let result = out.new_instance(f, &r, pc, class);
                         r.stack.push(result);
@@ -2145,10 +2154,6 @@ fn emit_body(
                     f.iconst(I32, 0)
                 } else {
                     r.pop(Int)?
-                };
-                let fresh = match operation {
-                    Operation::Object(class) if out.optimize_loop => Some(class),
-                    _ => None,
                 };
                 let outer = match operation {
                     Operation::BasicArray(atype) => program.heap.outer_array_tag(0, atype, 1),
@@ -2167,9 +2172,6 @@ fn emit_body(
                 }
                 if op != 0xbb {
                     out.fresh_arrays.insert(result.1, outer);
-                }
-                if let Some(class) = fresh {
-                    out.scalars.start(f, &out.classes[class], result.1);
                 }
                 r.stack.push(result);
             }

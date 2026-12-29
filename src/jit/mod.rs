@@ -766,7 +766,7 @@ fn enter(
         context.safepoint = false;
         context.resume = *entry;
         context.memory = heap.jit_memory();
-        context.epoch = heap.collection_count();
+        context.epoch = heap.tlab_epoch();
         resumed += 1;
     };
     if let Some(stats) = &mut jit.stats {

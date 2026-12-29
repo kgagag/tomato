@@ -4,7 +4,7 @@ use crate::memory::bitmap::Bitmap;
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::*},
+        atomic::{AtomicU32, AtomicUsize, Ordering::*},
         mpsc, Arc, Condvar, Mutex,
     },
     thread,
@@ -19,7 +19,7 @@ struct Queue {
 // GC 线程使用自己的 BFS 队列。工作线程只在首次标记引用时向 incoming 提交。
 #[derive(Debug)]
 pub(crate) struct Marker {
-    active: AtomicBool,
+    pub(crate) active: AtomicU32, // JIT 也用 32 位 acquire 读取。
     pub(crate) referent: std::sync::OnceLock<u32>,
     bits: Bitmap,
     queue: Mutex<Queue>,
@@ -28,7 +28,7 @@ pub(crate) struct Marker {
 impl Marker {
     fn new(ids: usize) -> Self {
         Self {
-            active: AtomicBool::new(false),
+            active: AtomicU32::new(0),
             referent: Default::default(),
             bits: Bitmap::new(ids),
             queue: Mutex::default(),
@@ -36,7 +36,7 @@ impl Marker {
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        self.active.load(Acquire)
+        self.active.load(Acquire) != 0
     }
 
     fn live(&self, id: u32) -> bool {
@@ -50,15 +50,17 @@ impl Marker {
         self.bits.insert(id as usize)
     }
 
-    // 在发布地址之前染黑新对象。它此时没有子节点，后续的引用写入走屏障。
-    pub(crate) fn allocated(&self, id: u32) {
-        if self.active.load(Acquire) {
-            self.first(id);
+    // 发布前统一登记。此时引用只指向同批对象（如 String 和 char[]），后续写入走屏障。
+    pub(crate) fn allocated(&self, first: u32, stride: u32, count: u32) {
+        if self.is_active() {
+            for i in 0..count {
+                self.first(first + i * stride);
+            }
         }
     }
 
     pub(crate) fn protect(&self, id: u32) {
-        if id != 0 && self.active.load(Acquire) && !self.live(id) {
+        if id != 0 && self.is_active() && !self.live(id) {
             let mut q = self.queue.lock().unwrap();
             if !q.closed && self.first(id) {
                 q.incoming.push_back(id);
@@ -68,7 +70,7 @@ impl Marker {
 
     // 弱引用升级成强引用必须与封闭标记队列互斥。封闭后不再交出白对象。
     pub(crate) fn weak_read(&self, read: impl FnOnce() -> Option<u32>) -> Option<u32> {
-        if !self.active.load(Acquire) {
+        if !self.is_active() {
             return read();
         }
         let mut q = self.queue.lock().unwrap();
@@ -88,7 +90,7 @@ impl Marker {
         let end = heap.id_limit();
         self.bits.clear(end);
         self.queue.lock().unwrap().closed = false;
-        self.active.store(true, Release);
+        self.active.store(1, Release);
 
         // 第一轮跨过未启用写屏障时已在执行的指令。第二轮才开始采样根。
         world.handshake(false);
@@ -123,7 +125,7 @@ impl Marker {
             refs.process(heap, &fields, &self.bits, null_queue, pressure);
         }
         let freed = heap.sweep(end, &fields, |id| self.live(id));
-        self.active.store(false, Release);
+        self.active.store(0, Release);
         if heap.trace_gc {
             eprintln!(
                 "[Concurrent GC #{}] {} -> {} bytes, freed={}, Xmx={}, thread=tomato-concurrent-gc",
@@ -261,6 +263,23 @@ mod tests {
             assert!(Instant::now() < deadline, "handshake timed out");
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn new_objects_are_marked_together_without_scanning_uninitialized_fields() {
+        let marker = Marker::new(65536);
+        marker.allocated(61, 2, 8);
+        assert!(!marker.live(61));
+        marker.active.store(1, Release);
+        marker.allocated(16, 0, 1);
+        marker.allocated(61, 4, 2);
+        marker.allocated(32760, 8, 8);
+        for id in 0..65536 {
+            let expected =
+                matches!(id, 16 | 61 | 65) || (32760..32824).contains(&id) && id % 8 == 0;
+            assert_eq!(marker.live(id), expected, "id={id}");
+        }
+        assert!(marker.queue.lock().unwrap().incoming.is_empty());
     }
 
     #[test]
@@ -440,7 +459,7 @@ mod tests {
         // 模拟标记刚结束、尚未清空弱引用的窗口。
         let marker = &heap.concurrent().unwrap().marker;
         marker.referent.set(0).unwrap();
-        marker.active.store(true, Release);
+        marker.active.store(1, Release);
         marker.queue.lock().unwrap().closed = true;
         assert_eq!(heap.get_field_ptr(plain, 0), Some(value));
         assert_eq!(heap.get_field_ptr(weak, 4), Some(value));
@@ -458,7 +477,7 @@ mod tests {
         let weak = heap.create_basic_array(8, 1, 1).unwrap() as u32;
         heap.put_reference_array_element(obj, 0, old.into());
         let m = &heap.concurrent().unwrap().marker;
-        m.active.store(true, Release);
+        m.active.store(1, Release);
         heap.put_reference_array_element(obj, 0, new.into());
         assert_eq!(m.weak_read(|| Some(weak)), Some(weak));
         assert!(m.live(old) && m.live(new) && m.live(weak));

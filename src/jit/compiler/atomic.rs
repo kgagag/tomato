@@ -64,7 +64,7 @@ impl Output<'_> {
         offset: Value,
     ) -> Value {
         self.loops.mark_sync(f);
-        if !self.optimized || self.concurrent_gc {
+        if !self.optimized {
             f.store(offset, self.slots, 0);
             self.access(f, r, pc, Operation::ReadReference, array);
             return read(f, self.slots, 0, Ref).1;
@@ -103,13 +103,17 @@ impl Output<'_> {
         } = op;
         let cas = expected.is_some();
         let mut join = None;
-        let field = (self.optimized && !self.concurrent_gc)
+        let field = self
+            .optimized
             .then(|| Box::new(std::sync::atomic::AtomicU64::new(u64::MAX)));
         if let Some(cache) = &field {
             let slow = f.create_block();
             let done = f.create_block();
             if cas {
                 f.append_block_param(done, I32);
+            }
+            if new.0 == Ref {
+                self.require_no_marking(f, slow);
             }
             let ptr = self.pointer(f, object, slow);
             let tag = f.load(I32, Memory::Plain, ptr, 0);
@@ -201,7 +205,7 @@ impl Output<'_> {
         use crate::jit::runtime::Runtime;
         use std::mem::offset_of;
         self.loops.mark_sync(f);
-        if !self.optimized || self.concurrent_gc {
+        if !self.optimized {
             self.access(f, r, pc, Operation::Monitor { enter }, id);
             return;
         }
@@ -214,6 +218,9 @@ impl Output<'_> {
             self.table,
             offset_of!(Runtime, thread_object) as i32,
         );
+        if enter {
+            self.require_no_marking(f, slow);
+        }
         heap::check(f, id, slow);
         heap::check(f, thread, slow);
         let slot = f.load(

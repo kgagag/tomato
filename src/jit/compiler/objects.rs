@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct Allocation {
     pub receiver: Receiver,
     pub call: Inst,
+    pub fast: Option<(Inst, Block)>,
     pub fields: Vec<(u32, Inst)>,
 }
 
@@ -89,6 +90,9 @@ pub(super) fn eliminate(
             }
         }
         // id 只用于非零检查。保留原 CFG，交给后端折叠成功分支和无用的寻址。
+        if let Some((enter, slow)) = object.fast {
+            f.redirect(enter, None, slow);
+        }
         f.rewrite(object.call, Op::Iconst(1), &[]);
         eliminated += 1;
     }

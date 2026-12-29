@@ -57,7 +57,7 @@ def main():
                         SOURCE.with_name("DirectConcatProbe.java"), SOURCE.with_name("RelocationProbe.java"),
                         SOURCE.with_name("TieredProbe.java"), SOURCE.with_name("GuardProbe.java"),
                         SOURCE.with_name("CollectionProbe.java"), SOURCE.with_name("ArrayTypeProbe.java"),
-                        SOURCE.with_name("IntrinsicProbe.java")], check=True)
+                        SOURCE.with_name("IntrinsicProbe.java"), SOURCE.with_name("ObjectFillProbe.java")], check=True)
         classes = sorted(p.name for p in Path(temp).glob("*.class"))
         subprocess.run(["jar", "cfe", jar, "JitProbe", *classes], cwd=temp, check=True)
 
@@ -251,6 +251,13 @@ def main():
             raise SystemExit("Expected interpreter dispatch after target eviction")
         print("CallProbe passed, nested calls, side effects, exception, GC and eviction verified")
 
+        subprocess.run(["jar", "cfe", jar, "ObjectFillProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        filled = run(vm, "-Xjit-tiered", "-Xjit-sync", "-Xjit-threshold=3", "-Xmx2m", "-verbose:gc")
+        if filled.stdout != expected or gc_label not in filled.stderr:
+            raise SystemExit(f"ObjectFillProbe mismatch: {filled.stdout!r}")
+        print("ObjectFillProbe passed, publication, GC, array types and constructor effects verified")
+
         subprocess.run(["jar", "cfe", jar, "OptimizationProbe", *classes], cwd=temp, check=True)
         expected = run("java", "-Xint").stdout
         optimized = run(*flags)
@@ -396,7 +403,7 @@ def main():
                 raise SystemExit(f"ConcatProbe output or GC mismatch {options}: {result.stdout!r}")
             if "-Xjit-sync" in options:
                 joined = re.search(r"promoted ConcatProbe\.\w+\(.*string_join=[1-9]", result.stderr)
-                if bool(joined) != (not concurrent):
+                if not joined:
                     raise SystemExit("Unexpected String.concat fast path")
                 for method, count in (("path", 1), ("fields", 1), ("interrupted", 1),
                                       ("sized", 1), ("sizedPartial", 1), ("indexed", 1),
@@ -417,7 +424,7 @@ def main():
                                         ("other", "builder_reuse"), ("reuseStore", "builder_reuse"),
                                         ("join", "string_join")):
                     found = re.search(rf"promoted DirectConcatProbe\.{method}\(.*{counter}=[1-9]", result.stderr)
-                    if bool(found) != (counter == "concat" or not concurrent):
+                    if not found:
                         raise SystemExit(f"Unexpected {counter} in DirectConcatProbe.{method}")
         print("DirectConcatProbe passed, alignment, array stores, builder reuse and identity verified")
 
@@ -462,7 +469,7 @@ def main():
         if result.stdout != expected:
             raise SystemExit(f"VirtualProbe mismatch: {result.stdout!r}")
         for method in ("local", "escape", "recover", "overwritten", "ordered", "narrow"):
-            eliminated = int(method == "local" and not concurrent)
+            eliminated = int(method == "local")
             if not re.search(rf"promoted VirtualProbe\.{method}\(.*eliminated={eliminated}\b", result.stderr):
                 raise SystemExit(f"Unexpected scalar replacement in VirtualProbe.{method}")
         refreshed = re.search(r"tier .*refreshed=(\d+)", result.stderr)

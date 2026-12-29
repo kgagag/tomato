@@ -520,7 +520,7 @@ pub(super) fn emit(
     let is_string = plan.builder.is_none();
     // aastore 目标若已在栈上，提前验证 String[] 或 Object[] 和下标。失败时回到
     // 拼接开始处，由解释器按原顺序处理拼接副作用和存储异常。
-    let dest = if !out.concurrent_gc && is_string && code.get(end).is_some_and(|i| i.op == 0x53) {
+    let dest = if is_string && code.get(end).is_some_and(|i| i.op == 0x53) {
         let top = r.stack.len() - if reuse { 2 } else { 0 };
         destination(f, out, r, pc, string.id, &r.stack[..top])
     } else {
@@ -559,9 +559,9 @@ pub(super) fn emit(
         r.stack.push(result);
     }
     if let Some(target) = dest {
-        let value = r.stack.pop().unwrap().1;
-        r.stack.truncate(r.stack.len() - 2);
-        f.atomic_store(value, target);
+        let value = r.stack.last().unwrap().1;
+        out.store_refs(f, target, value, 0, 1);
+        r.stack.truncate(r.stack.len() - 3);
         end += 1;
     } else if is_string {
         out.known_types
@@ -616,11 +616,16 @@ fn destination(
     pc: usize,
     string: usize,
     stack: &[Reg],
-) -> Option<Value> {
+) -> Option<heap::ArraySlot> {
     let [.., Reg(Ref, array), Reg(Int, index)] = stack else {
         return None;
     };
-    out.string_element(f, r, pc, *array, *index, string)
+    let ptr = out.string_element(f, r, pc, *array, *index, string)?;
+    Some(heap::ArraySlot {
+        ptr,
+        array: *array,
+        index: *index,
+    })
 }
 
 // String.concat 后紧跟 aastore。成功路径无需再走普通调用的参数检查。
@@ -670,7 +675,7 @@ pub(super) fn store_join(
     } else {
         result
     };
-    f.atomic_store(result, dst);
+    out.store_refs(f, dst, result, 0, 1);
     r.stack.truncate(r.stack.len() - 4);
     Some(())
 }

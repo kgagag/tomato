@@ -105,7 +105,14 @@ fn primitive_array(f: &mut Function, tag: Value, atype: u8) -> Value {
     f.icmp_imm(IntCC::Equal, tag, i64::from(atype))
 }
 
+pub(super) struct ArraySlot {
+    pub ptr: Value,
+    pub array: Value,
+    pub index: Value,
+}
+
 pub(super) enum ArrayAccess {
+    Any,
     Primitive(u8),
     Reference,
     StringStore(usize),
@@ -275,9 +282,9 @@ impl Output<'_> {
         &mut self,
         f: &mut Function,
         field: crate::jit::runtime::StaticField,
-        immutable: bool,
+        direct: bool,
     ) -> Value {
-        if immutable {
+        if direct {
             let ptr = f.iconst(I64, field.slot() as i64);
             self.operations.push(Arc::new(Operation::Static(field)));
             return f.atomic_load(I64, ptr);
@@ -307,40 +314,73 @@ impl Output<'_> {
         f.switch_to_block(pass);
     }
 
+    fn gc_flag(&self, f: &mut Function, offset: usize) -> Value {
+        let flag = f.load(I64, Memory::ReadOnly, self.table, offset as i32);
+        f.atomic_load(I32, flag)
+    }
+
+    // 启用屏障后，收集器先握手再采样根。检查与提交之间不能有安全点。
+    pub(super) fn require_no_marking(&self, f: &mut Function, slow: Block) {
+        if self.concurrent_gc {
+            let active = self.gc_flag(f, offset_of!(Runtime, marking));
+            let idle = f.icmp_imm(IntCC::Equal, active, 0);
+            check(f, idle, slow);
+        }
+    }
+
+    // 调用方先生成普通路径，再补上标记期间需要的屏障。
+    pub(super) fn marking_branch(&self, f: &mut Function) -> Option<Block> {
+        self.concurrent_gc.then(|| {
+            let barrier = f.create_block();
+            self.require_no_marking(f, barrier);
+            barrier
+        })
+    }
+
     pub(super) fn pointer(&self, f: &mut Function, id: Value, fail: Block) -> Value {
         let offset = self.offset(f, id, fail);
         self.address(f, offset)
     }
 
     pub(super) fn offset(&self, f: &mut Function, id: Value, fail: Block) -> Value {
+        if let Some(obj) = self.fresh.get(&id) {
+            return obj.receiver.offset;
+        }
+        if self.fresh_arrays.contains_key(&id) {
+            return tlab::decode(f, id);
+        }
+        // 仅分配成功的 SSA 值已证明是对象起点。参数、堆读取和 GC 后重入仍校验。
+        let count = f.load(
+            I64,
+            Memory::ReadOnly,
+            self.table,
+            offset_of!(Runtime, count) as i32,
+        );
+        let wide = f.uextend(I64, id);
+        let valid = f.icmp(IntCC::UnsignedLessThan, wide, count);
+        check(f, valid, fail);
+        // 起始位同时检查 null、未分配空间和指向对象内部的伪引用。
+        let (ptr, mask) = tlab::start_bit(f, self, id);
+        let live = f.start_bit(ptr, mask);
+        check(f, live, fail);
         if self.concurrent_gc {
+            // 没有分段对象时，与移动收集器共用上面的范围和起始位检查。
+            let splits = self.gc_flag(f, offset_of!(Runtime, split_count));
+            let lookup = f.create_block();
+            let done = f.create_block();
+            f.brif(splits, lookup, &[], done, &[]);
+            f.switch_to_block(lookup);
             let ok = abi::helper(
                 f,
                 crate::jit::runtime::contiguous as *const () as usize,
                 &[(I64, self.heap), (I32, id)],
                 I32,
             );
-            check(f, ok, fail);
-        } else if let Some(obj) = self.fresh.get(&id) {
-            return obj.receiver.offset;
-        } else if !self.fresh_arrays.contains_key(&id) {
-            // 仅分配成功的 SSA 值已证明是对象起点。参数、堆读取和 GC 后重入仍校验。
-            let count = f.load(
-                I64,
-                Memory::ReadOnly,
-                self.table,
-                offset_of!(Runtime, count) as i32,
-            );
-            let wide = f.uextend(I64, id);
-            let valid = f.icmp(IntCC::UnsignedLessThan, wide, count);
-            check(f, valid, fail);
-            // 起始位同时检查 null、未分配空间和指向对象内部的伪引用。
-            let (ptr, mask) = tlab::start_bit(f, self, id);
-            let live = f.start_bit(ptr, mask);
-            check(f, live, fail);
-            if self.optimized {
-                f.record_reference_check(id, count);
-            }
+            f.brif(ok, done, &[], fail, &[]);
+            f.switch_to_block(done);
+        }
+        if self.optimized {
+            f.record_reference_check(id, count);
         }
         tlab::decode(f, id)
     }
@@ -374,6 +414,7 @@ impl Output<'_> {
         pc: usize,
         class: usize,
     ) -> Reg {
+        let fast = tlab::instance(f, self, &self.classes[class]);
         let cid = f.iconst(I64, class as i64);
         let reference = abi::helper(
             f,
@@ -381,10 +422,17 @@ impl Output<'_> {
             &[(I64, self.heap), (I64, self.table), (I64, cid)],
             I64,
         );
+        let call = f.value_def(reference).inst().unwrap();
+        let reference = if let Some((_, _, done)) = fast {
+            f.jump(done, &[reference]);
+            f.switch_to_block(done);
+            f.block_params(done)[0]
+        } else {
+            reference
+        };
         let id = f.ireduce(I32, reference);
         self.guard(f, id, r, pc);
         let offset = tlab::decode(f, reference);
-        let call = f.value_def(reference).inst().unwrap();
         self.fresh.insert(
             id,
             objects::Allocation {
@@ -395,6 +443,7 @@ impl Output<'_> {
                     ptr: None,
                 },
                 call,
+                fast: fast.map(|(enter, slow, _)| (enter, slow)),
                 fields: vec![],
             },
         );
@@ -621,6 +670,7 @@ impl Output<'_> {
         ins: &Instruction,
         field: Field,
         k: Kind,
+        volatile: bool,
     ) -> Option<()> {
         let (owner, offset, ty, instance_size, reference_write, final_ref, referent) = match field {
             Field::WriteStatic(field, desc, loader) => {
@@ -642,11 +692,20 @@ impl Output<'_> {
                 return Some(());
             }
             Field::Static { field, immutable } => {
-                let raw = self.static_field(f, field, immutable);
+                // 普通静态字段读写共用同一个原子槽。只有 final 基本类型可按常量提升。
+                if self.optimize_loop && !immutable && !volatile {
+                    // 旧的加锁调用会阻止循环外提，改为直接读取后仍须逐轮加载。
+                    self.loops.mark_sync(f);
+                }
+                let raw = self.static_field(f, field, !volatile);
                 if self.optimize_loop && immutable && k != Ref {
                     self.loops.final_reads.insert(f.value_def(raw).inst()?);
                 }
-                r.stack.push(from_bits(f, raw, k));
+                let reg = from_bits(f, raw, k);
+                if self.optimize_loop && !volatile && k == Ref {
+                    self.guards.stable.insert(reg.1);
+                }
+                r.stack.push(reg);
                 return Some(());
             }
             Field::Instance {
@@ -696,35 +755,41 @@ impl Output<'_> {
         };
         // 字段偏移从头部之后算起，对齐则要看相对对象起点的实际位置。
         let position = OBJECT_HEADER_SIZE.checked_add(offset)?;
+        let displacement = i32::try_from(position).ok()?;
         if !position.is_multiple_of(width.bytes())
             || offset.checked_add(width.bytes())? > instance_size
         {
             return None;
         }
-        // 编译时选择屏障，默认 Full GC 仍直接生成原子存取指令。
-        if self.concurrent_gc && k == Ref {
-            if let Some(v) = value {
-                let bits = f.uextend(I64, v);
-                f.store(bits, self.slots, 0);
-                self.access(f, &before, ins.pc, Operation::StoreReference(offset), id);
-                return Some(());
-            }
-            if referent {
+        // 弱引用在标记期间的读取必须与关闭标记队列互斥。
+        if k == Ref && value.is_none() && referent {
+            if let Some(barrier) = self.marking_branch(f) {
+                let done = f.create_block();
+                let result = f.append_block_param(done, I32);
+                let raw = load(f, ptr, displacement, I32);
+                f.jump(done, &[raw]);
+                f.switch_to_block(barrier);
                 self.access(f, &before, ins.pc, Operation::ReadReferent(offset), id);
-                let raw = f.load(I64, Memory::Plain, self.slots, 0);
-                r.stack.push(from_bits(f, raw, Ref));
+                let value = read(f, self.slots, 0, Ref);
+                f.jump(done, &[value.1]);
+                f.switch_to_block(done);
+                r.stack.push(Reg(Ref, result));
                 return Some(());
             }
         }
         let scalar = self.scalars.field(f, owner, id, offset);
-        let offset = i32::try_from(position).ok()?;
         if let Some(v) = value {
             let v = if ty == DataType::Boolean {
                 f.band_imm(v, 1)
             } else {
                 v
             };
-            store(f, ptr, offset, width, Reg(k, v));
+            let barrier = if k == Ref {
+                self.marking_branch(f)
+            } else {
+                None
+            };
+            store(f, ptr, displacement, width, Reg(k, v));
             if self.optimize_loop && ty == DataType::Int && scalar.is_none() {
                 let inst = f.last_inst(f.current_block()?)?;
                 self.loops.int_fields.insert(inst, position);
@@ -737,6 +802,17 @@ impl Output<'_> {
                 let inst = f.last_inst(f.current_block()?)?;
                 object.record(f, ptr, position, inst);
             }
+            if let Some(barrier) = barrier {
+                let done = f.create_block();
+                f.jump(done, &[]);
+                f.switch_to_block(barrier);
+                let bits = f.uextend(I64, v);
+                f.store(bits, self.slots, 0);
+                self.access(f, &before, ins.pc, Operation::StoreReference(offset), id);
+                f.jump(done, &[]);
+                f.switch_to_block(done);
+            }
+            // 直接写入和屏障写入都要更新寄存器中的字段副本。
             if let Some((same, var)) = scalar {
                 if k == Int && width == I32 {
                     let store = f.last_inst(f.current_block()?)?;
@@ -755,12 +831,12 @@ impl Output<'_> {
                 f.brif(same, done, &[cached], miss, &[]);
                 f.switch_to_block(miss);
                 self.loops.misses.push(miss);
-                let val = load(f, ptr, offset, width);
+                let val = load(f, ptr, displacement, width);
                 f.jump(done, &[val]);
                 f.switch_to_block(done);
                 read
             } else {
-                load(f, ptr, offset, width)
+                load(f, ptr, displacement, width)
             };
             if let Some(object) = self
                 .fresh
@@ -881,7 +957,7 @@ impl Output<'_> {
         }
     }
 
-    // Full GC 下，循环里同一访问点只复用通过类型检查的数组头。每轮重读对象引用，
+    // 循环里同一访问点只复用通过类型检查的数组头。每轮重读对象引用，
     // 仍检查当前下标。普通入口、OSR 和 GC 后恢复都会重新初始化 guards。
     pub(super) fn guarded_array(
         &mut self,
@@ -891,9 +967,6 @@ impl Output<'_> {
         id: Value,
         kind: ArrayAccess,
     ) -> Option<(Value, Value)> {
-        if self.concurrent_gc {
-            return None;
-        }
         let site = self.guards.offset(f, id);
         if site.is_none() && !matches!(kind, ArrayAccess::StringStore(_)) {
             return None;
@@ -904,6 +977,7 @@ impl Output<'_> {
         let tag = f.load(I32, Memory::ReadOnly, ptr, 0);
         let valid =
             match kind {
+                ArrayAccess::Any => f.band_imm(tag, i64::from(SHAPE_MASK)),
                 ArrayAccess::Primitive(8) => {
                     let bytes = primitive_array(f, tag, 8);
                     let bools = primitive_array(f, tag, 4);
@@ -935,6 +1009,44 @@ impl Output<'_> {
             Some((start, len))
         } else {
             Some((start, len))
+        }
+    }
+
+    // 已经通过类型和范围检查。提交后没有回退边，不能重放构建器追加或数组写入。
+    pub(super) fn store_refs(
+        &self,
+        f: &mut Function,
+        dst: ArraySlot,
+        first: Value,
+        stride: u32,
+        count: u32,
+    ) {
+        let barrier = self.marking_branch(f);
+        for n in 0..count {
+            let (ptr, value) = if n == 0 {
+                (dst.ptr, first)
+            } else {
+                (
+                    f.iadd_imm(dst.ptr, 4 * i64::from(n)),
+                    f.iadd_imm(first, i64::from(n * stride)),
+                )
+            };
+            f.atomic_store(value, ptr);
+        }
+        if let Some(barrier) = barrier {
+            let done = f.create_block();
+            f.jump(done, &[]);
+            f.switch_to_block(barrier);
+            let addr = f.iconst(I64, crate::jit::runtime::store_refs as *const () as i64);
+            let step = f.iconst(I32, i64::from(stride));
+            let len = f.iconst(I32, i64::from(count));
+            f.indirect(
+                addr,
+                &[self.heap, dst.array, dst.index, first, step, len],
+                &[],
+            );
+            f.jump(done, &[]);
+            f.switch_to_block(done);
         }
     }
 
@@ -1007,6 +1119,10 @@ impl Output<'_> {
         let Some(index) = index else {
             if let Some(array) = cached_header {
                 r.stack.push(Reg(Int, array.length));
+                return Some(());
+            }
+            if let Some((_, len)) = self.guarded_array(f, before, pc, id, ArrayAccess::Any) {
+                r.stack.push(Reg(Int, len));
                 return Some(());
             }
             let fail = f.create_block();
@@ -1106,20 +1222,27 @@ impl Output<'_> {
         if let (Ref, Some(value)) = (k, value) {
             self.scalars.publish(f, value);
             self.check_reference_store(f, before, pc, array.id, array.tag, value);
-            if self.concurrent_gc {
-                let v = f.uextend(I64, value);
-                let i = f.uextend(I64, index);
-                f.store(v, self.slots, 0);
-                f.store(i, self.slots, 8);
-                self.access(f, before, pc, Operation::StoreArrayReference, id);
-                return Some(());
-            }
         }
         let header = ARRAY_HEADER_SIZE;
         let ptr = self.address(f, array.start);
-        let index = f.uextend(I64, index);
-        let delta = f.imul_imm(index, ty.bytes() as i64);
+        let wide = f.uextend(I64, index);
+        let delta = f.imul_imm(wide, ty.bytes() as i64);
         let ptr = f.iadd(ptr, delta);
+        if let (Ref, Some(value)) = (k, value) {
+            let ptr = f.iadd_imm(ptr, i64::from(header));
+            self.store_refs(
+                f,
+                ArraySlot {
+                    ptr,
+                    array: id,
+                    index,
+                },
+                value,
+                0,
+                1,
+            );
+            return Some(());
+        }
         if let Some(mut v) = value {
             if let Some(b) = array.boolean.filter(|_| normalize) {
                 let bit = f.band_imm(v, 1);

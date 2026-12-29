@@ -19,6 +19,8 @@ pub(super) struct Runtime<'a> {
     pub starts: *const std::sync::atomic::AtomicU64,
     pub count: usize,
     pub epoch: usize,
+    pub split_count: *const std::sync::atomic::AtomicU32,
+    pub marking: *const std::sync::atomic::AtomicU32,
     pub definitions: &'a std::sync::atomic::AtomicUsize,
 
     pub monitor: &'a std::sync::atomic::AtomicU64,
@@ -48,7 +50,11 @@ impl<'a> Runtime<'a> {
             memory: heap.jit_memory(),
             starts: heap.jit_starts(),
             count: heap.reference_limit(),
-            epoch: heap.collection_count(),
+            epoch: heap.tlab_epoch(),
+            split_count: &heap.split_count,
+            marking: heap
+                .concurrent()
+                .map_or(std::ptr::null(), |gc| &gc.marker.active),
             definitions: &space.definitions,
 
             monitor: space.threads.monitor_slot(),
@@ -214,7 +220,6 @@ pub(super) enum Operation {
     ReadReference,
     ReadReferent(u32),
     StoreReference(u32),
-    StoreArrayReference,
     AtomicWrite {
         name: Box<str>,
         kind: Kind,
@@ -477,10 +482,6 @@ impl Operation {
                 heap.put_field_reference(id, *offset, slots[0] as u32);
                 Some(0)
             }
-            Self::StoreArrayReference => {
-                heap.put_reference_array_element(id, slots[1] as usize, slots[0]);
-                Some(0)
-            }
             Self::ReadReference => {
                 crate::native::native_unsafe::read_array_reference(heap, id, slots[0])
             }
@@ -580,6 +581,22 @@ pub(super) extern "C" fn read_static(op: &Operation) -> u64 {
 
 pub(super) extern "C" fn allocate(heap: &mut Heap, runtime: &Runtime<'_>, class: usize) -> u64 {
     u64::from(heap.jit_instance(runtime.space, class).unwrap_or(0))
+}
+
+pub(super) extern "C" fn register_new(heap: &Heap, first: u32, stride: u32, count: u32) {
+    heap.register_new(first, stride, count);
+}
+
+// 边界和类型由调用点验证。一次传入整批对象，逐个保护覆盖前后的引用。
+pub(super) extern "C" fn store_refs(
+    heap: &Heap,
+    array: u32,
+    index: u32,
+    first: u32,
+    stride: u32,
+    count: u32,
+) {
+    heap.store_refs(array, index, first, stride, count);
 }
 
 pub(super) extern "C" fn contiguous(heap: &Heap, id: u32) -> i32 {

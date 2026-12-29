@@ -18,6 +18,19 @@ pub(crate) fn evaluate(
     let Reference(id) = args[0] else { return None };
     let offset = class.field_info.get("value")?.offset;
     let chars = |obj| heap.char_array(heap.get_field_ptr(obj, offset)?);
+    if method.method_name == "hashCode" && method.descriptor == "()I" {
+        let hash = class.field_info.get("hash")?.offset;
+        let cached = heap.get_field_i32(id, hash);
+        if cached != 0 {
+            return Some(Int(cached));
+        }
+        let text = chars(id)?;
+        let h = text.java_hash();
+        if text.len != 0 {
+            heap.put_field_i32(id, hash, h);
+        }
+        return Some(Int(h));
+    }
     let text = chars(id)?;
     let other = || {
         let Reference(obj) = args[1] else { return None };
@@ -33,16 +46,11 @@ pub(crate) fn evaluate(
         ("charAt", "(I)C") => Int(text.get(args[1].int_value()? as usize)? as i32),
         ("equals", "(Ljava/lang/Object;)Z") => {
             let right = other()?;
-            Boolean(text.len == right.len && text.iter().eq(right.iter()))
+            Boolean(text.len == right.len && text.java_compare(right) == 0)
         }
         ("compareTo", "(Ljava/lang/String;)I") => {
             let right = other()?;
-            for (a, b) in text.iter().zip(right.iter()) {
-                if a != b {
-                    return Some(Int(i32::from(a) - i32::from(b)));
-                }
-            }
-            Int(text.len as i32 - right.len as i32)
+            Int(text.java_compare(right))
         }
         ("startsWith", "(Ljava/lang/String;)Z" | "(Ljava/lang/String;I)Z") => {
             Boolean(text.starts_at(from()? as usize, other()?))
@@ -89,17 +97,6 @@ pub(crate) fn evaluate(
                 return None;
             }
             Reference(id)
-        }
-        ("hashCode", "()I") => {
-            let hash = class.field_info.get("hash")?.offset;
-            let mut h = heap.get_field_i32(id, hash);
-            if h == 0 && text.len != 0 {
-                for unit in text.iter() {
-                    h = h.wrapping_mul(31).wrapping_add(i32::from(unit));
-                }
-                heap.put_field_i32(id, hash, h);
-            }
-            Int(h)
         }
         _ => return None,
     };

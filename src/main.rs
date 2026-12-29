@@ -92,6 +92,7 @@ fn run(vm: Vm, main_class_path: String, args: Vec<String>) -> Result<(), Throwab
     if report_jit {
         thread.metaspace().report_jit_stats();
     }
+    thread.metaspace().report_intrinsics();
     result?;
     info!("执行时间: {:?}", start.elapsed().as_nanos());
     Ok(())

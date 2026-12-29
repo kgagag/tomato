@@ -1,6 +1,7 @@
 //! Heap 是线程自己的分配器和临时根。所有线程通过 SharedHeap 访问同一块对象内存。
 mod bytes;
 mod compact;
+mod primitive;
 mod regions;
 use crate::{
     classfile::class::{Class, FieldAccessFlag},
@@ -1305,6 +1306,37 @@ impl Heap {
         true
     }
 
+    // 连续基本类型数组的普通读写。每对寄存器仍是两个独立的 32 位单元。
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[inline]
+    fn copy_pairs(src: &[[AtomicU32; 4]], dst: &[[AtomicU32; 4]]) {
+        let groups = src.len().min(dst.len());
+        if groups == 0 {
+            return;
+        }
+        // 将复制前的访问排在目标写入之前，将源读取排在复制后的访问之前。
+        std::sync::atomic::fence(Release);
+        // SAFETY: 每轮恰好读写 4 个对齐的 AtomicU32。W 寄存器对按字访问，
+        // 不用 X 或 Q 寄存器覆盖相邻原子单元。两端属于不同数组，期间没有安全点。
+        unsafe {
+            std::arch::asm!(
+                "2:",
+                "ldp w8, w9, [{src}, #8]",
+                "ldp w10, w11, [{src}], #16",
+                "stp w8, w9, [{dst}, #8]",
+                "stp w10, w11, [{dst}], #16",
+                "subs {groups}, {groups}, #1",
+                "b.ne 2b",
+                src = inout(reg) src.as_ptr() => _,
+                dst = inout(reg) dst.as_ptr() => _,
+                groups = inout(reg) groups => _,
+                out("x8") _, out("x9") _, out("x10") _, out("x11") _,
+                options(nostack),
+            );
+        }
+        std::sync::atomic::fence(Acquire);
+    }
+
     // 源和目标均按 4 字节对齐，末尾不足一字的部分仍需保留相邻元素。
     #[inline]
     fn copy_aligned(&self, a: usize, from: usize, b: usize, to: usize, bytes: usize, width: usize) {
@@ -1317,6 +1349,13 @@ impl Heap {
         } else if end != 0 {
             let src = &self.array_words32(a)[from / 4..(from + end) / 4];
             let dst = &self.array_words32(b)[to / 4..(to + end) / 4];
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            let (src, dst) = {
+                let (reads, tail) = src.as_chunks::<4>();
+                let (writes, rest) = dst.as_chunks::<4>();
+                Self::copy_pairs(reads, writes);
+                (tail, rest)
+            };
             for (x, y) in src.iter().zip(dst) {
                 y.store(x.load(Acquire), Release);
             }
@@ -1529,6 +1568,7 @@ impl Heap {
         }
     }
 
+    #[inline]
     pub(crate) fn char_array(&self, id: u32) -> Option<Chars<'_>> {
         let start = self.location(id);
         let header = start & !SPLIT;
@@ -1606,9 +1646,11 @@ impl Heap {
         self.word64(self.field_at(id, offset)).store(bits, order);
     }
 
+    #[inline]
     pub fn get_field_i32(&self, id: u32, offset: u32) -> i32 {
         self.read(self.field_at(id, offset), 4) as i32
     }
+    #[inline]
     pub fn put_field_i32(&self, id: u32, offset: u32, value: i32) {
         self.write(self.field_at(id, offset), 4, value as u64);
     }
@@ -1819,7 +1861,10 @@ mod tests {
             }
             for from in 0..4 {
                 for to in 0..4 {
-                    for len in [0, 1, 2, 3, 4, 5, 7, 16, 17, 63, 64, 65, 129, 137] {
+                    for len in [
+                        0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 47, 48, 49,
+                        63, 64, 65, 95, 96, 97, 129, 137,
+                    ] {
                         for i in 0..N {
                             heap.put_basic_array_element(dst, i as usize, mask);
                         }

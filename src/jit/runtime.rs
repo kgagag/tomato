@@ -23,6 +23,8 @@ pub(super) struct Runtime<'a> {
 
     pub monitor: &'a std::sync::atomic::AtomicU64,
     pub thread_object: u32,
+    pub last_class: Option<(u32, u32)>,
+    pub last_hash: (u32, i32),
     pub resume: u32,
     pub recursion_left: u32,
     pub calls_left: u32,
@@ -51,6 +53,8 @@ impl<'a> Runtime<'a> {
 
             monitor: space.threads.monitor_slot(),
             thread_object: 0,
+            last_class: None,
+            last_hash: (0, 0),
             resume: 0,
             recursion_left: 0,
             calls_left: 32_768,
@@ -193,6 +197,7 @@ pub(super) enum Operation {
     Object(usize),
     Lambda(usize),
     Concat(super::concat::Plan),
+    Append(super::concat::Plan),
     Reuse(super::concat::Plan, usize, u32, u32),
     StringConcat(usize, u32),
     BasicArray(u8),
@@ -203,7 +208,6 @@ pub(super) enum Operation {
     },
     ArrayStore,
     Subclass(usize),
-    GetClass,
     Monitor {
         enter: bool,
     },
@@ -432,6 +436,7 @@ impl Operation {
                 heap.put_field_i32(id, *count, n as i32);
                 Some(u64::from(result))
             }
+            Self::Append(plan) => plan.append(heap, space, id, slots).map(u64::from),
             Self::Concat(plan) => plan.build(heap, space, slots).map(u64::from),
             Self::Lambda(id) => {
                 let object = heap.jit_alloc(space).object(*id).ok()? as u32;
@@ -514,7 +519,6 @@ impl Operation {
                 // CAS 未命中也是正常执行，不能让解释器重试。
                 Some(u64::from(result.unwrap_or(false)))
             }
-            Self::GetClass => cached_class(heap, space, id).map(u64::from),
             Self::Monitor { enter } => {
                 if id == 0 || thread == 0 {
                     return None;
@@ -576,10 +580,6 @@ pub(super) extern "C" fn read_static(op: &Operation) -> u64 {
 
 pub(super) extern "C" fn allocate(heap: &mut Heap, runtime: &Runtime<'_>, class: usize) -> u64 {
     u64::from(heap.jit_instance(runtime.space, class).unwrap_or(0))
-}
-
-pub(super) extern "C" fn identity_hash(heap: &Heap, id: u32) -> i32 {
-    heap.identity_hash(id)
 }
 
 pub(super) extern "C" fn contiguous(heap: &Heap, id: u32) -> i32 {

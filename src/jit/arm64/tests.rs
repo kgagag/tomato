@@ -52,6 +52,35 @@ fn only_preserve_registers_on_paths_that_call() {
 }
 
 #[test]
+fn pair_saves_use_the_same_slots_as_single_saves() {
+    let mut a = Asm::default();
+    a.saved_regs(false, &[19, 20], 65);
+    a.saved_regs(true, &[19, 20], 65);
+    // stp/ldp x20, x19, [sp, #504]
+    assert_eq!(a.0, [0xa91fcff4, 0xa95fcff4]);
+    for load in [false, true] {
+        let mut actual = Asm::default();
+        actual.saved_regs(load, &[19, 20, 21], 66);
+        let mut expected = Asm::default();
+        expected.stack(load, 19, 65);
+        expected.stack(load, 20, 64);
+        expected.stack(load, 21, 63);
+        assert_eq!(actual.0, expected.0);
+    }
+}
+
+#[test]
+fn negative_and_shifted_compares_fit_one_instruction() {
+    let mut a = Asm::default();
+    assert!(a.compare_imm(asm::X, 9, -1));
+    assert!(a.compare_imm(0, 9, 4096));
+    for n in [4097, -4097, 1 << 24, i64::MIN] {
+        assert!(!a.compare_imm(asm::X, 9, n));
+    }
+    assert_eq!(a.0, [0xb100053f, 0x7140053f]); // cmn x9, #1 和 cmp w9, #4096
+}
+
+#[test]
 fn branch_range_is_checked_before_publication() {
     let mut a = Asm(vec![0x34000000]);
     assert!(a.branch(0, 1 << 18, true).is_err());
@@ -65,7 +94,7 @@ mod execution {
     use super::*;
     // 下面的入口只访问测试数组，不使用 Heap 和 Runtime。
     fn run(f: &Function, kernel: Option<&Function>, slots: &mut [u64]) -> i32 {
-        let (_mapping, entry, _, _) = compile(f, kernel, None).unwrap();
+        let (_mapping, entry, _, _) = compile(f, kernel, None, false).unwrap();
         // SAFETY: 三个参数都符合 Entry 约定，映射和槽位在调用期间存活。
         unsafe {
             entry(
@@ -157,6 +186,9 @@ mod execution {
             (IntCC::NotEqual, 0, [0, 1, 1]),
             (IntCC::UnsignedLessThan, 7, [1, 1, 0]),
             (IntCC::SignedLessThan, -1, [0, 0, 1]),
+            (IntCC::UnsignedLessThan, -4096, [1, 1, 0]),
+            (IntCC::SignedGreaterThan, -4096, [1, 1, 1]),
+            (IntCC::UnsignedGreaterThan, 4096, [0, 0, 1]),
         ] {
             let (mut f, ptr) = method();
             let yes = f.create_block();

@@ -103,6 +103,18 @@ PGO 需要 `llvm-profdata`。脚本会查找 Rust 工具链、PATH 和 macOS 的
 
 可以用 `-Xjit-threshold=1000` 调整热点阈值，用 `-Xjit-cache-entries=2048` 调整缓存容量。缓存满时，CLOCK 算法优先保留近期复用过的入口。`-Xjit-stats` 在退出时报告编译与回退情况，`-Xjit-stats=500000` 每进入机器码 50 万次输出一次[累计统计](jit.md#怎样看-jit-统计)。
 
+Tomato 自动使用 Java 标准库内建函数，无需启动参数。
+
+| 标准库类 | 优化范围 |
+|---|---|
+| `Object` | getClass、equals、hashCode、clone |
+| `System` | identityHashCode、arraycopy、nanoTime、currentTimeMillis |
+| `String`、`StringBuilder` | 哈希、比较、字符读取、追加和拼接 |
+| `Arrays` | equals 和 fill 的八种基本类型整数组重载 |
+| `Math`、`StrictMath`、数值包装类 | 数学运算、整数位运算、浮点位转换 |
+
+`-Xintrinsics-stats` 仅用于诊断。程序退出时向标准错误输出 JIT 方法替换的命中次数和显式回退次数。统计不包含解释器、未编译调用、整段拼接融合或进入替换前的类型检查。统计会在生成的代码中插入调用，测速度时请省略该参数。
+
 如果热点方法依赖的类还在初始化，普通 JIT 和分层 JIT 会先让解释器继续执行。等这个方法再次达到热点阈值，编译器会检查类是否已就绪，再决定是否[重试编译](../tests/jit/RetryProbe.java)。升级到优化版失败时，已有的基础版仍可继续运行。
 
 ### 一次遍历怎样执行

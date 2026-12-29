@@ -3,7 +3,7 @@ use super::*;
 // 高位表示已通过 Java 返回值检查。解释器适配器仍只返回原退出编号。
 pub(super) const RETURNED: u32 = 1 << 31;
 
-pub(super) fn adapter(input: &[Kind]) -> Function {
+pub(super) fn adapter(input: &[Kind], recursive: bool) -> Function {
     let mut f = Function::new();
     f.params.extend([I64; 3]);
     let block = f.create_block();
@@ -15,6 +15,9 @@ pub(super) fn adapter(input: &[Kind]) -> Function {
         if !matches!(kind, Empty | Tail) {
             args.push(read(&mut f, slots, i, kind).1);
         }
+    }
+    if recursive {
+        args.push(f.load(I32, Memory::Plain, args[2], recursion::DEPTH));
     }
     let call = f.call(Target::Body, &args, &[I32, I64]);
     let exit = f.inst_results(call)[0];

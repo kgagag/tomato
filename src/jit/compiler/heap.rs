@@ -237,7 +237,7 @@ impl Output<'_> {
         f.brif(id, test, &[], done, &[]);
         f.switch_to_block(test);
         let ptr = self.pointer(f, id, slow);
-        let tag = f.load(I32, Memory::Plain, ptr, 0);
+        let tag = f.load(I32, Memory::ReadOnly, ptr, 0);
         let exact = f.icmp_imm(IntCC::Equal, tag, i64::from(expected));
         f.brif(exact, done, &[], slow, &[]);
         f.switch_to_block(slow);
@@ -259,7 +259,7 @@ impl Output<'_> {
         f.brif(id, non_null, &[], done, &[]);
         f.switch_to_block(non_null);
         let ptr = self.pointer(f, id, fail);
-        let tag = f.load(I32, Memory::Plain, ptr, 0);
+        let tag = f.load(I32, Memory::ReadOnly, ptr, 0);
         let ok = if atype == 12 {
             reference_array(f, tag)
         } else {
@@ -336,8 +336,7 @@ impl Output<'_> {
             check(f, valid, fail);
             // 起始位同时检查 null、未分配空间和指向对象内部的伪引用。
             let (ptr, mask) = tlab::start_bit(f, self, id);
-            let bits = f.atomic_load(I64, ptr);
-            let live = f.band(bits, mask);
+            let live = f.start_bit(ptr, mask);
             check(f, live, fail);
             if self.optimized {
                 f.record_reference_check(id, count);
@@ -393,6 +392,7 @@ impl Output<'_> {
                     id,
                     offset,
                     class: class as u32,
+                    ptr: None,
                 },
                 call,
                 fields: vec![],
@@ -415,7 +415,7 @@ impl Output<'_> {
         f.brif(id, nonnull, &[], done, &[]);
         f.switch_to_block(nonnull);
         let ptr = self.pointer(f, id, slow);
-        let tag = f.load(I32, Memory::Plain, ptr, 0);
+        let tag = f.load(I32, Memory::ReadOnly, ptr, 0);
         let (object, class) = split_header(f, tag);
         let versions = f.load(
             I64,
@@ -469,7 +469,7 @@ impl Output<'_> {
         let fail = alternate.unwrap_or_else(|| f.create_block());
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
-        let raw = f.load(I32, Memory::Plain, ptr, 0);
+        let raw = f.load(I32, Memory::ReadOnly, ptr, 0);
         let expected = i64::from(class) << CLASS_SHIFT;
         let ok = f.icmp_imm(IntCC::Equal, raw, expected);
         if alternate.is_some() {
@@ -480,6 +480,7 @@ impl Output<'_> {
         Receiver {
             id,
             class,
+            ptr: (self.recursive.is_some() && cached.is_none()).then_some(ptr),
             offset: cached.map_or(start, |site| site.remember(f, id, start)),
         }
     }
@@ -498,6 +499,34 @@ impl Output<'_> {
         }
     }
 
+    // 刚从同一对象读过字段，地址和非空检查仍有效。实际类恰好是字段所属类时，
+    // 可在编译期确定 instanceof 的结果。子类仍走完整的类型判断。
+    pub(super) fn field_instanceof(
+        &self,
+        f: &mut Function,
+        id: Value,
+        target: usize,
+    ) -> Option<Block> {
+        let field = self.last_field?;
+        if field.block != f.current_block()?
+            || field.id != id
+            || self.classes[field.owner].loader.namespace() != 0
+            || self.classes[target].is_interface()
+        {
+            return None;
+        }
+        let tag = f.load(I32, Memory::ReadOnly, field.ptr, 0);
+        let exact = f.icmp_imm(IntCC::Equal, tag, (field.owner as i64) << CLASS_SHIFT);
+        let result = f.iconst(I32, i64::from(self.inherits(field.owner as u32, target)));
+        let done = f.create_block();
+        f.append_block_param(done, I32);
+        let slow = f.create_block();
+        f.brif(exact, done, &[result], slow, &[]);
+        f.switch_to_block(slow);
+        f.set_cold_block(slow);
+        Some(done)
+    }
+
     fn field_address(
         &mut self,
         f: &mut Function,
@@ -513,8 +542,17 @@ impl Output<'_> {
         }
         if let Some(this) = self.known_receiver(id) {
             if self.inherits(this.class, owner) {
-                return self.address(f, this.offset);
+                return this.ptr.unwrap_or_else(|| self.address(f, this.offset));
             }
+        }
+        if self
+            .recursive
+            .as_ref()
+            .is_some_and(|call| call.nullable.contains(&(id, owner)))
+        {
+            self.guard(f, id, before, pc);
+            let offset = tlab::decode(f, id);
+            return self.address(f, offset);
         }
         // 紧邻 checkcast 的 getfield 可以沿用精确匹配时的偏移。
         // null、子类和分段对象保留原有的字段检查。
@@ -540,7 +578,7 @@ impl Output<'_> {
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
         // 普通对象的低位为零，完整对象头相等就同时证明了形状和类号。
-        let tag = f.load(I32, Memory::Plain, ptr, 0);
+        let tag = f.load(I32, Memory::ReadOnly, ptr, 0);
         let same = f.icmp_imm(IntCC::Equal, tag, (owner as i64) << CLASS_SHIFT);
         let ready = f.create_block();
         let other = f.create_block();
@@ -820,7 +858,7 @@ impl Output<'_> {
             f.icmp_imm(IntCC::Equal, component, i64::from(obj.receiver.class))
         } else {
             let ptr = self.pointer(f, value, slow);
-            let tag = f.load(I32, Memory::Plain, ptr, 0);
+            let tag = f.load(I32, Memory::ReadOnly, ptr, 0);
             let (object, actual) = split_header(f, tag);
             let same = f.icmp(IntCC::Equal, actual, component);
             f.band(object, same)
@@ -863,7 +901,7 @@ impl Output<'_> {
         let fail = f.create_block();
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
-        let tag = f.load(I32, Memory::Plain, ptr, 0);
+        let tag = f.load(I32, Memory::ReadOnly, ptr, 0);
         let valid =
             match kind {
                 ArrayAccess::Primitive(8) => {

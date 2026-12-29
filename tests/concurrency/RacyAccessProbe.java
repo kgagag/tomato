@@ -97,9 +97,35 @@ public class RacyAccessProbe {
         System.out.println("tomato/test/VolatileWideAtomicity passed");
     }
 
+    // A racing copy may see a mixture of old and new elements, but no torn int.
+    static void arrayCopy() throws Exception {
+        final int a = 0x55aa55aa, b = ~a;
+        final int[] src = new int[101], dst = new int[103];
+        for (int i = 0; i < src.length; i++) src[i] = a;
+        Thread writer = new Thread() {
+            public void run() {
+                for (int n = 0; n < 512; n++) {
+                    int value = (n & 1) == 0 ? a : b;
+                    for (int i = 0; i < src.length; i++) src[i] = value;
+                }
+            }
+        };
+        writer.start();
+        for (int n = 0; n < 512; n++) {
+            System.arraycopy(src, 0, dst, 1, src.length);
+            for (int i = 1; i <= src.length; i++) check(dst[i] == a || dst[i] == b);
+            check(dst[0] == 0 && dst[dst.length - 1] == 0);
+        }
+        writer.join();
+        System.arraycopy(src, 0, dst, 1, src.length);
+        for (int i = 1; i <= src.length; i++) check(dst[i] == b);
+        System.out.println("tomato/test/AtomicArrayCopy passed");
+    }
+
     public static void main(String[] args) throws Exception {
         causality();
         neighbours();
         wide();
+        arrayCopy();
     }
 }

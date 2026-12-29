@@ -7,6 +7,7 @@ mod concat;
 mod continuation;
 mod guards;
 mod heap;
+mod intrinsics;
 mod liveness;
 mod loops;
 mod objects;
@@ -190,6 +191,12 @@ impl Output<'_> {
             .rev()
             .filter_map(|p| p.receiver)
             .find(|this| this.id == id)
+            .or_else(|| {
+                self.recursive
+                    .as_ref()?
+                    .receiver
+                    .filter(|this| this.id == id)
+            })
             .or_else(|| self.fresh.get(&id).map(|o| o.receiver))
     }
 
@@ -266,7 +273,10 @@ impl Output<'_> {
 
     fn finish(&mut self, f: &mut Function, exit: Exit, value: Option<Value>) {
         let mut index = self.exits.len() as u32;
-        if self.typed && self.optimized && matches!(exit, Exit::Return(..)) {
+        if self.typed
+            && (self.optimized || self.recursive.is_some())
+            && matches!(exit, Exit::Return(..))
+        {
             index |= abi::RETURNED;
         }
         let id = f.iconst(I32, i64::from(index));
@@ -283,9 +293,6 @@ impl Output<'_> {
     }
 
     fn spill(&mut self, f: &mut Function, r: &Registers, pc: usize, kind: ResumeKind) {
-        if self.recursive.is_some() {
-            self.stop_recursion(f);
-        }
         let mut frames = Vec::with_capacity(self.parents.len() + 1);
         let mut slot = 0;
         // 从最外层调用者到当前帧。父帧已弹出参数，返回后从 invoke 的下一条继续。
@@ -338,7 +345,6 @@ impl Output<'_> {
                 | Operation::Cast(..)
                 | Operation::InstanceOf(..)
                 | Operation::Subclass(_)
-                | Operation::GetClass
                 | Operation::TypeQuery { .. }
                 | Operation::ReadReference
                 | Operation::Object(_)
@@ -746,9 +752,11 @@ struct Receiver {
     id: Value,
     class: u32,
     offset: Value,
+    ptr: Option<Value>,
 }
 
 struct Parent {
+    join: Block,
     receiver: Option<Receiver>,
     regs: Registers,
     pc: usize,
@@ -781,28 +789,6 @@ struct Program<'a> {
 }
 
 impl Program<'_> {
-    // 数组没有普通接收者的类编号。Object.getClass 是 final，可直接使用已解析的声明。
-    fn object_get_class(&self, caller: &Class, index: usize) -> bool {
-        let Some(target) = self
-            .classes
-            .cache(caller.id)
-            .parameter_layouts
-            .get(index)
-            .and_then(|layout| layout.declared)
-        else {
-            return false;
-        };
-        let method = &self.classes[target.class_id as usize].method_info[target.method_id as usize];
-        method.class_name == "java/lang/Object"
-            && method.method_name == "getClass"
-            && method.descriptor == "()Ljava/lang/Class;"
-            && MethodAccessFlag::Native.is_set(method.access_flag)
-            && MethodAccessFlag::Final.is_set(method.access_flag)
-            && !MethodAccessFlag::Synchronized.is_set(method.access_flag)
-            && matches!(caller.constant_pool.get(index), Some(Cp::Methodref(owner, _))
-                if caller.class_name_at(*owner).is_some_and(|name| name == "java/lang/Object"))
-    }
-
     fn decode_body(
         &self,
         code: &[u8],
@@ -935,12 +921,7 @@ fn inline(
             .push(Dependency::Call(body.class.id, index as u16));
         return Some(Inline::Unavailable);
     };
-    if op == 0xb6 && program.object_get_class(body.class, index) {
-        let Reg(Ref, id) = *r.stack.last()? else {
-            return None;
-        };
-        out.access(f, r, pc, Operation::GetClass, id);
-        *r.stack.last_mut()? = read(f, out.slots, 0, Ref);
+    if op == 0xb6 && intrinsics::object_call(f, out, r, body.class, ins, layout).is_some() {
         return Some(Inline::Continue);
     }
     let feedback = program
@@ -949,7 +930,17 @@ fn inline(
         .profiles
         .get(&(body.method_id, pc));
     let mut second = None;
-    let (mut receiver, target) = if op == 0xb8 {
+    let (mut receiver, target) = if out.recursive.is_some() {
+        // 递归方法只能展开自身。子类重写由调用点的精确接收者检查退回解释器。
+        let class_id = body.class.id as u32;
+        (
+            (op != 0xb8).then_some(class_id),
+            MethodIndex {
+                class_id,
+                method_id: body.method_id,
+            },
+        )
+    } else if op == 0xb8 {
         let Some(target) = layout.static_target else {
             out.waiting
                 .push(Dependency::Call(body.class.id, index as u16));
@@ -1010,7 +1001,33 @@ fn inline(
     // 多态调用可能在 Java 和 native 之间切换。先按实际类型分派，再选择入口。
     let polymorphic =
         program.tiered && !out.optimize_loop && receiver.is_some() && second.is_some();
+    let intrinsic = class.loader == Loader::Bootstrap
+        && !MethodAccessFlag::Synchronized.is_set(method.access_flag);
+    if intrinsic
+        && op == 0xb8
+        && MethodAccessFlag::Static.is_set(method.access_flag)
+        && layout.parameters.len() == method.param.len()
+        && intrinsics::static_call(f, out, r, pc, target).is_some()
+    {
+        return Some(Inline::Continue);
+    }
     if MethodAccessFlag::Native.is_set(method.access_flag) && !polymorphic {
+        if !intrinsic {
+            return Some(Inline::Unavailable);
+        }
+        if op == 0xb7
+            && class.class_name == "java/lang/Object"
+            && method.method_name == "clone"
+            && method.descriptor == "()Ljava/lang/Object;"
+            && !MethodAccessFlag::Static.is_set(method.access_flag)
+        {
+            let Reg(Ref, id) = *r.stack.last()? else {
+                return None;
+            };
+            out.receiver(f, r, pc, id, receiver?, None);
+            out.clone_object(f, r, pc, target, id, false);
+            return Some(Inline::Continue);
+        }
         let Some(call) = crate::native::native::leaf_native(method) else {
             return Some(Inline::Unavailable);
         };
@@ -1075,8 +1092,8 @@ fn inline(
                 }
                 let hash = abi::helper(
                     f,
-                    crate::jit::runtime::identity_hash as *const () as usize,
-                    &[(I64, out.heap), (I32, id)],
+                    crate::jit::intrinsics::identity_hash as *const () as usize,
+                    &[(I64, out.heap), (I64, out.table), (I32, id)],
                     I32,
                 );
                 *r.stack.last_mut()? = Reg(Int, hash);
@@ -1140,10 +1157,13 @@ fn inline(
                     ],
                     I32,
                 );
+                out.count_intrinsic(f, target, Some(ok));
                 out.guard(f, ok, r, pc);
                 r.stack.truncate(start);
+                return Some(Inline::Continue);
             }
         }
+        out.count_intrinsic(f, target, None);
         return Some(Inline::Continue);
     }
     let is_instance = usize::from(receiver.is_some());
@@ -1176,7 +1196,9 @@ fn inline(
         if Kind::descriptor(desc)? != arg.0 {
             return None;
         }
-        if arg.0 == Ref {
+        if arg.0 == Ref && out.recursive.is_some() {
+            out.check_recursive_ref(f, r, pc, arg.1, desc, class.loader)?;
+        } else if arg.0 == Ref {
             out.access(
                 f,
                 r,
@@ -1219,7 +1241,8 @@ fn inline(
     // 两个已解析的接收者共享返回块。第一种类型不匹配时才检查第二种。
     let alternate = second.map(|_| f.create_block());
     // 冷分支可能只猜到了父类方法。第一次失配由解释器解析，以后查实际类型的分派缓存。
-    let dispatch = (matches!(op, 0xb6 | 0xb9)
+    let dispatch = (out.recursive.is_none()
+        && matches!(op, 0xb6 | 0xb9)
         && !out.known_receiver(r.stack[start].1).is_some_and(|this| {
             receiver == Some(this.class) || second.is_some_and(|(id, _)| id == this.class)
         }))
@@ -1395,9 +1418,10 @@ fn inline_java(
         return Some(Inline::Unavailable);
     }
     let synchronized = MethodAccessFlag::Synchronized.is_set(method.access_flag);
+    let repeated = out.recursive.is_none() && out.parents.iter().any(|p| p.target == target);
     if (synchronized && receiver.is_none())
         || MethodAccessFlag::Static.is_set(method.access_flag) != receiver.is_none()
-        || (!program.tiered && out.parents.iter().any(|p| p.target == target))
+        || (!program.tiered && repeated)
     {
         return Some(Inline::Unavailable);
     }
@@ -1413,7 +1437,7 @@ fn inline_java(
     let link = synchronized
         || out.parents.len() >= super::MAX_INLINE_DEPTH
         || bytes.len() > limit
-        || out.parents.iter().any(|p| p.target == target)
+        || repeated
         || (program.tiered
             && !out.optimize_loop
             && class.class_name == "java/lang/String"
@@ -1461,6 +1485,13 @@ fn inline_java(
         }
     }
     let checked = receiver.map(|class| out.receiver(f, r, pc, args.locals[0].1, class, alternate));
+    if !synchronized
+        && class.loader == Loader::Bootstrap
+        && checked.is_some()
+        && intrinsics::instance_call(f, out, r, args, pc, target, join).is_some()
+    {
+        return Some(Inline::Continue);
+    }
     if out.optimized
         && !out.concurrent_gc
         && !synchronized
@@ -1473,6 +1504,10 @@ fn inline_java(
     {
         concat::string_call(f, out, r, pc, class, args, join);
     }
+    if link && out.recursive.is_some() {
+        // 自递归有独立的深度和调用预算，不走跨方法分派。
+        return Some(Inline::Unavailable);
+    }
     if link {
         linked_call(f, out, r, pc, args, CallTarget::Fixed(target), (join, ret))?;
         return Some(Inline::Continue);
@@ -1484,6 +1519,7 @@ fn inline_java(
     let mut parent = r.clone();
     parent.stack.truncate(start);
     out.parents.push(Parent {
+        join,
         receiver: checked,
         regs: parent,
         pc,
@@ -1656,6 +1692,10 @@ fn translate(
         stack: vec![],
         fuel: f.iconst(I32, super::LOOP_BUDGET),
     };
+    if out.recursive.as_ref().is_some_and(|call| call.objects) {
+        out.check_recursive_args(f, &r, class, frame.method_id)
+            .ok_or("recursive-input")?;
+    }
     let body = Body {
         method_id: frame.method_id,
         handlers: program.handlers,
@@ -1686,6 +1726,9 @@ fn translate(
         }
     }
     f.switch_to_block(dispatch);
+    if let Some(call) = &out.recursive {
+        call.initialize(f);
+    }
     out.guards.initialize(f);
     out.scalars.initialize(f);
     out.returns.dispatch(f, start, out.table);
@@ -1758,7 +1801,7 @@ fn emit_body(
         local_live = liveness::analyze(body, &instructions)?;
         &local_live
     };
-    // 从未被写入的引用参数，在循环头和分支汇合点仍是入口的同一个对象。
+    // 未改写的参数在分支汇合后仍是同一个值。自递归还要识别参数的整数偏移。
     let mut fixed = Vec::new();
     // 重新进入机器码时，方法入口的 SSA 值已不可用。
     let can_resume = program.tiered && body.join.is_none() && out.recursive.is_none();
@@ -1785,13 +1828,10 @@ fn emit_body(
         written = last_writes(&instructions, r.locals.len())?;
     }
     if !labels.is_empty() && !has_resume {
-        fixed.extend(
-            r.locals
-                .iter()
-                .copied()
-                .enumerate()
-                .filter(|(slot, reg)| reg.0 == Ref && written[*slot].is_none()),
-        );
+        fixed.extend(r.locals.iter().copied().enumerate().filter(|(slot, reg)| {
+            (reg.0 == Ref || (out.recursive.is_some() && !matches!(reg.0, Empty | Tail)))
+                && written[*slot].is_none()
+        }));
     }
     let mut live = true;
     let mut returns = false;
@@ -1835,7 +1875,7 @@ fn emit_body(
             f.switch_to_block(*b);
             r = params.clone();
             for &(slot, reg) in &fixed {
-                if r.locals[slot].0 == Ref {
+                if r.locals[slot].0 == reg.0 {
                     r.locals[slot] = reg;
                 }
             }
@@ -1872,6 +1912,14 @@ fn emit_body(
         {
             if let Some(count) =
                 concat::emit(f, out, program, body, &mut r, &instructions[pos..], &labels)
+            {
+                skip = pos + count;
+                continue;
+            }
+        }
+        if op == 0xb6 && out.optimized && instructions.get(pos + 2).is_some_and(|i| i.op == 0xb6) {
+            if let Some(count) =
+                concat::append_chain(f, out, program, body, &mut r, &instructions[pos..], &labels)
             {
                 skip = pos + count;
                 continue;
@@ -1914,11 +1962,19 @@ fn emit_body(
                     live = false;
                 }
             }
-            // 小方法先沿用已有的一层内联，再往下直接调用本方法的机器码。
-            0xb8 if out.recursive.is_some()
-                && (!out.parents.is_empty() || body.code.len() > 64) =>
-            {
-                out.call_self(f, &mut r, pc)?;
+            // 小方法有限展开，仍受总字节码预算限制。更深的递归调用自己的机器码。
+            0xb6..=0xb8 if out.recursive.is_some() => {
+                let saved = out.recursive.as_ref()?.nullable.len();
+                if out.parents.len() >= super::MAX_SELF_INLINE || body.code.len() > 64 {
+                    out.call_self(f, &mut r, pc)?;
+                } else {
+                    match inline(f, &mut r, out, program, body, ins)? {
+                        Inline::Unavailable => out.call_self(f, &mut r, pc)?,
+                        Inline::Exited => live = false,
+                        Inline::Continue => {}
+                    }
+                }
+                out.recursive.as_mut()?.nullable.truncate(saved);
             }
             0xba if program.tiered && out.lambda(f, &mut r, body, pc)? => {}
             0xc2 | 0xc3 => {
@@ -1956,7 +2012,6 @@ fn emit_body(
                 }
             }
             0xb6..=0xb9 => match inline(f, &mut r, out, program, body, ins)? {
-                Inline::Unavailable if out.recursive.is_some() => out.call_self(f, &mut r, pc)?,
                 Inline::Unavailable => {
                     out.spill(f, &r, pc, ResumeKind::Unsupported);
                     live = false;
@@ -1994,6 +2049,11 @@ fn emit_body(
                 let before = r.clone();
                 let id = r.pop(Ref)?;
                 if op == 0xc1 {
+                    let done = if rank == 0 && class.loader.namespace() == 0 {
+                        out.field_instanceof(f, id, target as usize)
+                    } else {
+                        None
+                    };
                     out.access(
                         f,
                         &before,
@@ -2001,7 +2061,13 @@ fn emit_body(
                         Operation::InstanceOf(TypeCheck::new(name.clone(), class.loader)),
                         id,
                     );
-                    r.stack.push(read(f, out.slots, 0, Int));
+                    let mut value = read(f, out.slots, 0, Int);
+                    if let Some(done) = done {
+                        f.jump(done, &[value.1]);
+                        f.switch_to_block(done);
+                        value.1 = f.block_params(done)[0];
+                    }
+                    r.stack.push(value);
                 } else {
                     // 泛型集合返回的对象常和强转目标完全相同。子类、数组和 null 走完整检查。
                     let cast = Operation::Cast(TypeCheck::new(name.clone(), class.loader));
@@ -2018,7 +2084,14 @@ fn emit_body(
                         });
                         if reuse {
                             let offset = f.append_block_param(done, I64);
-                            out.last_cast = Some((done, Receiver { offset, ..checked }));
+                            out.last_cast = Some((
+                                done,
+                                Receiver {
+                                    offset,
+                                    ptr: None,
+                                    ..checked
+                                },
+                            ));
                             f.jump(done, &[checked.offset]);
                         } else {
                             f.jump(done, &[]);
@@ -2242,7 +2315,7 @@ fn emit_body(
                     continue;
                 }
                 // 直接返回不再经过 Rust。先验证实际返回种类和引用，失败则在 return 恢复。
-                if out.typed && out.optimized {
+                if out.typed && (out.optimized || out.recursive.is_some()) {
                     let method = class.method_info.get(body.method_id as usize)?;
                     let ret = method.descriptor.rsplit_once(')')?.1;
                     if op == 0xb1 {
@@ -2334,6 +2407,7 @@ impl Backend {
 pub(super) struct Prepared {
     body: Function,
     typed: bool,
+    recursive: bool,
     lock_receiver: bool,
     input: Vec<Kind>,
     preserve_locals: bool,
@@ -2399,8 +2473,8 @@ fn compile_method(
     } else {
         None
     };
-    let typed =
-        backend.tiered && !osr && !lock_receiver && recursive.is_none() && input.len() <= 64;
+    let self_call = recursive.is_some();
+    let typed = self_call || (backend.tiered && !osr && !lock_receiver && input.len() <= 64);
     let mut f = Function::new();
     f.params.extend([I64; 3]);
     if typed {
@@ -2410,6 +2484,9 @@ fn compile_method(
                 .filter(|&&k| !matches!(k, Empty | Tail))
                 .map(|k| k.ty()),
         );
+        if self_call {
+            f.params.push(I32); // 剩余递归深度
+        }
     }
     let osr_live = if osr {
         liveness::whole_method(&frame.code, frame.pc, end, handlers)
@@ -2445,6 +2522,7 @@ fn compile_method(
     Ok(Prepared {
         body: f,
         typed,
+        recursive: self_call,
         lock_receiver,
         input,
         preserve_locals: osr_live.is_none() && !handlers.is_empty(),
@@ -2461,6 +2539,7 @@ impl Prepared {
         let Prepared {
             body,
             typed,
+            recursive,
             lock_receiver,
             input,
             preserve_locals,
@@ -2475,9 +2554,9 @@ impl Prepared {
                     unresolved,
                 },
         } = self;
-        let adapter = typed.then(|| abi::adapter(&input));
+        let adapter = typed.then(|| abi::adapter(&input, recursive));
         let (memory, entry, typed, size) =
-            arm64::compile(&body, kernel.as_deref(), adapter.as_ref())?;
+            arm64::compile(&body, kernel.as_deref(), adapter.as_ref(), recursive)?;
         Ok(Compiled {
             reported: false.into(),
             resumed: false.into(),

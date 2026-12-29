@@ -4,6 +4,7 @@ mod calls;
 mod compiler;
 mod concat;
 mod continuation;
+pub(crate) mod intrinsics;
 mod ir;
 pub(crate) use continuation::ReturnAddress;
 mod decode;
@@ -37,6 +38,7 @@ use crate::{
 
 const SAMPLE_INTERVAL: u8 = 32;
 const MAX_INLINE_DEPTH: usize = 6;
+const MAX_SELF_INLINE: usize = 2;
 // 直接调用只跨有限层机器码。更深的调用从 Java 栈继续，避免耗尽宿主栈。
 const MAX_LINKS: usize = 20;
 const LOOP_BUDGET: i64 = 4096;
@@ -311,6 +313,7 @@ fn remember<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, Weak<V>>, key: K, v
 pub(crate) struct CodeCache {
     worker: std::sync::OnceLock<Result<tiered::Worker, String>>,
     entries: Mutex<HashMap<Site, Weak<Compiled>>>,
+    intrinsic_counts: std::sync::OnceLock<Mutex<HashMap<MethodIndex, [u64; 2]>>>,
     stats: std::sync::OnceLock<Arc<Mutex<Stats>>>,
 }
 
@@ -371,6 +374,7 @@ impl Metaspace {
                     .ok_or_else(|| format!("Invalid JIT threshold: {n}"))?;
             }
         }
+        self.classes.intrinsic_stats = options.iter().any(|s| s == "-Xintrinsics-stats");
         let backend = compiler::Backend::new(startup, tiered)?;
         if tiered {
             self.shared
@@ -731,9 +735,9 @@ fn enter(
         context.direct = table;
     }
     context.thread_object = frame.thread_object;
-    // 入口和每次直接调用都可能额外内联一层，留足恢复 Java 栈帧的空间。
+    // 先预留入口的内联帧。每次自调用还要容纳方法自身和它展开的所有 Java 帧。
     let room = crate::common::stack_frame::MAX_STACK_FRAMES - stack_depth;
-    context.recursion_left = ((room - 1) / 2).min(32) as u32;
+    context.recursion_left = ((room - MAX_SELF_INLINE) / (1 + MAX_SELF_INLINE)).min(32) as u32;
     context.resume = resume;
     if !matches!(start, Start::Continue(_)) {
         context.tier = jit.cache[slot].tier.as_ref();
@@ -756,6 +760,9 @@ fn enter(
             break id;
         }
         frames[0].poll(heap, stack, site.method(), direct_args.is_some(), slots);
+        // 安全点可能搬迁对象，不能再用旧引用查缓存。
+        context.last_hash = (0, 0);
+        context.last_class = None;
         context.safepoint = false;
         context.resume = *entry;
         context.memory = heap.jit_memory();

@@ -63,7 +63,8 @@ A 需要维护布局标记和两处窄原子视图。B 的普通写增加了读�
 | 规则 | Tomato 的实现 |
 |---|---|
 | 默认初始化 | 堆先清零再发布地址，GC 复用空间也要先清零。数组槽和对象字段在 Java 赋值前为零或 `null`。 |
-| 普通实例字段 | [解释器](../src/interpreter/instructions/opcode_field.rs)对独占 32 或 64 位的数值采用 Acquire 读、Release 写。原始类型数组的批量复制也保留这个顺序。这样保守地限制读写重排，不改变 Java 程序必须正确同步的要求。 |
+| 普通实例字段 | [解释器](../src/interpreter/instructions/opcode_field.rs)对独占 32 或 64 位的数值采用 Acquire 读、Release 写。这样保守地限制读写重排，不改变 Java 程序必须正确同步的要求。 |
+| 基本类型数组复制 | 两个不同的连续基本类型数组之间复制时，若元素宽度不超过 4 字节，ARM64 的对齐区间每轮复制 4 个字。用 [LDP/STP 的 W 寄存器对](https://documentation-service.arm.com/static/68cd1a81cccf2a5517018d62#page=38) 保持每个对齐 32 位单元的原子性。循环前用 Release 屏障约束先前访问，循环后用 Acquire 屏障约束后续访问。各组之间没有屏障，其他线程可能看到不同组的新旧值。末尾不足 4 个字时逐字执行 Acquire 读和 Release 写。整次复制不保证原子性，跨线程发布仍需同步。 |
 | `volatile` | 以解析到的声明为准，包含父类同名字段。实例访问使用顺序一致的原子操作。每个静态字段有一把锁，解释器、机器码和 Unsafe 通过同一把锁读写。类加载器拒绝同时标记为 `final` 和 `volatile` 的字段。 |
 | 相邻字段与数组元素 | [堆](../src/runtime/heap.rs)用掩码和 CAS 更新共享一个字的窄值。单独读写 `long` 和 `double` 时保留整个 64 位值。复合操作如 `count++` 仍需锁或原子类。 |
 | `synchronized` | [线程表](../src/runtime/threads.rs)在同一把短时锁内交接监视器。同步块、同步方法、同步 native 和 Unsafe 共用固定的对象引用。静态同步方法锁定声明类的 Class 对象。 |
@@ -93,11 +94,11 @@ JIT 在这里检查实际类型，需要登记时回到解释器。`Object.clone
 
 | 程序 | 检查 |
 |---|---|
-| [MemoryModelProbe](../tests/concurrency/MemoryModelProbe.java) | 发布普通字段、交叉读写 volatile、继承隐藏字段、构造完成后的 final、同步方法和异常解锁 |
+| [MemoryModelProbe](../tests/concurrency/MemoryModelProbe.java) | 发布普通字段和数组复制结果、交叉读写 volatile、继承隐藏字段、构造完成后的 final、同步方法和异常解锁 |
 | [InitializationProbe](../tests/concurrency/InitializationProbe.java) | 初始化阻塞、父类失败、首次 Error 对象身份 |
 | [SynchronizationProbe](../tests/concurrency/SynchronizationProbe.java) | 通知和中断的两种顺序、启动和终止、中断传递数据、两个读者观察静态与实例 volatile 的顺序 |
 | [PublicationProbe](../tests/concurrency/PublicationProbe.java) | 异常退出构造器、反射修改 final、lazySet 和 CAS、替换标准流 |
-| [RacyAccessProbe](../tests/concurrency/RacyAccessProbe.java) | 复用后初始值、互相转发不能凭空造值、相邻字节独立更新、volatile 宽字段不撕裂 |
+| [RacyAccessProbe](../tests/concurrency/RacyAccessProbe.java) | 复用后初始值、互相转发不能凭空造值、相邻字节独立更新、并发数组复制时单个 int 不撕裂、volatile 宽字段不撕裂 |
 | [FinalizationProbe](../tests/concurrency/FinalizationProbe.java) | 终结队列中的循环图、构造写入可见性、复活与虚引用、继承和克隆、失败构造器的登记时机 |
 
 [UnsafeProbe](../tests/unsafe/UnsafeProbe.java)另测静态 CAS、写入顺序、内存屏障与普通 Java 字节码的配合。测试只能覆盖选定的线程交错。尚未穷举 [JLS 17.4.8 的因果性条件](https://docs.oracle.com/javase/specs/jls/se8/html/jls-17.html#jls-17.4.8)，也未在所有目标架构上验证。

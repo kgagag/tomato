@@ -665,6 +665,7 @@ fn call(
         return run_shared_native(method, stack, heap, metaspace);
     }
     if method.class_name == "java/lang/String"
+        && metaspace.classes[target.class_id as usize].loader == loader::Loader::Bootstrap
         && stack.len() < crate::common::stack_frame::MAX_STACK_FRAMES
         && !MethodAccessFlag::Static.is_set(method.access_flag)
         && !MethodAccessFlag::Synchronized.is_set(method.access_flag)

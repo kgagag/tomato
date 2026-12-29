@@ -36,7 +36,7 @@ impl Type {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntCC {
     Equal,
     NotEqual,
@@ -66,7 +66,7 @@ impl IntCC {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FloatCC {
     Equal,
     NotEqual,
@@ -75,18 +75,18 @@ pub enum FloatCC {
     UnorderedOrGreaterThan,
     UnorderedOrGreaterThanOrEqual,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Memory {
     Plain,
     ReadOnly,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Body,
     Kernel,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
     Iconst(i64),
     Iadd,
@@ -95,6 +95,15 @@ pub enum Op {
     Imul,
     Ineg,
     Iabs,
+    Clz,
+    ReverseBits,
+    ReverseBytes,
+    RotateRight,
+    BitCount,
+    Sqrt,
+    Floor,
+    Ceil,
+    Rint,
     Sdiv,
     Srem,
     Udiv,
@@ -128,6 +137,7 @@ pub enum Op {
     Load16(i32),
     Store16(i32),
     AtomicLoad,
+    StartBit, // Full GC 对象起始位。只返回掩码选中的位，不能缓存整个位图字。
     AtomicStore,
     AtomicCas,
     AtomicMaskedStore,
@@ -368,7 +378,7 @@ impl Function {
         self.blocks[b].code.retain(|&j| i != j);
         self.insts[i].owner = usize::MAX;
     }
-    fn result(&mut self, op: Op, args: &[Value], ty: Type) -> Value {
+    pub(super) fn result(&mut self, op: Op, args: &[Value], ty: Type) -> Value {
         let i = self.emit(op, args, &[ty]);
         self.first_result(i)
     }
@@ -486,6 +496,9 @@ impl Function {
     }
     pub fn atomic_load(&mut self, t: Type, ptr: Value) -> Value {
         self.result(Op::AtomicLoad, &[ptr], t)
+    }
+    pub fn start_bit(&mut self, ptr: Value, mask: Value) -> Value {
+        self.result(Op::StartBit, &[ptr, mask], I64)
     }
     pub fn atomic_store(&mut self, v: Value, ptr: Value) -> Inst {
         self.emit(Op::AtomicStore, &[v, ptr], &[])

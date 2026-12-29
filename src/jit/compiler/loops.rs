@@ -42,6 +42,8 @@ fn computation(op: Op) -> bool {
             | Fsub
             | Fmul
             | Fdiv
+            | Iabs | Clz | ReverseBits | ReverseBytes | RotateRight | BitCount
+            | Sqrt | Floor | Ceil | Rint
             | Fneg
             | FromInt
             | ToInt
@@ -65,6 +67,7 @@ fn computation(op: Op) -> bool {
             // 复制的路径没有 Write 或调用，局部缓存直到下一次回退才可能改变。
             | Read(_)
             | AtomicLoad
+            | StartBit
     )
 }
 
@@ -216,7 +219,7 @@ impl Loops {
         let mut aliases: HashMap<_, _> = params.iter().map(|&v| (v, v)).collect();
         let mut version = None;
         let mut known = HashMap::new();
-        let mut readonly = HashMap::new();
+        let mut expressions = HashMap::new();
         let mut steps = Vec::new();
         let mut stores = Vec::new();
         let mut write = None;
@@ -296,14 +299,32 @@ impl Loops {
                     }
                     _ if computation(op) || self.final_reads.contains(&inst) => {
                         let result = f.first_result(inst);
-                        // 只合并同一路径上只读的运行时表项，不合并 Java 字段或数组读取。
-                        if let Load(offset, Memory::ReadOnly) = op {
-                            let key = (args[0], offset, f.value_type(result));
-                            if let Some(&old) = readonly.get(&key) {
-                                aliases.insert(result, old);
-                                continue;
+                        // 沿选定路径还原实参后，内联产生的重复寻址和检查才会显现。
+                        // 仅在本轮复用；普通字段、数组元素和整个起始位图字仍逐次读取。
+                        if matches!(
+                            op,
+                            Iconst(_)
+                                | Iadd
+                                | Ishl
+                                | Ushr
+                                | Uextend
+                                | Icmp(_)
+                                | Load(_, Memory::ReadOnly)
+                                | StartBit
+                        ) {
+                            let key = (
+                                op,
+                                f.value_type(result),
+                                args.first().copied(),
+                                args.get(1).copied(),
+                            );
+                            if let Some(&old) = expressions.get(&key) {
+                                if op != StartBit || known.get(&old) == Some(&true) {
+                                    aliases.insert(result, old);
+                                    continue;
+                                }
                             }
-                            readonly.insert(key, result);
+                            expressions.insert(key, result);
                         }
                         if let Op::Icmp(cond) = f.insts[inst].op {
                             if let Some(value) = constant_comparison(f, cond, &args) {
@@ -359,7 +380,7 @@ impl Loops {
         let mut indexed = false;
         for step in &steps {
             if let Step::Compute(i, args) = step {
-                let load = f.insts[*i].op == Op::AtomicLoad;
+                let load = matches!(f.insts[*i].op, Op::AtomicLoad | Op::StartBit);
                 if args.iter().any(|v| changing.contains(v)) {
                     let value = f.first_result(*i);
                     changing.insert(value);
@@ -531,7 +552,10 @@ impl Plan {
         let mut carried = Vec::new();
         let mut inputs = Vec::new();
         for (&param, &next) in params.iter().zip(&self.next) {
-            if self.changing.contains(&param) {
+            // 每次都传入同一个循环外的值时，直接沿用首轮值，避免回跳时反复写栈。
+            if self.changing.contains(&param)
+                && (values[&param] != next || values.contains_key(&next))
+            {
                 let ty = f.value_type(param);
                 let reg = f.append_block_param(repeat, ty);
                 inputs.push((param, reg));
@@ -654,6 +678,45 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuse_only_the_checked_bit_and_immutable_header() {
+        let mut f = Function::new();
+        let [entry, head, fail, tail] = std::array::from_fn(|_| block(&mut f));
+        let base = f.append_block_param(entry, I64);
+        let ptr = f.append_block_param(head, I64);
+        f.at_bottom(entry).jump(head, &[base]);
+        let zero = f.at_bottom(fail).iconst(I32, 0);
+        f.return_(&[zero]);
+        let mut loops = Loops::default();
+        let mut current = head;
+        for bit in [1, 1, 2] {
+            let pass = block(&mut f);
+            let cur = f.at_bottom(current);
+            let mask = cur.iconst(I64, bit);
+            let live = cur.start_bit(ptr, mask);
+            cur.brif(live, pass, &[], fail, &[]);
+            let cur = f.at_bottom(pass);
+            cur.load(I32, Memory::ReadOnly, ptr, 0);
+            let field = cur.iadd_imm(ptr, 4);
+            loops.array_reads.insert(cur.atomic_load(I32, field));
+            current = pass;
+        }
+        f.at_bottom(current).jump(tail, &[]);
+        let next = f.at_bottom(tail).iadd_imm(ptr, 8);
+        let edge = f.jump(head, &[next]);
+        let dom = DominatorTree::new(&f);
+        let plan = loops.plan(&f, edge, &[], &dom, None, true).unwrap();
+        let count = |op| {
+            plan.steps
+                .iter()
+                .filter(|step| matches!(step, Step::Compute(i, _) if f.insts[*i].op == op))
+                .count()
+        };
+        assert_eq!(count(Op::StartBit), 2);
+        assert_eq!(count(Op::Load(0, Memory::ReadOnly)), 1);
+        assert_eq!(count(Op::AtomicLoad), 3);
+    }
 
     #[test]
     fn only_reuse_reads_on_paths_without_synchronization() {

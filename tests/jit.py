@@ -56,7 +56,8 @@ def main():
                         SOURCE.with_name("VirtualProbe.java"), SOURCE.with_name("ConcatProbe.java"),
                         SOURCE.with_name("DirectConcatProbe.java"), SOURCE.with_name("RelocationProbe.java"),
                         SOURCE.with_name("TieredProbe.java"), SOURCE.with_name("GuardProbe.java"),
-                        SOURCE.with_name("CollectionProbe.java"), SOURCE.with_name("ArrayTypeProbe.java")], check=True)
+                        SOURCE.with_name("CollectionProbe.java"), SOURCE.with_name("ArrayTypeProbe.java"),
+                        SOURCE.with_name("IntrinsicProbe.java")], check=True)
         classes = sorted(p.name for p in Path(temp).glob("*.class"))
         subprocess.run(["jar", "cfe", jar, "JitProbe", *classes], cwd=temp, check=True)
 
@@ -204,7 +205,7 @@ def main():
         if direct.stdout != run("java", "-Xint").stdout:
             raise SystemExit(f"Direct recursion output mismatch: {direct.stdout!r}")
         check_stats(direct.stderr)
-        for name in ("fib", "product", "sum", "halve", "even"):
+        for name in ("fib", "product", "sum", "halve", "even", "stride", "choose", "tree", "rotate"):
             if not re.search(rf"executed method RecursionProbe\.{name}\(.* exit=return", direct.stderr):
                 raise SystemExit(f"Missing compiled return for RecursionProbe.{name}")
         if ("hot count=2 RecursionProbe.fib(I)I" not in direct.stderr
@@ -213,15 +214,22 @@ def main():
         guarded = run(*flags, program_args=("guards",))
         if guarded.stdout != run("java", "-Xint", program_args=("guards",)).stdout:
             raise SystemExit(f"Recursion fallback output mismatch: {guarded.stdout!r}")
-        for detail in ("guard invokestatic RecursionProbe.fib(", "guard invokestatic RecursionProbe.depth(",
+        for detail in ("guard invokestatic RecursionProbe.tree(", "guard invokestatic RecursionProbe.depth(",
                        "guard idiv RecursionProbe.divide("):
             if detail not in guarded.stderr:
                 raise SystemExit(f"Missing recursion guard: {detail}")
+        tiered = (vm, "-Xjit-tiered", "-Xjit-sync", "-Xjit-threshold=1")
+        if run(*tiered, program_args=("guards",)).stdout != guarded.stdout:
+            raise SystemExit("Tiered recursive calls changed the results of the guard tests")
         boundary = ("stack", "limit")
         expected = run(vm, "-Xint", program_args=boundary).stdout
-        if "overflow at" not in expected or run(*flags, program_args=boundary).stdout != expected:
+        if "overflow at" not in expected or any(
+                run(*mode, program_args=boundary).stdout != expected for mode in (flags, tiered)):
             raise SystemExit("Direct recursion changed the Java stack overflow boundary")
-        print("RecursionProbe passed, primitive calls, depth, budget, exceptions and side effects verified")
+        for method in ("RecursionProbe.walk(", "RecursionProbe$Node.total(", "RecursionProbe.find("):
+            if "executed method " + method not in guarded.stderr:
+                raise SystemExit(f"Object recursion did not compile: {method}")
+        print("RecursionProbe passed, object and primitive calls, depth, budget, exceptions and side effects verified")
 
         subprocess.run(["jar", "cfe", jar, "CallProbe", *classes], cwd=temp, check=True)
         flags = (vm, "-Xjit", "-Xjit-threshold=3", "-Xjit-stats", "-verbose:jit", "-Xmx2m")
@@ -494,6 +502,24 @@ def main():
             elif not extra and "promoted " not in result.stderr:
                 raise SystemExit("Background compilation did not publish an optimized method")
         print("TieredProbe passed, Java calls, typed ABI, GC, exceptions and eviction verified")
+
+        subprocess.run(["jar", "cfe", jar, "IntrinsicProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        result = run(vm, "-Xjit-tiered", "-Xjit-sync", "-Xjit-threshold=2", "-Xmx8m",
+                     "-Xintrinsics-stats")
+        if result.stdout != expected:
+            raise SystemExit(f"IntrinsicProbe mismatch with statistics: {result.stdout!r}")
+        hits = re.findall(r"^\[intrinsic\] hits=[1-9]\d* fallback=\d+ (\S+)", result.stderr, re.M)
+        for sig in ("java/util/HashMap.getNode(", "Object.clone(", "Object.equals(", "System.nanoTime(",
+                    "Arrays.equals([D", "Arrays.fill([B", "Long.bitCount(", "Integer.reverse(", "Math.sqrt(",
+                    "String.charAt(", "String.compareTo(", "StringBuilder.append(I"):
+            if not any(sig in name for name in hits):
+                raise SystemExit(f"Unexercised intrinsic {sig}")
+        for options in (["-Xint"], ["-Xjit", "-Xjit-threshold=2"], ["-Xjit-tiered", "-Xjit-threshold=2"]):
+            result = run(vm, *options, "-Xmx8m")
+            if result.stdout != expected or "[intrinsic]" in result.stderr:
+                raise SystemExit(f"IntrinsicProbe output or diagnostics mismatch {options}")
+        print("IntrinsicProbe passed, Java 8 results, intrinsic hits and fallback verified")
 
         subprocess.run(["jar", "cfe", jar, "RelocationProbe", *classes], cwd=temp, check=True)
         expected = run("java", "-Xint").stdout

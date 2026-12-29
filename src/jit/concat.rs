@@ -30,7 +30,7 @@ pub(super) extern "C" fn decimal_len(n: i32) -> usize {
     n.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1 + usize::from(n < 0)
 }
 
-fn decimal(n: i32, buf: &mut [u16; 11]) -> usize {
+pub(super) fn decimal(n: i32, buf: &mut [u16; 11]) -> usize {
     if (n as u32) < 10 {
         buf[0] = u16::from(b'0') + n as u16;
         return 1;
@@ -49,6 +49,71 @@ fn decimal(n: i32, buf: &mut [u16; 11]) -> usize {
 }
 
 impl Plan {
+    // 短片段先在栈上拼好，按每次 append 模拟容量变化。回退前不能改变原构建器。
+    pub fn append(&self, heap: &mut Heap, space: &Metaspace, id: u32, args: &[u64]) -> Option<u32> {
+        let (class, value, count) = self.builder?;
+        if id == 0 || !heap.is_published(id) || heap.instance_class(id)? as usize != class {
+            return None;
+        }
+        let dst = heap.raw_reference(id, value)?;
+        let buffer = heap.char_array(dst)?;
+        let pos = heap.get_field_i32(id, count) as usize;
+        let mut capacity = buffer.len;
+        if pos > capacity {
+            return None;
+        }
+        let mut data = [0u16; 64];
+        let mut n = 0;
+        for (kind, arg) in self.inputs.iter().zip(args.get(..self.inputs.len())?) {
+            let v = *arg as u32;
+            let rest = &mut data[n..];
+            n += match kind {
+                Part::Text if v == 0 => {
+                    rest.get_mut(..4)?.copy_from_slice(&[110, 117, 108, 108]);
+                    4
+                }
+                Part::Text => {
+                    if !heap.is_published(v) || heap.instance_class(v)? as usize != self.string {
+                        return None;
+                    }
+                    let chars = heap.char_array(heap.raw_reference(v, self.value)?)?;
+                    chars.read_units(rest.get_mut(..chars.len)?);
+                    chars.len
+                }
+                Part::Unit => {
+                    *rest.first_mut()? = v as u16;
+                    1
+                }
+                Part::Decimal => decimal(v as i32, rest.first_chunk_mut()?),
+                Part::Capacity => return None,
+            };
+            if pos + n > capacity {
+                // 第二次扩容可能抛出 OOM，保留 Java 逐步追加和扩容的顺序。
+                if capacity != buffer.len {
+                    return None;
+                }
+                capacity = (pos + n).max(capacity * 2 + 2);
+                if capacity > 65536 {
+                    return None;
+                }
+            }
+        }
+        let old = buffer.len;
+        if capacity == old {
+            buffer.write_units(pos, &data[..n]);
+        } else {
+            let new = heap
+                .jit_alloc(space)
+                .basic_array(5, capacity as u32, 1)
+                .ok()? as u32;
+            heap.copy_array(dst, 0, new, 0, old);
+            heap.init_chars(new, pos, &data[..n]);
+            heap.put_field_reference(id, value, new);
+        }
+        heap.put_field_i32(id, count, (pos + n) as i32);
+        Some(id)
+    }
+
     pub fn build(&self, heap: &mut Heap, space: &Metaspace, args: &[u64]) -> Option<u32> {
         let mut pieces = [(Piece::Text(0), 0); MAX_PARTS];
         let mut count = 0;

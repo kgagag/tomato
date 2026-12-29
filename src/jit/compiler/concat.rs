@@ -207,7 +207,7 @@ fn input(
     ))
 }
 
-fn offset(class: &Class, name: &str, desc: &str) -> Option<u32> {
+pub(super) fn offset(class: &Class, name: &str, desc: &str) -> Option<u32> {
     let field = class.field_info.get(name)?;
     (field.descriptor == desc
         && field.offset.is_multiple_of(4)
@@ -237,6 +237,101 @@ fn receiver<'a>(program: &'a Program, caller: &Class, ins: &Instruction) -> Opti
         .get(ins.arg as usize)?
         .last_call?;
     program.classes.get(id as usize)
+}
+
+// 已有构建器上的连续追加。只提前读取局部变量和常量，不能跨越字段读取或调用。
+pub(super) fn append_chain(
+    f: &mut Function,
+    out: &mut Output,
+    program: &Program,
+    body: &Body,
+    r: &mut Registers,
+    code: &[Instruction],
+    labels: &BTreeSet<usize>,
+) -> Option<usize> {
+    let [.., Reg(Ref, id), Reg(kind, arg)] = r.stack[..] else {
+        return None;
+    };
+    let caller = body.class;
+    let builder = receiver(program, caller, &code[0])?;
+    if builder.loader != Loader::Bootstrap || builder.class_name != "java/lang/StringBuilder" {
+        return None;
+    }
+    let first = match (kind, method(program, caller, builder, &code[0])?) {
+        (Ref, ("append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")) => Part::Text,
+        (Int, ("append", "(I)Ljava/lang/StringBuilder;")) => Part::Decimal,
+        (Int, ("append", "(C)Ljava/lang/StringBuilder;")) => Part::Unit,
+        _ => return None,
+    };
+    let mut args = vec![arg];
+    let mut inputs = vec![first];
+    let mut end = 1;
+    while inputs.len() < MAX_PARTS && end + 1 < code.len() {
+        let pair = &code[end..end + 2];
+        if pair[1].op != 0xb6
+            || pair.iter().any(|ins| labels.contains(&ins.pc))
+            || !matches!(pair[0].op, 0x01..=0x08 | 0x10..=0x13 | 0x15 | 0x19 | 0x1a..=0x1d | 0x2a..=0x2d)
+        {
+            break;
+        }
+        let Some((item, 2)) = input(f, r, program, body, builder, pair, false) else {
+            break;
+        };
+        let Base::Register(v) = item.source.base else {
+            return None;
+        };
+        inputs.push(item.part);
+        args.push(v);
+        end += 2;
+    }
+    if inputs.len() < 2 {
+        return None;
+    }
+    let loaded = |name: &str| {
+        program
+            .classes
+            .iter()
+            .find(|c| c.loader == Loader::Bootstrap && c.class_name == name && c.init.initialized())
+    };
+    if inputs.iter().any(|v| matches!(v, Part::Decimal)) {
+        loaded("java/lang/Integer")?;
+    }
+    let string = loaded("java/lang/String")?;
+    let parent = program.classes.get(builder.super_class_id)?;
+    if parent.loader != Loader::Bootstrap || parent.class_name != "java/lang/AbstractStringBuilder"
+    {
+        return None;
+    }
+    let plan = Plan {
+        inputs,
+        string: string.id,
+        value: offset(string, "value", "[C")?,
+        builder: Some((
+            builder.id,
+            offset(parent, "value", "[C")?,
+            offset(parent, "count", "I")?,
+        )),
+    };
+    for (i, arg) in args.into_iter().enumerate() {
+        let value = f.uextend(I64, arg);
+        f.store(value, out.slots, (i * 8) as i32);
+    }
+    out.access(f, r, code[0].pc, Operation::Append(plan), id);
+    if out.classes.intrinsic_stats {
+        for call in code[..end].iter().step_by(2) {
+            if let Some((_, _, target)) = program
+                .classes
+                .cache(caller.id)
+                .parameter_layouts
+                .get(call.arg as usize)
+                .and_then(|layout| layout.last_call)
+            {
+                out.count_intrinsic(f, target, None);
+            }
+        }
+    }
+    r.stack.pop();
+    Some(end)
 }
 
 // 匹配完成之前只生成常量，不修改操作数栈或退出点。

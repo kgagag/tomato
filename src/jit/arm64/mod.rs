@@ -24,6 +24,7 @@ pub fn compile(
     body: &Function,
     kernel: Option<&Function>,
     adapter: Option<&Function>,
+    recursive: bool,
 ) -> Result<(CodeMemory, Entry, Option<usize>, usize), &'static str> {
     let mut g = Generator {
         asm: Asm::default(),
@@ -32,6 +33,15 @@ pub fn compile(
     };
     if let Some(f) = kernel {
         g.kernel = Some(g.emit_function(f)?);
+    }
+    // 跨方法入口的 x2 指向 Runtime，调用者已扣掉当前层。将剩余深度补到最后一个参数。
+    // 自调用和解释器适配器直接进入 body。若深度需要栈传参，仅保留适配器入口。
+    let direct = g.asm.pos();
+    let can_link = !recursive || body.params.len() <= 8;
+    if recursive && can_link {
+        let depth = body.params.len() as u32 - 1;
+        let links = std::mem::offset_of!(super::Runtime, links_left) as i32;
+        g.asm.memory(true, I64, depth, 2, links);
     }
     g.body = g.asm.pos();
     g.emit_function(body)?;
@@ -45,7 +55,9 @@ pub fn compile(
     // SAFETY: 普通入口和适配器均以 x0..x2 接收 slots、heap、runtime，在 w0 返回退出编号。
     // 只有发布成功后才生成函数指针。Compiled 持有映射，覆盖所有直接和间接调用。
     let entry = unsafe { std::mem::transmute::<usize, Entry>(memory.base + start * 4) };
-    let typed = adapter.map(|_| memory.base + g.body * 4);
+    let typed = adapter
+        .filter(|_| can_link)
+        .map(|_| memory.base + direct * 4);
     Ok((memory, entry, typed, size))
 }
 
@@ -69,9 +81,7 @@ impl Generator {
             }
             a.adjust_sp(bytes, true);
         }
-        for (i, &reg) in alloc.saved.iter().enumerate() {
-            a.stack(!enter, reg, bytes / 8 - i - 1);
-        }
+        a.saved_regs(!enter, &alloc.saved, bytes / 8);
         if !enter {
             a.adjust_sp(bytes, false);
             if alloc.calls {
@@ -202,7 +212,7 @@ impl Generator {
                     (zero, nonzero)
                 };
             }
-            Place::Imm(k) if k < 4096 => self.asm.rr(w | 0x71000000 | ((k as u32) << 10), 31, x),
+            Place::Imm(k) if self.asm.compare_imm(w, x, k as i64) => (),
             other => {
                 let y = self.asm.read(other, 1);
                 self.asm.compare(w, x, y);
@@ -246,7 +256,17 @@ impl Generator {
         }
         if matches!(
             node.op,
-            Fadd | Fsub | Fmul | Fdiv | Fneg | FromInt | ToInt | FloatWidth
+            Fadd | Fsub
+                | Fmul
+                | Fdiv
+                | Fneg
+                | Sqrt
+                | Floor
+                | Ceil
+                | Rint
+                | FromInt
+                | ToInt
+                | FloatWidth
         ) {
             a.float(
                 node.op,
@@ -290,6 +310,17 @@ impl Generator {
             Isub => a.rrr(w | 0x4b000000, d, x, y),
             Imul => a.rrr(w | 0x1b007c00, d, x, y),
             Ineg => a.rrr(w | 0x4b000000, d, 31, x),
+            Clz => a.rr(w | 0x5ac01000, d, x),
+            ReverseBits => a.rr(w | 0x5ac00000, d, x),
+            ReverseBytes => a.rr(if to == I32 { 0x5ac00800 } else { 0xdac00c00 }, d, x),
+            RotateRight => a.rrr(w | 0x1ac02c00, d, x, y),
+            BitCount => {
+                // FMOV S0 清零高半字。CNT 对每个字节计数，再把八个结果求和。
+                a.rr(if from == I32 { 0x1e270000 } else { 0x9e670000 }, 0, x);
+                a.emit(0x0e205800); // cnt v0.8b, v0.8b
+                a.emit(0x0e31b800); // addv b0, v0.8b
+                a.rr(0x0e013c00, d, 0); // umov wd, v0.b[0]
+            }
             Iabs => {
                 a.compare(w, x, 31);
                 a.rrr(w | 0x5a805400, d, x, x);
@@ -338,6 +369,10 @@ impl Generator {
             Load16(offset) => a.memory(true, I16, d, x, offset),
             Store16(offset) => a.memory(false, I16, x, y, offset),
             AtomicLoad => a.rr(0x88dffc00 | (w >> 1), d, x), // ldar
+            StartBit => {
+                a.rr(0xc8dffc00, 16, x); // ldar x16, [ptr]
+                a.rrr(0x8a000000, d, 16, y); // and xd, x16, mask
+            }
             AtomicStore => a.rr(0x889ffc00 | (w >> 1), x, y), // stlr
             AtomicCas => {
                 a.cas(w, x, y, z);

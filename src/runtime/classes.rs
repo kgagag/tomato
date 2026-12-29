@@ -19,6 +19,7 @@ struct Table {
 pub struct Classes {
     table: Arc<Table>,
     caches: Vec<Option<Box<Resolution>>>,
+    pub(crate) intrinsic_stats: bool,
     pub(crate) branches: Option<crate::jit::profile::Branches>,
 }
 
@@ -31,6 +32,7 @@ impl Default for Classes {
                 publish: Mutex::new(()),
             }),
             caches: Vec::new(),
+            intrinsic_stats: false,
             branches: None,
         }
     }
@@ -40,6 +42,7 @@ impl Classes {
     pub(crate) fn share(&self) -> Self {
         Self {
             table: self.table.clone(),
+            intrinsic_stats: self.intrinsic_stats,
             caches: Vec::new(),
             branches: None,
         }

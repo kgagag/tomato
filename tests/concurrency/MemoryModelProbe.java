@@ -51,6 +51,37 @@ public class MemoryModelProbe {
         System.out.println("tomato/test/VolatilePublication passed");
     }
 
+    static volatile boolean copied;
+
+    // Publish one complete copy, then wait until the reader has copied it back out.
+    static void arrayCopyPublication() throws Exception {
+        final int size = 1027, rounds = 256;
+        final int[] shared = new int[size + 2];
+        Thread writer = new Thread() {
+            public void run() {
+                int[] src = new int[size];
+                for (int n = 1; n <= rounds; n++) {
+                    for (int i = 0; i < size; i++) src[i] = n * 2048 + i;
+                    while (copied) Thread.yield();
+                    System.arraycopy(src, 0, shared, 1, size);
+                    copied = true;
+                }
+            }
+        };
+        writer.start();
+        int[] dst = new int[size];
+        for (int n = 1; n <= rounds; n++) {
+            while (!copied) Thread.yield();
+            if (n == rounds / 2) System.gc();
+            System.arraycopy(shared, 1, dst, 0, size);
+            copied = false;
+            for (int i = 0; i < size; i++) check(dst[i] == n * 2048 + i);
+        }
+        writer.join();
+        check(shared[0] == 0 && shared[size + 1] == 0);
+        System.out.println("tomato/test/ArrayCopyPublication passed");
+    }
+
     static class Cell {
         volatile int x, y;
         int left, right;
@@ -265,6 +296,7 @@ public class MemoryModelProbe {
 
     public static void main(String[] args) throws Exception {
         publication();
+        arrayCopyPublication();
         inheritedVolatile();
         publishedLoop();
         storeBuffering();

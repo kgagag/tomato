@@ -274,22 +274,28 @@ pub fn current_time_millis(
     _heap: &mut Heap,
     _metaspace: &mut Metaspace,
 ) {
-    let frame_index = vm_stack.len() - 1;
-    let frame = &mut vm_stack[frame_index];
-    let millis = match SystemTime::now().duration_since(UNIX_EPOCH) {
+    vm_stack
+        .last_mut()
+        .unwrap()
+        .op_stack
+        .push(StackFrameValue::Long(millis()));
+}
+
+pub(crate) extern "C" fn millis() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_millis() as i64,
         Err(error) => -(error.duration().as_millis() as i64),
-    };
-    frame.op_stack.push(StackFrameValue::Long(millis));
+    }
 }
 
 // join(timeout) 按已经过去的时间重新计算超时，不能受系统时钟校正影响。
 pub fn nano_time(frame: &mut StackFrame) {
+    frame.op_stack.push(StackFrameValue::Long(nanos()));
+}
+
+pub(crate) extern "C" fn nanos() -> i64 {
     static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let elapsed = ORIGIN.get_or_init(Instant::now).elapsed();
-    frame
-        .op_stack
-        .push(StackFrameValue::Long(elapsed.as_nanos() as i64));
+    ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as i64
 }
 
 // RuntimeMXBean 的启动时间按墙上时钟记录，运行时长使用单调时钟。

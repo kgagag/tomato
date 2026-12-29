@@ -54,7 +54,13 @@ impl Runtime<'_> {
         let method = self.space.method_at(target);
         use crate::classfile::class::MethodAccessFlag as Access;
         let synchronized = Access::Synchronized.is_set(method.access_flag);
+        let bootstrap = self.space.classes[target.class_id as usize].loader
+            == crate::classloader::loader::Loader::Bootstrap;
         if Access::Native.is_set(method.access_flag) {
+            if !bootstrap {
+                self.missed = Some("native");
+                return None;
+            }
             if synchronized {
                 self.missed = Some("synchronized");
                 return None;
@@ -101,6 +107,7 @@ impl Runtime<'_> {
         // 复用解释器中已有的无分配操作。这些入口有时根本不会累计到编译阈值。
         if !synchronized
             && method.class_name == "java/lang/String"
+            && bootstrap
             && !Access::Static.is_set(method.access_flag)
             && input.len() <= 3
             && !input.contains(&Kind::Tail)
@@ -163,10 +170,11 @@ impl Runtime<'_> {
         } else {
             None
         };
-        // 跨方法时暂时关闭独立的自递归路径。
+        // 每个剩余的跨方法名额已预留一组 Java 帧，足够一次自递归及其内联帧。
+        // 自递归只调用自身，不会同时消耗两份深度额度。总调用预算仍由整条调用链共享。
         let previous_tier = std::mem::replace(&mut self.tier, cached.tier.as_ref());
-        let depth = std::mem::take(&mut self.recursion_left);
         self.links_left -= 1;
+        let depth = std::mem::replace(&mut self.recursion_left, self.links_left as u32);
         self.calls_left -= 1;
         // SAFETY: 当前线程的缓存持有所有在用入口的 Arc。已核对参数槽，机器码不会触发 GC 或淘汰代码。
         let id = unsafe { (code.entry)(slots.as_mut_ptr(), heap, self) } as usize;

@@ -124,6 +124,24 @@ impl Asm {
         let op = if load { 0xf9400000 } else { 0xf9000000 };
         self.rr(op | ((slot as u32) << 10), r, SP);
     }
+    // 成对保存/恢复相邻栈槽。STP/LDP 使用带符号的 7 位槽号，大栈帧退回单条访存。
+    pub fn saved_regs(&mut self, load: bool, regs: &[u32], slots: usize) {
+        for (i, pair) in regs.chunks(2).enumerate() {
+            let top = slots - 2 * i - 1;
+            if pair.len() == 2 && top <= 64 {
+                let op = if load { 0xa9400000 } else { 0xa9000000 };
+                self.rr(
+                    op | (((top - 1) as u32) << 15) | (pair[0] << 10),
+                    pair[1],
+                    SP,
+                );
+            } else {
+                for (j, &reg) in pair.iter().enumerate() {
+                    self.stack(load, reg, top - j);
+                }
+            }
+        }
+    }
     pub fn memory(&mut self, load: bool, t: Type, r: u32, mut base: u32, off: i32) {
         let size = t.bytes();
         let mut scale = 0;
@@ -178,8 +196,7 @@ impl Asm {
                 let base = if sub { 0x51000000 } else { 0x11000000 };
                 self.rr(w | base | ((k.unsigned_abs() as u32) << 10), d, x);
             }
-            Op::Icmp(cc) if (0..4096).contains(&k) => {
-                self.rr(w | 0x71000000 | ((k as u32) << 10), 31, x);
+            Op::Icmp(cc) if matches!(ty, I32 | I64) && self.compare_imm(w, x, k) => {
                 self.cset(d, cond(cc));
             }
             Op::Imul if (k as u64).is_power_of_two() => {
@@ -201,6 +218,20 @@ impl Asm {
             (n, last)
         };
         self.rr(0x53000000 | w | (w >> 9) | (r << 16) | (s << 10), d, x);
+    }
+    // CMP/CMN 的 12 位常量可左移 12 位。负常量用加法设置同样的条件码。
+    pub fn compare_imm(&mut self, w: u32, x: u32, k: i64) -> bool {
+        let n = k.unsigned_abs();
+        let imm = if n < 4096 {
+            (n as u32) << 10
+        } else if n < 1 << 24 && n & 4095 == 0 {
+            (1 << 22) | ((n as u32 >> 12) << 10)
+        } else {
+            return false;
+        };
+        let op = if k < 0 { 0x31000000 } else { 0x71000000 };
+        self.rr(w | op | imm, 31, x);
+        true
     }
     pub fn compare(&mut self, w: u32, a: u32, b: u32) {
         self.rrr(w | 0x6b000000, 31, a, b)
@@ -277,6 +308,10 @@ impl Asm {
                     return;
                 }
                 Op::FloatWidth => self.rr(if to == F64 { 0x1e22c000 } else { 0x1e624000 }, d, x),
+                Op::Sqrt => self.rr(0x1e21c000 | fp, d, x),
+                Op::Floor => self.rr(0x1e254000 | fp, d, x),
+                Op::Ceil => self.rr(0x1e24c000 | fp, d, x),
+                Op::Rint => self.rr(0x1e244000 | fp, d, x),
                 Op::Fneg => self.rr(0x1e214000 | fp, d, x),
                 _ => {
                     let y = self.fp_read(b.unwrap(), 1);

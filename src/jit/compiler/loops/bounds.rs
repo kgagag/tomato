@@ -1,13 +1,6 @@
 //! 首轮已经通过检查。后续轮次只保留依赖变化值的计算，同一下标只比较一次上界。
 use super::{mapped, Step, Values};
-use cranelift_codegen::{
-    cursor::{Cursor, FuncCursor},
-    ir::{
-        condcodes::{CondCode, IntCC},
-        types::I32,
-        Block, Function, InstBuilder, InstructionData, Opcode, Value,
-    },
-};
+use crate::jit::ir::{Type::*, *};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn simplify(
@@ -24,13 +17,13 @@ pub(super) fn simplify(
     for step in steps {
         match step {
             Step::Compute(i, ref args) => {
-                let v = f.dfg.first_result(i);
+                let v = f.first_result(i);
                 if !changing.contains(&v) {
                     continue;
                 }
-                if let InstructionData::IntCompare { cond, .. } = f.dfg.insts[i] {
+                if let Op::Icmp(cond) = f.insts[i].op {
                     tests.insert(v, (args[0], args[1], cond));
-                } else if f.dfg.insts[i].opcode() == Opcode::Band {
+                } else if f.insts[i].op == Op::Band {
                     // 例如 类型正确 && 下标合法。首轮成功后只需验证仍会变化的布尔比较。
                     for (a, b) in [(args[0], args[1]), (args[1], args[0])] {
                         if !changing.contains(&a) && tests.contains_key(&b) {
@@ -49,7 +42,7 @@ pub(super) fn simplify(
                     if matches!(
                         cc,
                         IntCC::UnsignedLessThan | IntCC::SignedLessThan | IntCC::NotEqual
-                    ) && f.dfg.value_type(index) == I32
+                    ) && f.value_type(index) == I32
                         && !changing.contains(&limit)
                     {
                         ranges
@@ -70,15 +63,15 @@ pub(super) fn simplify(
         }
         // i < min(size, length) 同时保证 i != size。更严格的条件不成立时回原路径判断。
         // 有符号的负上界必须让快速路径失败，不能当成很大的无符号长度。
-        let mut cur = FuncCursor::new(f).at_bottom(at);
-        let zero = cur.ins().iconst(I32, 0);
+        let cur = f.at_bottom(at);
+        let zero = cur.iconst(I32, 0);
         let mut end = None;
         for &(pos, bound, cc) in &group {
             let mut limit = mapped(values, bound);
             if cc == IntCC::SignedLessThan {
-                limit = cur.ins().smax(limit, zero);
+                limit = cur.smax(limit, zero);
             }
-            end = Some(end.map_or(limit, |old| cur.ins().umin(old, limit)));
+            end = Some(end.map_or(limit, |old| cur.umin(old, limit)));
             body[pos] = None;
         }
         body[group[0].0] = Some(Step::Range(index, end.unwrap()));

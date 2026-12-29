@@ -59,7 +59,7 @@ struct Input {
 }
 
 fn source(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     r: &Registers,
     program: &Program,
     body: &Body,
@@ -150,7 +150,7 @@ fn source(
 }
 
 fn input(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     r: &Registers,
     program: &Program,
     body: &Body,
@@ -192,7 +192,7 @@ fn input(
                 let mut units = s.encode_utf16();
                 if let (Some(ch), None) = (units.next(), units.next()) {
                     part = Part::Unit;
-                    src.base = Base::Register(f.ins().iconst(I32, i64::from(ch)));
+                    src.base = Base::Register(f.iconst(I32, i64::from(ch)));
                 }
             }
         }
@@ -241,7 +241,7 @@ fn receiver<'a>(program: &'a Program, caller: &Class, ins: &Instruction) -> Opti
 
 // 匹配完成之前只生成常量，不修改操作数栈或退出点。
 pub(super) fn emit(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     out: &mut Output,
     program: &Program,
     body: &Body,
@@ -382,12 +382,12 @@ pub(super) fn emit(
     }
     let mut checked = Vec::new();
     let pc = code[0].pc;
-    let mut read_source = |f: &mut FunctionBuilder, out: &mut Output, src: &Source| {
+    let mut read_source = |f: &mut Function, out: &mut Output, src: &Source| {
         let mut id = match &src.base {
             Base::Register(value) => *value,
             Base::Static(field) => {
                 let raw = out.static_field(f, field.clone(), true);
-                f.ins().ireduce(I32, raw)
+                f.ireduce(I32, raw)
             }
         };
         for &(class, offset) in &src.fields {
@@ -439,9 +439,8 @@ pub(super) fn emit(
         existing.map(|(id, value, count)| (id, builder.id as u32, value, count)),
     );
     for (i, arg) in args.into_iter().enumerate() {
-        let value = f.ins().uextend(I64, arg);
-        f.ins()
-            .store(MemFlagsData::new(), value, out.slots, (i * 8) as i32);
+        let value = f.uextend(I64, arg);
+        f.store(value, out.slots, (i * 8) as i32);
     }
     if let Some((id, value, count)) = existing {
         out.access(
@@ -453,12 +452,12 @@ pub(super) fn emit(
         );
         r.stack.truncate(r.stack.len() - 2);
     } else {
-        let zero = f.ins().iconst(I32, 0);
+        let zero = f.iconst(I32, 0);
         out.access(f, r, pc, Operation::Concat(plan), zero);
     }
     let result = read(f, out.slots, 0, Ref);
     if let Some(done) = done {
-        f.ins().jump(done, &[result.1.into()]);
+        f.jump(done, &[result.1]);
         f.switch_to_block(done);
         r.stack.push(Reg(Ref, f.block_params(done)[0]));
     } else {
@@ -467,7 +466,7 @@ pub(super) fn emit(
     if let Some(target) = dest {
         let value = r.stack.pop().unwrap().1;
         r.stack.truncate(r.stack.len() - 2);
-        f.ins().atomic_store(MemFlagsData::new(), value, target);
+        f.atomic_store(value, target);
         end += 1;
     } else if is_string {
         out.known_types
@@ -478,7 +477,7 @@ pub(super) fn emit(
 
 // 两个 String 都已检查类型。长串、null 或无法直接分配时仍走下面的 Java 调用。
 pub(super) fn string_call(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     out: &mut Output,
     r: &Registers,
     pc: usize,
@@ -500,24 +499,23 @@ pub(super) fn string_call(
     };
     if let Some(done) = direct::emit(f, out, &plan, &[left, right], None) {
         let resume = f.create_block();
-        f.ins().jump(resume, &[]);
+        f.jump(resume, &[]);
         f.switch_to_block(done);
         let result = f.block_params(done)[0];
-        f.ins().jump(join, &[r.fuel.into(), result.into()]);
+        f.jump(join, &[r.fuel, result]);
         f.switch_to_block(resume);
     }
-    let suffix = f.ins().uextend(I64, right);
-    f.ins().store(MemFlagsData::new(), suffix, out.slots, 0);
+    let suffix = f.uextend(I64, right);
+    f.store(suffix, out.slots, 0);
     out.access(f, r, pc, Operation::StringConcat(class.id, value), left);
     let result = read(f, out.slots, 0, Ref).1;
     let slow = f.create_block();
-    f.ins()
-        .brif(result, join, &[r.fuel.into(), result.into()], slow, &[]);
+    f.brif(result, join, &[r.fuel, result], slow, &[]);
     f.switch_to_block(slow);
 }
 
 fn destination(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     out: &mut Output,
     r: &Registers,
     pc: usize,
@@ -532,7 +530,7 @@ fn destination(
 
 // String.concat 后紧跟 aastore。成功路径无需再走普通调用的参数检查。
 pub(super) fn store_join(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     out: &mut Output,
     program: &Program,
     body: &Body,
@@ -559,8 +557,8 @@ pub(super) fn store_join(
     };
     let dst = destination(f, out, r, ins.pc, class.id, prefix)?;
     let done = direct::emit(f, out, &plan, &[*left, *right], None);
-    let suffix = f.ins().uextend(I64, *right);
-    f.ins().store(MemFlagsData::new(), suffix, out.slots, 0);
+    let suffix = f.uextend(I64, *right);
+    f.store(suffix, out.slots, 0);
     out.access(
         f,
         r,
@@ -571,13 +569,13 @@ pub(super) fn store_join(
     let result = read(f, out.slots, 0, Ref).1;
     out.guard(f, result, r, ins.pc);
     let result = if let Some(done) = done {
-        f.ins().jump(done, &[result.into()]);
+        f.jump(done, &[result]);
         f.switch_to_block(done);
         f.block_params(done)[0]
     } else {
         result
     };
-    f.ins().atomic_store(MemFlagsData::new(), result, dst);
+    f.atomic_store(result, dst);
     r.stack.truncate(r.stack.len() - 4);
     Some(())
 }

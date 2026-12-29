@@ -4,6 +4,8 @@
 
 [Batch verification](#batch-verification) · [Local results](#local-regression-results) · [CI](#reproducing-ci) · [Add a test](#adding-a-test) · [Compare with OpenJDK](#differential-testing-with-openjdk) · [Frameworks](#framework-checks)
 
+The full suite includes JIT tests and requires ARM64 macOS or Linux. CI runs on ARM64 Linux.
+
 ## Batch verification
 
 Install the [build tools](../README.en.md#quick-start) and Python 3.8 or later. From the repository root, run

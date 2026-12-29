@@ -108,7 +108,140 @@ public final class OptimizationProbe {
             throw new AssertionError("array of arrays");
     }
 
+    static final class Entry {
+        int key, value;
+        Entry(int k) { key = k; value = 2 * k; }
+    }
+
+    static int scan(Entry[] entries, int key, boolean replace) {
+        int total = 0;
+        for (int i = 0; i < entries.length; ++i) {
+            Entry e = entries[i];
+            if (e.key != key) continue;
+            if (replace) e = entries[++i];
+            total += e.value;
+        }
+        return total;
+    }
+
+    static void checkReferences() {
+        Entry[] entries = new Entry[129];
+        for (int i = 0; i < entries.length; ++i) entries[i] = new Entry(i % 3);
+        for (int n = 0; n < 64; n++) {
+            entries[1].value = n;
+            if (scan(entries, 1, false) != 84 + n) throw new AssertionError("stale field");
+        }
+        if (scan(entries, 1, true) != 172) throw new AssertionError("wrong receiver");
+        entries[2] = null;
+        try {
+            scan(entries, 1, true);
+            throw new AssertionError("missing null check");
+        } catch (NullPointerException expected) { }
+        try {
+            scan(new Entry[]{new Entry(1)}, 1, true);
+            throw new AssertionError("missing bounds check");
+        } catch (ArrayIndexOutOfBoundsException expected) { }
+    }
+
+    static int compare(double x, double y) {
+        int flags = 0;
+        if (x == y) flags |= 1;
+        if (x != y) flags |= 2;
+        if (x < y) flags |= 4;
+        if (x <= y) flags |= 8;
+        if (x > y) flags |= 16;
+        if (x >= y) flags |= 32;
+        return flags;
+    }
+
+    static int compare(float x, float y) {
+        int flags = 0;
+        if (x == y) flags |= 1;
+        if (x != y) flags |= 2;
+        if (x < y) flags |= 4;
+        if (x <= y) flags |= 8;
+        if (x > y) flags |= 16;
+        if (x >= y) flags |= 32;
+        return flags;
+    }
+
+    static double weighted(double[] values, float weight) {
+        double sum = 0;
+        for (int i = 0; i < values.length; i++) sum += values[i] * weight - 0.25;
+        return sum;
+    }
+
+    static int divide(int a, int b) { return a / b; }
+    static long divide(long a, long b) { return a / b; }
+    static int remainder(int a, int b) { return a % b; }
+    static long remainder(long a, long b) { return a % b; }
+
+    static void checkArithmetic() {
+        double[] d = {0.0, -0.0, 1.25, -3.75, Double.POSITIVE_INFINITY,
+                      Double.NEGATIVE_INFINITY, Double.NaN};
+        int flags = 0;
+        for (double a : d) {
+            for (double b : d) {
+                flags = flags * 31 + compare(a, b);
+                flags = flags * 31 + compare((float)a, (float)b);
+            }
+        }
+        System.out.println(flags);
+        double[] values = new double[4099];
+        for (int i = 0; i < values.length; i++) values[i] = i * 0.125 - 4;
+        for (int i = 1; i <= 12; i++) {
+            System.out.println(Double.doubleToLongBits(weighted(values, i * 0.5f)));
+            int b = i % 2 == 0 ? -1 : i;
+            System.out.println(divide(Integer.MIN_VALUE, b));
+            System.out.println(divide(Long.MIN_VALUE, b));
+            System.out.println(remainder(Integer.MIN_VALUE, b));
+            System.out.println(remainder(Long.MIN_VALUE, b));
+        }
+        try { divide(1, 0); throw new AssertionError(); }
+        catch (ArithmeticException expected) { }
+        try { divide(1L, 0L); throw new AssertionError(); }
+        catch (ArithmeticException expected) { }
+        try { remainder(1, 0); throw new AssertionError(); }
+        catch (ArithmeticException expected) { }
+        try { remainder(1L, 0L); throw new AssertionError(); }
+        catch (ArithmeticException expected) { }
+    }
+
+    static int affine(int x, int from, int until) {
+        for (int i = from; i < until; i++) x = 11 - x * 17;
+        return x;
+    }
+
+    static long descending(long x, int from, int until) {
+        for (int i = from; i > until; i--) x = x * 1000000007L - 13;
+        return x;
+    }
+
+    static int changingBound(int end) {
+        int x = 3;
+        for (int i = 0; i < end; i++) {
+            x = x * 19 + 1;
+            end -= 2;
+        }
+        return x;
+    }
+
+    static void checkLoops() {
+        int x = 1234567;
+        long y = Long.MAX_VALUE;
+        for (int n : new int[]{0, 1, 2, 15, 16, 17, 255, 256, 257, 4095, 4096, 4097, 8193}) {
+            x = affine(x, Integer.MAX_VALUE - n, Integer.MAX_VALUE);
+            y = descending(y, Integer.MIN_VALUE + n, Integer.MIN_VALUE);
+            System.out.println(x);
+            System.out.println(y);
+            System.out.println(changingBound(n));
+        }
+    }
+
     public static void main(String[] args) {
+        checkArithmetic();
+        checkReferences();
+        checkLoops();
         Base a = new Counter();
         Counter b = new Counter();
         for (int i = 0; i < 8; i++) {

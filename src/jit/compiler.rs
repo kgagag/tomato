@@ -1,5 +1,5 @@
 //! JVM 栈值在编译时变成 SSA 寄存器。分支把当前局部变量和栈值传给目标块，
-//! Cranelift 负责合并来自不同路径的值、分配物理寄存器和生成机器码。
+//! 交给 ARM64 后端之前完成 Java 类型检查、内联、循环优化和恢复点记录。
 use crate::classloader::loader::Loader;
 mod abi;
 mod atomic;
@@ -14,10 +14,14 @@ mod recursion;
 mod scalars;
 mod tlab;
 use super::{
+    arm64,
+    ir::{Type::*, *},
+};
+use super::{
     decode::{decode, Instruction},
     runtime::{CallTarget, Field, TypeCheck},
     slots::{Kind, SLOTS},
-    CompileError, Compiled, Dependency, Entry, Exit, Operation, ResumeKind, SavedFrame,
+    CompileError, Compiled, Dependency, Exit, Operation, ResumeKind, SavedFrame,
 };
 use crate::{
     classfile::class::{
@@ -27,15 +31,6 @@ use crate::{
     common::stack_frame::StackFrame,
     runtime::heap::Heap,
 };
-use cranelift_codegen::ir::{
-    condcodes::{FloatCC, IntCC},
-    types::*,
-    AbiParam, Block, BlockArg, InstBuilder, MemFlagsData, Value,
-};
-use cranelift_codegen::isa::CallConv;
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::Module;
 use std::{collections::HashMap, sync::Arc};
 use Kind::*;
 
@@ -95,33 +90,29 @@ impl Registers {
 }
 
 // 把寄存器中的原始位写回临时槽，浮点数不能做数值转换。
-fn bits(f: &mut FunctionBuilder, Reg(k, v): Reg) -> Value {
+fn bits(f: &mut Function, Reg(k, v): Reg) -> Value {
     match k {
         Float => {
-            let x = f.ins().bitcast(I32, MemFlagsData::new(), v);
-            f.ins().uextend(I64, x)
+            let x = f.bitcast(I32, v);
+            f.uextend(I64, x)
         }
-        Double => f.ins().bitcast(I64, MemFlagsData::new(), v),
+        Double => f.bitcast(I64, v),
         Long => v,
-        _ => f.ins().uextend(I64, v),
+        _ => f.uextend(I64, v),
     }
 }
 
-fn read(f: &mut FunctionBuilder, ptr: Value, i: usize, k: Kind) -> Reg {
-    let raw = f.ins().load(I64, MemFlagsData::new(), ptr, (i * 8) as i32);
+fn read(f: &mut Function, ptr: Value, i: usize, k: Kind) -> Reg {
+    let raw = f.load(I64, Memory::Plain, ptr, (i * 8) as i32);
     from_bits(f, raw, k)
 }
 
-fn from_bits(f: &mut FunctionBuilder, raw: Value, k: Kind) -> Reg {
-    let v = if k.wide() {
-        raw
-    } else {
-        f.ins().ireduce(I32, raw)
-    };
+fn from_bits(f: &mut Function, raw: Value, k: Kind) -> Reg {
+    let v = if k.wide() { raw } else { f.ireduce(I32, raw) };
     Reg(
         k,
         if matches!(k, Float | Double) {
-            f.ins().bitcast(k.ty(), MemFlagsData::new(), v)
+            f.bitcast(k.ty(), v)
         } else {
             v
         },
@@ -164,7 +155,7 @@ impl Output<'_> {
     // 首次链接和类初始化仍由 invokedynamic 负责。热路径只分配新对象并写入本次捕获值。
     fn lambda(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &mut Registers,
         body: &Body,
         pc: usize,
@@ -184,10 +175,9 @@ impl Output<'_> {
                 return None;
             }
             let v = bits(f, value);
-            f.ins()
-                .store(MemFlagsData::new(), v, self.slots, (i * 8) as i32);
+            f.store(v, self.slots, (i * 8) as i32);
         }
-        let zero = f.ins().iconst(I32, 0);
+        let zero = f.iconst(I32, 0);
         self.access(f, r, pc, Operation::Lambda(id), zero);
         r.stack.truncate(start);
         r.stack.push(read(f, self.slots, 0, Ref));
@@ -239,11 +229,11 @@ impl Output<'_> {
 
     fn edge(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         pc: usize,
         r: &Registers,
         live: liveness::Live,
-    ) -> Option<(Block, Vec<BlockArg>)> {
+    ) -> Option<(Block, Vec<Value>)> {
         let (block, params) = self.labels.entry(pc).or_insert_with(|| {
             let b = f.create_block();
             let mut params = r.clone();
@@ -259,7 +249,7 @@ impl Output<'_> {
         if params.stack.len() != r.stack.len() {
             return None;
         }
-        let mut args = vec![BlockArg::Value(r.fuel)];
+        let mut args = vec![r.fuel];
         for (i, (expect, actual)) in params.all().zip(r.all()).enumerate() {
             if i < params.locals.len() && !live.contains(i) {
                 continue;
@@ -268,32 +258,31 @@ impl Output<'_> {
                 return None;
             }
             if !matches!(expect.0, Empty | Tail) {
-                args.push(BlockArg::Value(actual.1));
+                args.push(actual.1);
             }
         }
         Some((*block, args))
     }
 
-    fn finish(&mut self, f: &mut FunctionBuilder, exit: Exit, value: Option<Value>) {
+    fn finish(&mut self, f: &mut Function, exit: Exit, value: Option<Value>) {
         let mut index = self.exits.len() as u32;
         if self.typed && self.optimized && matches!(exit, Exit::Return(..)) {
             index |= abi::RETURNED;
         }
-        let id = f.ins().iconst(I32, i64::from(index));
+        let id = f.iconst(I32, i64::from(index));
         self.exits.push(exit);
         if self.typed {
-            let bits =
-                value.unwrap_or_else(|| f.ins().load(I64, MemFlagsData::new(), self.slots, 0));
-            f.ins().return_(&[id, bits]);
+            let bits = value.unwrap_or_else(|| f.load(I64, Memory::Plain, self.slots, 0));
+            f.return_(&[id, bits]);
         } else {
             if let Some(value) = value {
-                f.ins().store(MemFlagsData::new(), value, self.slots, 0);
+                f.store(value, self.slots, 0);
             }
-            f.ins().return_(&[id]);
+            f.return_(&[id]);
         }
     }
 
-    fn spill(&mut self, f: &mut FunctionBuilder, r: &Registers, pc: usize, kind: ResumeKind) {
+    fn spill(&mut self, f: &mut Function, r: &Registers, pc: usize, kind: ResumeKind) {
         if self.recursive.is_some() {
             self.stop_recursion(f);
         }
@@ -309,7 +298,7 @@ impl Output<'_> {
             for &reg in regs.all() {
                 if !matches!(reg.0, Empty | Tail) {
                     let v = bits(f, reg);
-                    f.ins().store(MemFlagsData::new(), v, self.slots, slot * 8);
+                    f.store(v, self.slots, slot * 8);
                 }
                 slot += 1;
             }
@@ -320,39 +309,27 @@ impl Output<'_> {
                 kinds: regs.all().map(|v| v.0).collect(),
             });
         }
-        let remaining = f.ins().uextend(I64, r.fuel);
-        f.ins().store(
-            MemFlagsData::new(),
-            remaining,
-            self.slots,
-            (SLOTS * 8) as i32,
-        );
+        let remaining = f.uextend(I64, r.fuel);
+        f.store(remaining, self.slots, (SLOTS * 8) as i32);
         self.finish(f, Exit::Resume(frames, kind), None);
     }
 
     // 失败时恢复指令执行前的栈，由原指令精确抛异常，之前的写操作不会重做。
-    fn guard(&mut self, f: &mut FunctionBuilder, ok: Value, r: &Registers, pc: usize) {
+    fn guard(&mut self, f: &mut Function, ok: Value, r: &Registers, pc: usize) {
         let fail = f.create_block();
         self.checked(f, ok, fail, r, pc);
     }
 
     // 机器码嵌入本版本的只读操作地址。Arc 的分配位置固定，生命周期覆盖编译、
     // 后台发布、运行和挂起恢复，调用时不需要切换解释器的操作表。
-    fn operation(&mut self, f: &mut FunctionBuilder, op: Operation) -> Value {
+    fn operation(&mut self, f: &mut Function, op: Operation) -> Value {
         let op = Arc::new(op);
         let address = Arc::as_ptr(&op) as usize;
         self.operations.push(op);
-        f.ins().iconst(I64, address as i64)
+        f.iconst(I64, address as i64)
     }
 
-    fn access(
-        &mut self,
-        f: &mut FunctionBuilder,
-        r: &Registers,
-        pc: usize,
-        mut op: Operation,
-        id: Value,
-    ) {
+    fn access(&mut self, f: &mut Function, r: &Registers, pc: usize, mut op: Operation, id: Value) {
         // 只有已知不会写入或发布对象的辅助操作可以沿用字段值。
         if !matches!(
             op,
@@ -422,7 +399,7 @@ impl Output<'_> {
         );
         self.guard(f, ok, r, pc);
         if let Some(block) = done {
-            f.ins().jump(block, &[]);
+            f.jump(block, &[]);
             f.switch_to_block(block);
         }
         if let Some((site, version)) = cached {
@@ -431,7 +408,19 @@ impl Output<'_> {
     }
 }
 
-fn condition(f: &mut FunctionBuilder, r: &mut Registers, op: u8) -> Option<Value> {
+fn branch_condition(op: u8) -> Option<IntCC> {
+    Some(match op {
+        0x99 | 0x9f | 0xa5 | 0xc6 => IntCC::Equal,
+        0x9a | 0xa0 | 0xa6 | 0xc7 => IntCC::NotEqual,
+        0x9b | 0xa1 => IntCC::SignedLessThan,
+        0x9c | 0xa2 => IntCC::SignedGreaterThanOrEqual,
+        0x9d | 0xa3 => IntCC::SignedGreaterThan,
+        0x9e | 0xa4 => IntCC::SignedLessThanOrEqual,
+        _ => return None,
+    })
+}
+
+fn condition(f: &mut Function, r: &mut Registers, op: u8) -> Option<Value> {
     let k = if matches!(op, 0xa5 | 0xa6 | 0xc6 | 0xc7) {
         Ref
     } else {
@@ -440,27 +429,41 @@ fn condition(f: &mut FunctionBuilder, r: &mut Registers, op: u8) -> Option<Value
     let b = if (0x9f..=0xa6).contains(&op) {
         r.pop(k)?
     } else {
-        f.ins().iconst(I32, 0)
+        f.iconst(I32, 0)
     };
     let a = r.pop(k)?;
-    let cc = match op {
-        0x99 | 0x9f | 0xa5 | 0xc6 => IntCC::Equal,
-        0x9a | 0xa0 | 0xa6 | 0xc7 => IntCC::NotEqual,
-        0x9b | 0xa1 => IntCC::SignedLessThan,
-        0x9c | 0xa2 => IntCC::SignedGreaterThanOrEqual,
-        0x9d | 0xa3 => IntCC::SignedGreaterThan,
-        0x9e | 0xa4 => IntCC::SignedLessThanOrEqual,
-        _ => return None,
-    };
-    Some(f.ins().icmp(cc, a, b))
+    Some(f.icmp(branch_condition(op)?, a, b))
 }
 
-fn math(
-    f: &mut FunctionBuilder,
-    r: &mut Registers,
-    ins: &Instruction,
-    out: &mut Output,
-) -> Option<()> {
+// 相邻的 cmp 和 if 可以直接使用比较条件，不必先合成 -1、0、1。
+// 用交换操作数表示小于，交换时也要反转 NaN 对应的大小关系。
+fn compare_branch(f: &mut Function, r: &mut Registers, cmp: u8, branch: u8) -> Option<Value> {
+    let kind = match cmp {
+        0x94 => Long,
+        0x95 | 0x96 => Float,
+        _ => Double,
+    };
+    let b = r.pop(kind)?;
+    let a = r.pop(kind)?;
+    if kind == Long {
+        return Some(f.icmp(branch_condition(branch)?, a, b));
+    }
+    let swap = matches!(branch, 0x9b | 0x9e);
+    let nan_is_greater = matches!(cmp, 0x96 | 0x98) ^ swap;
+    let (a, b) = if swap { (b, a) } else { (a, b) };
+    let cc = match branch {
+        0x99 => FloatCC::Equal,
+        0x9a => FloatCC::NotEqual,
+        0x9b | 0x9d if nan_is_greater => FloatCC::UnorderedOrGreaterThan,
+        0x9b | 0x9d => FloatCC::GreaterThan,
+        0x9c | 0x9e if nan_is_greater => FloatCC::UnorderedOrGreaterThanOrEqual,
+        0x9c | 0x9e => FloatCC::GreaterThanOrEqual,
+        _ => return None,
+    };
+    Some(f.fcmp(cc, a, b))
+}
+
+fn math(f: &mut Function, r: &mut Registers, ins: &Instruction, out: &mut Output) -> Option<()> {
     let op = ins.op;
     let k = if op >= 0x78 {
         if op.is_multiple_of(2) {
@@ -474,9 +477,9 @@ fn math(
     if (0x74..=0x77).contains(&op) {
         let v = r.pop(k)?;
         let neg = if matches!(k, Float | Double) {
-            f.ins().fneg(v)
+            f.fneg(v)
         } else {
-            f.ins().ineg(v)
+            f.ineg(v)
         };
         r.stack.push(Reg(k, neg));
         return Some(());
@@ -487,80 +490,64 @@ fn math(
             return None;
         }
         let rhs = r.stack.last()?.1;
-        let nonzero = f.ins().icmp_imm(IntCC::NotEqual, rhs, 0);
+        let nonzero = f.icmp_imm(IntCC::NotEqual, rhs, 0);
         out.guard(f, nonzero, r, ins.pc);
     }
     let b = r.pop(if (0x78..=0x7d).contains(&op) { Int } else { k })?;
     let a = r.pop(k)?;
     let v = match op {
-        0x60 | 0x61 => f.ins().iadd(a, b),
-        0x62 | 0x63 => f.ins().fadd(a, b),
-        0x64 | 0x65 => f.ins().isub(a, b),
-        0x66 | 0x67 => f.ins().fsub(a, b),
-        0x68 | 0x69 => f.ins().imul(a, b),
-        0x6a | 0x6b => f.ins().fmul(a, b),
-        0x6e | 0x6f => f.ins().fdiv(a, b),
-        0x6c | 0x6d | 0x70 | 0x71 => {
-            // MIN / -1 在 Java 中按补码溢出，不能让 CPU 陷入除法异常。
-            let minus_one = f.ins().icmp_imm(IntCC::Equal, b, -1);
-            let one = f.ins().iconst(k.ty(), 1);
-            let divisor = f.ins().select(minus_one, one, b);
-            if op >= 0x70 {
-                f.ins().srem(a, divisor)
-            } else {
-                let neg = f.ins().ineg(a);
-                let div = f.ins().sdiv(a, divisor);
-                f.ins().select(minus_one, neg, div)
-            }
-        }
-        0x78 | 0x79 => f.ins().ishl(a, b),
-        0x7a | 0x7b => f.ins().sshr(a, b),
-        0x7c | 0x7d => f.ins().ushr(a, b),
-        0x7e | 0x7f => f.ins().band(a, b),
-        0x80 | 0x81 => f.ins().bor(a, b),
-        0x82 | 0x83 => f.ins().bxor(a, b),
+        0x60 | 0x61 => f.iadd(a, b),
+        0x62 | 0x63 => f.fadd(a, b),
+        0x64 | 0x65 => f.isub(a, b),
+        0x66 | 0x67 => f.fsub(a, b),
+        0x68 | 0x69 => f.imul(a, b),
+        0x6a | 0x6b => f.fmul(a, b),
+        0x6e | 0x6f => f.fdiv(a, b),
+        // ARM64 的 SDIV 对 MIN / -1 直接返回 MIN，MSUB 得到余数 0。除零仍走上面的回退。
+        0x6c | 0x6d => f.sdiv(a, b),
+        0x70 | 0x71 => f.srem(a, b),
+        0x78 | 0x79 => f.ishl(a, b),
+        0x7a | 0x7b => f.sshr(a, b),
+        0x7c | 0x7d => f.ushr(a, b),
+        0x7e | 0x7f => f.band(a, b),
+        0x80 | 0x81 => f.bor(a, b),
+        0x82 | 0x83 => f.bxor(a, b),
         _ => return None,
     };
     r.stack.push(Reg(k, v));
     Some(())
 }
 
-fn convert(f: &mut FunctionBuilder, r: &mut Registers, op: u8) -> Option<()> {
+fn convert(f: &mut Function, r: &mut Registers, op: u8) -> Option<()> {
     let (k, v) = match op {
-        0x85 => (Long, f.ins().sextend(I64, r.pop(Int)?)),
-        0x88 => (Int, f.ins().ireduce(I32, r.pop(Long)?)),
+        0x85 => (Long, f.sextend(I64, r.pop(Int)?)),
+        0x88 => (Int, f.ireduce(I32, r.pop(Long)?)),
         0x86 | 0x89 => (
             Float,
-            f.ins()
-                .fcvt_from_sint(F32, r.pop(if op == 0x86 { Int } else { Long })?),
+            f.fcvt_from_sint(F32, r.pop(if op == 0x86 { Int } else { Long })?),
         ),
         0x87 | 0x8a => (
             Double,
-            f.ins()
-                .fcvt_from_sint(F64, r.pop(if op == 0x87 { Int } else { Long })?),
+            f.fcvt_from_sint(F64, r.pop(if op == 0x87 { Int } else { Long })?),
         ),
         0x8b | 0x8e => (
             Int,
-            f.ins()
-                .fcvt_to_sint_sat(I32, r.pop(if op == 0x8b { Float } else { Double })?),
+            f.fcvt_to_sint_sat(I32, r.pop(if op == 0x8b { Float } else { Double })?),
         ),
         0x8c | 0x8f => (
             Long,
-            f.ins()
-                .fcvt_to_sint_sat(I64, r.pop(if op == 0x8c { Float } else { Double })?),
+            f.fcvt_to_sint_sat(I64, r.pop(if op == 0x8c { Float } else { Double })?),
         ),
-        0x8d => (Double, f.ins().fpromote(F64, r.pop(Float)?)),
-        0x90 => (Float, f.ins().fdemote(F32, r.pop(Double)?)),
+        0x8d => (Double, f.fpromote(F64, r.pop(Float)?)),
+        0x90 => (Float, f.fdemote(F32, r.pop(Double)?)),
         0x91..=0x93 => {
-            let x = f
-                .ins()
-                .ireduce(if op == 0x91 { I8 } else { I16 }, r.pop(Int)?);
+            let x = f.ireduce(if op == 0x91 { I8 } else { I16 }, r.pop(Int)?);
             (
                 Int,
                 if op == 0x92 {
-                    f.ins().uextend(I32, x)
+                    f.uextend(I32, x)
                 } else {
-                    f.ins().sextend(I32, x)
+                    f.sextend(I32, x)
                 },
             )
         }
@@ -574,8 +561,8 @@ fn convert(f: &mut FunctionBuilder, r: &mut Registers, op: u8) -> Option<()> {
             let a = r.pop(k)?;
             let (eq, gt) = if k == Long {
                 (
-                    f.ins().icmp(IntCC::Equal, a, b),
-                    f.ins().icmp(IntCC::SignedGreaterThan, a, b),
+                    f.icmp(IntCC::Equal, a, b),
+                    f.icmp(IntCC::SignedGreaterThan, a, b),
                 )
             } else {
                 let gt = if op == 0x96 || op == 0x98 {
@@ -583,13 +570,13 @@ fn convert(f: &mut FunctionBuilder, r: &mut Registers, op: u8) -> Option<()> {
                 } else {
                     FloatCC::GreaterThan
                 };
-                (f.ins().fcmp(FloatCC::Equal, a, b), f.ins().fcmp(gt, a, b))
+                (f.fcmp(FloatCC::Equal, a, b), f.fcmp(gt, a, b))
             };
-            let zero = f.ins().iconst(I32, 0);
-            let one = f.ins().iconst(I32, 1);
-            let neg = f.ins().iconst(I32, -1);
-            let sign = f.ins().select(gt, one, neg);
-            (Int, f.ins().select(eq, zero, sign))
+            let zero = f.iconst(I32, 0);
+            let one = f.iconst(I32, 1);
+            let neg = f.iconst(I32, -1);
+            let sign = f.select(gt, one, neg);
+            (Int, f.select(eq, zero, sign))
         }
         _ => return None,
     };
@@ -660,12 +647,7 @@ pub(super) fn literal(
     }
 }
 
-fn constant(
-    f: &mut FunctionBuilder,
-    ins: &Instruction,
-    caller: &Class,
-    program: &Program,
-) -> Option<Reg> {
+fn constant(f: &mut Function, ins: &Instruction, caller: &Class, program: &Program) -> Option<Reg> {
     let pool = &caller.constant_pool;
     let heap = program.heap;
     let op = ins.op;
@@ -673,40 +655,40 @@ fn constant(
     let v = match op {
         0x01 => {
             k = Ref;
-            f.ins().iconst(I32, 0)
+            f.iconst(I32, 0)
         }
-        0x02..=0x08 => f.ins().iconst(I32, op as i64 - 3),
+        0x02..=0x08 => f.iconst(I32, op as i64 - 3),
         0x09 | 0x0a => {
             k = Long;
-            f.ins().iconst(I64, (op - 9) as i64)
+            f.iconst(I64, (op - 9) as i64)
         }
         0x0b..=0x0d => {
             k = Float;
-            f.ins().f32const((op - 11) as f32)
+            f.f32const((op - 11) as f32)
         }
         0x0e..=0x0f => {
             k = Double;
-            f.ins().f64const((op - 14) as f64)
+            f.f64const((op - 14) as f64)
         }
-        0x10 | 0x11 => f.ins().iconst(I32, ins.arg as i64),
+        0x10 | 0x11 => f.iconst(I32, ins.arg as i64),
         _ => match (op, pool.get(ins.arg as usize)?) {
-            (0x12 | 0x13, Cp::Integer(x)) => f.ins().iconst(I32, *x as i64),
+            (0x12 | 0x13, Cp::Integer(x)) => f.iconst(I32, *x as i64),
             (0x12 | 0x13, Cp::Class(_) | Cp::String(_)) => {
                 let id = literal(program.classes, heap, caller, ins.arg as u16)?;
                 k = Ref;
-                f.ins().iconst(I32, id as i64)
+                f.iconst(I32, id as i64)
             }
             (0x12 | 0x13, Cp::Float(x)) => {
                 k = Float;
-                f.ins().f32const(*x)
+                f.f32const(*x)
             }
             (0x14, Cp::Long(x)) => {
                 k = Long;
-                f.ins().iconst(I64, *x)
+                f.iconst(I64, *x)
             }
             (0x14, Cp::Double(x)) => {
                 k = Double;
-                f.ins().f64const(*x)
+                f.f64const(*x)
             }
             _ => return None,
         },
@@ -928,7 +910,7 @@ enum Inline {
     Exited,
 }
 fn inline(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     r: &mut Registers,
     out: &mut Output,
     program: &Program,
@@ -1065,21 +1047,21 @@ fn inline(
                         arg,
                     );
                 }
-                let value = f.ins().uextend(I64, arg);
-                f.ins().store(MemFlagsData::new(), value, out.slots, 0);
+                let value = f.uextend(I64, arg);
+                f.store(value, out.slots, 0);
                 out.access(f, r, pc, Operation::TypeQuery { instance }, this);
                 r.stack.truncate(receiver_slot);
                 r.stack.push(read(f, out.slots, 0, Int));
             }
             LeafNative::CurrentThread => {
                 // 共享代码必须读取当前执行线程的对象。启动早期没有绑定时交给解释器。
-                let thread = f.ins().load(
+                let thread = f.load(
                     I32,
-                    MemFlagsData::new(),
+                    Memory::Plain,
                     out.table,
                     std::mem::offset_of!(super::Runtime, thread_object) as i32,
                 );
-                let bound = f.ins().icmp_imm(IntCC::NotEqual, thread, 0);
+                let bound = f.icmp_imm(IntCC::NotEqual, thread, 0);
                 out.guard(f, bound, r, pc);
                 r.stack.push(Reg(Ref, thread));
             }
@@ -1136,7 +1118,7 @@ fn inline(
                 let [reg] = &mut r.stack[start..] else {
                     return None;
                 };
-                *reg = Reg(k, f.ins().bitcast(k.ty(), MemFlagsData::new(), reg.1));
+                *reg = Reg(k, f.bitcast(k.ty(), reg.1));
             }
             LeafNative::ArrayCopy => {
                 let [Reg(Ref, src), Reg(Int, from), Reg(Ref, dst), Reg(Int, to), Reg(Int, len)] =
@@ -1282,7 +1264,7 @@ fn inline(
         match inline_java(f, r, out, program, &args, ins, other)? {
             Inline::Unavailable => {
                 if let Some(block) = dispatch {
-                    f.ins().jump(block, &[]);
+                    f.jump(block, &[]);
                 } else {
                     out.spill(f, r, pc, ResumeKind::Unsupported)
                 }
@@ -1324,7 +1306,7 @@ fn inline(
 }
 
 fn linked_call(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     out: &mut Output,
     r: &Registers,
     pc: usize,
@@ -1343,11 +1325,10 @@ fn linked_call(
     for (i, &reg) in child.locals.iter().enumerate() {
         if !matches!(reg.0, Empty | Tail) {
             let value = bits(f, reg);
-            f.ins()
-                .store(MemFlagsData::new(), value, out.slots, (i * 8) as i32);
+            f.store(value, out.slots, (i * 8) as i32);
         }
     }
-    let zero = f.ins().iconst(I32, 0);
+    let zero = f.iconst(I32, 0);
     let input = child.locals.iter().map(|v| v.0).collect();
     let result = if ret == "V" {
         None
@@ -1358,10 +1339,9 @@ fn linked_call(
     if let Some(kind) = result {
         let raw = read(f, out.slots, 0, kind);
         let value = narrow_return(f, raw.1, ret.as_bytes()[0]);
-        f.ins()
-            .jump(join, &[BlockArg::Value(r.fuel), BlockArg::Value(value)]);
+        f.jump(join, &[r.fuel, value]);
     } else {
-        f.ins().jump(join, &[BlockArg::Value(r.fuel)]);
+        f.jump(join, &[r.fuel]);
     }
     Some(())
 }
@@ -1376,12 +1356,7 @@ struct InlineCall {
 
 // 识别 javac 编译的 a >= b ? a : b 及其最小值形式。只匹配完整整数方法体，
 // 不依赖类名，也不改变浮点数的 NaN 和带符号零规则。
-fn integer_extreme(
-    f: &mut FunctionBuilder,
-    args: &Registers,
-    desc: &str,
-    code: &[u8],
-) -> Option<Value> {
+fn integer_extreme(f: &mut Function, args: &Registers, desc: &str, code: &[u8]) -> Option<Value> {
     let (a, b, max) = match (desc, code) {
         // iload_0, iload_1, if_icmplt/gt, iload_0, goto, iload_1, ireturn
         ("(II)I", [0x1a, 0x1b, op @ (0xa1 | 0xa3), 0, 7, 0x1a, 0xa7, 0, 4, 0x1b, 0xac]) => {
@@ -1393,15 +1368,11 @@ fn integer_extreme(
         }
         _ => return None,
     };
-    Some(if max {
-        f.ins().smax(a, b)
-    } else {
-        f.ins().smin(a, b)
-    })
+    Some(if max { f.smax(a, b) } else { f.smin(a, b) })
 }
 
 fn inline_java(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     r: &Registers,
     out: &mut Output,
     program: &Program,
@@ -1485,7 +1456,7 @@ fn inline_java(
         && code.max_stack as usize >= args.locals.len()
     {
         if let Some(value) = integer_extreme(f, args, &method.descriptor, bytes) {
-            f.ins().jump(join, &[r.fuel.into(), value.into()]);
+            f.jump(join, &[r.fuel, value]);
             return Some(Inline::Continue);
         }
     }
@@ -1549,23 +1520,23 @@ fn inline_java(
 }
 
 // 内联和直接递归都绕过了解释器的 ireturn，需要按 Java 返回类型收窄。
-fn narrow_return(f: &mut FunctionBuilder, value: Value, ty: u8) -> Value {
+fn narrow_return(f: &mut Function, value: Value, ty: u8) -> Value {
     match ty {
         b'B' | b'S' | b'C' => {
-            let v = f.ins().ireduce(if ty == b'B' { I8 } else { I16 }, value);
+            let v = f.ireduce(if ty == b'B' { I8 } else { I16 }, value);
             if ty == b'C' {
-                f.ins().uextend(I32, v)
+                f.uextend(I32, v)
             } else {
-                f.ins().sextend(I32, v)
+                f.sextend(I32, v)
             }
         }
-        b'Z' => f.ins().band_imm(value, 1),
+        b'Z' => f.band_imm(value, 1),
         _ => value,
     }
 }
 
 fn inline_return(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     out: &mut Output,
     r: &Registers,
     ins: &Instruction,
@@ -1573,7 +1544,7 @@ fn inline_return(
     ret: &str,
     loader: Loader,
 ) -> Option<()> {
-    let mut args = vec![BlockArg::Value(r.fuel)];
+    let mut args = vec![r.fuel];
     if ret == "V" {
         if ins.op != 0xb1 || !r.stack.is_empty() {
             return None;
@@ -1596,9 +1567,9 @@ fn inline_return(
             );
         }
         let value = narrow_return(f, *value, ret.as_bytes()[0]);
-        args.push(BlockArg::Value(value));
+        args.push(value);
     }
-    f.ins().jump(join, &args);
+    f.jump(join, &args);
     Some(())
 }
 
@@ -1612,12 +1583,12 @@ struct Translation {
 }
 
 fn translate(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     frame: &StackFrame,
     program: &Program,
     recursive: Option<recursion::DirectCall>,
     (end, osr): (usize, bool),
-    module: &mut JITModule,
+    typed: bool,
     input: &mut [Kind],
 ) -> Result<Translation, CompileError> {
     let class = program.classes.get(frame.class).ok_or("missing-class")?;
@@ -1626,9 +1597,9 @@ fn translate(
     f.switch_to_block(entry);
     let start = f.create_block();
     let dispatch = f.create_block();
-    f.ins().jump(dispatch, &[]);
+    f.jump(dispatch, &[]);
     f.switch_to_block(start);
-    let typed = f.func.signature.returns.len() == 2;
+
     let optimized = program.tiered && program.optimized;
     let mut out = Output {
         waiting: Vec::new(),
@@ -1683,7 +1654,7 @@ fn translate(
             })
             .collect(),
         stack: vec![],
-        fuel: f.ins().iconst(I32, super::LOOP_BUDGET),
+        fuel: f.iconst(I32, super::LOOP_BUDGET),
     };
     let body = Body {
         method_id: frame.method_id,
@@ -1718,14 +1689,20 @@ fn translate(
     out.guards.initialize(f);
     out.scalars.initialize(f);
     out.returns.dispatch(f, start, out.table);
-    f.seal_all_blocks();
-    let eliminated = if out.loops.has_volatile {
+
+    let eliminated = if !out.loops.sync_blocks.is_empty() {
         0
     } else {
-        objects::eliminate(f.func, &out.fresh, out.classes)
+        objects::eliminate(f, &out.fresh, out.classes)
     };
     let kernel = if program.optimized {
-        out.loops.optimize(f.func, &out.guards.versions, module)
+        f.reuse_reference_checks();
+        let mut kernel = out.loops.optimize(f, &out.guards.versions);
+        f.fold_addresses();
+        if let Some(k) = kernel.as_mut() {
+            k.fold_addresses();
+        }
+        kernel
     } else {
         None
     };
@@ -1744,7 +1721,7 @@ fn backward(i: &Instruction) -> bool {
 }
 
 fn emit_body(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     out: &mut Output,
     program: &Program,
     body: &Body,
@@ -1821,6 +1798,7 @@ fn emit_body(
     let mut backedge = false;
 
     let mut skip = 0;
+    let mut pending_cmp = None;
     for (pos, ins) in instructions.iter().enumerate() {
         if pos < skip {
             continue;
@@ -1849,7 +1827,7 @@ fn emit_body(
             }
             if live {
                 let (next, args) = out.edge(f, pc, &r, needed[pc - body.start])?;
-                f.ins().jump(next, &args);
+                f.jump(next, &args);
             }
             let Some((b, params)) = out.labels.get(&pc) else {
                 continue;
@@ -1999,8 +1977,9 @@ fn emit_body(
                     live = false;
                     continue;
                 };
-                // volatile 读写前后的普通字段也不能跨迭代复用。
-                out.loops.has_volatile |= volatile;
+                if volatile {
+                    out.loops.mark_sync(f);
+                }
                 out.field(f, &mut r, ins, field, k)?;
             }
             0xc0 | 0xc1 => {
@@ -2040,18 +2019,18 @@ fn emit_body(
                         if reuse {
                             let offset = f.append_block_param(done, I64);
                             out.last_cast = Some((done, Receiver { offset, ..checked }));
-                            f.ins().jump(done, &[checked.offset.into()]);
+                            f.jump(done, &[checked.offset]);
                         } else {
-                            f.ins().jump(done, &[]);
+                            f.jump(done, &[]);
                         }
                         f.switch_to_block(slow);
                         out.access(f, &before, pc, cast, id);
                         if reuse {
                             // 子类也能通过强转，但仍须按实际类型分派。null 在调用处抛异常。
-                            let unknown = f.ins().iconst(I64, UNKNOWN_OFFSET);
-                            f.ins().jump(done, &[unknown.into()]);
+                            let unknown = f.iconst(I64, UNKNOWN_OFFSET);
+                            f.jump(done, &[unknown]);
                         } else {
-                            f.ins().jump(done, &[]);
+                            f.jump(done, &[]);
                         }
                         f.switch_to_block(done);
                     } else if out.optimized && rank == 0 && class.loader.namespace() == 0 {
@@ -2090,7 +2069,7 @@ fn emit_body(
                 }
                 let before = r.clone();
                 let len = if op == 0xbb {
-                    f.ins().iconst(I32, 0)
+                    f.iconst(I32, 0)
                 } else {
                     r.pop(Int)?
                 };
@@ -2109,7 +2088,7 @@ fn emit_body(
                 out.access(f, &before, pc, operation, len);
                 let mut result = read(f, out.slots, 0, Ref);
                 if let Some(done) = done {
-                    f.ins().jump(done, &[result.1.into()]);
+                    f.jump(done, &[result.1]);
                     f.switch_to_block(done);
                     result = Reg(Ref, f.block_params(done)[0]);
                 }
@@ -2183,12 +2162,23 @@ fn emit_body(
             0x60..=0x83 => math(f, &mut r, ins, out)?,
             0x84 => {
                 let i = (ins.arg as u32 >> 16) as usize;
-                let v = f.ins().iadd_imm(r.get(i, Int)?, ins.arg as i16 as i64);
+                let v = f.iadd_imm(r.get(i, Int)?, ins.arg as i16 as i64);
                 r.set(i, Reg(Int, v))?;
+            }
+            // 可能从别处进入的 if 和带安全点的回跳都需要真实的 Java 栈状态。
+            0x94..=0x98
+                if instructions.get(pos + 1).is_some_and(|next| {
+                    matches!(next.op, 0x99..=0x9e) && !labels.contains(&next.pc) && !backward(next)
+                }) =>
+            {
+                pending_cmp = Some(op)
             }
             0x85..=0x98 => convert(f, &mut r, op)?,
             0x99..=0xa6 | 0xc6 | 0xc7 => {
-                let test = condition(f, &mut r, op)?;
+                let test = match pending_cmp.take() {
+                    Some(cmp) => compare_branch(f, &mut r, cmp, op)?,
+                    None => condition(f, &mut r, op)?,
+                };
                 let target = ins.dest?;
                 let (taken, args) = out.edge(f, target, &r, needed[target - body.start])?;
                 let next = f.create_block();
@@ -2205,23 +2195,24 @@ fn emit_body(
                         out.loops.cold_edges.insert(block, side);
                     }
                 }
-                f.ins().brif(test, taken, &args, next, &[]);
+                out.fallthrough(f.current_block()?, next);
+                f.brif(test, taken, &args, next, &[]);
                 f.switch_to_block(next);
             }
             0xa7 | 0xc8 | 0xaa | 0xab => {
                 if matches!(op, 0xaa | 0xab) {
                     let key = r.pop(Int)?;
                     for &(case, target) in &ins.cases {
-                        let eq = f.ins().icmp_imm(IntCC::Equal, key, case as i64);
+                        let eq = f.icmp_imm(IntCC::Equal, key, case as i64);
                         let (taken, args) = out.edge(f, target, &r, needed[target - body.start])?;
                         let next = f.create_block();
-                        f.ins().brif(eq, taken, &args, next, &[]);
+                        f.brif(eq, taken, &args, next, &[]);
                         f.switch_to_block(next);
                     }
                 }
                 let target = ins.dest?;
                 let (dest, args) = out.edge(f, target, &r, needed[target - body.start])?;
-                let edge = f.ins().jump(dest, &args);
+                let edge = f.jump(dest, &args);
                 if target < pc && matches!(op, 0xa7 | 0xc8) {
                     out.loops.backedges.push((out.parents.len(), edge));
                 }
@@ -2243,7 +2234,7 @@ fn emit_body(
                             && !Flag::Static.is_set(field.access_flag)
                     })
                 {
-                    f.ins().fence();
+                    f.fence();
                 }
                 if let Some((join, ret)) = body.join {
                     inline_return(f, out, &r, ins, join, ret, class.loader)?;
@@ -2285,13 +2276,8 @@ fn emit_body(
                 }
                 // 正常返回的短循环也要累计回跳，否则每次只算一次方法调用。
                 if program.tiered && !program.optimized {
-                    let remaining = f.ins().uextend(I64, r.fuel);
-                    f.ins().store(
-                        MemFlagsData::new(),
-                        remaining,
-                        out.slots,
-                        (SLOTS * 8) as i32,
-                    );
+                    let remaining = f.uextend(I64, r.fuel);
+                    f.store(remaining, out.slots, (SLOTS * 8) as i32);
                 }
                 out.finish(f, Exit::Return(pc, op, result), value);
                 live = false;
@@ -2319,64 +2305,35 @@ fn emit_body(
     if out
         .labels
         .values()
-        .any(|(block, _)| !f.func.layout.is_block_inserted(*block))
+        .any(|(block, _)| !f.is_block_inserted(*block))
     {
         return None;
     }
     Some(if osr { backedge } else { returns })
 }
 
-// Cranelift 按模块释放可执行内存。每个成功编译的入口独占一个模块。
-pub(super) struct CodeMemory(std::sync::Mutex<Option<JITModule>>);
-
-impl Drop for CodeMemory {
-    fn drop(&mut self) {
-        if let Some(module) = self.0.get_mut().unwrap().take() {
-            // SAFETY: 最后一个 Arc 释放时已没有线程执行这段代码。
-            // 调用方只保留方法编号，不持有其他模块的机器码指针。
-            unsafe { module.free_memory() };
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Backend {
     tiered: bool,
     optimized: bool,
-    call_conv: CallConv,
-    flags: &'static [(&'static str, &'static str)],
 }
 
 impl Backend {
     pub fn new(startup: bool, tiered: bool) -> Result<Self, String> {
-        // 快速启动减少每次编译的优化轮数，保留 Cranelift 的 IR 校验。
-        let flags: &'static [_] = if startup {
-            &[("opt_level", "none"), ("regalloc_algorithm", "single_pass")]
-        } else {
-            &[("opt_level", "speed")]
-        };
-        let call_conv = new_module(flags)?.isa().default_call_conv();
+        if !arm64::SUPPORTED {
+            return Err("JIT requires ARM64 on macOS or Linux. Use -Xint on this platform".into());
+        }
         Ok(Self {
-            call_conv,
-            flags,
             tiered,
             optimized: !startup,
         })
     }
 }
 
-fn new_module(flags: &[(&str, &str)]) -> Result<JITModule, String> {
-    JITBuilder::with_flags(flags, cranelift_module::default_libcall_names())
-        .map(JITModule::new)
-        .map_err(|e| format!("JIT initialization failed: {e}"))
-}
-
-// 前端仅在 Java 线程中借用堆和解析缓存。排队后只留下有所有权的 IR、编号和元数据。
+// 后台线程只接收自有的 IR 和元数据，不借用 Java 栈帧。
 pub(super) struct Prepared {
-    memory: CodeMemory,
-    ctx: cranelift_codegen::Context,
-    id: cranelift_module::FuncId,
-    adapter: Option<cranelift_module::FuncId>,
+    body: Function,
+    typed: bool,
     lock_receiver: bool,
     input: Vec<Kind>,
     preserve_locals: bool,
@@ -2437,40 +2394,23 @@ fn compile_method(
         .map(|&v| Kind::of(v))
         .collect::<Option<Vec<_>>>()
         .ok_or("local-type")?;
-    let mut ctx = cranelift_codegen::Context::new();
-    ctx.func.signature.call_conv = backend.call_conv;
-    ctx.func
-        .signature
-        .params
-        .extend([I64, I64, I64].map(AbiParam::new));
-    ctx.func.signature.returns.push(AbiParam::new(I32));
-    let mut memory = CodeMemory(std::sync::Mutex::new(Some(
-        new_module(backend.flags).map_err(|_| "backend")?,
-    )));
-    let module = memory.0.get_mut().unwrap().as_mut().ok_or("backend")?;
-    let id = module
-        .declare_anonymous_function(&ctx.func.signature)
-        .map_err(|_| "backend")?;
     let recursive = if handlers.is_empty() && !osr && frame.pc == 0 && frame.code.len() == end {
-        recursion::DirectCall::detect(frame, classes, &input, || {
-            module.declare_func_in_func(id, &mut ctx.func)
-        })
+        recursion::DirectCall::detect(frame, classes, &input)
     } else {
         None
     };
-    // 递归专用入口仍使用原签名。其余方法在解释器和编译代码之间共用一个方法体。
-    let (id, adapter) =
-        if backend.tiered && !osr && !lock_receiver && recursive.is_none() && input.len() <= 64 {
-            ctx.func.signature = abi::signature(backend.call_conv, input.iter().copied());
-            let typed = module
-                .declare_anonymous_function(&ctx.func.signature)
-                .map_err(|_| "signature")?;
-            (typed, Some(id))
-        } else {
-            (id, None)
-        };
-    let mut builder = FunctionBuilderContext::new();
-    let mut f = FunctionBuilder::new(&mut ctx.func, &mut builder);
+    let typed =
+        backend.tiered && !osr && !lock_receiver && recursive.is_none() && input.len() <= 64;
+    let mut f = Function::new();
+    f.params.extend([I64; 3]);
+    if typed {
+        f.params.extend(
+            input
+                .iter()
+                .filter(|&&k| !matches!(k, Empty | Tail))
+                .map(|k| k.ty()),
+        );
+    }
     let osr_live = if osr {
         liveness::whole_method(&frame.code, frame.pc, end, handlers)
     } else {
@@ -2490,23 +2430,21 @@ fn compile_method(
         },
         recursive,
         (end, osr),
-        module,
+        typed,
         &mut input,
     )?;
-    f.finalize();
+
     log::debug!(
         "{}.{}, pc {}..{}\n{}",
         frame.class_name,
         frame.method_name,
         frame.pc,
         end,
-        ctx.func.display()
+        f.display()
     );
     Ok(Prepared {
-        memory,
-        ctx,
-        id,
-        adapter,
+        body: f,
+        typed,
         lock_receiver,
         input,
         preserve_locals: osr_live.is_none() && !handlers.is_empty(),
@@ -2521,17 +2459,15 @@ fn compile_method(
 impl Prepared {
     pub(super) fn finish(self) -> Result<Compiled, &'static str> {
         let Prepared {
-            mut memory,
-            mut ctx,
-            id,
-            adapter,
+            body,
+            typed,
             lock_receiver,
             input,
             preserve_locals,
             return_type,
             translation:
                 Translation {
-                    mut kernel,
+                    kernel,
                     exits,
                     operations,
                     continuations,
@@ -2539,33 +2475,9 @@ impl Prepared {
                     unresolved,
                 },
         } = self;
-        let module = memory.0.get_mut().unwrap().as_mut().ok_or("backend")?;
-        let mut size = 0;
-        if let Some((loop_id, loop_ctx)) = &mut kernel {
-            module
-                .define_function(*loop_id, loop_ctx)
-                .map_err(|_| "loop-body")?;
-            size += loop_ctx
-                .compiled_code()
-                .ok_or("loop-body")?
-                .code_buffer()
-                .len();
-        }
-        module
-            .define_function(id, &mut ctx)
-            .map_err(|_| "backend")?;
-        size += ctx.compiled_code().ok_or("backend")?.code_buffer().len();
-        if let Some(entry) = adapter {
-            size += abi::adapter(module, id, entry, &input)?;
-        }
-        module.finalize_definitions().map_err(|_| "backend")?;
-        // SAFETY: 上述唯一签名是 (slots 指针, Heap 指针, 调用表指针) -> i32，两种目标平台均为 64 位。
-        let entry = unsafe {
-            std::mem::transmute::<*const u8, Entry>(
-                module.get_finalized_function(adapter.unwrap_or(id)),
-            )
-        };
-        let typed = adapter.map(|_| module.get_finalized_function(id) as usize);
+        let adapter = typed.then(|| abi::adapter(&input));
+        let (memory, entry, typed, size) =
+            arm64::compile(&body, kernel.as_deref(), adapter.as_ref())?;
         Ok(Compiled {
             reported: false.into(),
             resumed: false.into(),

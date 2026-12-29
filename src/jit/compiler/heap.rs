@@ -3,92 +3,87 @@ use super::*;
 use crate::common::param::DataType;
 use crate::jit::runtime::Runtime;
 use crate::runtime::heap::{ARRAY_HEADER_SIZE, CLASS_SHIFT, OBJECT_HEADER_SIZE, SHAPE_MASK};
-use cranelift_codegen::ir::Type;
 use std::mem::offset_of;
 
 // 与 Heap::read/write 一样按字段宽度访问，窄字段更新保留同一字中的其它字段。
-fn word(f: &mut FunctionBuilder, ptr: Value, offset: i32) -> (Value, Value) {
-    let addr = f.ins().iadd_imm(ptr, i64::from(offset));
-    let base = f.ins().band_imm(addr, -4);
-    let byte = f.ins().band_imm(addr, 3);
-    let shift = f.ins().ishl_imm(byte, 3);
-    (base, f.ins().ireduce(I32, shift))
+fn word(f: &mut Function, ptr: Value, offset: i32) -> (Value, Value) {
+    let addr = f.iadd_imm(ptr, i64::from(offset));
+    let base = f.band_imm(addr, -4);
+    // 32 位移位只取距离的低 5 位，地址左移 3 位后只剩字内偏移参与移位。
+    let addr = f.ireduce(I32, addr);
+    (base, f.ishl_imm(addr, 3))
 }
 
 // 对象头只占 4 字节，旁边可能是被其它线程修改的字段，不能合成 64 位读。
-fn object_header(f: &mut FunctionBuilder, ptr: Value) -> (Value, Value) {
-    let tag = f.ins().load(I32, MemFlagsData::new(), ptr, 0);
-    let shape = f.ins().band_imm(tag, i64::from(SHAPE_MASK));
-    let object = f.ins().icmp_imm(IntCC::Equal, shape, 0);
-    let class = f.ins().ushr_imm(tag, CLASS_SHIFT as i64);
+fn split_header(f: &mut Function, tag: Value) -> (Value, Value) {
+    let shape = f.band_imm(tag, i64::from(SHAPE_MASK));
+    let object = f.icmp_imm(IntCC::Equal, shape, 0);
+    let class = f.ushr_imm(tag, CLASS_SHIFT as i64);
     (object, class)
 }
 
-fn array_header(f: &mut FunctionBuilder, ptr: Value) -> (Value, Value) {
+fn array_header(f: &mut Function, ptr: Value) -> (Value, Value) {
     (load(f, ptr, 0, I32), load(f, ptr, 4, I32))
 }
 
-pub(super) fn load(f: &mut FunctionBuilder, ptr: Value, offset: i32, ty: Type) -> Value {
+pub(super) fn load(f: &mut Function, ptr: Value, offset: i32, ty: Type) -> Value {
     if ty == I32 || ty == I64 {
-        let addr = f.ins().iadd_imm(ptr, i64::from(offset));
-        return f.ins().atomic_load(ty, MemFlagsData::new(), addr);
+        let addr = f.iadd_imm(ptr, i64::from(offset));
+        return f.atomic_load(ty, addr);
     }
     let (base, shift) = word(f, ptr, offset);
-    let bits = f.ins().atomic_load(I32, MemFlagsData::new(), base);
-    let value = f.ins().ushr(bits, shift);
-    f.ins().ireduce(ty, value)
+    let bits = f.atomic_load(I32, base);
+    let value = f.ushr(bits, shift);
+    f.ireduce(ty, value)
 }
 
-pub(super) fn store(f: &mut FunctionBuilder, ptr: Value, offset: i32, ty: Type, Reg(k, v): Reg) {
-    let raw = match k {
-        Float | Double => f.ins().bitcast(ty, MemFlagsData::new(), v),
-        Int if ty != I32 => f.ins().ireduce(ty, v),
-        _ => v,
-    };
-    let flags = MemFlagsData::new();
+pub(super) fn store(f: &mut Function, ptr: Value, offset: i32, ty: Type, Reg(k, v): Reg) {
     if ty == I32 || ty == I64 {
-        let base = f.ins().iadd_imm(ptr, i64::from(offset));
-        f.ins().atomic_store(flags, raw, base);
+        let raw = if matches!(k, Float | Double) {
+            f.bitcast(ty, v)
+        } else {
+            v
+        };
+        let base = f.iadd_imm(ptr, i64::from(offset));
+        f.atomic_store(raw, base);
         return;
     }
     let (base, shift) = word(f, ptr, offset);
-    let raw = f.ins().uextend(I32, raw);
-    let value = f.ins().ishl(raw, shift);
-    let mask = f.ins().iconst(I32, (1i64 << ty.bits()) - 1);
-    let mask = f.ins().ishl(mask, shift);
-    let retry = f.create_block();
-    let done = f.create_block();
-    f.ins().jump(retry, &[]);
-    f.switch_to_block(retry);
-    let old = f.ins().atomic_load(I32, flags, base);
-    let keep = f.ins().band_not(old, mask);
-    let new = f.ins().bor(keep, value);
-    let seen = f.ins().atomic_cas(flags, base, old, new);
-    let success = f.ins().icmp(IntCC::Equal, seen, old);
-    f.ins().brif(success, done, &[], retry, &[]);
-    f.switch_to_block(done);
+    let bits = (1i64 << ty.bits()) - 1;
+    let mask = f.iconst(I32, bits);
+    let truncated = match f.constant(v) {
+        Some(n) => f.iconst(I32, n & bits),
+        None => f.band(v, mask),
+    };
+    let value = if f.constant(truncated) == Some(0) {
+        truncated
+    } else {
+        f.ishl(truncated, shift)
+    };
+    let mask = f.ishl(mask, shift);
+    f.atomic_masked_store(base, mask, value);
 }
 
-fn widen(f: &mut FunctionBuilder, raw: Value, k: Kind, ty: Type, signed: bool) -> Reg {
+fn widen(f: &mut Function, raw: Value, k: Kind, ty: Type, signed: bool) -> Reg {
     Reg(
         k,
         match k {
-            Float | Double => f.ins().bitcast(k.ty(), MemFlagsData::new(), raw),
-            Int if ty != I32 && signed => f.ins().sextend(I32, raw),
-            Int if ty != I32 => f.ins().uextend(I32, raw),
+            Float | Double => f.bitcast(k.ty(), raw),
+            Int if ty != I32 && signed => f.sextend(I32, raw),
+            Int if ty != I32 => f.uextend(I32, raw),
             _ => raw,
         },
     )
 }
 
 // 同一条字节码的所有检查共用一个回退点，失败时还原到本条指令之前。
-pub(super) fn check(f: &mut FunctionBuilder, ok: Value, fail: Block) {
+pub(super) fn check(f: &mut Function, ok: Value, fail: Block) {
     let next = f.create_block();
-    f.ins().brif(ok, next, &[], fail, &[]);
+    f.brif(ok, next, &[], fail, &[]);
     f.switch_to_block(next);
 }
 
-// 只能复用同一基本块内完全相同的数组、下标和元素类型。数组内容仍逐次读取。
+// 只沿唯一来路复用完全相同的数组、下标和元素类型。数组内容仍逐次读取。
 #[derive(Clone, Copy)]
 pub(super) struct ArrayCheck {
     block: Block,
@@ -101,14 +96,13 @@ pub(super) struct ArrayCheck {
 }
 
 // Object[] 也能接收 String[] 和 int[][]，它们的元素都是引用。
-pub(super) fn reference_array(f: &mut FunctionBuilder, tag: Value) -> Value {
-    let shape = f.ins().band_imm(tag, i64::from(SHAPE_MASK));
-    f.ins()
-        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, shape, 12)
+pub(super) fn reference_array(f: &mut Function, tag: Value) -> Value {
+    let shape = f.band_imm(tag, i64::from(SHAPE_MASK));
+    f.icmp_imm(IntCC::UnsignedGreaterThanOrEqual, shape, 12)
 }
 
-fn primitive_array(f: &mut FunctionBuilder, tag: Value, atype: u8) -> Value {
-    f.ins().icmp_imm(IntCC::Equal, tag, i64::from(atype))
+fn primitive_array(f: &mut Function, tag: Value, atype: u8) -> Value {
+    f.icmp_imm(IntCC::Equal, tag, i64::from(atype))
 }
 
 pub(super) enum ArrayAccess {
@@ -117,7 +111,7 @@ pub(super) enum ArrayAccess {
     StringStore(usize),
 }
 
-// 只复用同一基本块内、已验证的对象地址。
+// 已验证的对象地址，仅沿没有其他入口的后续路径传递。
 #[derive(Clone, Copy)]
 pub(super) struct FieldCheck {
     block: Block,
@@ -136,14 +130,9 @@ pub(super) struct ArrayHeader {
 
 impl ArrayHeader {
     // 只认实际下标寄存器的常量定义，跳转合并的变量仍按动态下标处理。
-    fn covers(&self, f: &FunctionBuilder, index: Value) -> bool {
-        use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
-        let ValueDef::Result(inst, _) = f.func.dfg.value_def(index) else {
-            return false;
-        };
-        matches!(f.func.dfg.insts[inst], InstructionData::UnaryImm {
-            opcode: Opcode::Iconst, imm, ..
-        } if (0..i64::from(self.min_length)).contains(&imm.bits()))
+    fn covers(&self, f: &Function, index: Value) -> bool {
+        f.constant(index)
+            .is_some_and(|n| (0..i64::from(self.min_length)).contains(&n))
     }
 }
 
@@ -187,7 +176,7 @@ impl Output<'_> {
     // 只提前读不可变的数组头。空引用等情况从循环头解释，零次循环也不会提前抛错。
     pub(super) fn hoist_arrays(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &Registers,
         pc: usize,
         lengths: Vec<Option<i32>>,
@@ -201,15 +190,15 @@ impl Output<'_> {
             let start = self.offset(f, id, fail);
             let ptr = self.address(f, start);
             let (tag, length) = array_header(f, ptr);
-            let shape = f.ins().band_imm(tag, i64::from(SHAPE_MASK));
-            let mut ok = f.ins().icmp_imm(IntCC::NotEqual, shape, 0);
+            let shape = f.band_imm(tag, i64::from(SHAPE_MASK));
+            let mut ok = f.icmp_imm(IntCC::NotEqual, shape, 0);
             if min_length > 0 {
-                let fits = f.ins().icmp_imm(
+                let fits = f.icmp_imm(
                     IntCC::UnsignedGreaterThanOrEqual,
                     length,
                     i64::from(min_length),
                 );
-                ok = f.ins().band(ok, fits);
+                ok = f.band(ok, fits);
             }
             self.checked(f, ok, fail, r, pc);
             self.loop_arrays.insert(
@@ -229,7 +218,7 @@ impl Output<'_> {
     // 未解析元素和分段数组仍走完整的运行时检查。
     pub(super) fn exact_array(
         &self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         id: Value,
         rank: u8,
         base: &str,
@@ -245,19 +234,19 @@ impl Output<'_> {
         let done = f.create_block();
         let test = f.create_block();
         let slow = f.create_block();
-        f.ins().brif(id, test, &[], done, &[]);
+        f.brif(id, test, &[], done, &[]);
         f.switch_to_block(test);
         let ptr = self.pointer(f, id, slow);
-        let tag = f.ins().load(I32, MemFlagsData::new(), ptr, 0);
-        let exact = f.ins().icmp_imm(IntCC::Equal, tag, i64::from(expected));
-        f.ins().brif(exact, done, &[], slow, &[]);
+        let tag = f.load(I32, Memory::Plain, ptr, 0);
+        let exact = f.icmp_imm(IntCC::Equal, tag, i64::from(expected));
+        f.brif(exact, done, &[], slow, &[]);
         f.switch_to_block(slow);
         Some(done)
     }
 
     pub(super) fn check_array_type(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &Registers,
         pc: usize,
         id: Value,
@@ -267,31 +256,31 @@ impl Output<'_> {
         let done = f.create_block();
         let non_null = f.create_block();
         let fail = f.create_block();
-        f.ins().brif(id, non_null, &[], done, &[]);
+        f.brif(id, non_null, &[], done, &[]);
         f.switch_to_block(non_null);
         let ptr = self.pointer(f, id, fail);
-        let tag = f.ins().load(I32, MemFlagsData::new(), ptr, 0);
+        let tag = f.load(I32, Memory::Plain, ptr, 0);
         let ok = if atype == 12 {
             reference_array(f, tag)
         } else {
             primitive_array(f, tag, atype)
         };
         self.checked(f, ok, fail, r, pc);
-        f.ins().jump(done, &[]);
+        f.jump(done, &[]);
         f.switch_to_block(done);
     }
 
     // Operation 保持 Arc 存活。机器码嵌入槽的地址，每次读取实际的值。
     pub(super) fn static_field(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         field: crate::jit::runtime::StaticField,
         immutable: bool,
     ) -> Value {
         if immutable {
-            let ptr = f.ins().iconst(I64, field.slot() as i64);
+            let ptr = f.iconst(I64, field.slot() as i64);
             self.operations.push(Arc::new(Operation::Static(field)));
-            return f.ins().atomic_load(I64, MemFlagsData::new(), ptr);
+            return f.atomic_load(I64, ptr);
         }
         let ptr = self.operation(f, Operation::Static(field));
         abi::helper(
@@ -304,26 +293,26 @@ impl Output<'_> {
 
     pub(super) fn checked(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         ok: Value,
         fail: Block,
         r: &Registers,
         pc: usize,
     ) {
         let pass = f.create_block();
-        f.ins().brif(ok, pass, &[], fail, &[]);
+        f.brif(ok, pass, &[], fail, &[]);
         f.switch_to_block(fail);
         f.set_cold_block(fail);
         self.spill(f, r, pc, ResumeKind::Guard);
         f.switch_to_block(pass);
     }
 
-    pub(super) fn pointer(&self, f: &mut FunctionBuilder, id: Value, fail: Block) -> Value {
+    pub(super) fn pointer(&self, f: &mut Function, id: Value, fail: Block) -> Value {
         let offset = self.offset(f, id, fail);
         self.address(f, offset)
     }
 
-    pub(super) fn offset(&self, f: &mut FunctionBuilder, id: Value, fail: Block) -> Value {
+    pub(super) fn offset(&self, f: &mut Function, id: Value, fail: Block) -> Value {
         if self.concurrent_gc {
             let ok = abi::helper(
                 f,
@@ -336,52 +325,67 @@ impl Output<'_> {
             return obj.receiver.offset;
         } else if !self.fresh_arrays.contains_key(&id) {
             // 仅分配成功的 SSA 值已证明是对象起点。参数、堆读取和 GC 后重入仍校验。
-            let flags = MemFlagsData::trusted().with_readonly().with_can_move();
-            let count = f
-                .ins()
-                .load(I64, flags, self.table, offset_of!(Runtime, count) as i32);
-            let wide = f.ins().uextend(I64, id);
-            let valid = f.ins().icmp(IntCC::UnsignedLessThan, wide, count);
+            let count = f.load(
+                I64,
+                Memory::ReadOnly,
+                self.table,
+                offset_of!(Runtime, count) as i32,
+            );
+            let wide = f.uextend(I64, id);
+            let valid = f.icmp(IntCC::UnsignedLessThan, wide, count);
             check(f, valid, fail);
             // 起始位同时检查 null、未分配空间和指向对象内部的伪引用。
             let (ptr, mask) = tlab::start_bit(f, self, id);
-            let bits = f.ins().atomic_load(I64, MemFlagsData::new(), ptr);
-            let live = f.ins().band(bits, mask);
+            let bits = f.atomic_load(I64, ptr);
+            let live = f.band(bits, mask);
             check(f, live, fail);
+            if self.optimized {
+                f.record_reference_check(id, count);
+            }
         }
-        let wide = f.ins().uextend(I64, id);
-        tlab::decode(f, wide)
+        tlab::decode(f, id)
     }
 
-    pub(super) fn address(&self, f: &mut FunctionBuilder, offset: Value) -> Value {
-        let base = f.ins().load(
+    fn heap_base(&self, f: &mut Function) -> Value {
+        f.load(
             I64,
-            MemFlagsData::trusted().with_readonly().with_can_move(),
+            Memory::ReadOnly,
             self.table,
             offset_of!(Runtime, memory) as i32,
-        );
-        f.ins().iadd(base, offset)
+        )
+    }
+
+    // TLAB 的游标已经是堆内字节偏移，不能按压缩引用解码。
+    pub(super) fn tlab_address(&self, f: &mut Function, cursor: Value) -> Value {
+        let base = self.heap_base(f);
+        f.iadd(base, cursor)
+    }
+
+    pub(super) fn address(&self, f: &mut Function, offset: Value) -> Value {
+        let base = self.heap_base(f);
+        let base = f.iadd_imm(base, -8);
+        f.iadd(base, offset)
     }
 
     // new 的类号和偏移已经确定。重入时 SSA 值会重新定义，不传播 GC 前的偏移。
     pub(super) fn new_instance(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &Registers,
         pc: usize,
         class: usize,
     ) -> Reg {
-        let cid = f.ins().iconst(I64, class as i64);
+        let cid = f.iconst(I64, class as i64);
         let reference = abi::helper(
             f,
             crate::jit::runtime::allocate as *const () as usize,
             &[(I64, self.heap), (I64, self.table), (I64, cid)],
             I64,
         );
-        let id = f.ins().ireduce(I32, reference);
+        let id = f.ireduce(I32, reference);
         self.guard(f, id, r, pc);
         let offset = tlab::decode(f, reference);
-        let call = f.func.dfg.value_def(reference).inst().unwrap();
+        let call = f.value_def(reference).inst().unwrap();
         self.fresh.insert(
             id,
             objects::Allocation {
@@ -401,36 +405,36 @@ impl Output<'_> {
     }
 
     // 只内联最近一次普通实例检查通过的情况。类号、版本或形状变化仍查运行时。
-    pub(super) fn type_guard(&mut self, f: &mut FunctionBuilder, id: Value, last: usize) -> Block {
+    pub(super) fn type_guard(&mut self, f: &mut Function, id: Value, last: usize) -> Block {
         let done = f.create_block();
         let slow = f.create_block();
         let nonnull = f.create_block();
         if self.optimize_loop {
             self.loops.null_edges.insert(f.current_block().unwrap(), 1);
         }
-        f.ins().brif(id, nonnull, &[], done, &[]);
+        f.brif(id, nonnull, &[], done, &[]);
         f.switch_to_block(nonnull);
         let ptr = self.pointer(f, id, slow);
-        let (object, class) = object_header(f, ptr);
-        let flags = MemFlagsData::new();
-        let versions = f.ins().load(
+        let tag = f.load(I32, Memory::Plain, ptr, 0);
+        let (object, class) = split_header(f, tag);
+        let versions = f.load(
             I64,
-            flags,
+            Memory::Plain,
             self.table,
             offset_of!(Runtime, definitions) as i32,
         );
-        let version = f.ins().atomic_load(I64, flags, versions);
+        let version = f.atomic_load(I64, versions);
         self.guards.versions.push(version);
-        let high = f.ins().ishl_imm(version, 32);
-        let low = f.ins().ishl_imm(class, 1);
-        let low = f.ins().iadd_imm(low, 3);
-        let low = f.ins().uextend(I64, low);
-        let key = f.ins().bor(high, low);
-        let cell = f.ins().iconst(I64, last as i64);
-        let value = f.ins().atomic_load(I64, flags, cell);
-        let same = f.ins().icmp(IntCC::Equal, key, value);
-        let pass = f.ins().band(object, same);
-        f.ins().brif(pass, done, &[], slow, &[]);
+        let high = f.ishl_imm(version, 32);
+        let low = f.ishl_imm(class, 1);
+        let low = f.iadd_imm(low, 3);
+        let low = f.uextend(I64, low);
+        let key = f.bor(high, low);
+        let cell = f.iconst(I64, last as i64);
+        let value = f.atomic_load(I64, cell);
+        let same = f.icmp(IntCC::Equal, key, value);
+        let pass = f.band(object, same);
+        f.brif(pass, done, &[], slow, &[]);
         f.switch_to_block(slow);
         f.set_cold_block(slow);
         done
@@ -438,7 +442,7 @@ impl Output<'_> {
 
     pub(super) fn receiver(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &Registers,
         pc: usize,
         id: Value,
@@ -452,9 +456,7 @@ impl Output<'_> {
         }
         if let Some((block, this)) = self.last_cast {
             if Some(block) == f.current_block() && this.id == id && this.class == class {
-                let exact = f
-                    .ins()
-                    .icmp_imm(IntCC::NotEqual, this.offset, UNKNOWN_OFFSET);
+                let exact = f.icmp_imm(IntCC::NotEqual, this.offset, UNKNOWN_OFFSET);
                 if let Some(fail) = alternate {
                     check(f, exact, fail);
                 } else {
@@ -467,9 +469,9 @@ impl Output<'_> {
         let fail = alternate.unwrap_or_else(|| f.create_block());
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
-        let raw = f.ins().load(I32, MemFlagsData::new(), ptr, 0);
+        let raw = f.load(I32, Memory::Plain, ptr, 0);
         let expected = i64::from(class) << CLASS_SHIFT;
-        let ok = f.ins().icmp_imm(IntCC::Equal, raw, expected);
+        let ok = f.icmp_imm(IntCC::Equal, raw, expected);
         if alternate.is_some() {
             check(f, ok, fail);
         } else {
@@ -482,9 +484,23 @@ impl Output<'_> {
         }
     }
 
+    // 条件跳转后新建的顺序块只有这一条入边，跳转目标可能还有其它来路。
+    pub(super) fn fallthrough(&mut self, from: Block, next: Block) {
+        if let Some(array) = &mut self.last_array {
+            if array.block == from {
+                array.block = next;
+            }
+        }
+        if let Some(last) = &mut self.last_field {
+            if last.block == from {
+                last.block = next;
+            }
+        }
+    }
+
     fn field_address(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         before: &Registers,
         pc: usize,
         id: Value,
@@ -510,14 +526,12 @@ impl Output<'_> {
                     && self.inherits(this.class, owner)
             })
             .map(|(_, this)| {
-                let ok = f
-                    .ins()
-                    .icmp_imm(IntCC::NotEqual, this.offset, UNKNOWN_OFFSET);
+                let ok = f.icmp_imm(IntCC::NotEqual, this.offset, UNKNOWN_OFFSET);
                 let done = f.create_block();
                 f.append_block_param(done, I64);
                 let other = f.create_block();
                 let ptr = self.address(f, this.offset);
-                f.ins().brif(ok, done, &[ptr.into()], other, &[]);
+                f.brif(ok, done, &[ptr], other, &[]);
                 f.switch_to_block(other);
                 done
             });
@@ -525,16 +539,18 @@ impl Output<'_> {
         let fail = f.create_block();
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
-        let (object, actual) = object_header(f, ptr);
-        self.checked(f, object, fail, before, pc);
-        let same = f.ins().icmp_imm(IntCC::Equal, actual, owner as i64);
-        // 同类直接访问。子类沿用元空间的继承关系检查，保留父类字段的偏移。
+        // 普通对象的低位为零，完整对象头相等就同时证明了形状和类号。
+        let tag = f.load(I32, Memory::Plain, ptr, 0);
+        let same = f.icmp_imm(IntCC::Equal, tag, (owner as i64) << CLASS_SHIFT);
         let ready = f.create_block();
         let other = f.create_block();
-        f.ins().brif(same, ready, &[], other, &[]);
+        f.brif(same, ready, &[], other, &[]);
         f.switch_to_block(other);
+        // 非精确匹配仍须排除数组，再由运行时确认继承关系。
+        let (object, actual) = split_header(f, tag);
+        self.checked(f, object, fail, before, pc);
         self.access(f, before, pc, Operation::Subclass(owner), actual);
-        f.ins().jump(ready, &[]);
+        f.jump(ready, &[]);
         f.switch_to_block(ready);
         let ptr = if let Some(site) = cached {
             let offset = site.remember(f, id, start);
@@ -543,7 +559,7 @@ impl Output<'_> {
             ptr
         };
         let ptr = if let Some(done) = reuse {
-            f.ins().jump(done, &[ptr.into()]);
+            f.jump(done, &[ptr]);
             f.switch_to_block(done);
             f.block_params(done)[0]
         } else {
@@ -562,7 +578,7 @@ impl Output<'_> {
 
     pub(super) fn field(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &mut Registers,
         ins: &Instruction,
         field: Field,
@@ -575,8 +591,8 @@ impl Output<'_> {
                     return None;
                 }
                 let value = bits(f, reg);
-                f.ins().store(MemFlagsData::new(), value, self.slots, 0);
-                let zero = f.ins().iconst(I32, 0);
+                f.store(value, self.slots, 0);
+                let zero = f.iconst(I32, 0);
                 self.access(
                     f,
                     r,
@@ -590,9 +606,7 @@ impl Output<'_> {
             Field::Static { field, immutable } => {
                 let raw = self.static_field(f, field, immutable);
                 if self.optimize_loop && immutable && k != Ref {
-                    self.loops
-                        .final_reads
-                        .insert(f.func.dfg.value_def(raw).inst()?);
+                    self.loops.final_reads.insert(f.value_def(raw).inst()?);
                 }
                 r.stack.push(from_bits(f, raw, k));
                 return Some(());
@@ -652,14 +666,14 @@ impl Output<'_> {
         // 编译时选择屏障，默认 Full GC 仍直接生成原子存取指令。
         if self.concurrent_gc && k == Ref {
             if let Some(v) = value {
-                let bits = f.ins().uextend(I64, v);
-                f.ins().store(MemFlagsData::new(), bits, self.slots, 0);
+                let bits = f.uextend(I64, v);
+                f.store(bits, self.slots, 0);
                 self.access(f, &before, ins.pc, Operation::StoreReference(offset), id);
                 return Some(());
             }
             if referent {
                 self.access(f, &before, ins.pc, Operation::ReadReferent(offset), id);
-                let raw = f.ins().load(I64, MemFlagsData::new(), self.slots, 0);
+                let raw = f.load(I64, Memory::Plain, self.slots, 0);
                 r.stack.push(from_bits(f, raw, Ref));
                 return Some(());
             }
@@ -668,13 +682,13 @@ impl Output<'_> {
         let offset = i32::try_from(position).ok()?;
         if let Some(v) = value {
             let v = if ty == DataType::Boolean {
-                f.ins().band_imm(v, 1)
+                f.band_imm(v, 1)
             } else {
                 v
             };
             store(f, ptr, offset, width, Reg(k, v));
             if self.optimize_loop && ty == DataType::Int && scalar.is_none() {
-                let inst = f.func.layout.last_inst(f.current_block()?)?;
+                let inst = f.last_inst(f.current_block()?)?;
                 self.loops.int_fields.insert(inst, position);
             }
             if let Some(object) = self
@@ -682,16 +696,16 @@ impl Output<'_> {
                 .get_mut(&id)
                 .filter(|_| width.bytes() >= 4 && scalar.is_none())
             {
-                let inst = f.func.layout.last_inst(f.current_block()?)?;
-                object.record(f.func, ptr, position, inst);
+                let inst = f.last_inst(f.current_block()?)?;
+                object.record(f, ptr, position, inst);
             }
             if let Some((same, var)) = scalar {
                 if k == Int && width == I32 {
-                    let store = f.func.layout.last_inst(f.current_block()?)?;
+                    let store = f.last_inst(f.current_block()?)?;
                     self.loops.private.insert(store, same);
                 }
                 let old = f.use_var(var);
-                let next = f.ins().select(same, v, old);
+                let next = f.select(same, v, old);
                 f.def_var(var, next);
             }
         } else {
@@ -700,11 +714,11 @@ impl Output<'_> {
                 let miss = f.create_block();
                 let done = f.create_block();
                 let read = f.append_block_param(done, I32);
-                f.ins().brif(same, done, &[cached.into()], miss, &[]);
+                f.brif(same, done, &[cached], miss, &[]);
                 f.switch_to_block(miss);
                 self.loops.misses.push(miss);
                 let val = load(f, ptr, offset, width);
-                f.ins().jump(done, &[val.into()]);
+                f.jump(done, &[val]);
                 f.switch_to_block(done);
                 read
             } else {
@@ -715,11 +729,11 @@ impl Output<'_> {
                 .get_mut(&id)
                 .filter(|_| width.bytes() >= 4 && scalar.is_none())
             {
-                let inst = f.func.dfg.value_def(raw).inst()?;
-                object.record(f.func, ptr, position, inst);
+                let inst = f.value_def(raw).inst()?;
+                object.record(f, ptr, position, inst);
             }
             if self.optimize_loop && ty == DataType::Int && scalar.is_none() {
-                let inst = f.func.dfg.value_def(raw).inst()?;
+                let inst = f.value_def(raw).inst()?;
                 self.loops.int_fields.insert(inst, position);
             }
             // 例如内部类指向外部对象的 final 字段。每次仍读字段，只复用相同引用的检查。
@@ -727,7 +741,7 @@ impl Output<'_> {
                 self.guards.stable.insert(raw);
             }
             let raw = if ty == DataType::Boolean {
-                f.ins().icmp_imm(IntCC::Equal, raw, 1)
+                f.icmp_imm(IntCC::Equal, raw, 1)
             } else {
                 raw
             };
@@ -744,7 +758,7 @@ impl Output<'_> {
 
     pub(super) fn check_reference_store(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         before: &Registers,
         pc: usize,
         array: Value,
@@ -757,30 +771,30 @@ impl Output<'_> {
         let cache = self.guards.store(f, array, value);
         // 已核对数组类型和下标。null 可写入任何引用数组。
         let non_null = f.create_block();
-        f.ins().brif(value, non_null, &[], ready, &[]);
+        f.brif(value, non_null, &[], ready, &[]);
         f.switch_to_block(non_null);
 
         // newarray/anewarray 的结果类型已知。目标必须恰好多一维，且元素类型完全一致。
         if let Some(&Some(tag)) = self.fresh_arrays.get(&value) {
-            let exact = f.ins().icmp_imm(IntCC::Equal, array_tag, i64::from(tag));
+            let exact = f.icmp_imm(IntCC::Equal, array_tag, i64::from(tag));
             let other = f.create_block();
-            f.ins().brif(exact, ready, &[], other, &[]);
+            f.brif(exact, ready, &[], other, &[]);
             f.switch_to_block(other);
         }
 
-        let shape = f.ins().band_imm(array_tag, i64::from(SHAPE_MASK));
-        let one_dim = f.ins().icmp_imm(IntCC::Equal, shape, 12);
+        let shape = f.band_imm(array_tag, i64::from(SHAPE_MASK));
+        let one_dim = f.icmp_imm(IntCC::Equal, shape, 12);
         check(f, one_dim, slow);
-        let component = f.ins().ushr_imm(array_tag, i64::from(CLASS_SHIFT));
+        let component = f.ushr_imm(array_tag, i64::from(CLASS_SHIFT));
         // 看实际数组的元素类。Object[] 变量也可能指向 String[]。
         if let Some(object) = self
             .classes
             .iter()
             .find(|c| c.class_name == "java/lang/Object")
         {
-            let is_object = f.ins().icmp_imm(IntCC::Equal, component, object.id as i64);
+            let is_object = f.icmp_imm(IntCC::Equal, component, object.id as i64);
             let typed = f.create_block();
-            f.ins().brif(is_object, ready, &[], typed, &[]);
+            f.brif(is_object, ready, &[], typed, &[]);
             f.switch_to_block(typed);
         }
 
@@ -795,36 +809,36 @@ impl Output<'_> {
                 .iter()
                 .find(|c| c.loader == Loader::Bootstrap && c.class_name == "java/lang/String")
             {
-                let same = f.ins().icmp_imm(IntCC::Equal, component, string.id as i64);
+                let same = f.icmp_imm(IntCC::Equal, component, string.id as i64);
                 let other = f.create_block();
-                f.ins().brif(same, ready, &[], other, &[]);
+                f.brif(same, ready, &[], other, &[]);
                 f.switch_to_block(other);
             }
         }
         // 新对象的类号已知，无需再读对象头。其他值仍检查实际对象头。
         let exact = if let Some(obj) = self.fresh.get(&value) {
-            f.ins()
-                .icmp_imm(IntCC::Equal, component, i64::from(obj.receiver.class))
+            f.icmp_imm(IntCC::Equal, component, i64::from(obj.receiver.class))
         } else {
             let ptr = self.pointer(f, value, slow);
-            let (object, actual) = object_header(f, ptr);
-            let same = f.ins().icmp(IntCC::Equal, actual, component);
-            f.ins().band(object, same)
+            let tag = f.load(I32, Memory::Plain, ptr, 0);
+            let (object, actual) = split_header(f, tag);
+            let same = f.icmp(IntCC::Equal, actual, component);
+            f.band(object, same)
         };
-        f.ins().brif(exact, ready, &[], slow, &[]);
+        f.brif(exact, ready, &[], slow, &[]);
 
         f.switch_to_block(slow);
-        let bits = f.ins().uextend(I64, value);
-        f.ins().store(MemFlagsData::new(), bits, self.slots, 0);
+        let bits = f.uextend(I64, value);
+        f.store(bits, self.slots, 0);
         self.access(f, before, pc, Operation::ArrayStore, array);
-        f.ins().jump(ready, &[]);
+        f.jump(ready, &[]);
         f.switch_to_block(ready);
         if let Some((site, key)) = cache {
             // 未解析组件和多维数组继续按运行时的加载器规则检查。
-            let shape = f.ins().band_imm(array_tag, i64::from(SHAPE_MASK));
-            let resolved = f.ins().icmp_imm(IntCC::Equal, shape, 12);
-            let zero = f.ins().iconst(I32, 0);
-            let valid = f.ins().select(resolved, array, zero);
+            let shape = f.band_imm(array_tag, i64::from(SHAPE_MASK));
+            let resolved = f.icmp_imm(IntCC::Equal, shape, 12);
+            let zero = f.iconst(I32, 0);
+            let valid = f.select(resolved, array, zero);
             site.remember(f, valid, key);
         }
     }
@@ -833,7 +847,7 @@ impl Output<'_> {
     // 仍检查当前下标。普通入口、OSR 和 GC 后恢复都会重新初始化 guards。
     pub(super) fn guarded_array(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &Registers,
         pc: usize,
         id: Value,
@@ -849,38 +863,37 @@ impl Output<'_> {
         let fail = f.create_block();
         let start = self.offset(f, id, fail);
         let ptr = self.address(f, start);
-        let tag = f.ins().load(I32, MemFlagsData::new(), ptr, 0);
+        let tag = f.load(I32, Memory::Plain, ptr, 0);
         let valid =
             match kind {
                 ArrayAccess::Primitive(8) => {
                     let bytes = primitive_array(f, tag, 8);
                     let bools = primitive_array(f, tag, 4);
-                    f.ins().bor(bytes, bools)
+                    f.bor(bytes, bools)
                 }
                 ArrayAccess::Primitive(atype) => primitive_array(f, tag, atype),
                 ArrayAccess::Reference => reference_array(f, tag),
                 ArrayAccess::StringStore(class) => {
                     let array_tag = |class: usize| ((class as i64) << CLASS_SHIFT) | 12;
-                    let typed = f.ins().icmp_imm(IntCC::Equal, tag, array_tag(class));
+                    let typed = f.icmp_imm(IntCC::Equal, tag, array_tag(class));
                     if let Some(object) = self.classes.iter().find(|c| {
                         c.loader == Loader::Bootstrap && c.class_name == "java/lang/Object"
                     }) {
-                        let objects = f.ins().icmp_imm(IntCC::Equal, tag, array_tag(object.id));
-                        f.ins().bor(typed, objects)
+                        let objects = f.icmp_imm(IntCC::Equal, tag, array_tag(object.id));
+                        f.bor(typed, objects)
                     } else {
                         typed
                     }
                 }
             };
         self.checked(f, valid, fail, r, pc);
-        let len = f.ins().load(I32, MemFlagsData::new(), ptr, 4);
+        let len = f.load(I32, Memory::Plain, ptr, 4);
         if let Some(site) = site {
             // 仅缓存长度。地址从压缩引用恢复，不截断 4 GiB 以上的偏移。
-            let length = f.ins().uextend(I64, len);
+            let length = f.uextend(I64, len);
             let data = site.remember(f, id, length);
-            let len = f.ins().ireduce(I32, data);
-            let wide = f.ins().uextend(I64, id);
-            let start = tlab::decode(f, wide);
+            let len = f.ireduce(I32, data);
+            let start = tlab::decode(f, id);
             Some((start, len))
         } else {
             Some((start, len))
@@ -889,7 +902,7 @@ impl Output<'_> {
 
     pub(super) fn string_element(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &Registers,
         pc: usize,
         id: Value,
@@ -898,17 +911,17 @@ impl Output<'_> {
     ) -> Option<Value> {
         let (start, len) = self.guarded_array(f, r, pc, id, ArrayAccess::StringStore(string))?;
         let ptr = self.address(f, start);
-        let ok = f.ins().icmp(IntCC::UnsignedLessThan, index, len);
+        let ok = f.icmp(IntCC::UnsignedLessThan, index, len);
         self.guard(f, ok, r, pc);
-        let index = f.ins().uextend(I64, index);
-        let pos = f.ins().ishl_imm(index, 2);
-        let base = f.ins().iadd_imm(ptr, 8);
-        Some(f.ins().iadd(base, pos))
+        let index = f.uextend(I64, index);
+        let pos = f.ishl_imm(index, 2);
+        let base = f.iadd_imm(ptr, 8);
+        Some(f.iadd(base, pos))
     }
 
     pub(super) fn array(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &mut Registers,
         ins: &Instruction,
     ) -> Option<()> {
@@ -929,7 +942,7 @@ impl Output<'_> {
     // 合并多条字节码时，数组检查失败必须恢复整个片段执行前的状态。
     pub(super) fn array_at(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &mut Registers,
         opcode: u8,
         pc: usize,
@@ -961,16 +974,22 @@ impl Output<'_> {
             let fail = f.create_block();
             let ptr = self.pointer(f, id, fail);
             let (tag, len) = array_header(f, ptr);
-            let shape = f.ins().band_imm(tag, i64::from(SHAPE_MASK));
-            let array = f.ins().icmp_imm(IntCC::NotEqual, shape, 0);
+            let shape = f.band_imm(tag, i64::from(SHAPE_MASK));
+            let array = f.icmp_imm(IntCC::NotEqual, shape, 0);
             self.checked(f, array, fail, before, pc);
             r.stack.push(Reg(Int, len));
             return Some(());
         };
         let block = f.current_block()?;
-        let cached = self
-            .last_array
-            .filter(|a| a.block == block && a.id == id && a.index == index && a.op == op);
+        // bastore 写 0 或 1 时，byte[] 和 boolean[] 的结果相同。
+        let normalize = op == 0x33 && value.is_some_and(|v| !matches!(f.constant(v), Some(0 | 1)));
+        let cached = self.last_array.filter(|a| {
+            a.block == block
+                && a.id == id
+                && a.index == index
+                && a.op == op
+                && (!normalize || a.boolean.is_some())
+        });
         let access = if k == Ref {
             ArrayAccess::Reference
         } else {
@@ -983,16 +1002,16 @@ impl Output<'_> {
             .then(|| self.guarded_array(f, before, pc, id, access))
             .flatten()
         {
-            let valid = f.ins().icmp(IntCC::UnsignedLessThan, index, len);
+            let valid = f.icmp(IntCC::UnsignedLessThan, index, len);
             self.guard(f, valid, before, pc);
             // 引用写入仍须检查实际元素类型，bastore 需区分 byte 和 boolean。
-            let tag = if k == Ref || op == 0x33 {
+            let tag = if k == Ref || normalize {
                 let ptr = self.address(f, start);
-                f.ins().load(I32, MemFlagsData::new(), ptr, 0)
+                f.load(I32, Memory::Plain, ptr, 0)
             } else {
-                f.ins().iconst(I32, i64::from(atype))
+                f.iconst(I32, i64::from(atype))
             };
-            let boolean = (op == 0x33).then(|| primitive_array(f, tag, 4));
+            let boolean = normalize.then(|| primitive_array(f, tag, 4));
             let array = ArrayCheck {
                 block: f.current_block()?,
                 id,
@@ -1021,7 +1040,7 @@ impl Output<'_> {
                 let mut same = primitive_array(f, tag, atype);
                 if op == 0x33 {
                     let b = primitive_array(f, tag, 4);
-                    same = f.ins().bor(same, b);
+                    same = f.bor(same, b);
                     boolean = Some(b);
                 }
                 same
@@ -1030,8 +1049,8 @@ impl Output<'_> {
                 valid
             } else {
                 // 无符号比较同时拦住负下标。
-                let inside = f.ins().icmp(IntCC::UnsignedLessThan, index, len);
-                f.ins().band(inside, valid)
+                let inside = f.icmp(IntCC::UnsignedLessThan, index, len);
+                f.band(inside, valid)
             };
             self.checked(f, ok, fail, before, pc);
             let array = ArrayCheck {
@@ -1050,23 +1069,23 @@ impl Output<'_> {
             self.scalars.publish(f, value);
             self.check_reference_store(f, before, pc, array.id, array.tag, value);
             if self.concurrent_gc {
-                let v = f.ins().uextend(I64, value);
-                let i = f.ins().uextend(I64, index);
-                f.ins().store(MemFlagsData::new(), v, self.slots, 0);
-                f.ins().store(MemFlagsData::new(), i, self.slots, 8);
+                let v = f.uextend(I64, value);
+                let i = f.uextend(I64, index);
+                f.store(v, self.slots, 0);
+                f.store(i, self.slots, 8);
                 self.access(f, before, pc, Operation::StoreArrayReference, id);
                 return Some(());
             }
         }
         let header = ARRAY_HEADER_SIZE;
         let ptr = self.address(f, array.start);
-        let index = f.ins().uextend(I64, index);
-        let delta = f.ins().imul_imm(index, ty.bytes() as i64);
-        let ptr = f.ins().iadd(ptr, delta);
+        let index = f.uextend(I64, index);
+        let delta = f.imul_imm(index, ty.bytes() as i64);
+        let ptr = f.iadd(ptr, delta);
         if let Some(mut v) = value {
-            if let Some(b) = array.boolean {
-                let bit = f.ins().band_imm(v, 1);
-                v = f.ins().select(b, bit, v);
+            if let Some(b) = array.boolean.filter(|_| normalize) {
+                let bit = f.band_imm(v, 1);
+                v = f.select(b, bit, v);
             }
             store(f, ptr, header as i32, ty, Reg(k, v));
         } else {

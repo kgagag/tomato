@@ -76,7 +76,7 @@ A 需要维护布局标记和两处窄原子视图。B 的普通写增加了读�
 `final int[] data` 的引用赋值后，构造器可能继续写入 `data[0]`。冻结的时间点因此要覆盖构造器退出。只要对象没有提前逸出，即使通过普通引用看到它，也应看到完整的 `final` 值以及冻结前经该引用写入的内容。构造结束后继续修改数组仍需同步。[JLS 17.5](https://docs.oracle.com/javase/specs/jls/se8/html/jls-17.html#jls-17.5)
 
 - [正常返回](../src/interpreter/instructions/opcode_return.rs)和[异常出栈](../src/exception.rs)执行同一个 Release 屏障。异常在本构造器内被捕获时，等到真正离开方法才冻结。
-- [JIT](../src/jit/compiler.rs)在声明实例 `final` 字段的构造器返回处生成屏障，包含内联和机器码之间直接调用的情况。循环优化不能跨过屏障、调用或 `volatile` 访问复用旧值。Cranelift 的原子读写采用顺序一致的内存序。
+- [JIT](../src/jit/compiler.rs)在声明实例 `final` 字段的构造器返回处生成屏障，包含内联和机器码之间直接调用的情况。循环优化不能跨过屏障、调用或 `volatile` 访问复用旧值。[ARM64 后端](../src/jit/arm64/asm.rs)用 `LDAR` 和 `STLR` 读写原子槽，用 `LDAXR` 和 `STLXR` 实现 CAS，显式屏障生成 `DMB ISH`。
 - [Unsafe](../src/native/native_unsafe.rs)按偏移找到实际声明的字段。反射和 Unsafe 在构造后成功改写实例 `final` 字段时再次冻结。引用读写保留 GC 屏障。`System.in`、`out`、`err` 从静态槽读取当前值，允许通过标准方法替换。
 
 ### 构造器和自动终结

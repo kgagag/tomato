@@ -127,6 +127,45 @@ public class MemoryModelProbe {
         System.out.println("tomato/test/InheritedVolatile passed");
     }
 
+    // The inner loop may reuse the array and bias, but a new publication replaces both.
+    static class Batch {
+        int[] values;
+        int bias;
+        volatile int ready, ack;
+
+        int sum() {
+            int s = 0;
+            for (int i = 0; i < values.length; i++) s += values[i] + bias;
+            return s;
+        }
+    }
+
+    static void publishedLoop() throws Exception {
+        final Batch batch = new Batch();
+        Thread writer = new Thread() {
+            public void run() {
+                for (int n = 1; n <= 128; n++) {
+                    while (batch.ack != n - 1) Thread.yield();
+                    batch.values = new int[256 + (n & 1)];
+                    batch.values[0] = n;
+                    batch.bias = n;
+                    batch.ready = n;
+                }
+            }
+        };
+        writer.start();
+        int total = 0, expected = 0;
+        for (int n = 1; n <= 128; n++) {
+            while (batch.ready != n) Thread.yield();
+            total += batch.sum();
+            batch.ack = n;
+            expected += n * (257 + (n & 1));
+        }
+        writer.join();
+        check(total == expected);
+        System.out.println("tomato/test/PublishedLoop passed");
+    }
+
     static class Snapshot {
         final int number;
         final long inverse;
@@ -227,6 +266,7 @@ public class MemoryModelProbe {
     public static void main(String[] args) throws Exception {
         publication();
         inheritedVolatile();
+        publishedLoop();
         storeBuffering();
         finalFields();
         monitors();

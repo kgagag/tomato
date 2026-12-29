@@ -2,7 +2,6 @@
 //! 在对象逃逸之前，读取相同对象的字段可以直接用寄存器。
 use super::*;
 use crate::classfile::class::FieldAccessFlag as Flag;
-use cranelift_frontend::Variable;
 
 #[derive(Default)]
 pub(super) struct Scalars {
@@ -13,7 +12,7 @@ pub(super) struct Scalars {
 }
 
 impl Scalars {
-    pub fn start(&mut self, f: &mut FunctionBuilder, class: &Class, id: Value) {
+    pub fn start(&mut self, f: &mut Function, class: &Class, id: Value) {
         // 限制寄存器数量。只处理本类直接声明的 int 和引用，不跨继承层次推断别名。
         if self.closed
             || self.active.is_some()
@@ -41,28 +40,28 @@ impl Scalars {
     }
 
     // 每个机器码入口都从未跟踪状态开始，只有执行了 new 才启用。新对象的字段初值为零。
-    pub fn initialize(&self, f: &mut FunctionBuilder) {
+    pub fn initialize(&self, f: &mut Function) {
         self.forget(f);
         for &(_, var) in &self.fields {
-            let zero = f.ins().iconst(I32, 0);
+            let zero = f.iconst(I32, 0);
             f.def_var(var, zero);
         }
     }
 
-    pub fn forget(&self, f: &mut FunctionBuilder) {
+    pub fn forget(&self, f: &mut Function) {
         if let Some((_, key)) = self.active {
-            let zero = f.ins().iconst(I32, 0);
+            let zero = f.iconst(I32, 0);
             f.def_var(key, zero);
         }
     }
 
     // 存入其他对象或数组时，只有被存进去的引用恰好是这个对象才会使跟踪失效。
-    pub fn publish(&self, f: &mut FunctionBuilder, value: Value) {
+    pub fn publish(&self, f: &mut Function, value: Value) {
         if let Some((_, key)) = self.active {
             let id = f.use_var(key);
-            let same = f.ins().icmp(IntCC::Equal, id, value);
-            let zero = f.ins().iconst(I32, 0);
-            let next = f.ins().select(same, zero, id);
+            let same = f.icmp(IntCC::Equal, id, value);
+            let zero = f.iconst(I32, 0);
+            let next = f.select(same, zero, id);
             f.def_var(key, next);
         }
     }
@@ -70,7 +69,7 @@ impl Scalars {
     // 调用方已经做过非空和类型检查，同一类的其他实例仍须从堆读。
     pub fn field(
         &self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         owner: usize,
         id: Value,
         offset: u32,
@@ -81,6 +80,6 @@ impl Scalars {
         }
         let &(_, var) = self.fields.iter().find(|(off, _)| *off == offset)?;
         let tracked = f.use_var(key);
-        Some((f.ins().icmp(IntCC::Equal, tracked, id), var))
+        Some((f.icmp(IntCC::Equal, tracked, id), var))
     }
 }

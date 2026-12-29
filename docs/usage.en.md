@@ -99,7 +99,7 @@ Choose one mode and place the VM options before the main class or `-jar`.
 | `-Xjit-startup` | Reduce initial compilation cost and keep using baseline code | 1,000 | 4,096 |
 | `-Xjit-tiered` | Compile baseline code first, then optimize entries that stay hot | 320 | 4,096 |
 
-[The compiler](../src/jit/compiler.rs) maps Java operand stack values to virtual registers. Cranelift generates machine code. A long loop can switch to compiled code mid-execution even if its method runs only once. This is called on-stack replacement (OSR). In [tiered mode](jit.md#分层编译), Java threads translate bytecode and a background thread generates and publishes machine code. Threads can share compiled entries.
+[The compiler](../src/jit/compiler.rs) maps Java operand stack values to virtual registers. The [ARM64 backend](../src/jit/arm64/mod.rs) allocates registers and emits machine code. A long loop can switch to compiled code mid-execution even if its method runs only once. This is called on-stack replacement (OSR). In [tiered mode](jit.md#分层编译), Java threads translate bytecode and a background thread generates and publishes machine code. Threads can share compiled entries.
 
 Use `-Xjit-threshold=1000` and `-Xjit-cache-entries=2048` to adjust the threshold and cache capacity. CLOCK gives recently reused entries a second chance when the cache fills. `-Xjit-stats` reports compilation and fallbacks at shutdown. `-Xjit-stats=500000` prints [cumulative statistics](jit.md#怎样看-jit-统计) every 500,000 entries into compiled code.
 
@@ -121,7 +121,7 @@ return hash;
 
 This optimization uses instructions and data dependencies to select a path. It skips methods that access `volatile` instance or static fields. The chosen path must be free of external calls, synchronization and shared writes.
 
-The JIT targets 64-bit AArch64 and x86-64. Local tests ran on macOS arm64. It supports [field and array access](../src/jit/compiler/heap.rs), selected [recursive calls](../src/jit/compiler/recursion.rs), hot loops during class initialization, normal paths through methods with exception handlers, and synchronized instance methods. The interpreter handles contended monitor acquisition, static synchronized methods and exception dispatch. See the [implementation notes](jit.md) in Chinese.
+The JIT targets little-endian ARM64 on macOS and Linux. Local tests ran on macOS arm64. Other targets reject explicit JIT requests. Use the default interpreter or pass `-Xint`. It supports [field and array access](../src/jit/compiler/heap.rs), selected [recursive calls](../src/jit/compiler/recursion.rs), hot loops during class initialization, normal paths through methods with exception handlers, and synchronized instance methods. The interpreter handles contended monitor acquisition, static synchronized methods and exception dispatch. See the [implementation notes](jit.md) in Chinese.
 
 ## Building without Maven
 

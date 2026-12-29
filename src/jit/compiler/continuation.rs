@@ -1,7 +1,7 @@
 //! 调用点有两条正常返回路径。直接调用沿用 SSA 值，解释执行后从 Java 帧重新载入。
 use super::*;
 use crate::jit::{continuation::Point, runtime::Runtime};
-use cranelift_frontend::Switch;
+
 use std::mem::offset_of;
 
 #[derive(Default)]
@@ -42,7 +42,7 @@ fn result_types(class: &Class, ins: &Instruction, before: &Registers) -> Option<
 impl Output<'_> {
     pub(super) fn after_instruction(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         class: &Class,
         ins: &Instruction,
         r: &mut Registers,
@@ -68,7 +68,7 @@ impl Output<'_> {
     // 正常进入和暂停恢复先汇合，再读取数组头。普通回跳跳过这里。
     pub(super) fn loop_entry(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &mut Registers,
         live: liveness::Live,
     ) -> Option<u32> {
@@ -80,7 +80,7 @@ impl Output<'_> {
     // 调用返回与 GC 恢复共用入口分派。入口只接收 Java 值，不携带回收前的堆地址。
     fn reload(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &mut Registers,
         kinds: Vec<Kind>,
         direct: bool,
@@ -92,30 +92,30 @@ impl Output<'_> {
             if !r.all().map(|v| v.0).eq(kinds.iter().copied()) {
                 return None;
             }
-            let mut args = vec![BlockArg::Value(r.fuel)];
+            let mut args = vec![r.fuel];
             args.extend(
                 r.all()
                     .filter(|v| !matches!(v.0, Empty | Tail))
-                    .map(|v| BlockArg::Value(v.1)),
+                    .map(|v| v.1),
             );
-            f.ins().jump(join, &args);
+            f.jump(join, &args);
         }
 
         f.switch_to_block(entry);
         f.set_cold_block(entry);
-        let budget = f.ins().iconst(I32, super::super::LOOP_BUDGET);
-        let mut args = vec![BlockArg::Value(budget)];
+        let budget = f.iconst(I32, super::super::LOOP_BUDGET);
+        let mut args = vec![budget];
         let fuel = f.append_block_param(join, I32);
         let mut regs = Vec::with_capacity(kinds.len());
         for (i, k) in kinds.into_iter().enumerate() {
             if matches!(k, Empty | Tail) {
                 regs.push(Reg(k, fuel));
             } else {
-                args.push(BlockArg::Value(read(f, self.slots, i, k).1));
+                args.push(read(f, self.slots, i, k).1);
                 regs.push(Reg(k, f.append_block_param(join, k.ty())));
             }
         }
-        f.ins().jump(join, &args);
+        f.jump(join, &args);
         f.switch_to_block(join);
         // 原局部变量和返回值的声明类型在解释器返回后仍成立，堆地址必须重新计算。
         if direct && self.optimized {
@@ -136,7 +136,7 @@ impl Output<'_> {
     // 热路径只递减计数。没有暂停或升级请求时在机器码中重置计数，不写回 Java 帧。
     pub(super) fn loop_poll(
         &mut self,
-        f: &mut FunctionBuilder,
+        f: &mut Function,
         r: &mut Registers,
         ins: &Instruction,
         loop_entry: Option<u32>,
@@ -150,21 +150,20 @@ impl Output<'_> {
         } else {
             None
         };
-        let left = f.ins().iadd_imm(r.fuel, -1);
-        let fast = f.ins().icmp_imm(IntCC::NotEqual, left, 0);
+        let left = f.iadd_imm(r.fuel, -1);
+        let fast = f.icmp_imm(IntCC::NotEqual, left, 0);
         let fuel = if header.is_some() {
-            f.ins().brif(fast, pass, &[], check, &[]);
+            f.brif(fast, pass, &[], check, &[]);
             left
         } else {
             let fuel = f.append_block_param(pass, I32);
-            f.ins()
-                .brif(fast, pass, &[BlockArg::Value(left)], check, &[]);
+            f.brif(fast, pass, &[left], check, &[]);
             fuel
         };
         f.switch_to_block(check);
         f.set_cold_block(check);
         // 直接调用的优化版不参与上层调用者的升级计数。
-        let optimized = f.ins().iconst(I32, i64::from(self.optimized));
+        let optimized = f.iconst(I32, i64::from(self.optimized));
         let stop = abi::helper(
             f,
             crate::jit::runtime::poll as *const () as usize,
@@ -173,21 +172,21 @@ impl Output<'_> {
         );
         // 单独标冷，避免后端把重置预算的跳转放进每一轮的正常路径。
         let again = f.create_block();
-        f.ins().brif(stop, spill, &[], again, &[]);
+        f.brif(stop, spill, &[], again, &[]);
         f.switch_to_block(again);
         f.set_cold_block(again);
-        let budget = f.ins().iconst(I32, crate::jit::LOOP_BUDGET);
+        let budget = f.iconst(I32, crate::jit::LOOP_BUDGET);
         // goto 的两条慢路径都直接回循环头，常规回跳不搬运任何额外的寄存器。
         if let Some((head, params)) = &header {
-            let mut args = vec![BlockArg::Value(budget)];
+            let mut args = vec![budget];
             for (k, v) in params.all().zip(r.all()) {
                 if !matches!(k.0, Empty | Tail) {
-                    args.push(BlockArg::Value(v.1));
+                    args.push(v.1);
                 }
             }
-            f.ins().jump(*head, &args);
+            f.jump(*head, &args);
         } else {
-            f.ins().jump(pass, &[BlockArg::Value(budget)]);
+            f.jump(pass, &[budget]);
         }
 
         // OSR 和有准备块的循环已有恢复入口。内联帧仍由解释器逐层恢复。
@@ -207,15 +206,13 @@ impl Output<'_> {
             self.returns.entries.push(block);
             f.switch_to_block(block);
             f.set_cold_block(block);
-            let mut args = vec![BlockArg::Value(
-                f.ins().iconst(I32, crate::jit::LOOP_BUDGET),
-            )];
+            let mut args = vec![f.iconst(I32, crate::jit::LOOP_BUDGET)];
             for (i, &Reg(k, _)) in params.all().enumerate() {
                 if !matches!(k, Empty | Tail) {
-                    args.push(BlockArg::Value(read(f, self.slots, i, k).1));
+                    args.push(read(f, self.slots, i, k).1);
                 }
             }
-            f.ins().jump(*head, &args);
+            f.jump(*head, &args);
         }
         f.switch_to_block(pass);
         r.fuel = fuel;
@@ -228,20 +225,22 @@ impl Output<'_> {
     }
 }
 impl Returns {
-    pub fn dispatch(&self, f: &mut FunctionBuilder, start: Block, table: Value) {
+    pub fn dispatch(&self, f: &mut Function, start: Block, table: Value) {
         if self.entries.is_empty() {
-            f.ins().jump(start, &[]);
+            f.jump(start, &[]);
             return;
         }
         let offset = offset_of!(Runtime, resume) as i32;
-        let key = f.ins().load(I32, MemFlagsData::new(), table, offset);
+        let key = f.load(I32, Memory::Plain, table, offset);
         // 子调用共用 Runtime。清零后其他方法总是从普通入口开始。
-        let zero = f.ins().iconst(I32, 0);
-        f.ins().store(MemFlagsData::new(), zero, table, offset);
-        let mut switch = Switch::new();
+        let zero = f.iconst(I32, 0);
+        f.store(zero, table, offset);
         for (i, &block) in self.entries.iter().enumerate() {
-            switch.set_entry(i as u128 + 1, block)
+            let next = f.create_block();
+            let hit = f.icmp_imm(IntCC::Equal, key, i as i64 + 1);
+            f.brif(hit, block, &[], next, &[]);
+            f.switch_to_block(next);
         }
-        switch.emit(f, key, start);
+        f.jump(start, &[]);
     }
 }

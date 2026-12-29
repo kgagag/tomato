@@ -1,0 +1,27 @@
+
+    private static void measure_@METHOD@() {
+        @CLASS@ input = new @CLASS@(seed);
+        @PREPARE@
+        long expected = input.@METHOD@();
+        if (samples == 0) {
+            System.out.println("CHECK @METHOD@ " + expected);
+            return;
+        }
+        for (int sample = -1; sample < samples; sample++) {
+            long limit = sample < 0 ? warmup : duration;
+            int count = 0;
+            long elapsed;
+            long start = System.nanoTime();
+            do {
+                long value = input.@METHOD@();
+                sink = value;
+                if (value != expected) {
+                    System.out.println("WRONG @METHOD@ " + value + " " + expected);
+                    return;
+                }
+                count++;
+                elapsed = System.nanoTime() - start;
+            } while (elapsed < limit);
+            System.out.println("RESULT @METHOD@ " + sample + " " + elapsed + " " + count + " " + expected);
+        }
+    }

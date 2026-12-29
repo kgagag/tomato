@@ -1,6 +1,6 @@
 //! 解释器和机器码通过临时槽交换栈值。引用始终是 Tomato 对象编号，不保存堆地址。
+use super::ir::{Type, Type::*};
 use crate::common::value::StackFrameValue as Java;
-use cranelift_codegen::ir::{types::*, Type};
 
 pub(super) const SLOTS: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

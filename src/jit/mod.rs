@@ -1,8 +1,10 @@
 //! 方法级 JIT。执行上下文和计数属于当前线程，已发布的机器码可由多个线程复用。
+mod arm64;
 mod calls;
 mod compiler;
 mod concat;
 mod continuation;
+mod ir;
 pub(crate) use continuation::ReturnAddress;
 mod decode;
 pub(crate) mod profile;
@@ -106,7 +108,7 @@ enum Exit {
 struct Compiled {
     reported: std::sync::atomic::AtomicBool,
     resumed: std::sync::atomic::AtomicBool,
-    _memory: compiler::CodeMemory,
+    _memory: arm64::CodeMemory,
     entry: Entry,
     typed: Option<usize>,
     lock_receiver: bool,
@@ -369,12 +371,7 @@ impl Metaspace {
                     .ok_or_else(|| format!("Invalid JIT threshold: {n}"))?;
             }
         }
-        if !cfg!(all(
-            target_pointer_width = "64",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        )) {
-            return Err("JIT requires AArch64 or x86-64".into());
-        }
+        let backend = compiler::Backend::new(startup, tiered)?;
         if tiered {
             self.shared
                 .code
@@ -402,7 +399,7 @@ impl Metaspace {
             verbose: options.iter().any(|s| s == "-verbose:jit"),
             methods: Vec::new(),
             loops: HashMap::new(),
-            backend: compiler::Backend::new(startup, tiered)?,
+            backend,
             slots: [0; SLOTS + 1],
         }));
         if tiered || !startup {
@@ -905,7 +902,8 @@ fn enter(
 #[cfg(all(
     test,
     target_pointer_width = "64",
-    any(target_arch = "aarch64", target_arch = "x86_64")
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux")
 ))]
 mod tests {
     use super::*;

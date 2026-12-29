@@ -2,97 +2,83 @@
 use super::*;
 use crate::runtime::heap::CLASS_SHIFT;
 
-fn text(
-    f: &mut FunctionBuilder,
-    out: &Output,
-    plan: &Plan,
-    id: Value,
-    slow: Block,
-) -> (Value, Value) {
+fn text(f: &mut Function, out: &Output, plan: &Plan, id: Value, slow: Block) -> (Value, Value) {
     let ptr = out.pointer(f, id, slow);
-    let tag = f.ins().load(I32, MemFlagsData::new(), ptr, 0);
-    let ok = f
-        .ins()
-        .icmp_imm(IntCC::Equal, tag, (plan.string << CLASS_SHIFT) as i64);
+    let tag = f.load(I32, Memory::Plain, ptr, 0);
+    let ok = f.icmp_imm(IntCC::Equal, tag, (plan.string << CLASS_SHIFT) as i64);
     heap::check(f, ok, slow);
     let array = heap::load(f, ptr, 4 + plan.value as i32, I32);
     let ptr = out.pointer(f, array, slow);
-    let tag = f.ins().load(I32, MemFlagsData::new(), ptr, 0);
-    let ok = f.ins().icmp_imm(IntCC::Equal, tag, 5);
+    let tag = f.load(I32, Memory::Plain, ptr, 0);
+    let ok = f.icmp_imm(IntCC::Equal, tag, 5);
     heap::check(f, ok, slow);
-    let len = f.ins().load(I32, MemFlagsData::new(), ptr, 4);
-    (f.ins().iadd_imm(ptr, 8), f.ins().uextend(I64, len))
+    let len = f.load(I32, Memory::Plain, ptr, 4);
+    (f.iadd_imm(ptr, 8), f.uextend(I64, len))
 }
 
 // 数组按八字节对齐。每轮读取八个码元，尾段按四个码元读取（含填充），在
 // 写入分隔符、后缀以及 String 头之前完成。后缀最多多写六字节，
 // 这也是要求 String.value 紧跟对象头并且最后再写它的原因。
-fn copy(f: &mut FunctionBuilder, src: Value, dst: Value, len: Value) {
+fn copy(f: &mut Function, src: Value, dst: Value, len: Value) {
     let head = f.create_block();
     let tail = f.create_block();
     let last = f.create_block();
     let next = f.create_block();
     f.append_block_param(head, I64);
     f.append_block_param(tail, I64);
-    let bytes = f.ins().ishl_imm(len, 1);
-    let zero = f.ins().iconst(I64, 0);
-    let pairs = f.ins().iadd_imm(bytes, 6);
-    let end = f.ins().band_imm(pairs, -16);
-    f.ins()
-        .brif(end, head, &[zero.into()], tail, &[zero.into()]);
+    let bytes = f.ishl_imm(len, 1);
+    let zero = f.iconst(I64, 0);
+    let pairs = f.iadd_imm(bytes, 6);
+    let end = f.band_imm(pairs, -16);
+    f.brif(end, head, &[zero], tail, &[zero]);
     f.switch_to_block(head);
     let offset = f.block_params(head)[0];
-    let source = f.ins().iadd(src, offset);
-    let target = f.ins().iadd(dst, offset);
+    let source = f.iadd(src, offset);
+    let target = f.iadd(dst, offset);
     for i in [0, 4, 8, 12] {
-        let v = f
-            .ins()
-            .load(I32, MemFlagsData::new().with_aligned(), source, i);
-        f.ins().store(MemFlagsData::new(), v, target, i);
+        let v = f.load(I32, Memory::Plain, source, i);
+        f.store(v, target, i);
     }
-    let n = f.ins().iadd_imm(offset, 16);
-    let more = f.ins().icmp(IntCC::UnsignedLessThan, n, end);
-    f.ins().brif(more, head, &[n.into()], tail, &[n.into()]);
+    let n = f.iadd_imm(offset, 16);
+    let more = f.icmp(IntCC::UnsignedLessThan, n, end);
+    f.brif(more, head, &[n], tail, &[n]);
     f.switch_to_block(tail);
     let pos = f.block_params(tail)[0];
-    let more = f.ins().icmp(IntCC::UnsignedLessThan, pos, bytes);
-    f.ins().brif(more, last, &[], next, &[]);
+    let more = f.icmp(IntCC::UnsignedLessThan, pos, bytes);
+    f.brif(more, last, &[], next, &[]);
     f.switch_to_block(last);
-    let source = f.ins().iadd(src, pos);
-    let target = f.ins().iadd(dst, pos);
+    let source = f.iadd(src, pos);
+    let target = f.iadd(dst, pos);
     for i in [0, 4] {
-        let v = f
-            .ins()
-            .load(I32, MemFlagsData::new().with_aligned(), source, i);
-        f.ins().store(MemFlagsData::new(), v, target, i);
+        let v = f.load(I32, Memory::Plain, source, i);
+        f.store(v, target, i);
     }
-    f.ins().jump(next, &[]);
+    f.jump(next, &[]);
     f.switch_to_block(next);
 }
 
 // 从末尾向前填十进制数字。正数覆盖开头的负号，负数保留它。
 // 对绝对值使用无符号除法，Integer.MIN_VALUE 同样可表示。
-fn write_decimal(f: &mut FunctionBuilder, dst: Value, end: Value, v: Value) {
+fn write_decimal(f: &mut Function, dst: Value, end: Value, v: Value) {
     let head = f.create_block();
     let done = f.create_block();
     f.append_block_param(head, I32);
     f.append_block_param(head, I64);
-    let minus = f.ins().iconst(I32, i64::from(b'-'));
-    f.ins().istore16(MemFlagsData::new(), minus, dst, 0);
-    let magnitude = f.ins().iabs(v);
-    f.ins().jump(head, &[magnitude.into(), end.into()]);
+    let minus = f.iconst(I32, i64::from(b'-'));
+    f.istore16(minus, dst, 0);
+    let magnitude = f.iabs(v);
+    f.jump(head, &[magnitude, end]);
     f.switch_to_block(head);
     let value = f.block_params(head)[0];
     let pos = f.block_params(head)[1];
-    let prev = f.ins().iadd_imm(pos, -2);
-    let ten = f.ins().iconst(I32, 10);
-    let rest = f.ins().udiv(value, ten);
-    let base = f.ins().imul_imm(rest, 10);
-    let digit = f.ins().isub(value, base);
-    let unit = f.ins().iadd_imm(digit, i64::from(b'0'));
-    f.ins().istore16(MemFlagsData::new(), unit, prev, 0);
-    f.ins()
-        .brif(rest, head, &[rest.into(), prev.into()], done, &[]);
+    let prev = f.iadd_imm(pos, -2);
+    let ten = f.iconst(I32, 10);
+    let rest = f.udiv(value, ten);
+    let base = f.imul_imm(rest, 10);
+    let digit = f.isub(value, base);
+    let unit = f.iadd_imm(digit, i64::from(b'0'));
+    f.istore16(unit, prev, 0);
+    f.brif(rest, head, &[rest, prev], done, &[]);
     f.switch_to_block(done);
 }
 
@@ -113,7 +99,7 @@ pub(super) fn supported(out: &Output, plan: &Plan) -> bool {
 }
 
 pub(super) fn emit(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     out: &Output,
     plan: &Plan,
     args: &[Value],
@@ -128,14 +114,12 @@ pub(super) fn emit(
     let done = f.create_block();
     f.append_block_param(done, I32);
     if first != 0 {
-        let ok = f
-            .ins()
-            .icmp_imm(IntCC::UnsignedLessThanOrEqual, args[0], 256);
+        let ok = f.icmp_imm(IntCC::UnsignedLessThanOrEqual, args[0], 256);
         heap::check(f, ok, slow);
     }
     // 先读取并检查全部输入。总长度用 64 位累加，预留成功后不能再回退。
     let mut pieces = Vec::new();
-    let mut len = f.ins().iconst(I64, 0);
+    let mut len = f.iconst(I64, 0);
     for (i, &part) in plan.inputs.iter().enumerate().skip(first) {
         let arg = args[i];
         let (value, width) = match part {
@@ -147,7 +131,7 @@ pub(super) fn emit(
                 }
                 (src, n)
             }
-            Part::Unit => (arg, f.ins().iconst(I64, 1)),
+            Part::Unit => (arg, f.iconst(I64, 1)),
             Part::Decimal => {
                 let width = abi::helper(
                     f,
@@ -159,106 +143,99 @@ pub(super) fn emit(
             }
             Part::Capacity => unreachable!("capacity handled before appends"),
         };
-        len = f.ins().iadd(len, width);
+        len = f.iadd(len, width);
         pieces.push((part, value, width));
     }
     // 在缩窄前检查数组长度，实际空间是否足够由 reserve 检查。
-    let ok = f
-        .ins()
-        .icmp_imm(IntCC::UnsignedLessThanOrEqual, len, i64::from(i32::MAX - 8));
+    let ok = f.icmp_imm(IntCC::UnsignedLessThanOrEqual, len, i64::from(i32::MAX - 8));
     heap::check(f, ok, slow);
-    let len = f.ins().ireduce(I32, len);
+    let len = f.ireduce(I32, len);
     let reuse = existing.map(|(id, class, value, count)| {
         let ptr = out.pointer(f, id, slow);
-        let tag = f.ins().load(I32, MemFlagsData::new(), ptr, 0);
-        let ok = f
-            .ins()
-            .icmp_imm(IntCC::Equal, tag, i64::from(class) << CLASS_SHIFT);
+        let tag = f.load(I32, Memory::Plain, ptr, 0);
+        let ok = f.icmp_imm(IntCC::Equal, tag, i64::from(class) << CLASS_SHIFT);
         heap::check(f, ok, slow);
         let used = heap::load(f, ptr, count as i32 + 4, I32);
-        let ok = f.ins().icmp_imm(IntCC::Equal, used, 0);
+        let ok = f.icmp_imm(IntCC::Equal, used, 0);
         heap::check(f, ok, slow);
         let buf = heap::load(f, ptr, value as i32 + 4, I32);
         let target = out.pointer(f, buf, slow);
-        let tag = f.ins().load(I32, MemFlagsData::new(), target, 0);
-        let ok = f.ins().icmp_imm(IntCC::Equal, tag, 5);
+        let tag = f.load(I32, Memory::Plain, target, 0);
+        let ok = f.icmp_imm(IntCC::Equal, tag, 5);
         heap::check(f, ok, slow);
-        let capacity = f.ins().load(I32, MemFlagsData::new(), target, 4);
-        let ok = f
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, capacity, len);
+        let capacity = f.load(I32, Memory::Plain, target, 4);
+        let ok = f.icmp(IntCC::UnsignedGreaterThanOrEqual, capacity, len);
         heap::check(f, ok, slow);
-        (ptr, count, f.ins().iadd_imm(target, 8))
+        (ptr, count, f.iadd_imm(target, 8))
     });
     let (result, dst, array, object) = reserve(f, out, plan, len, slow);
     let mut pos = dst;
     for (part, value, width) in pieces {
-        let bytes = f.ins().ishl_imm(width, 1);
-        let end = f.ins().iadd(pos, bytes);
+        let bytes = f.ishl_imm(width, 1);
+        let end = f.iadd(pos, bytes);
         match part {
             Part::Text => copy(f, value, pos, width),
             Part::Unit => {
-                f.ins().istore16(MemFlagsData::new(), value, pos, 0);
+                f.istore16(value, pos, 0);
             }
             Part::Decimal => write_decimal(f, pos, end, value),
             Part::Capacity => unreachable!("capacity handled before appends"),
         }
         pos = end;
     }
-    let flags = MemFlagsData::new();
-    let b = out.address(f, object);
-    let tag = f.ins().iconst(I32, (plan.string << CLASS_SHIFT) as i64);
-    f.ins().store(flags, tag, b, 0);
-    f.ins().store(flags, array, b, 4);
+    let b = out.tlab_address(f, object);
+    let tag = f.iconst(I32, (plan.string << CLASS_SHIFT) as i64);
+    f.store(tag, b, 0);
+    f.store(array, b, 4);
     tlab::publish(f, out, array);
     tlab::publish(f, out, result);
     if let Some((ptr, count, buf)) = reuse {
         write_back(f, dst, buf, len);
-        let addr = f.ins().iadd_imm(ptr, i64::from(count) + 4);
-        f.ins().atomic_store(flags, len, addr);
+        let addr = f.iadd_imm(ptr, i64::from(count) + 4);
+        f.atomic_store(len, addr);
     }
-    f.ins().jump(done, &[result.into()]);
+    f.jump(done, &[result]);
     f.switch_to_block(slow);
     Some(done)
 }
 
 // 已经可见的构建器按 32 位原子字更新。奇数长度的最后一个字符
 // 用窄字段 CAS 保留同一字中另一个字符，绝不写入数组边界外。
-fn write_back(f: &mut FunctionBuilder, src: Value, dst: Value, len: Value) {
+fn write_back(f: &mut Function, src: Value, dst: Value, len: Value) {
     let head = f.create_block();
     let tail = f.create_block();
     let last = f.create_block();
     let done = f.create_block();
     f.append_block_param(head, I64);
-    let units = f.ins().uextend(I64, len);
-    let bytes = f.ins().ishl_imm(units, 1);
-    let end = f.ins().band_imm(bytes, -4);
-    let zero = f.ins().iconst(I64, 0);
-    f.ins().brif(end, head, &[zero.into()], tail, &[]);
+    let units = f.uextend(I64, len);
+    let bytes = f.ishl_imm(units, 1);
+    let end = f.band_imm(bytes, -4);
+    let zero = f.iconst(I64, 0);
+    f.brif(end, head, &[zero], tail, &[]);
     f.switch_to_block(head);
     let offset = f.block_params(head)[0];
-    let a = f.ins().iadd(src, offset);
-    let b = f.ins().iadd(dst, offset);
-    let v = f.ins().load(I32, MemFlagsData::new().with_aligned(), a, 0);
-    f.ins().atomic_store(MemFlagsData::new(), v, b);
-    let n = f.ins().iadd_imm(offset, 4);
-    let more = f.ins().icmp(IntCC::UnsignedLessThan, n, end);
-    f.ins().brif(more, head, &[n.into()], tail, &[]);
+    let a = f.iadd(src, offset);
+    let b = f.iadd(dst, offset);
+    let v = f.load(I32, Memory::Plain, a, 0);
+    f.atomic_store(v, b);
+    let n = f.iadd_imm(offset, 4);
+    let more = f.icmp(IntCC::UnsignedLessThan, n, end);
+    f.brif(more, head, &[n], tail, &[]);
     f.switch_to_block(tail);
-    let odd = f.ins().band_imm(len, 1);
-    f.ins().brif(odd, last, &[], done, &[]);
+    let odd = f.band_imm(len, 1);
+    f.brif(odd, last, &[], done, &[]);
     f.switch_to_block(last);
-    let a = f.ins().iadd(src, end);
-    let b = f.ins().iadd(dst, end);
-    let v = f.ins().uload16(I32, MemFlagsData::new(), a, 0);
+    let a = f.iadd(src, end);
+    let b = f.iadd(dst, end);
+    let v = f.uload16(I32, a, 0);
     heap::store(f, b, 0, I16, Reg(Int, v));
-    f.ins().jump(done, &[]);
+    f.jump(done, &[]);
     f.switch_to_block(done);
 }
 
 // 算完总长度后才在 TLAB 中一次分配数组和字符串。任何检查失败都不修改分配状态。
 fn reserve(
-    f: &mut FunctionBuilder,
+    f: &mut Function,
     out: &Output,
     plan: &Plan,
     len: Value,
@@ -266,18 +243,17 @@ fn reserve(
 ) -> (Value, Value, Value, Value) {
     let layout = &out.classes[plan.string];
     let size = tlab::array_size(f, len, 2);
-    let bytes = f.ins().iadd_imm(
+    let bytes = f.iadd_imm(
         size,
         i64::from((layout.instance_size + 4).next_multiple_of(8)),
     );
     let cursor = tlab::reserve(f, out, bytes, slow);
-    let object = f.ins().iadd(cursor, size);
+    let object = f.iadd(cursor, size);
     let id = tlab::encode(f, object);
     let array = tlab::encode(f, cursor);
-    let flags = MemFlagsData::new();
-    let a = out.address(f, cursor);
-    let tag = f.ins().iconst(I32, 5);
-    f.ins().store(flags, tag, a, 0);
-    f.ins().store(flags, len, a, 4);
-    (id, f.ins().iadd_imm(a, 8), array, object)
+    let a = out.tlab_address(f, cursor);
+    let tag = f.iconst(I32, 5);
+    f.store(tag, a, 0);
+    f.store(len, a, 4);
+    (id, f.iadd_imm(a, 8), array, object)
 }

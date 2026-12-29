@@ -1,30 +1,23 @@
 //! 把一条可在提交写入前重试的循环路径分成首轮和后续轮次。
 //! 首轮按原顺序检查并读取不变量。后续轮次复用它们，遇到分支变化就从本轮开头重走原代码。
+mod affine;
 mod bounds;
 mod kernel;
 
-use cranelift_codegen::{
-    cursor::{Cursor, FuncCursor},
-    dominator_tree::DominatorTree,
-    flowgraph::ControlFlowGraph,
-    ir::{
-        condcodes::IntCC, types::I32, Block, BlockArg, BlockCall, Function, Inst, InstBuilder,
-        InstructionData, Opcode, StackSlot, StackSlotData, StackSlotKind, Value, ValueDef,
-    },
-};
-use cranelift_jit::JITModule;
+use crate::jit::ir::{Type::*, *};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub(super) type Kernel = (cranelift_module::FuncId, Box<cranelift_codegen::Context>);
+pub(super) type Kernel = Box<Function>;
 
 const SHORT_LOOP: usize = 64;
+const MAX_READ_LOOP_VALUES: usize = 160;
 
 #[derive(Default)]
 pub(super) struct Loops {
     pub backedges: Vec<(usize, Inst)>, // 内联深度和回跳
     pub array_reads: HashSet<Value>,
-    pub has_volatile: bool,
-    pub final_reads: HashSet<Inst>, // 已初始化类的非 volatile 静态 final 基本类型读取
+    pub sync_blocks: HashSet<Block>, // volatile、原子操作和监视器的入口
+    pub final_reads: HashSet<Inst>,  // 已初始化类的非 volatile 静态 final 基本类型读取
     pub null_edges: HashMap<Block, usize>,
     pub cold_edges: HashMap<Block, usize>,
     pub int_fields: HashMap<Inst, u32>, // 普通 int 实例字段的读写位置
@@ -33,21 +26,26 @@ pub(super) struct Loops {
 }
 
 fn branches(f: &Function, block: Block) -> Option<&[BlockCall]> {
-    let inst = f.layout.last_inst(block)?;
-    match &f.dfg.insts[inst] {
-        InstructionData::Jump { destination, .. } => Some(std::slice::from_ref(destination)),
-        InstructionData::Brif { blocks, .. } => Some(blocks),
-        _ => None,
-    }
+    let edges = &f.insts[f.last_inst(block)?].edges;
+    (!edges.is_empty()).then_some(edges)
 }
 
 // 在找路径时就跳过不能复制的指令，避免较短的慢路径挤掉可优化的路径。
-fn computation(op: Opcode) -> bool {
-    use Opcode::*;
+fn computation(op: Op) -> bool {
+    use Op::*;
     matches!(
         op,
-        Iconst
-            | Icmp
+        Iconst(_)
+            | Icmp(_)
+            | Bitcast
+            | Fadd
+            | Fsub
+            | Fmul
+            | Fdiv
+            | Fneg
+            | FromInt
+            | ToInt
+            | FloatWidth
             | Iadd
             | Isub
             | Imul
@@ -63,25 +61,15 @@ fn computation(op: Opcode) -> bool {
             | Select
             | Smin
             | Smax
-            | Load
+            | Load(..)
+            // 复制的路径没有 Write 或调用，局部缓存直到下一次回退才可能改变。
+            | Read(_)
             | AtomicLoad
     )
 }
 
 fn integer(f: &Function, v: Value) -> Option<i64> {
-    let ValueDef::Result(inst, _) = f.dfg.value_def(v) else {
-        return None;
-    };
-    match f.dfg.insts[inst] {
-        InstructionData::UnaryImm {
-            opcode: Opcode::Iconst,
-            imm,
-        } => Some(
-            imm.sign_extend_from_width(f.dfg.value_type(v).bits())
-                .bits(),
-        ),
-        _ => None,
-    }
+    f.constant(v)
 }
 
 // 内联参数可能经过多个块才被比较。此时 args 已经沿候选路径还原到来源。
@@ -103,16 +91,21 @@ fn constant_comparison(f: &Function, cond: IntCC, args: &[Value]) -> Option<bool
 }
 
 impl Loops {
-    pub fn optimize(
-        &mut self,
-        f: &mut Function,
-        versions: &[Value],
-        module: &mut JITModule,
-    ) -> Option<Kernel> {
-        if self.has_volatile || self.backedges.is_empty() {
+    pub fn mark_sync(&mut self, f: &Function) {
+        // 在展开字节码之前标记入口，慢路径和内联路径都必须经过这里。
+        self.sync_blocks
+            .insert(f.current_block().expect("missing basic block"));
+    }
+
+    pub fn optimize(&mut self, f: &mut Function, versions: &[Value]) -> Option<Kernel> {
+        // 内联后一个方法可能包含多个独立循环。纯算术路径不移动任何内存访问。
+        let mut edges = std::mem::take(&mut self.backedges);
+        edges.retain(|&(_, edge)| self.fold_affine(f, edge).is_none());
+        self.backedges = edges;
+        if self.backedges.is_empty() {
             return None;
         }
-        let dom = DominatorTree::with_function(f, &ControlFlowGraph::with_function(f));
+        let dom = DominatorTree::new(f);
         // 内联进来的慢分支也可能有循环。先找调用者自己的路径，找不到再看子方法。
         self.backedges.sort_by_key(|&(depth, _)| depth);
         for &(_, edge) in &self.backedges {
@@ -132,9 +125,9 @@ impl Loops {
                 } else {
                     None
                 };
-                let (retry, kernel) = plan.emit(f, edge, module);
+                let (retry, kernel) = plan.emit(f, edge, true);
                 if let Some(short) = fallback {
-                    short.emit(f, retry, module);
+                    short.emit(f, retry, false);
                 }
                 return kernel;
             }
@@ -154,6 +147,10 @@ impl Loops {
         let mut queue = VecDeque::from([head]);
         let mut from = HashMap::new();
         while let Some(b) = queue.pop_front() {
+            // 不跨同步操作复用普通读写。调用者在循环外发布结果不影响内联的循环。
+            if self.sync_blocks.contains(&b) {
+                continue;
+            }
             if b == tail {
                 let mut path = vec![(tail, 0)];
                 let mut at = tail;
@@ -171,17 +168,17 @@ impl Loops {
             let Some(exits) = branches(f, b) else {
                 continue;
             };
-            if f.layout.block_insts(b).any(|i| {
-                let op = f.dfg.insts[i].opcode();
-                !matches!(op, Opcode::Jump | Opcode::Brif | Opcode::AtomicStore)
+            if f.block_insts(b).any(|i| {
+                let op = f.insts[i].op;
+                !matches!(op, Op::Jump | Op::Brif | Op::AtomicStore)
                     && !computation(op)
                     && !self.final_reads.contains(&i)
             }) {
                 continue;
             }
-            let dest = |i: usize| exits[i].block(&f.dfg.value_lists);
+            let dest = |i: usize| exits[i].block;
             let mut order = [0, 1];
-            if exits.len() == 2 && Some(dest(1)) == f.layout.next_block(b) {
+            if exits.len() == 2 && Some(dest(1)) == f.next_block(b) {
                 order.reverse();
             }
             for &side in &order[..exits.len()] {
@@ -211,14 +208,15 @@ impl Loops {
         excluded: Option<(Block, usize)>,
         prefer_hot: bool,
     ) -> Option<Plan> {
-        let tail = f.layout.inst_block(edge)?;
-        let jump = branches(f, tail)?[0];
-        let head = jump.block(&f.dfg.value_lists);
-        let params = f.dfg.block_params(head);
+        let tail = f.inst_block(edge)?;
+        let jump = &branches(f, tail)?[0];
+        let head = jump.block;
+        let params = f.block_params(head);
         let path = self.path(f, head, tail, excluded, prefer_hot)?;
         let mut aliases: HashMap<_, _> = params.iter().map(|&v| (v, v)).collect();
         let mut version = None;
         let mut known = HashMap::new();
+        let mut readonly = HashMap::new();
         let mut steps = Vec::new();
         let mut stores = Vec::new();
         let mut write = None;
@@ -228,28 +226,25 @@ impl Loops {
         for &(block, side) in &path {
             // 消去路径中间的块参数。循环外的值在原入口和新入口都必须可用。
             let resolve = |v, map: &HashMap<Value, Value>| {
-                let v = f.dfg.resolve_aliases(v);
                 if let Some(&source) = map.get(&v) {
                     return Some(source);
                 }
-                let owner = match f.dfg.value_def(v) {
-                    ValueDef::Result(i, _) => f.layout.inst_block(i)?,
-                    ValueDef::Param(b, _) => b,
-                    _ => return None,
+                let owner = match f.value_def(v) {
+                    ValueDef::Result(i) => f.inst_block(i)?,
+                    ValueDef::Param(b) => b,
                 };
-                (dom.dominates(owner, head, &f.layout)
-                    && dom.dominates(owner, tail, &f.layout)
+                (dom.dominates(owner, head)
+                    && dom.dominates(owner, tail)
                     && !path.iter().any(|&(b, _)| b == owner))
                 .then_some(v)
             };
-            for inst in f.layout.block_insts(block) {
+            for inst in f.block_insts(block) {
                 if steps.len() >= 512 {
                     return None;
                 }
-                use Opcode::*;
-                let op = f.dfg.insts[inst].opcode();
+                use Op::*;
+                let op = f.insts[inst].op;
                 let args = f
-                    .dfg
                     .inst_args(inst)
                     .iter()
                     .map(|&v| resolve(v, &aliases))
@@ -279,7 +274,7 @@ impl Loops {
                     }
                     Select if known.contains_key(&args[0]) => {
                         let value = if known[&args[0]] { args[1] } else { args[2] };
-                        aliases.insert(f.dfg.first_result(inst), value);
+                        aliases.insert(f.first_result(inst), value);
                     }
                     AtomicStore if self.int_fields.contains_key(&inst) => {
                         let pos = self.int_fields[&inst];
@@ -300,8 +295,17 @@ impl Loops {
                         stores.push((inst, args[0], args[1]));
                     }
                     _ if computation(op) || self.final_reads.contains(&inst) => {
-                        let result = f.dfg.first_result(inst);
-                        if let InstructionData::IntCompare { cond, .. } = f.dfg.insts[inst] {
+                        let result = f.first_result(inst);
+                        // 只合并同一路径上只读的运行时表项，不合并 Java 字段或数组读取。
+                        if let Load(offset, Memory::ReadOnly) = op {
+                            let key = (args[0], offset, f.value_type(result));
+                            if let Some(&old) = readonly.get(&key) {
+                                aliases.insert(result, old);
+                                continue;
+                            }
+                            readonly.insert(key, result);
+                        }
+                        if let Op::Icmp(cond) = f.insts[inst].op {
                             if let Some(value) = constant_comparison(f, cond, &args) {
                                 known.insert(result, value);
                             }
@@ -328,18 +332,15 @@ impl Loops {
                     _ => return None,
                 }
             }
-            let call = branches(f, block)?[side];
+            let call = &branches(f, block)?[side];
             next = call
-                .args(&f.dfg.value_lists)
-                .map(|a| match a {
-                    BlockArg::Value(v) => resolve(v, &aliases),
-                    _ => None,
-                })
+                .args
+                .iter()
+                .map(|&v| resolve(v, &aliases))
                 .collect::<Option<Vec<_>>>()?;
-            let target = call.block(&f.dfg.value_lists);
+            let target = call.block;
             aliases.extend(
-                f.dfg
-                    .block_params(target)
+                f.block_params(target)
                     .iter()
                     .copied()
                     .zip(next.iter().copied()),
@@ -358,13 +359,14 @@ impl Loops {
         let mut indexed = false;
         for step in &steps {
             if let Step::Compute(i, args) = step {
-                let load = f.dfg.insts[*i].opcode() == Opcode::AtomicLoad;
+                let load = f.insts[*i].op == Op::AtomicLoad;
                 if args.iter().any(|v| changing.contains(v)) {
-                    let value = f.dfg.first_result(*i);
+                    let value = f.first_result(*i);
                     changing.insert(value);
                     varying_loads += usize::from(load);
                     indexed |= self.array_reads.contains(&value);
-                } else if load {
+                } else if load || matches!(f.insts[*i].op, Op::Load(_, Memory::ReadOnly)) {
+                    // 堆基址、起始位图和容量也能提到循环外，链式遍历不依赖数组下标。
                     lifted += 1;
                 }
             }
@@ -384,7 +386,23 @@ impl Loops {
             steps.push(Step::Write(inst, val, ptr));
         }
         // 数组头可能已在循环外，逐项读取的短循环仍能合并下标检查、跳过冷分支。
-        let read_only_array = indexed && version.is_none() && stores.is_empty() && write.is_none();
+        let read_only = stores.is_empty() && write.is_none();
+        // 含同步操作的方法只放开只读路径。延迟写回仍沿用原来的限制。
+        if !read_only && !self.sync_blocks.is_empty() {
+            return None;
+        }
+        let read_only_array = indexed && version.is_none() && read_only;
+        // 内联后的只读路径会包含多次类型检查。有失败限流时允许更长的路径，
+        // 写入路径还需保留提交现场，维持原预算。
+        let limit_retries = varying_loads > 1;
+        let budget = if read_only && limit_retries {
+            MAX_READ_LOOP_VALUES
+        } else {
+            SHORT_LOOP
+        };
+        if changing.len() > budget {
+            return None;
+        }
         if !read_only_array && stores.is_empty() && (varying_loads == 0 || lifted < 3) {
             return None;
         }
@@ -394,16 +412,10 @@ impl Loops {
         {
             return None;
         }
-        let start = jump
-            .args(&f.dfg.value_lists)
-            .map(|a| match a {
-                BlockArg::Value(v) => Some(v),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let start = jump.args.clone();
         Some(Plan {
             // 只读一个变化值的短路径，维护失败计数可能比直接再试更贵。
-            limit_retries: varying_loads > 1,
+            limit_retries,
             read_only_array,
             version,
             head,
@@ -437,18 +449,15 @@ struct Plan {
 }
 
 fn block(f: &mut Function) -> Block {
-    let b = f.dfg.make_block();
-    f.layout.append_block(b);
+    let b = f.create_block();
+    f.switch_to_block(b);
     b
 }
 
 fn copy(f: &mut Function, at: Block, inst: Inst, args: impl Iterator<Item = Value>) -> Inst {
-    let new = f.dfg.clone_inst(inst);
-    for (arg, value) in f.dfg.inst_args_mut(new).iter_mut().zip(args) {
-        *arg = value;
-    }
-    f.layout.append_inst(new, at);
-    new
+    let op = f.insts[inst].op;
+    let types = f.result_types(inst);
+    f.at_bottom(at).emit(op, &args.collect::<Vec<_>>(), &types)
 }
 
 type Values = HashMap<Value, Value>;
@@ -458,92 +467,73 @@ fn mapped(values: &Values, v: Value) -> Value {
     values.get(&v).copied().unwrap_or(v)
 }
 
-fn limit_retries(f: &mut Function, edge: Inst, first: Block, retry: Block) -> (StackSlot, Value) {
+fn limit_retries(f: &mut Function, edge: Inst, first: Block, retry: Block) -> (Variable, Value) {
     // 只在原循环回跳时尝试。连续失败后降低尝试频率，数据变化时仍有机会恢复。
     // 计数放在当前调用的栈上，线程间不共享，快速路径的重复轮次不读写它。
     const MISS_LIMIT: i64 = 8;
     const PROBE_INTERVAL: i64 = 16;
-    let misses = f.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 4, 2));
-    let entry = f.layout.entry_block().unwrap();
-    let mut init = FuncCursor::new(f).at_first_inst(entry);
-    let zero = init.ins().iconst(I32, 0);
-    init.ins().stack_store(zero, misses, 0);
-    let mut cur = FuncCursor::new(f).at_inst(edge);
-    let count = cur.ins().stack_load(I32, misses, 0);
-    let normal = cur
-        .ins()
-        .icmp_imm(IntCC::UnsignedLessThan, count, MISS_LIMIT);
-    let remainder = cur.ins().band_imm(count, PROBE_INTERVAL - 1);
-    let probe = cur.ins().icmp_imm(IntCC::Equal, remainder, 0);
-    let attempt = cur.ins().bor(normal, probe);
-    f.replace(edge).brif(attempt, first, &[], retry, &[]);
-    let mut cur = FuncCursor::new(f).at_bottom(retry);
-    let failed = cur.ins().iadd_imm(count, 1);
-    cur.ins().stack_store(failed, misses, 0);
+    let misses = f.declare_var(I32);
+    let entry = f.entry_block().unwrap();
+    let init = f.at_first_inst(entry);
+    let zero = init.iconst(I32, 0);
+    init.def_var(misses, zero);
+    let cur = f.at_inst(edge);
+    let count = cur.use_var(misses);
+    let normal = cur.icmp_imm(IntCC::UnsignedLessThan, count, MISS_LIMIT);
+    let remainder = cur.band_imm(count, PROBE_INTERVAL - 1);
+    let probe = cur.icmp_imm(IntCC::Equal, remainder, 0);
+    let attempt = cur.bor(normal, probe);
+    f.redirect(edge, Some((attempt, retry)), first);
+    let cur = f.at_bottom(retry);
+    let failed = cur.iadd_imm(count, 1);
+    cur.def_var(misses, failed);
     (misses, zero)
 }
 
 impl Plan {
     // 返回首轮失败时的回跳。它携带原始参数，尚未提交任何写入，可接一条只读备选路径。
-    fn emit(
-        mut self,
-        f: &mut Function,
-        edge: Inst,
-        module: &mut JITModule,
-    ) -> (Inst, Option<Kernel>) {
-        let params = f.dfg.block_params(self.head).to_vec();
+    fn emit(mut self, f: &mut Function, edge: Inst, outline: bool) -> (Inst, Option<Kernel>) {
+        let params = f.block_params(self.head).to_vec();
         let mut values: Values = params
             .iter()
             .copied()
             .zip(self.start.iter().copied())
             .collect();
         let first = block(f);
-        let repeat = block(f);
         let retry = block(f);
-        let exit = block(f);
-        f.layout.set_cold(retry);
-        f.layout.set_cold(exit);
+        f.set_cold_block(retry);
 
         let counter = if self.limit_retries {
             Some(limit_retries(f, edge, first, retry))
         } else {
-            f.replace(edge).jump(first, &[]);
+            f.redirect(edge, None, first);
             None
         };
-        let original: Vec<_> = self.start.iter().copied().map(BlockArg::Value).collect();
-        let retry_edge = FuncCursor::new(f)
-            .at_bottom(retry)
-            .ins()
-            .jump(self.head, &original);
+        let original = &self.start;
+        let retry_edge = f.at_bottom(retry).jump(self.head, original);
 
         // 快速路径的首轮严格按原顺序执行。只有通过所有检查才能复用本轮的不变量。
         let end = self.iteration(f, first, retry, &mut values);
         if let Some((misses, zero)) = counter {
-            FuncCursor::new(f)
-                .at_bottom(end)
-                .ins()
-                .stack_store(zero, misses, 0);
+            f.at_bottom(end).def_var(misses, zero);
         }
         let steps = std::mem::take(&mut self.steps);
         self.steps = bounds::simplify(f, end, steps, &values, &self.changing);
-        // x86-64 可用的整数寄存器少。把只读热循环单独编译，冷分支需要的值留在调用方。
-        if cfg!(target_arch = "x86_64")
-            && self.limit_retries
-            && self.read_only_array
-            && self.steps.len() <= SHORT_LOOP
-        {
-            if let Some(kernel) = self.outline(f, end, &values, module) {
-                f.layout.remove_block(repeat);
-                f.layout.remove_block(exit);
+        // 每个方法最多提取一个短循环，减少慢路径的寄存器占用。
+        if outline && self.read_only_array && self.steps.len() <= SHORT_LOOP {
+            if let Some(kernel) = self.outline(f, end, &values) {
                 return (retry_edge, Some(kernel));
             }
         }
+        let repeat = block(f);
+        let exit = block(f);
+        f.set_cold_block(exit);
         let mut carried = Vec::new();
         let mut inputs = Vec::new();
         for (&param, &next) in params.iter().zip(&self.next) {
             if self.changing.contains(&param) {
-                let ty = f.dfg.value_type(param);
-                let reg = f.dfg.append_block_param(repeat, ty);
+                let ty = f.value_type(param);
+                let reg = f.append_block_param(repeat, ty);
                 inputs.push((param, reg));
                 carried.push(next);
             }
@@ -552,18 +542,18 @@ impl Plan {
         let mut writes = Vec::new();
         for &(inst, value, ptr) in &self.stores {
             let last = match carried.iter().position(|&v| v == value) {
-                Some(i) => f.dfg.block_params(repeat)[i],
+                Some(i) => f.block_params(repeat)[i],
                 None => {
                     carried.push(value);
-                    let ty = f.dfg.value_type(value);
-                    f.dfg.append_block_param(repeat, ty)
+                    let ty = f.value_type(value);
+                    f.append_block_param(repeat, ty)
                 }
             };
             writes.push((inst, last, mapped(&values, ptr)));
         }
         let back = |f: &mut Function, at, values: &Values| {
-            let args: Vec<_> = carried.iter().map(|&v| mapped(values, v).into()).collect();
-            FuncCursor::new(f).at_bottom(at).ins().jump(repeat, &args);
+            let args: Vec<_> = carried.iter().map(|&v| mapped(values, v)).collect();
+            f.at_bottom(at).jump(repeat, &args);
         };
         back(f, end, &values);
         values.extend(inputs);
@@ -573,11 +563,8 @@ impl Plan {
         for (inst, last, ptr) in writes {
             copy(f, commit, inst, [last, ptr].into_iter());
         }
-        let args: Vec<_> = params.iter().map(|p| values[p].into()).collect();
-        FuncCursor::new(f)
-            .at_bottom(commit)
-            .ins()
-            .jump(self.head, &args);
+        let args: Vec<_> = params.iter().map(|p| values[p]).collect();
+        f.at_bottom(commit).jump(self.head, &args);
         let mut end = self.iteration(f, repeat, exit, &mut values);
         // 只展开短的只读路径。第二轮直接用第一轮算出的值，仍逐轮检查边界和暂停请求。
         if self.read_only_array && self.steps.len() <= SHORT_LOOP {
@@ -586,12 +573,9 @@ impl Plan {
             values.extend(params.iter().copied().zip(next));
             // 第二轮失败时第一轮已完成，从第二轮开头走原代码。
             let fail = block(f);
-            f.layout.set_cold(fail);
-            let args: Vec<_> = params.iter().map(|p| values[p].into()).collect();
-            FuncCursor::new(f)
-                .at_bottom(fail)
-                .ins()
-                .jump(self.head, &args);
+            f.set_cold_block(fail);
+            let args: Vec<_> = params.iter().map(|p| values[p]).collect();
+            f.at_bottom(fail).jump(self.head, &args);
             end = self.iteration(f, end, fail, &mut values);
         }
         back(f, end, &values);
@@ -609,13 +593,13 @@ impl Plan {
         let Some((load, ptr)) = self.version else {
             return exit;
         };
-        let before = values[&f.dfg.first_result(load)];
+        let before = values[&f.first_result(load)];
         let read = copy(f, exit, load, [mapped(values, ptr)].into_iter());
-        let after = f.dfg.first_result(read);
+        let after = f.first_result(read);
         let commit = block(f);
-        let mut cur = FuncCursor::new(f).at_bottom(exit);
-        let same = cur.ins().icmp(IntCC::Equal, before, after);
-        cur.ins().brif(same, commit, &[], retry, &[]);
+        let cur = f.at_bottom(exit);
+        let same = cur.icmp(IntCC::Equal, before, after);
+        cur.brif(same, commit, &[], retry, &[]);
         commit
     }
 
@@ -630,15 +614,14 @@ impl Plan {
             let (test, yes) = match step {
                 Step::Compute(i, args) => {
                     let new = copy(f, at, *i, args.iter().map(|&v| mapped(values, v)));
-                    values.insert(f.dfg.first_result(*i), f.dfg.first_result(new));
+                    values.insert(f.first_result(*i), f.first_result(new));
                     continue;
                 }
                 Step::Guard(v, yes) => (mapped(values, *v), *yes),
                 Step::SameAddress(a, b) => {
-                    let mut cur = FuncCursor::new(f).at_bottom(at);
+                    let cur = f.at_bottom(at);
                     (
-                        cur.ins()
-                            .icmp(IntCC::Equal, mapped(values, *a), mapped(values, *b)),
+                        cur.icmp(IntCC::Equal, mapped(values, *a), mapped(values, *b)),
                         true,
                     )
                 }
@@ -652,20 +635,16 @@ impl Plan {
                     continue;
                 }
                 Step::Range(index, limit) => {
-                    let mut cur = FuncCursor::new(f).at_bottom(at);
+                    let cur = f.at_bottom(at);
                     (
-                        cur.ins()
-                            .icmp(IntCC::UnsignedLessThan, mapped(values, *index), *limit),
+                        cur.icmp(IntCC::UnsignedLessThan, mapped(values, *index), *limit),
                         true,
                     )
                 }
             };
             let cont = block(f);
             let (t, e) = if yes { (cont, fail) } else { (fail, cont) };
-            FuncCursor::new(f)
-                .at_bottom(at)
-                .ins()
-                .brif(test, t, &[], e, &[]);
+            f.at_bottom(at).brif(test, t, &[], e, &[]);
             at = cont;
         }
         at
@@ -675,48 +654,71 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cranelift_codegen::ir::{types::I64, MemFlagsData};
+
+    #[test]
+    fn only_reuse_reads_on_paths_without_synchronization() {
+        let mut f = Function::new();
+        let [entry, head, body, tail] = std::array::from_fn(|_| block(&mut f));
+        let ptr = f.append_block_param(head, I64);
+        let start = f.at_bottom(entry).iconst(I64, 32);
+        f.at_bottom(entry).jump(head, &[start]);
+        f.at_bottom(head).jump(body, &[]);
+        let element = f.at_bottom(body).atomic_load(I32, ptr);
+        f.at_bottom(body).jump(tail, &[]);
+        let next = f.at_bottom(tail).iadd_imm(ptr, 4);
+        let edge = f.at_bottom(tail).jump(head, &[next]);
+        let mut loops = Loops::default();
+        loops.array_reads.insert(element);
+        loops.backedges.push((1, edge));
+        let dom = DominatorTree::new(&f);
+        for b in [head, body, tail] {
+            loops.mark_sync(f.at_bottom(b));
+            assert!(loops.plan(&f, edge, &[], &dom, None, true).is_none());
+            loops.sync_blocks.clear();
+        }
+        loops.mark_sync(f.at_bottom(entry));
+        let blocks = f.blocks.len();
+        loops.optimize(&mut f, &[]);
+        assert!(f.blocks.len() > blocks);
+    }
 
     #[test]
     fn inlined_constant_rules_out_the_shortcut() {
         // 较短的分支跳过偏移计算，但内联时传入的参数始终为零。
         let mut f = Function::new();
         let [entry, head, test, longer, tail] = std::array::from_fn(|_| block(&mut f));
-        let ptr = f.dfg.append_block_param(head, I64);
-        let flag = f.dfg.append_block_param(test, I32);
-        let address = f.dfg.append_block_param(tail, I64);
-        let mut cur = FuncCursor::new(&mut f).at_bottom(entry);
-        let base = cur.ins().iconst(I64, 32);
-        cur.ins().jump(head, &[base.into()]);
-        let mut cur = cur.at_bottom(head);
-        let arg = cur.ins().iconst(I32, 0);
-        cur.ins().jump(test, &[arg.into()]);
-        let mut cur = cur.at_bottom(test);
-        let zero = cur.ins().iconst(I32, 0);
-        let yes = cur.ins().icmp(IntCC::Equal, flag, zero);
-        cur.ins().brif(yes, longer, &[], tail, &[ptr.into()]);
-        let mut cur = cur.at_bottom(longer);
-        let offset = cur.ins().iadd_imm(ptr, 4);
-        cur.ins().jump(tail, &[offset.into()]);
-        let mut cur = cur.at_bottom(tail);
-        let element = cur.ins().atomic_load(I32, MemFlagsData::new(), address);
-        let next = cur.ins().iadd_imm(ptr, 8);
-        let edge = cur.ins().jump(head, &[next.into()]);
+        let ptr = f.append_block_param(head, I64);
+        let flag = f.append_block_param(test, I32);
+        let address = f.append_block_param(tail, I64);
+        let cur = f.at_bottom(entry);
+        let base = cur.iconst(I64, 32);
+        cur.jump(head, &[base]);
+        let cur = cur.at_bottom(head);
+        let arg = cur.iconst(I32, 0);
+        cur.jump(test, &[arg]);
+        let cur = cur.at_bottom(test);
+        let zero = cur.iconst(I32, 0);
+        let yes = cur.icmp(IntCC::Equal, flag, zero);
+        cur.brif(yes, longer, &[], tail, &[ptr]);
+        let cur = cur.at_bottom(longer);
+        let offset = cur.iadd_imm(ptr, 4);
+        cur.jump(tail, &[offset]);
+        let cur = cur.at_bottom(tail);
+        let element = cur.atomic_load(I32, address);
+        let next = cur.iadd_imm(ptr, 8);
+        let edge = cur.jump(head, &[next]);
 
-        let dom = DominatorTree::with_function(&f, &ControlFlowGraph::with_function(&f));
+        let dom = DominatorTree::new(&f);
         let mut loops = Loops::default();
         loops.array_reads.insert(element);
         let plan = loops.plan(&f, edge, &[], &dom, None, true).unwrap();
         assert!(!plan.limit_retries);
         assert!(plan.steps.iter().any(|s| matches!(s, Step::Compute(i, args)
-            if f.dfg.first_result(*i) == element && args == &[offset])));
+            if f.first_result(*i) == element && args == &[offset])));
         assert!(!plan.steps.iter().any(|s| matches!(s, Step::Guard(..))));
 
         // 再增加一次随游标变化的读取，才值得记录失败次数。
-        FuncCursor::new(&mut f)
-            .at_inst(edge)
-            .ins()
-            .atomic_load(I32, MemFlagsData::new(), ptr);
+        f.at_inst(edge).atomic_load(I32, ptr);
         assert!(
             loops
                 .plan(&f, edge, &[], &dom, None, true)

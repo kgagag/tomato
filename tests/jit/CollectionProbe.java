@@ -1,3 +1,6 @@
+import java.util.ConcurrentModificationException;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -111,6 +114,61 @@ public class CollectionProbe {
         }
     }
 
+    static Object lookup(HashMap<Object, Object> map, Object key) {
+        return map.get(key);
+    }
+
+    static Object insert(HashMap<Object, Object> map, Object key, Object value) {
+        return map.put(key, value);
+    }
+
+    static void hashMap() {
+        HashMap<Object, Object> map = new HashMap<>(16);
+        // Different hashes in the same bucket, then a true hash collision.
+        String[] keys = {"a", "q", "A", "Q", "Aa", "BB"};
+        for (String k : keys) check(insert(map, k, k) == null);
+        for (int i = 0; i < 600; i++) {
+            String k = keys[i % keys.length];
+            check(lookup(map, k) == k);
+            check(insert(map, k, k) == k);
+        }
+        check(lookup(map, new String("BB")) == keys[5]);
+        check(insert(map, keys[1], null) == keys[1]);
+        for (int i = 0; i < 400; i++) {
+            check(map.containsKey(keys[1]) && !map.containsKey("missing"));
+            check(map.getOrDefault(keys[1], "default") == null);
+            check(map.getOrDefault("missing", "default") == "default");
+        }
+        check(map.putIfAbsent(keys[1], keys[1]) == null);
+        check(map.putIfAbsent(keys[1], "ignored") == keys[1]);
+        check(lookup(map, "missing") == null);
+        check(insert(map, "", null) == null && map.containsKey(""));
+        check(insert(map, null, "null") == null && lookup(map, null) == "null");
+        Iterator<Object> iter = map.keySet().iterator();
+        check(insert(map, "b", "v") == null);
+        try {
+            iter.next();
+            throw new AssertionError("missing modCount");
+        } catch (ConcurrentModificationException expected) {}
+
+        // Repeated resizing and GC must retain the actual stored references.
+        String[] names = new String[4096];
+        for (int i = 0; i < names.length; i++) {
+            String k = "item" + i;
+            names[i] = k;
+            check(insert(map, k, k) == null);
+        }
+        System.gc();
+        check(map.size() == names.length + 9);
+        for (String k : names) check(lookup(map, k) == k);
+
+        // The same compiled call sites must still honor LinkedHashMap hooks.
+        LinkedHashMap<Object, Object> linked = new LinkedHashMap<>(16, 0.75f, true);
+        for (String k : keys) insert(linked, k, k);
+        check(lookup(linked, keys[0]) == keys[0]);
+        check(linked.keySet().iterator().next() == keys[1]);
+    }
+
     static void collections() {
         ConcurrentHashMap<Integer, Integer> map = new ConcurrentHashMap<>();
         LinkedHashMap<Integer, Integer> linked = new LinkedHashMap<>(16, 0.75f, true);
@@ -166,6 +224,7 @@ public class CollectionProbe {
         atomics();
         check(loop(20000, 16001, new int[]{73}) == 73);
         check(loop(20000, 22001, new int[]{44}) == 10000);
+        hashMap();
         collections();
         sharedCollections();
         System.out.println("CollectionProbe passed");

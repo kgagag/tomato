@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | English · [GitHub](https://github.com/kgagag/tomato) · [Gitee](https://gitee.com/dogqin/tomato)
 
-Tomato is an experimental Java 8 virtual machine written in Rust. It runs Java 8 standard library bytecode directly, manages its own threads and heap, and offers both Full GC and concurrent GC. Its tiered JIT uses Cranelift to compile hot code to native ARM64 or x86-64 instructions.
+Tomato is an experimental Java 8 virtual machine written in Rust. It runs Java 8 standard library bytecode directly, manages its own threads and heap, and offers both Full GC and concurrent GC. Tomato’s own JIT compiles hot methods and loops to ARM64 machine code. The JIT targets macOS and Linux on ARM64. Use the interpreter on other platforms.
 
 I'm a Java developer. I started Tomato to prepare for job interviews. I wanted to walk through my own code to explain how the JVM allocates memory and calls a constructor when it executes [`new User()`](docs/runtime.en.md#what-do-allocation-and-field-instructions-cache). Since then, I've run a [Spring Boot 2.7.18 order service](docs/web.en.md#spring-boot-web) on Tomato and tested login, queries, and notice management in [RuoYi 4.8.4](docs/web.en.md#one-hour-ruoyi-stability-test).
 

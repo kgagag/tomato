@@ -6,6 +6,12 @@
 
 ## Build
 
+The JIT targets little-endian ARM64 on macOS and Linux, and x86-64 on macOS, Linux and Windows. The port was exercised on Apple Silicon and under Rosetta. Linux x86-64 and Windows x64 require native validation on their respective operating systems. The Windows target is 64-bit only.
+
+On Windows x64, use the MSVC Rust toolchain with the C++ build tools and Windows SDK. Set `TOMATO_JAVA8_HOME` to a full Windows JDK 8 for NIO. Use JDK 17 on PATH for building. Run `build.bat`, then `python tests/platform/run.py --tomato bin/tomato.exe`. On Linux use `./build.sh` and `python3 tests/platform/run.py --tomato bin/tomato`. The probe checks file channels, selector wakeup and loopback TCP in interpreter and tiered modes.
+
+Use `-Xjit-tiered -Xjit-stats` to inspect the active CPU features. The x86-64 backend detects SSE4.1, POPCNT, LZCNT and AVX2 at runtime. ARM64 uses NEON on supported builds and checks for LSE at runtime.
+
 Install rustup, JDK 17, and Maven. [rust-toolchain.toml](../rust-toolchain.toml) selects Rust 1.96.0 with rustfmt and Clippy. The repository includes a Java 8 [rt.jar](../jre/lib/rt.jar), so you can compile the examples to Java 8 bytecode with JDK 17. These commands have been tested on macOS with OpenJDK 17.
 
 ```sh
@@ -99,7 +105,7 @@ Choose one mode and place the VM options before the main class or `-jar`.
 | `-Xjit-startup` | Reduce initial compilation cost and keep using baseline code | 1,000 | 4,096 |
 | `-Xjit-tiered` | Compile baseline code first, then optimize entries that stay hot | 320 | 4,096 |
 
-[The compiler](../src/jit/compiler.rs) maps Java operand stack values to virtual registers. The [ARM64 backend](../src/jit/backend/arm64/mod.rs) allocates registers and emits machine code. A long loop can switch to compiled code mid-execution even if its method runs only once. This is called on-stack replacement (OSR). In [tiered mode](jit.md#分层编译), Java threads translate bytecode and a background thread generates and publishes machine code. Threads can share compiled entries.
+[The compiler](../src/jit/compiler.rs) maps Java operand stack values to virtual registers. Both [backends](../src/jit/backend/mod.rs) share [register allocation](../src/jit/backend/alloc.rs) and emit their own machine code. A long loop can switch to compiled code mid-execution even if its method runs only once. This is called on-stack replacement (OSR). In [tiered mode](jit.md#分层编译), Java threads translate bytecode and a background thread generates and publishes machine code. Threads can share compiled entries.
 
 Use `-Xjit-threshold=1000` and `-Xjit-cache-entries=2048` to adjust the threshold and cache capacity. CLOCK gives recently reused entries a second chance when the cache fills. `-Xjit-stats` reports compilation and fallbacks at shutdown. `-Xjit-stats=500000` prints [cumulative statistics](jit.md#怎样看-jit-统计) every 500,000 entries into compiled code.
 
@@ -121,7 +127,7 @@ return hash;
 
 This optimization uses instructions and data dependencies to select a path. It skips methods that access `volatile` instance or static fields. The chosen path must be free of external calls, synchronization and shared writes.
 
-The JIT targets little-endian ARM64 on macOS and Linux. Local tests ran on macOS arm64. Other targets reject explicit JIT requests. Use the default interpreter or pass `-Xint`. It supports [field and array access](../src/jit/compiler/heap.rs), selected [recursive calls](../src/jit/compiler/recursion.rs), hot loops during class initialization, normal paths through methods with exception handlers, and synchronized instance methods. The interpreter handles contended monitor acquisition, static synchronized methods and exception dispatch. See the [implementation notes](jit.md) in Chinese.
+The JIT supports [field and array access](../src/jit/compiler/heap.rs), selected [recursive calls](../src/jit/compiler/recursion.rs), hot loops during class initialization, normal paths through methods with exception handlers, and synchronized instance methods. The interpreter handles contended monitor acquisition, static synchronized methods and exception dispatch. See the [implementation notes](jit.md) in Chinese.
 
 ## Building without Maven
 
@@ -162,7 +168,7 @@ At build time, [RuntimeData](../jre/tools/RuntimeData.java) copies time zone and
 
 ## Using a full Java 8 runtime
 
-The bundled `rt.jar` comes from Windows. It runs the entire `tomato/test/Test` suite on macOS, but its `WindowsFileSystem` cannot interpret a Unix working directory. For the NIO differential tests, cryptography, HTTPS, and the full framework suite on macOS, point the build at an extracted **Linux JDK 8 or JRE 8**. Your local JDK still compiles the code. Tomato reads only the libraries and data files from the Linux distribution.
+The bundled `rt.jar` comes from Windows. It runs the entire `tomato/test/Test` suite on macOS, but lacks some security providers and resources. Windows NIO support is partial. For the NIO differential tests, cryptography, HTTPS, and the full framework suite on macOS, point the build at an extracted **Linux JDK 8 or JRE 8**. Your local JDK still compiles the code. Tomato reads only the libraries and data files from the Linux distribution.
 
 ```sh
 TOMATO_JAVA8_HOME=/path/to/jdk8 ./build.sh

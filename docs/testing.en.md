@@ -4,7 +4,7 @@
 
 [Batch verification](#batch-verification) · [Local results](#local-regression-results) · [CI](#reproducing-ci) · [Add a test](#adding-a-test) · [Compare with OpenJDK](#differential-testing-with-openjdk) · [Frameworks](#framework-checks)
 
-The full suite includes JIT tests and requires ARM64 macOS or Linux. CI runs on ARM64 Linux.
+The full suite checks generated machine code. CI is configured for Linux ARM64, Linux x86-64 and Windows x64. See [build targets and validation](usage.en.md#build).
 
 ## Batch verification
 

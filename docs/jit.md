@@ -1,6 +1,6 @@
 # 从 Java 操作数栈到机器码
 
-Tomato 默认使用解释器。启用 `-Xjit` 后，先解释执行，Tomato 自己将热点方法和循环编译成 ARM64 指令，生成的机器码保存在当前虚拟机中供后续调用复用。把虚拟机参数放在主类或 `-jar` 前面。
+Tomato 默认使用解释器。启用 `-Xjit` 后，先解释执行，Tomato 自己将热点方法和循环编译成 ARM64 或 x86-64 指令，生成的机器码保存在当前虚拟机中供后续调用复用。把虚拟机参数放在主类或 `-jar` 前面。
 
 ```sh
 ./bin/tomato -Xjit -verbose:jit -Xmx512m -jar app.jar
@@ -9,7 +9,7 @@ Tomato 默认使用解释器。启用 `-Xjit` 后，先解释执行，Tomato 自
 
 `-Xjit-startup` 可单独开启 JIT。它持续使用基础版，跳过热循环的路径复制和展开。常规 `-Xjit` 和分层 JIT 的优化版都能做循环优化。三种模式共用同一套寄存器分配和指令生成代码。
 
-`-Xint` 优先于所有 JIT 模式。常规模式和快速启动模式默认使用 `-Xjit-threshold=1000`，测试时可调低。开启解释器逐指令 Trace 日志会暂停 JIT 执行。当前后端只面向 macOS 和 Linux 的小端 ARM64，已在 macOS arm64 本机验证。其他平台请使用默认解释器或 `-Xint`。
+`-Xint` 优先于所有 JIT 模式。常规模式和快速启动模式默认使用 `-Xjit-threshold=1000`，测试时可调低。开启解释器逐指令 Trace 日志会暂停 JIT 执行。支持的系统、CPU 指令选择和本地验证范围见[平台说明](platforms.md)。
 
 ## 分层编译
 
@@ -146,7 +146,7 @@ static int step(int x) { return x * 31 + 7; }
 [编译器](../src/jit/compiler.rs) 只在翻译时模拟压栈和出栈。v1、v2 是虚拟寄存器。分支汇合时，各条路径把局部变量和栈值作为参数传给目标代码块。可以用 `RUST_LOG=tomato::jit=debug` 查看生成的中间表示。
 
 1. [寄存器分配器](../src/jit/backend/alloc.rs)先找出每个值从定义到最后一次使用的范围。循环外的值如果下轮仍要读取，就要保留到回跳。互不重叠的值能共用一个物理寄存器。跨调用的值放在被调用者负责保存的寄存器或栈槽里。
-2. [ARM64 后端](../src/jit/backend/arm64/mod.rs)把 `imul` 变成乘法指令，把 `iadd` 中的 7 直接编码到加法指令。每条机器指令占 4 字节。所有块的位置确定后，再填入跳转距离。
+2. [ARM64 后端](../src/jit/backend/arm64/mod.rs)把 `imul` 变成乘法指令，把 `iadd` 中的 7 直接编码到加法指令。每条 ARM64 指令占 4 字节。[x86-64 后端](../src/jit/backend/x86_64/instruction.rs)使用变长指令，按字节记录位置。两者都在确定块位置后回填跳转距离。
 3. [代码内存](../src/os/unix/code_memory.rs)先申请可读写的内存，复制完成后切换到只读可执行，刷新指令缓存，再发布入口。分支参数类型错误、值没有在所有到达路径上定义、跳转超出编码范围或内存映射失败时，编译器拒绝发布该版本。
 
 方法间的内部调用使用 x0 到 x7 传原始位，更多参数放在栈上。x0 和 x1 可同时返回退出编号和 Java 返回值。浮点计算临时使用 v0 和 v1，调用 Rust 辅助函数仍遵守宿主的 C 调用约定。
@@ -336,7 +336,7 @@ Spring Boot 启动时会扫描大量类，部分方法只在启动阶段调用�
 - `Unsafe.getObject` 和 `getObjectVolatile` 可以直接读取引用数组元素。`ConcurrentHashMap` 查找桶时就用到了这种读取。优化层在机器码中检查数组头、64 位偏移的对齐和边界。循环中同一数组可复用地址和长度，每次仍检查偏移并原子读取元素。强转后紧接字段读取时，精确类型命中可复用已检查的对象地址。非数组对象和非法偏移回到原 Native 实现。
 - `Unsafe` 对实例字段和数组元素的 int、long、引用写入与 CAS 由[原子操作](../src/native/sun/misc/unsafe.rs)校验。[优化层](../src/jit/compiler/intrinsics/atomic.rs)直接处理引用数组，复用普通数组的存储类型检查。循环中，已解析的一维引用数组可以复用相同数组和相同值的成功检查，任一对象引用改变都会重新检查。循环检查缓存只在当前机器码调用中有效，GC 后重新进入时清空。非 final 实例字段首次校验后缓存类编号和偏移，二者都匹配才直接访问。并发标记期间，引用写入和引用 CAS 通过运行时执行写屏障。CAS 比较失败直接返回 false。无效偏移和类型错误交给原 Native 方法抛出异常。
 - `Object.getClass()` 可以复用已创建的 Class 对象，包括数组的 Class。首次创建仍交给解释器。
-- 浮点位转换和 `System.arraycopy` 复用[解释器的绑定](../src/native/native.rs)。前者直接生成位转换指令。后者把五个参数直接传给[复制函数](../src/jit/runtime.rs)。两个不同的、连续存储的同类型一维基本数组，元素宽度不超过 4 字节时，走与 Native 共用的[批量复制路径](../src/runtime/heap.rs)。第一次写入前检查两端范围，目标对齐部分按 32 位原子复制，源错位时合并相邻两个字，首尾按元素更新。两端和长度都按 4 字节对齐时，直接用已校验的范围取出整字，避免重复读取数组头。支持 NEON 的 ARM64 使用 [LD1](https://www.scs.stanford.edu/~zyedidia/arm64/ld1_advsimd_mult.html) 和 [ST1](https://www.scs.stanford.edu/~zyedidia/arm64/st1_advsimd_mult.html) 的 `.4s` 形式按 32 位元素读写，每轮搬运 64 字节。剩余部分先按 16 字节搬运，最后不足 16 字节的整字逐个复制。批量循环保留入口和出口的内存屏障。
+- 浮点位转换和 `System.arraycopy` 复用[解释器的绑定](../src/native/native.rs)。前者直接生成位转换指令。后者把五个参数直接传给[复制函数](../src/jit/runtime.rs)。两个不同的、连续存储的同类型一维基本数组，元素宽度不超过 4 字节时，走与 Native 共用的[批量复制路径](../src/runtime/heap/arraycopy.rs)。第一次写入前检查两端范围，目标对齐部分按 32 位原子复制，源错位时合并相邻两个字，首尾按元素更新。两端和长度都按 4 字节对齐时，直接用已校验的范围取出整字，避免重复读取数组头。支持 NEON 的 ARM64 使用 [LD1](https://www.scs.stanford.edu/~zyedidia/arm64/ld1_advsimd_mult.html) 和 [ST1](https://www.scs.stanford.edu/~zyedidia/arm64/st1_advsimd_mult.html) 的 `.4s` 形式按 32 位元素读写，每轮搬运 64 字节。剩余部分先按 16 字节搬运，最后不足 16 字节的整字逐个复制。批量循环保留入口和出口的内存屏障。
 - 同一数组内的重叠复制、引用数组、跨段数组等使用[通用检查](../src/native/java/lang/system.rs)。两种 JIT 最多直接复制 65536 个元素。更长的复制，以及可能部分写入后抛异常的引用数组复制，仍交给原生实现。[差分测试](../tests/jit/OptimizationProbe.java)覆盖长度边界、错位复制和异常后的目标内容。
 - `ldc` 和 `ldc_w` 可以复用已加载、可访问且已有 Class 对象的类常量，包括数组类型。未解析的常量、需要初始化的类和显式抛异常等路径会回到解释器。支持 `wide` 修饰的局部变量读写和 `iinc`。不能解码的指令会阻止所在区域编译。普通 JIT 和循环中途编译（OSR）的区间上限为 2048 字节。分层 JIT 可以单独编译最多 4096 字节的方法，超过 2048 字节时直接使用紧凑模式，限制内部调用的展开。每个区间最多 128 个跳转标签，所有活跃栈帧合计最多 512 个临时槽。
 - `Class.getComponentType()` 可以直接复用已创建的组件类型镜像。`Array.newInstance(Class, int)` 使用该类型的加载器和数组维度分配最外层。首次解析、参数非法或需要 GC 时，从原调用指令恢复，由解释器负责。

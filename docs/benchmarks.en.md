@@ -6,7 +6,7 @@
 
 Run commands from the project root after the [quick start](../README.en.md#quick-start).
 
-JIT results below predate the new ARM64 backend. Re-run the benchmarks to measure the current build.
+The historical JIT results predate the ARM64 and x86-64 backends. Re-run the benchmarks to measure the current build. See the [local porting results](platforms.md#本地回归) in Chinese.
 
 ## Performance overview
 

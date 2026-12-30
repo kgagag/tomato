@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | English · [GitHub](https://github.com/kgagag/tomato) · [Gitee](https://gitee.com/dogqin/tomato)
 
-Tomato is an experimental Java 8 virtual machine written in Rust. It executes Java 8 standard library bytecode directly and runs a [Spring Boot 2.7.18 order service](docs/web.en.md#spring-boot-web) and [RuoYi 4.8.4](docs/web.en.md#run-the-original-executable-jar). It has its own interpreter, ARM64 JIT compiler, and two garbage collectors.
+Tomato is an experimental Java 8 virtual machine written in Rust. It executes Java 8 standard library bytecode directly and runs a [Spring Boot 2.7.18 order service](docs/web.en.md#spring-boot-web) and [RuoYi 4.8.4](docs/web.en.md#run-the-original-executable-jar). It has its own interpreter, JIT backends for ARM64 and x86-64, and two garbage collectors.
 
 I'm a Java developer. I started Tomato to prepare for job interviews. I wanted to walk through my own code and explain what happens when you write [`new User()`](docs/runtime.en.md#what-do-allocation-and-field-instructions-cache). How does the JVM allocate memory, call the constructor, and find the object again?
 
@@ -19,7 +19,7 @@ cd tomato
 
 In [this example](jre/src/tomato/test/ThreadCounterDemo.java), two threads each increment a shared counter 1,000 times. The main thread waits for both to finish and prints `synchronized count=2000`.
 
-Tomato defaults to the interpreter, Full GC, and a 4 MiB heap limit. On ARM64 macOS or Linux, replace `app.jar` with your executable Java 8 JAR to try the tiered JIT and concurrent GC. Use the interpreter on other platforms.
+Tomato defaults to the interpreter, Full GC, and a 4 MiB heap limit. Replace `app.jar` with your executable Java 8 JAR to try the tiered JIT and concurrent GC. See [build targets and validation](docs/usage.en.md#build).
 
 ```sh
 ./bin/tomato -Xjit-tiered -Xgc:concurrent -Xmx512m -jar app.jar
@@ -29,7 +29,7 @@ Tomato defaults to the interpreter, Full GC, and a 4 MiB heap limit. On ARM64 ma
 
 ## Execution and memory management
 
-- The [JIT compiler](src/jit/compiler.rs) translates stack operations in hot methods and loops into a typed intermediate representation, [allocates registers](src/jit/backend/alloc.rs), and emits ARM64 machine code. When compiled code encounters an unsupported instruction, the interpreter resumes at the corresponding bytecode position.
+- The [JIT compiler](src/jit/compiler.rs) translates stack operations in hot methods and loops into a typed intermediate representation, [allocates registers](src/jit/backend/alloc.rs), and emits [ARM64](src/jit/backend/arm64/mod.rs) or [x86-64](src/jit/backend/x86_64/mod.rs) machine code. When compiled code encounters an unsupported instruction, the interpreter resumes at the corresponding bytecode position.
 - The [Java heap](docs/runtime.en.md#runtime-organization) uses 4-byte references and 4-byte headers for ordinary objects. Full GC pauses application threads and compacts the heap. Concurrent GC marks and sweeps without moving objects while application threads run.
 - Both collectors support [batch allocation](src/jit/compiler/fill.rs). In a loop such as `a[i] = new Point(i, i + 1)`, the JIT can reserve space for eight objects at once when the constructor only assigns integer arguments to its own fields. During concurrent marking, the JIT registers the batch before publishing the objects.
 

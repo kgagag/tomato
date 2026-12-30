@@ -99,7 +99,7 @@ PGO 需要 `llvm-profdata`。脚本会查找 Rust 工具链、PATH 和 macOS 的
 | `-Xjit-startup` | 降低首次编译开销，持续使用基础版 | 1,000 | 4,096 |
 | `-Xjit-tiered` | 先生成基础版，持续执行的热点再升级到优化版 | 320 | 4,096 |
 
-[编译器](../src/jit/compiler.rs)把 Java 操作数栈上的值转换成虚拟寄存器，再由 [ARM64 后端](../src/jit/backend/arm64/mod.rs)分配寄存器并生成机器码。即使方法只调用一次，长循环也能在中途切换到机器码，这叫栈上替换（OSR）。[分层编译](jit.md#分层编译)时，Java 线程负责翻译字节码，后台线程负责生成和发布机器码。多个线程可以复用同一份编译结果。
+[编译器](../src/jit/compiler.rs)把 Java 操作数栈上的值转换成虚拟寄存器，再由[寄存器分配器](../src/jit/backend/alloc.rs)安排物理寄存器，最后由对应的[机器码后端](../src/jit/backend/mod.rs)生成指令。即使方法只调用一次，长循环也能在中途切换到机器码，这叫栈上替换（OSR）。[分层编译](jit.md#分层编译)时，Java 线程负责翻译字节码，后台线程负责生成和发布机器码。多个线程可以复用同一份编译结果。
 
 可以用 `-Xjit-threshold=1000` 调整热点阈值，用 `-Xjit-cache-entries=2048` 调整缓存容量。缓存满时，CLOCK 算法优先保留近期复用过的入口。`-Xjit-stats` 在退出时报告编译与回退情况，`-Xjit-stats=500000` 每进入机器码 50 万次输出一次[累计统计](jit.md#怎样看-jit-统计)。
 
@@ -133,7 +133,7 @@ return hash;
 
 这套优化根据指令和数据依赖选择路径。访问 `volatile` 实例字段或静态字段的方法暂不启用这项循环优化，所选路径也不能有外部调用、同步或共享写入。
 
-JIT 目前只面向 macOS 和 Linux 上的小端 ARM64，本地验证平台为 macOS arm64。其他平台显式请求 JIT 时会收到错误提示，使用默认解释器或加 `-Xint` 即可。它支持[字段和数组访问](../src/jit/compiler/heap.rs)、部分[直接递归](../src/jit/compiler/recursion.rs)、静态初始化中的热点循环、带异常表方法的正常路径和同步实例方法。锁竞争、静态同步方法和异常派发仍交给解释器。详见[从操作数栈到机器码](jit.md)。
+[平台说明](platforms.md)列出 ARM64、x86-64 的构建目标和验证范围。JIT 支持[字段和数组访问](../src/jit/compiler/heap.rs)、部分[直接递归](../src/jit/compiler/recursion.rs)、静态初始化中的热点循环、带异常表方法的正常路径和同步实例方法。锁竞争、静态同步方法和异常派发仍交给解释器。详见[从操作数栈到机器码](jit.md)。
 
 ## 不使用 Maven 构建
 
@@ -174,7 +174,7 @@ Tomato 直接执行 Java 8 标准库的字节码。以 `Thread.start()` 为例�
 
 ## 完整的 Java 8 类库
 
-仓库自带的 `rt.jar` 是 Windows 版，在 macOS 上可运行完整的 `tomato/test/Test`。它的 `WindowsFileSystem` 无法识别 Unix 工作目录。要在 macOS 上运行 NIO 差分测试、加密、HTTPS 和全部框架用例，请指定一套完整的 Linux 版 JDK 8 或 JRE 8 类库。构建仍使用本机 JDK，只读取指定目录里的类库和数据文件。
+仓库自带的 `rt.jar` 是 Windows 版，在 macOS 上可运行完整的 `tomato/test/Test`。精简版缺少完整的安全提供者和资源，Windows NIO 目前只实现了部分操作。要在 macOS 上运行 NIO 差分测试、加密、HTTPS 和全部框架用例，请指定一套完整的 Linux 版 JDK 8 或 JRE 8 类库。构建仍使用本机 JDK，只读取指定目录里的类库和数据文件。
 
 ```sh
 TOMATO_JAVA8_HOME=/path/to/jdk8 ./build.sh

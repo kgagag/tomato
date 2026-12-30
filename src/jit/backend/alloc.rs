@@ -1,5 +1,5 @@
 //! 线性扫描寄存器分配。跨调用的值只能用被调用方保存的寄存器或栈槽。
-//! x0..x7 传参和临时运算，x16、x17 用于地址、跳转和指令内部临时值，x18 留给操作系统。
+//! 两个后端共享区间分析和栈槽分配，具体寄存器和传参区由目标决定。
 use super::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -19,6 +19,7 @@ pub struct Allocation {
     pub locals: usize,
     pub saved: Vec<u32>,
     pub frame: usize,
+    #[cfg(not(target_arch = "x86_64"))]
     pub calls: bool,
 }
 
@@ -46,6 +47,7 @@ impl Allocation {
         let mut last_call = vec![0; f.blocks.len()];
         let mut outgoing = 0;
         // x0..x3 用于临时运算，按实际传参和指令需求借用空闲的 x4..x7。
+        #[cfg(not(target_arch = "x86_64"))]
         let mut reserved = f.params.len().max(4);
         let mut pos = 0;
         // 块参数在同一时刻定义。普通指令先读输入，再写结果。
@@ -62,6 +64,7 @@ impl Allocation {
                     ranges[v].start = pos;
                     ranges[v].owner = b;
                 }
+                #[cfg(not(target_arch = "x86_64"))]
                 if node.op == Op::Return {
                     reserved = reserved.max(node.args.len());
                 }
@@ -69,8 +72,16 @@ impl Allocation {
                     last_call[b] = pos;
                     let n = node.args.len()
                         - usize::from(matches!(node.op, Op::Indirect | Op::JavaCall));
-                    reserved = reserved.max(n).max(node.results.len());
-                    outgoing = outgoing.max(n.saturating_sub(8));
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        reserved = reserved.max(n).max(node.results.len());
+                        outgoing = outgoing.max(n.saturating_sub(8));
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        outgoing =
+                            outgoing.max(super::x86_64::abi::slots(node.op == Op::Indirect, n));
+                    }
                 }
             }
             ends[b] = pos;
@@ -166,7 +177,11 @@ impl Allocation {
         live.sort_by_key(|&v| ranges[v].start);
         let mut owners = [None::<usize>; 29];
         let mut used = [false; 29];
-        let mut fp = [None::<usize>; 16];
+        #[cfg(target_arch = "x86_64")]
+        const FP: (usize, usize) = (2, 4); // xmm0/1 作中转，Win64 的 xmm6..15 需要保存。
+        #[cfg(not(target_arch = "x86_64"))]
+        const FP: (usize, usize) = (16, 16);
+        let mut fp = [None::<usize>; FP.1];
         // 只给实际进入这个块的值保留寄存器，互斥分支可以复用同一个寄存器。
         let mut local_end = vec![0; f.num_values()];
         let mut current = usize::MAX;
@@ -182,8 +197,8 @@ impl Allocation {
                         debug_assert!(owners[n as usize].is_none());
                         owners[n as usize] = Some(incoming);
                     } else if let Place::Fp(n) = places[incoming] {
-                        debug_assert!(fp[n as usize - 16].is_none());
-                        fp[n as usize - 16] = Some(incoming);
+                        debug_assert!(fp[n as usize - FP.0].is_none());
+                        fp[n as usize - FP.0] = Some(incoming);
                     }
                 }
                 let mut at = ends[b];
@@ -208,10 +223,16 @@ impl Allocation {
                     .position(|old| old.is_none_or(|x| local_end[x] <= r.start))
                 {
                     fp[slot] = Some(v);
-                    places[v] = Place::Fp(16 + slot as u32);
+                    places[v] = Place::Fp((FP.0 + slot) as u32);
                     continue;
                 }
             }
+            #[cfg(target_arch = "x86_64")]
+            let regs = [10, 11]
+                .into_iter()
+                .filter(|_| !crosses)
+                .chain([3, 5, 12, 13, 14, 15]);
+            #[cfg(not(target_arch = "x86_64"))]
             let regs = (9..=15)
                 .chain(reserved..8)
                 .filter(|_| !crosses)
@@ -269,8 +290,14 @@ impl Allocation {
             places[v] = Place::Stack(slot);
             active.push(Reverse((r.end, slot)));
         }
+        #[cfg(target_arch = "x86_64")]
+        let saved: Vec<_> = [3, 5, 12, 13, 14, 15]
+            .into_iter()
+            .filter(|&n| used[n as usize])
+            .collect();
+        #[cfg(not(target_arch = "x86_64"))]
         let saved: Vec<_> = (19..=28).filter(|&n| used[n as usize]).collect();
-        let calls = last_call.iter().any(|&pos| pos != 0);
+        let calls = !cfg!(target_arch = "x86_64") && last_call.iter().any(|&pos| pos != 0);
         let frame = ((slots + saved.len() + if calls { 2 } else { 0 }) * 8).next_multiple_of(16);
         if frame > 16384 || f.params.len() > 512 {
             return Err("native-frame-size");
@@ -281,6 +308,7 @@ impl Allocation {
             locals: outgoing,
             saved,
             frame,
+            #[cfg(not(target_arch = "x86_64"))]
             calls,
         })
     }

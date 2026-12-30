@@ -154,7 +154,7 @@ cargo run --locked -- tomato/test/ThreadCounterDemo
 
 ## 为什么有两个 JAR？
 
-Tomato 直接执行 Java 8 标准库的字节码。以 `Thread.start()` 为例，重复启动检查、线程组管理和 `join()` 都由 JDK 实现。遇到 `start0()` 这样的 Native 方法时，解释器才调用 [Rust 实现](../src/native/native_thread.rs) 创建操作系统线程。
+Tomato 直接执行 Java 8 标准库的字节码。以 `Thread.start()` 为例，重复启动检查、线程组管理和 `join()` 都由 JDK 实现。遇到 `start0()` 这样的 Native 方法时，解释器才调用 [Rust 实现](../src/native/java/lang/thread.rs) 创建操作系统线程。
 
 [类加载器](../src/classloader/class_loader.rs) 在当前目录、`bin/` 和可执行文件所在目录查找运行文件。先查标准库，再按启动方式选择一个应用包。旧的 `rt-mod.jar` 不再参与加载。
 

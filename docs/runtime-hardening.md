@@ -16,7 +16,7 @@ Rust 要求未同步且有写入的原子访问避免部分重叠。两个不重
 | --- | --- | --- |
 | [字段布局](../src/classloader/class_loader.rs) | 实例继承父类的偏移和宽字段清单。字段自然对齐，每个 8 字节块放一个宽槽或两个窄槽 | `long`、`double` 使用 64 位。对象头、数组长度、引用、`int`、`float` 使用 32 位。更窄的字段更新时保留同一 32 位槽里的其他位 |
 | [分配与发布](../src/runtime/heap.rs) | 初始化布局、引用数组的元素类编号和头部。并发标记期间先保护新对象，再用 Release 发布对象起始位，扫描端使用 Acquire 读取 | 普通对象的第一个字段可位于 +4，和对象头共用一个 8 字节块。不能用 64 位操作覆盖它们。所有数组从 +8 开始存放元素 |
-| [解释器和 Unsafe](../src/native/native_unsafe.rs) | 普通堆访问按 `word32` 或 `word64` 的布局检查取值。Unsafe CAS 先核对类型、范围和对齐 | 非对齐的按字节访问须拆开。引用写入仍需 GC 屏障，变更宽度不能省掉它 |
+| [解释器和 Unsafe](../src/native/sun/misc/unsafe.rs) | 普通堆访问按 `word32` 或 `word64` 的布局检查取值。Unsafe CAS 先核对类型、范围和对齐 | 非对齐的按字节访问须拆开。引用写入仍需 GC 屏障，变更宽度不能省掉它 |
 | [链表扩容](../src/jit/compiler/hashmap.rs) | `jit_field_reader` 只接受没有宽槽的类，两个字段都须按 4 字节对齐且位于实例内 | 每个引用验证发布位、连续性和精确类。只在无安全点的扫描期间使用 `narrow_words`。修改引用时保留标记期屏障 |
 | [数组复制与克隆](../src/runtime/heap.rs) | `array_words32` 只覆盖连续窄数组的有效载荷。重叠复制选择正确方向。克隆遵循来源布局 | [分段边界](../src/memory/free_list.rs)按 8 字节对齐。跨块时重新定位，不能把两段拼成连续原子视图 |
 | [JIT](../src/jit/compiler/heap.rs) | 根据解析后的类型生成正确对齐、正确宽度的原子指令。检查偏移范围和起始位，跨块时回退 | 机器码直接访问堆，绕过 Rust 的宽度断言。不得把旧物理地址带过可能移动对象的安全点 |
@@ -79,7 +79,7 @@ A 需要维护布局标记和两处窄原子视图。B 的普通写增加了读�
 
 - [正常返回](../src/interpreter/instructions/opcode_return.rs)和[异常出栈](../src/exception.rs)执行同一个 Release 屏障。异常在本构造器内被捕获时，等到真正离开方法才冻结。
 - [JIT](../src/jit/compiler.rs)在声明实例 `final` 字段的构造器返回处生成屏障，包含内联和机器码之间直接调用的情况。循环优化不能跨过屏障、调用或 `volatile` 访问复用旧值。[ARM64 后端](../src/jit/arm64/asm.rs)用 `LDAR` 和 `STLR` 读写需要同步的槽，用 `LDAXR` 和 `STLXR` 实现 CAS，显式屏障生成 `DMB ISH`。
-- [Unsafe](../src/native/native_unsafe.rs)按偏移找到实际声明的字段。反射和 Unsafe 在构造后成功改写实例 `final` 字段时再次冻结。引用读写保留 GC 屏障。`System.in`、`out`、`err` 从静态槽读取当前值，允许通过标准方法替换。
+- [Unsafe](../src/native/sun/misc/unsafe.rs)按偏移找到实际声明的字段。反射和 Unsafe 在构造后成功改写实例 `final` 字段时再次冻结。引用读写保留 GC 屏障。`System.in`、`out`、`err` 从静态槽读取当前值，允许通过标准方法替换。
 
 ### 构造器和自动终结
 

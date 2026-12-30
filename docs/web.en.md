@@ -92,7 +92,7 @@ On a fresh instance, the first order has ID `1`. After two lookups, the last com
 
 ### How a request reaches the controller
 
-1. Tomcat accepts a connection through `ServerSocketChannel`. [Tomato's NIO implementation](../src/native/native_channel.rs) waits for network events with the host's `poll`. Before waiting, the thread publishes its live references for GC. Other Java threads can keep running.
+1. Tomcat accepts a connection through `ServerSocketChannel`. [Tomato's NIO implementation](../src/native/sun/nio/channel.rs) waits for network events with the host's `poll`. Before waiting, the thread publishes its live references for GC. Other Java threads can keep running.
 2. Tomcat parses the request and hands it to Spring MVC's `DispatcherServlet`. Spring MVC matches `/hello` and passes the `name` query parameter to `hello()`.
 3. Tomato executes the method's bytecode and returns a string. Spring MVC writes it to the response, and Tomcat sends it to the client over the network channel.
 

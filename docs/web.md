@@ -92,7 +92,7 @@ curl -i 'http://127.0.0.1:58933/orders/reads'
 
 ### 一次请求怎样进入 Controller
 
-1. Tomcat 通过 `ServerSocketChannel` 接收连接。[Tomato 的 NIO 实现](../src/native/native_channel.rs) 用宿主系统的 `poll` 等待网络事件。等待前，线程先把栈里的引用交给 GC，其他线程可以继续执行。
+1. Tomcat 通过 `ServerSocketChannel` 接收连接。[Tomato 的 NIO 实现](../src/native/sun/nio/channel.rs) 用宿主系统的 `poll` 等待网络事件。等待前，线程先把栈里的引用交给 GC，其他线程可以继续执行。
 2. Tomcat 解析 HTTP 请求，交给 Spring MVC 的 `DispatcherServlet`。Spring MVC 匹配 `/hello`，把查询参数 `name` 传给上面的 `hello()`。
 3. Tomato 执行方法的字节码，得到字符串。Spring MVC 把它写入响应，Tomcat 再通过网络通道发给客户端。
 

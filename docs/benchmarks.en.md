@@ -151,7 +151,7 @@ Times are **milliseconds per complete workload**. Lower is better. The earlier T
 
 A second run alternated the two Tomato versions to check for measurement noise. The geometric mean speedup was **2.26×**. Summing an array was still 2.4% slower, while sorting was 0.9% faster. Neither workload showed a consistent speedup.
 
-Why did copying 65,536 integers improve so much while summing them barely changed? After checking types and bounds, [`System.arraycopy`](../src/native/native_system.rs) can copy a whole block of primitive data. Summing still executes individual array loads, additions, and loop branches. Static calls and recursion benefit from [method resolution caching and frame buffer reuse](runtime.en.md#does-every-call-look-up-a-method-by-name).
+Why did copying 65,536 integers improve so much while summing them barely changed? After checking types and bounds, [`System.arraycopy`](../src/native/java/lang/system.rs) can copy a whole block of primitive data. Summing still executes individual array loads, additions, and loop branches. Static calls and recursion benefit from [method resolution caching and frame buffer reuse](runtime.en.md#does-every-call-look-up-a-method-by-name).
 
 Across the same ten workloads, the newer Tomato build took **9.95× as long as OpenJDK in interpreter-only mode** (`-Xint`) and **184.68× as long as OpenJDK in default mode**, using geometric means. The JIT can inline methods and eliminate some computations. These ratios describe the ten workloads in the table and cannot predict web service throughput.
 

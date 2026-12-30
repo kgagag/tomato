@@ -153,7 +153,7 @@ python3 tests/unsafe.py
 
 [清单脚本](../tests/native_inventory.py) 优先读取 `bin/lib/rt.jar`，缺少时使用 `jre/lib/rt.jar`。可用 `--jar` 指定其他 Java 8 类库。`target/native-inventory.csv` 按类名、方法名和描述符列出 Native 声明，标记为精确匹配、通配匹配或未匹配。脚本静态扫描 Rust 分派表，匹配结果不能证明行为正确。
 
-[Unsafe 测试](../tests/unsafe.py) 将同一份 Java 8 字节码交给 OpenJDK 17 和 Tomato 的 `-Xint`、`-Xjit`、`-Xjit-tiered` 执行。Java 8 的三个监视器方法和 `defineClass` 在 Tomato 上单独断言。越界、失败扩容和引用槽保护由 [Rust 测试](../src/native/native_unsafe.rs) 检查，避免在 OpenJDK 中执行非法内存访问。
+[Unsafe 测试](../tests/unsafe.py) 将同一份 Java 8 字节码交给 OpenJDK 17 和 Tomato 的 `-Xint`、`-Xjit`、`-Xjit-tiered` 执行。Java 8 的三个监视器方法和 `defineClass` 在 Tomato 上单独断言。越界、失败扩容和引用槽保护由 [Rust 测试](../src/native/sun/misc/unsafe.rs) 检查，避免在 OpenJDK 中执行非法内存访问。
 
 可选的 `python3 tests/unsafe.py --fastjson ruoyi-admin.jar` 只提取包中的 Fastjson2，比较中文 JSON 序列化结果。也可以用 `--fastjson` 直接指定 Fastjson2 JAR，重复该参数可测试多个版本。
 

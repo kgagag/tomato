@@ -142,7 +142,7 @@ cargo run --locked -- tomato/test/ThreadCounterDemo
 
 ## Why are there two JARs?
 
-Tomato executes bytecode from the Java 8 standard library. For example, the JDK checks for repeated calls to `Thread.start()`, manages thread groups, and implements `join()`. When execution reaches a native method such as `start0()`, the interpreter calls [Rust code](../src/native/native_thread.rs) to create the OS thread.
+Tomato executes bytecode from the Java 8 standard library. For example, the JDK checks for repeated calls to `Thread.start()`, manages thread groups, and implements `join()`. When execution reaches a native method such as `start0()`, the interpreter calls [Rust code](../src/native/java/lang/thread.rs) to create the OS thread.
 
 The [class loader](../src/classloader/class_loader.rs) looks in the working directory, `bin/`, and the directory containing the executable. It searches the standard library first, then selects one application JAR based on how you started Tomato. The old `rt-mod.jar` is no longer loaded.
 

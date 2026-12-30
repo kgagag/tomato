@@ -169,7 +169,7 @@ JavaThread B → 栈 B、Vm B ─┘
 
 1. [加载逻辑](../src/classloader/loader.rs) 先查发起加载的对象有没有请求过这个名字。未命中时，Tomato 回调它的 Java `loadClass(String)`。JDK 默认先问父加载器，插件也可以重写方法，优先查找自己的类。
 2. 如果父加载器已经定义了该类，委派成功后子加载器记录同一个 `class_id`。如果两个子加载器分别调用 `defineClass`，它们各自得到一个编号，`getClassLoader()` 返回实际定义者。加载器执行 Java 代码时，类表的写锁已经释放。
-3. [反射](../src/native/native_reflect.rs)、字段、方法、类型判断和 JIT 都要保留这个区别。两个插件都能实现父加载器的 `Service`，但 A 的 `Plugin[]` 不能存入 B 的 `Plugin`。跨加载器方法签名要求同一个类型时，冲突会触发 `LinkageError`。
+3. [反射](../src/native/java/lang/reflect.rs)、字段、方法、类型判断和 JIT 都要保留这个区别。两个插件都能实现父加载器的 `Service`，但 A 的 `Plugin[]` 不能存入 B 的 `Plugin`。跨加载器方法签名要求同一个类型时，冲突会触发 `LinkageError`。
 
 Full GC 保留类镜像、保护域和已登记的加载器。反复创建新的加载器会累积类元数据，当前没有类卸载。
 
@@ -201,7 +201,7 @@ cargo run --locked -- -Xmx256k -verbose:gc tomato/test/InvokeDynamicTest
 
 ## 运行多线程示例
 
-直接调用 `run()` 会在当前线程执行。调用 `Thread.start()` 时，JDK 通过 [Native 方法 start0](../src/native/native_thread.rs) 创建入口栈帧。[Threads::start](../src/runtime/threads.rs) 启动操作系统线程，由新线程执行目标对象的 `run()`。若有未捕获异常，Tomato 调用 JDK 的 `dispatchUncaughtException()`。退出前调用 `Thread.exit()` 清理线程组和线程局部变量。主线程退出后，进程等待其他非守护线程结束。
+直接调用 `run()` 会在当前线程执行。调用 `Thread.start()` 时，JDK 通过 [Native 方法 start0](../src/native/java/lang/thread.rs) 创建入口栈帧。[Threads::start](../src/runtime/threads.rs) 启动操作系统线程，由新线程执行目标对象的 `run()`。若有未捕获异常，Tomato 调用 JDK 的 `dispatchUncaughtException()`。退出前调用 `Thread.exit()` 清理线程组和线程局部变量。主线程退出后，进程等待其他非守护线程结束。
 
 ```sh
 cargo run --locked -- tomato/test/OddEvenPrinter
@@ -249,7 +249,7 @@ python3 -B tests/thread_demos.py
 
 [LoopbackHttpTest](../jre/src/tomato/test/LoopbackHttpTest.java) 用系统分配的临时端口，在同一个解释器里完成 TCP 连接、请求、响应和关闭。[ThreadSocketTest](../jre/src/tomato/test/ThreadSocketTest.java) 在两个 Java 线程间收发数据。[SocketLifecycleTest](../jre/src/tomato/test/SocketLifecycleTest.java) 检查读超时后的连接复用，以及关闭输出后仍可接收响应。[NioSocketTest](../jre/src/tomato/test/NioSocketTest.java) 验证非阻塞接收、选择器唤醒、读写事件切换、直接缓冲区、半关闭和注销。[NioClientTest](../jre/src/tomato/test/NioClientTest.java) 验证阻塞与非阻塞连接、连接被拒、读超时、多缓冲区读写、跨线程关闭和中断。[NioDatagramTest](../jre/src/tomato/test/NioDatagramTest.java) 验证 UDP 单播、发送地址、报文截断、非阻塞接收、选择器事件和断开连接。六项都需要允许本地回环连接，NIO 用例还需要 Linux 版 Java 8 类库和 Unix 宿主。
 
-连接被拒绝时，套接字也可能报告可写。[通道实现](../src/native/native_channel.rs)收到连接事件后会检查套接字错误，确认连接是否成功。线程阻塞等待连接或接收新连接时，会同时监听一个唤醒端点。其他线程关闭通道时，关闭唤醒端点的另一端即可让等待线程返回，由 Java 区分异步关闭和线程中断。
+连接被拒绝时，套接字也可能报告可写。[通道实现](../src/native/sun/nio/channel.rs)收到连接事件后会检查套接字错误，确认连接是否成功。线程阻塞等待连接或接收新连接时，会同时监听一个唤醒端点。其他线程关闭通道时，关闭唤醒端点的另一端即可让等待线程返回，由 Java 区分异步关闭和线程中断。
 
 ```sh
 cargo run --locked -- tomato/test/LoopbackHttpTest

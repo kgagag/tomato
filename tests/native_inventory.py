@@ -92,7 +92,7 @@ def main():
     parser.add_argument("--jar", type=Path, default=default if default.is_file() else ROOT / "jre/lib/rt.jar")
     parser.add_argument("--output", type=Path, default=ROOT / "target/native-inventory.csv")
     args = parser.parse_args()
-    match = dispatch((ROOT / "src/native/native.rs").read_text(encoding="utf-8"))
+    match = dispatch("\n".join(p.read_text(encoding="utf-8") for p in (ROOT / "src/native/native.rs", ROOT / "src/native/native/registry.rs")))
     rows = []
     with ZipFile(args.jar) as jar:
         for name in sorted(jar.namelist()):

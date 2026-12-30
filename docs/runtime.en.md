@@ -166,7 +166,7 @@ The [class loader](../src/classloader/class_loader.rs) uses `find_class` to load
 
 1. The [loader](../src/classloader/loader.rs) checks for a previous binding of the name to the initiating loader. On a miss, Tomato calls the custom loader's Java `loadClass(String)` method. The JDK delegates to the parent first. A plugin can override this order.
 2. Delegation records the parent's class ID. Independent calls to `defineClass` in two loaders create separate IDs. Each mirror reports its defining loader. The registry write lock is released before Java callbacks.
-3. [Reflection](../src/native/native_reflect.rs), fields, calls, type checks and compiled code preserve this distinction. Both plugins can implement a shared `Service`, but A's `Plugin[]` rejects B's `Plugin`. Conflicting resolutions of a type required to match across method signatures cause a `LinkageError`.
+3. [Reflection](../src/native/java/lang/reflect.rs), fields, calls, type checks and compiled code preserve this distinction. Both plugins can implement a shared `Service`, but A's `Plugin[]` rejects B's `Plugin`. Conflicting resolutions of a type required to match across method signatures cause a `LinkageError`.
 
 Full GC retains class mirrors, protection domains and registered loaders. Repeatedly creating new loaders accumulates metadata until class unloading is implemented.
 
@@ -198,7 +198,7 @@ Tomato supports Java 8's `LambdaMetafactory.metafactory` and `altMetafactory`, i
 
 ## Threading examples
 
-Calling `run()` directly executes it on the current thread. With `Thread.start()`, the JDK calls the [native `start0` method](../src/native/native_thread.rs) to prepare the entry frame. [Threads::start](../src/runtime/threads.rs) starts an OS thread to execute the target's `run()`. Tomato forwards uncaught exceptions to the JDK's `dispatchUncaughtException()` and calls `Thread.exit()` to clean up thread groups and thread-local variables. After the main thread returns, the process waits for the remaining non-daemon threads.
+Calling `run()` directly executes it on the current thread. With `Thread.start()`, the JDK calls the [native `start0` method](../src/native/java/lang/thread.rs) to prepare the entry frame. [Threads::start](../src/runtime/threads.rs) starts an OS thread to execute the target's `run()`. Tomato forwards uncaught exceptions to the JDK's `dispatchUncaughtException()` and calls `Thread.exit()` to clean up thread groups and thread-local variables. After the main thread returns, the process waits for the remaining non-daemon threads.
 
 ```sh
 cargo run --locked -- tomato/test/OddEvenPrinter
@@ -253,7 +253,7 @@ All six tests require loopback connections. The NIO tests also require a Unix ho
 - [NioClientTest](../jre/src/tomato/test/NioClientTest.java) checks blocking and nonblocking connections, refused connections, read timeouts, scatter/gather I/O, asynchronous close and thread interruption.
 - [NioDatagramTest](../jre/src/tomato/test/NioDatagramTest.java) checks UDP unicast, sender addresses, datagram truncation, nonblocking receive, selector events and disconnect.
 
-[Channel handling](../src/native/native_channel.rs) checks the socket error after a connect event because a refused connection can also be writable. While a thread waits in a blocking connect or accept, it monitors a wakeup socket alongside the TCP socket. Closing the wakeup peer lets Java handle cancellation even if no network data arrives.
+[Channel handling](../src/native/sun/nio/channel.rs) checks the socket error after a connect event because a refused connection can also be writable. While a thread waits in a blocking connect or accept, it monitors a wakeup socket alongside the TCP socket. Closing the wakeup peer lets Java handle cancellation even if no network data arrives.
 
 ```sh
 cargo run --locked -- tomato/test/LoopbackHttpTest

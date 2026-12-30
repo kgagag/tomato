@@ -41,7 +41,7 @@ Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 J
 
 自定义加载器尚未解析的引用类型等情况仍有检查盲区。请用可信程序实验，不能靠这套验证器安全运行不可信的类文件。
 
-[异常堆栈](../src/native/native_throwable.rs) 支持获取 Java 调用帧、源码文件和行号，未捕获异常输出到标准错误。Native 调用没有独立 Java 栈帧。
+[异常堆栈](../src/native/java/lang/throwable.rs) 支持获取 Java 调用帧、源码文件和行号，未捕获异常输出到标准错误。Native 调用没有独立 Java 栈帧。
 
 每个[解释器栈](runtime.md#捕获栈溢出后继续递归)的上限固定为 1024 个 Java 栈帧。类初始化使用的嵌套栈单独计数。`-Xmx` 只控制 Java 堆大小，暂不支持用 `-Xss` 调整栈大小。
 
@@ -57,24 +57,24 @@ Tomato 面向 Java 8 字节码的学习和实验。支持按主类名或应用 J
 
 ### 内存、类型与数组
 
-[Unsafe](../src/native/native_unsafe.rs) 支持八种基本类型和引用的字段与数组读写。普通读写可以按本机字节序跨基本类型数组元素访问，例如从 `byte[]` 读取 `short`。CAS 支持对齐的 `int`、`long` 和引用。堆外缓冲区使用 32 位虚拟地址，支持分配、扩缩容、复制和释放，总容量单独限制为 `-Xmx`。`monitorEnter` 等方法与 `synchronized` 共用监视器。Java 8 的 `defineAnonymousClass` 尚未实现。详见 [Native 清单和 Unsafe 测试](testing.md#native-清单与-unsafe-测试)。
+[Unsafe](../src/native/sun/misc/unsafe.rs) 支持八种基本类型和引用的字段与数组读写。普通读写可以按本机字节序跨基本类型数组元素访问，例如从 `byte[]` 读取 `short`。CAS 支持对齐的 `int`、`long` 和引用。堆外缓冲区使用 32 位虚拟地址，支持分配、扩缩容、复制和释放，总容量单独限制为 `-Xmx`。`monitorEnter` 等方法与 `synchronized` 共用监视器。Java 8 的 `defineAnonymousClass` 尚未实现。详见 [Native 清单和 Unsafe 测试](testing.md#native-清单与-unsafe-测试)。
 
 [两种收集器](usage.md#选择垃圾收集器)都只回收 Java 堆，不卸载类。即使开启并发 GC，采集所有线程的调用栈仍需要全局安全点。栈扫描按槽位中的引用判断存活，局部变量即使已不再使用，只要槽位尚未覆盖，对象仍可能保留到方法返回。[引用处理](runtime.md#full-gc)支持弱引用、虚引用和引用队列。软引用在显式 GC 时保留，在堆分配遇到容量限制时按可达性清理。Java 8 的 `ReferenceHandler` 负责入队和执行 `Cleaner`，包括释放不再使用的直接缓冲区。`System.runFinalization()` 可协助处理[已经入队的终结任务](runtime.md#java-内存模型与对象终结)。
 
 `instanceof`、`checkcast`、反射类型检查和引用数组赋值共用[类型兼容性判断](../src/interpreter/instructions/opcode_instanceof.rs)。查询尚未加载的接口时只读取类文件。创建引用数组不会初始化元素类。`Array.newInstance` 支持指定多维长度，已有的元素数组维度也计入 255 维上限。[ArrayDescriptorTest](../jre/src/tomato/test/ArrayDescriptorTest.java) 检查维度边界和 `Class.forName` 对非法数组描述符抛出的 `ClassNotFoundException`。
 
-[`System.arraycopy`](../src/native/native_system.rs) 先检查类型和范围，支持同一数组内的重叠复制。确认两端元素类型相同时可直接复制。跨类型复制引用时逐个检查，遇到不兼容的元素会保留已复制的前缀。
+[`System.arraycopy`](../src/native/java/lang/system.rs) 先检查类型和范围，支持同一数组内的重叠复制。确认两端元素类型相同时可直接复制。跨类型复制引用时逐个检查，遇到不兼容的元素会保留已复制的前缀。
 
 ### 标准库
 
-[`StrictMath` 的 20 个 Native 方法](../src/native/native_math.rs) 使用 Rust 的浮点运算，单独处理了 `pow` 的特殊值和 `IEEEremainder` 的偶数舍入。部分函数使用容差验证，不保证与 JDK 8 的 fdlibm 逐位一致。
+[`StrictMath` 的 20 个 Native 方法](../src/native/java/lang/math.rs) 使用 Rust 的浮点运算，单独处理了 `pow` 的特殊值和 `IEEEremainder` 的偶数舍入。部分函数使用容差验证，不保证与 JDK 8 的 fdlibm 逐位一致。
 
-- [文件 IO](../src/native/native_io.rs) 支持普通文件、目录、共享描述符、读写与追加。标准流由 JDK 创建，字符编解码走 JDK 的 `Charset`、`StreamDecoder` 和 `StreamEncoder`。在 Unix 上，`File` 和 NIO 共用系统的 `access` 权限检查。
-- [NIO 网络](../src/native/native_channel.rs) 支持 TCP 回环监听、客户端阻塞与非阻塞连接、多缓冲区读写。Java 8 的 `EPollArrayWrapper` 通过宿主 `poll` 等待事件。[Netty 测试](../tests/frameworks/NettyChecks.java)覆盖同一台虚拟机内的客户端和服务端通信。UDP 通道支持单播、非阻塞接收和选择器事件，暂不支持组播和 UDP 多缓冲区读写。
-- [Unix NIO](../src/native/native_nio.rs) 支持本地路径、普通文件复制和时间属性。JDK 的 `FileChannel` 与文件流共享描述符，支持多缓冲区读写、定位、追加和截断。暂不支持 Windows NIO、文件锁、内存映射、扩展属性和目录监听。
-- [ZIP 压缩与解压](../src/native/native_zip.rs) 支持常用的 DEFLATE 流。[ZipFile](../src/native/native_zipfile.rs) 用于只读访问，测试覆盖 UTF-8 文件名及存储和压缩两种条目。Excel 示例使用 JDK 的 `java.awt.Color`，当前仅支持无图形界面的运行方式。
-- [网络](../src/native/native_socket.rs) 支持主机名解析、TCP 连接和读超时、常用套接字选项、端点查询与半关闭。解析、连接、接收和读写前会向 GC 登记当前线程持有的引用。`ServerSocket(int)` 仍只监听 `127.0.0.1`。暂不支持反向 DNS。HTTPS 已验证本机的成功与拒绝路径，未覆盖所有证书类型、协议和密码套件。
-- [反射](../src/native/native_reflect.rs) 可以查询父类、直接接口、声明字段、方法、构造器和声明异常。只读查询不会执行目标类的静态初始化。[反射调用](../src/native/native_access.rs) 支持字段和数组读写、方法调用、构造器、基本类型拓宽和目标异常包装。能读取嵌套类信息及签名属性，尚未完整支持注解解析和泛型反射。[启动属性](../src/native/native_system.rs) 将 `sun.reflect.inflationThreshold` 设为 `Integer.MAX_VALUE`，让 JDK 持续使用 Native 反射入口，避免依赖 HotSpot 生成的特权访问器。
+- [文件 IO](../src/native/java/io/io.rs) 支持普通文件、目录、共享描述符、读写与追加。标准流由 JDK 创建，字符编解码走 JDK 的 `Charset`、`StreamDecoder` 和 `StreamEncoder`。在 Unix 上，`File` 和 NIO 共用系统的 `access` 权限检查。
+- [NIO 网络](../src/native/sun/nio/channel.rs) 支持 TCP 回环监听、客户端阻塞与非阻塞连接、多缓冲区读写。Java 8 的 `EPollArrayWrapper` 通过宿主 `poll` 等待事件。[Netty 测试](../tests/frameworks/NettyChecks.java)覆盖同一台虚拟机内的客户端和服务端通信。UDP 通道支持单播、非阻塞接收和选择器事件，暂不支持组播和 UDP 多缓冲区读写。
+- [Unix NIO](../src/native/sun/nio/nio.rs) 支持本地路径、普通文件复制和时间属性。JDK 的 `FileChannel` 与文件流共享描述符，支持多缓冲区读写、定位、追加和截断。暂不支持 Windows NIO、文件锁、内存映射、扩展属性和目录监听。
+- [ZIP 压缩与解压](../src/native/java/util/zip.rs) 支持常用的 DEFLATE 流。[ZipFile](../src/native/java/util/zipfile.rs) 用于只读访问，测试覆盖 UTF-8 文件名及存储和压缩两种条目。Excel 示例使用 JDK 的 `java.awt.Color`，当前仅支持无图形界面的运行方式。
+- [网络](../src/native/java/net/socket.rs) 支持主机名解析、TCP 连接和读超时、常用套接字选项、端点查询与半关闭。解析、连接、接收和读写前会向 GC 登记当前线程持有的引用。`ServerSocket(int)` 仍只监听 `127.0.0.1`。暂不支持反向 DNS。HTTPS 已验证本机的成功与拒绝路径，未覆盖所有证书类型、协议和密码套件。
+- [反射](../src/native/java/lang/reflect.rs) 可以查询父类、直接接口、声明字段、方法、构造器和声明异常。只读查询不会执行目标类的静态初始化。[反射调用](../src/native/native_access.rs) 支持字段和数组读写、方法调用、构造器、基本类型拓宽和目标异常包装。能读取嵌套类信息及签名属性，尚未完整支持注解解析和泛型反射。[启动属性](../src/native/java/lang/system.rs) 将 `sun.reflect.inflationThreshold` 设为 `Integer.MAX_VALUE`，让 JDK 持续使用 Native 反射入口，避免依赖 HotSpot 生成的特权访问器。
 - `Random` 和 `ConcurrentHashMap` 直接使用 Java 8 实现。已验证顺序随机数流和并发计数，尚未验证全部并行流和并发集合操作。
 - 日期测试覆盖 `Date`、`Instant`、`Duration`、闰日和时间进位。已验证 `SimpleDateFormat` 按 `Asia/Shanghai` 格式化 Unix 纪元。默认时区取自 `TZ` 或 `/etc/localtime` 的时区链接，无法识别链接时使用 UTC。
 - 系统属性初始化默认使用 UTF-8 和 en_US。`System.getenv()` 可以读取启动 Tomato 的进程环境变量。

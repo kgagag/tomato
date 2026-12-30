@@ -166,7 +166,7 @@ python3 tests/unsafe.py
 
 The [inventory script](../tests/native_inventory.py) reads `bin/lib/rt.jar` if installed, falling back to `jre/lib/rt.jar`. Use `--jar` to select another Java 8 library. Each row in `target/native-inventory.csv` lists a class, method, descriptor and dispatch match (exact, wildcard or missing). This static scan of the Rust dispatch table cannot verify runtime behavior.
 
-The [Unsafe tests](../tests/unsafe.py) run the same Java 8 bytecode on OpenJDK 17 and Tomato in `-Xint`, `-Xjit` and `-Xjit-tiered` modes. The three Java 8 monitor methods and `defineClass` have separate assertions on Tomato. [Rust tests](../src/native/native_unsafe.rs) check invalid ranges, failed reallocations and reference slot protection without executing invalid memory accesses on OpenJDK.
+The [Unsafe tests](../tests/unsafe.py) run the same Java 8 bytecode on OpenJDK 17 and Tomato in `-Xint`, `-Xjit` and `-Xjit-tiered` modes. The three Java 8 monitor methods and `defineClass` have separate assertions on Tomato. [Rust tests](../src/native/sun/misc/unsafe.rs) check invalid ranges, failed reallocations and reference slot protection without executing invalid memory accesses on OpenJDK.
 
 Optionally run `python3 tests/unsafe.py --fastjson ruoyi-admin.jar` to extract only Fastjson2 and compare JSON serialization of Chinese text. You can also pass a standalone Fastjson2 JAR and repeat `--fastjson` to check multiple versions.
 

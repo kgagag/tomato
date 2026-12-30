@@ -9,7 +9,7 @@ use crate::{
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 
-pub(super) fn same_package(a: &Class, b: &Class) -> bool {
+pub(crate) fn same_package(a: &Class, b: &Class) -> bool {
     a.loader == b.loader
         && a.class_name.rsplit_once('/').map(|p| p.0) == b.class_name.rsplit_once('/').map(|p| p.0)
 }

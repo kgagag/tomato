@@ -189,6 +189,8 @@ def main():
                            "BranchProbe.arrayLength", "java/util/HashMap.put"):
                 if not re.search(rf"executed method {re.escape(method)}\(.* exit=return", log):
                     raise SystemExit(f"Expected compiled return for {method} {args}")
+            if len(set(re.findall(r"executed loop BranchProbe\.earlyExit\(.* pc=(\d+\.\.\d+).* exit=loop-end", log))) < 2:
+                raise SystemExit("OSR must accept branches beyond the sampled backedge")
             if "executed loop BranchProbe.loop(" not in log:
                 raise SystemExit("Expected OSR with mixed temporary types and a long live after the loop")
             if not re.search(r"executed loop BranchProbe\.replace\(.* exit=loop-end", log):

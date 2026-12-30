@@ -218,6 +218,10 @@ pub(super) enum Operation {
         enter: bool,
     },
     ReadReference,
+    ReadInteger {
+        kind: Kind,
+        field: Option<Box<std::sync::atomic::AtomicU64>>,
+    },
     ReadReferent(u32),
     StoreReference(u32),
     AtomicWrite {
@@ -353,15 +357,26 @@ impl Field {
             (class.id, class)
         };
         let field = declaring.field_info.get(name)?;
-        // 跨包 protected 还要检查实际接收者，保留给解释器处理。
-        if declaring.id != caller.id
-            && !Flag::Public.is_set(field.access_flag)
-            && (Flag::Private.is_set(field.access_flag)
-                || declaring.loader != caller.loader
-                || declaring.class_name.rsplit_once('/').map(|p| p.0)
-                    != caller.class_name.rsplit_once('/').map(|p| p.0))
-        {
-            return None;
+        if declaring.id != caller.id && !Flag::Public.is_set(field.access_flag) {
+            use crate::interpreter::instructions::access::same_package;
+            if Flag::Private.is_set(field.access_flag) {
+                return None;
+            }
+            if !same_package(declaring, caller) {
+                // 跨包 protected 要求接收者是调用类或其子类。只有符号引用
+                // 指向调用类本身时，field_address 对 owner 的检查才能直接证明这一点。
+                if !Flag::Protected.is_set(field.access_flag) || owner_id != caller.id {
+                    return None;
+                }
+                std::iter::successors(Some(caller), |c| {
+                    if c.super_class_name.is_empty() {
+                        None
+                    } else {
+                        classes.get(c.super_class_id)
+                    }
+                })
+                .find(|c| c.id == declaring.id)?;
+            }
         }
         // 实例字段读写均使用原子指令，窄字段写入用 CAS 保留相邻字节。
         let write = op == 0xb5;
@@ -483,6 +498,27 @@ impl Operation {
             }
             Self::ReadReference => {
                 crate::native::native_unsafe::read_array_reference(heap, id, slots[0])
+            }
+            Self::ReadInteger { kind, field } => {
+                if id == 0 || slots[0] > i32::MAX as u64 {
+                    return None;
+                }
+                let offset = slots[0] as u32;
+                let class = heap.instance_class(id)?;
+                let info =
+                    crate::native::native_unsafe::field_at_offset(space, class as usize, offset)
+                        .ok()?;
+                let value = match (kind, &info.data_type) {
+                    (Kind::Int, DataType::Int) => heap.get_field_i32(id, offset) as u32 as u64,
+                    (Kind::Long, DataType::Long) => heap.get_field_i64(id, offset) as u64,
+                    _ => return None,
+                };
+                if let Some(cache) = field {
+                    let tag = class << crate::runtime::heap::CLASS_SHIFT;
+                    let key = (u64::from(tag) << 32) | u64::from(offset);
+                    cache.store(key, std::sync::atomic::Ordering::Release);
+                }
+                Some(value)
             }
             Self::AtomicWrite {
                 name,

@@ -273,6 +273,29 @@ impl Output<'_> {
         Some((*block, args))
     }
 
+    fn branch_target(
+        &mut self,
+        f: &mut Function,
+        target: usize,
+        r: &Registers,
+        body: &Body,
+        needed: &[liveness::Live],
+    ) -> Option<(Block, Vec<Value>)> {
+        if (body.start..=body.end).contains(&target) {
+            return self.edge(f, target, r, needed[target - body.start]);
+        }
+        if !body.osr || target >= body.code.len() {
+            return None;
+        }
+        // 分支已消费条件值，恢复点是目标指令，不重做分支前的写入。
+        let current = f.current_block()?;
+        let exit = f.create_block();
+        f.switch_to_block(exit);
+        self.spill(f, r, target, ResumeKind::LoopEnd);
+        f.switch_to_block(current);
+        Some((exit, vec![]))
+    }
+
     fn finish(&mut self, f: &mut Function, exit: Exit, value: Option<Value>) {
         let mut index = self.exits.len() as u32;
         if self.typed
@@ -797,8 +820,9 @@ impl Program<'_> {
         code: &[u8],
         start: usize,
         end: usize,
+        osr: bool,
     ) -> Option<(Vec<Instruction>, std::collections::BTreeSet<usize>)> {
-        let body = decode(code, start, end)?;
+        let body = super::decode::region(code, start, end, osr && self.osr_live.is_some())?;
         // invokedynamic 首次链接仍依赖分层模式的重入点。
         if !self.tiered && body.0.iter().any(|i| i.op == 0xba) {
             return None;
@@ -1101,9 +1125,10 @@ fn inline(
                 );
                 *r.stack.last_mut()? = Reg(Int, hash);
             }
-            LeafNative::ReadReference => {
+            LeafNative::ReadReference | LeafNative::ReadInt | LeafNative::ReadLong => {
                 let receiver_slot = start.checked_sub(1)?;
-                let [Reg(Ref, this), Reg(Ref, array), Reg(Long, offset)] = r.stack[receiver_slot..]
+                let [Reg(Ref, this), Reg(Ref, object), Reg(Long, offset)] =
+                    r.stack[receiver_slot..]
                 else {
                     return None;
                 };
@@ -1111,9 +1136,18 @@ fn inline(
                     out.guards.stable.insert(this);
                 }
                 out.receiver(f, r, pc, this, receiver?, None);
-                let v = out.read_reference(f, r, pc, array, offset);
+                let value = if matches!(call, LeafNative::ReadReference) {
+                    Reg(Ref, out.read_reference(f, r, pc, object, offset))
+                } else {
+                    let kind = if matches!(call, LeafNative::ReadLong) {
+                        Long
+                    } else {
+                        Int
+                    };
+                    out.read_integer(f, r, pc, object, offset, kind)
+                };
                 r.stack.truncate(receiver_slot);
-                r.stack.push(Reg(Ref, v));
+                r.stack.push(value);
             }
             LeafNative::AtomicWrite => {
                 let receiver_slot = start.checked_sub(1)?;
@@ -1459,7 +1493,7 @@ fn inline_java(
         return Some(Inline::Unavailable);
     }
     if !link {
-        let Some((body, _)) = program.decode_body(bytes, 0, bytes.len()) else {
+        let Some((body, _)) = program.decode_body(bytes, 0, bytes.len(), false) else {
             return Some(Inline::Unavailable);
         };
         // 调用者只能优化一条循环路径。较大的静态循环单独编译，保留自己的优化机会。
@@ -1800,7 +1834,7 @@ fn emit_body(
     mut r: Registers,
 ) -> Option<bool> {
     let (class, osr, end) = (body.class, body.osr, body.end);
-    let (instructions, labels) = program.decode_body(body.code, body.start, end)?;
+    let (instructions, labels) = program.decode_body(body.code, body.start, end, osr)?;
     // 包装方法内联进来的循环沿用循环的调用策略，但不能重置整个方法的内联预算。
     let loop_start = instructions
         .iter()
@@ -2288,7 +2322,7 @@ fn emit_body(
                     None => condition(f, &mut r, op)?,
                 };
                 let target = ins.dest?;
-                let (taken, args) = out.edge(f, target, &r, needed[target - body.start])?;
+                let (taken, args) = out.branch_target(f, target, &r, body, needed)?;
                 let next = f.create_block();
                 if out.optimize_loop {
                     let block = f.current_block()?;
@@ -2318,16 +2352,16 @@ fn emit_body(
                     let key = r.pop(Int)?;
                     for &(case, target) in &ins.cases {
                         let eq = f.icmp_imm(IntCC::Equal, key, case as i64);
-                        let (taken, args) = out.edge(f, target, &r, needed[target - body.start])?;
+                        let (taken, args) = out.branch_target(f, target, &r, body, needed)?;
                         let next = f.create_block();
                         f.brif(eq, taken, &args, next, &[]);
                         f.switch_to_block(next);
                     }
                 }
                 let target = ins.dest?;
-                let (dest, args) = out.edge(f, target, &r, needed[target - body.start])?;
+                let (dest, args) = out.branch_target(f, target, &r, body, needed)?;
                 let edge = f.jump(dest, &args);
-                if target < pc && matches!(op, 0xa7 | 0xc8) {
+                if target >= body.start && target < pc && matches!(op, 0xa7 | 0xc8) {
                     out.loops.backedges.push((out.parents.len(), edge));
                 }
                 live = false;

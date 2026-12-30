@@ -1,4 +1,4 @@
-//! 先找到每条指令的边界，禁止跳进操作数或跳出编译区域。
+//! 跳转必须落在指令边界。只有已校验整个方法的 OSR 才允许跳出编译区域。
 use std::collections::BTreeSet;
 
 pub(super) use crate::classfile::bytecode::Instruction;
@@ -6,6 +6,15 @@ pub(super) fn decode(
     code: &[u8],
     start: usize,
     end: usize,
+) -> Option<(Vec<Instruction>, BTreeSet<usize>)> {
+    region(code, start, end, false)
+}
+
+pub(super) fn region(
+    code: &[u8],
+    start: usize,
+    end: usize,
+    verified_method: bool,
 ) -> Option<(Vec<Instruction>, BTreeSet<usize>)> {
     let mut pc = start;
     let mut ops = Vec::new();
@@ -20,6 +29,10 @@ pub(super) fn decode(
         labels.extend(ins.dest);
         labels.extend(ins.cases.iter().map(|&(_, target)| target));
         ops.push(ins);
+    }
+    if verified_method {
+        // whole_method 已经核对过外部目标。这里只构造区间内部的基本块。
+        labels.retain(|pc| (start..=end).contains(pc));
     }
     for &label in &labels {
         if label != end && ops.binary_search_by_key(&label, |i| i.pc).is_err() {

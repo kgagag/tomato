@@ -5,6 +5,10 @@ public class BranchProbe {
         int value = 41;
     }
 
+    static class List extends java.util.ArrayList<Integer> {
+        int bump() { return ++modCount; }
+    }
+
     static class Child extends BranchProbe {
         int adjust(int x) { return x - 10; }
     }
@@ -59,6 +63,19 @@ public class BranchProbe {
         return preserved + sum;
     }
 
+    // A break jumps past the first backedge. The destination reads both live locals.
+    static long earlyExit(int n, int stop) {
+        long sum = 0;
+        int i = 0;
+        while (i < n) {
+            sum += i++;
+            if (i == stop) break;
+            if ((i & 1) != 0) continue;
+            sum += 3;
+        }
+        return sum * 7 + i;
+    }
+
     static int replace(HashMap<String, Integer> map, String[] keys, Integer value) {
         int count = 0;
         for (int i = 0; i < keys.length; i++) {
@@ -69,6 +86,14 @@ public class BranchProbe {
 
     // Keep the driver interpreted so the tested methods get their own JIT entries.
     public static synchronized void main(String[] args) {
+        List list = new List();
+        java.util.concurrent.atomic.AtomicInteger a = new java.util.concurrent.atomic.AtomicInteger(-1);
+        java.util.concurrent.atomic.AtomicLong b = new java.util.concurrent.atomic.AtomicLong(1L << 40);
+        long total = 0;
+        for (int i = 0; i < 5000; i++) {
+            total += list.bump() + a.getAndIncrement() + b.getAndAdd(-5L);
+        }
+        System.out.println(total);
         Cell cell = new Cell();
         BranchProbe base = new BranchProbe();
         Cell[] cells = {cell};
@@ -80,6 +105,8 @@ public class BranchProbe {
         System.out.println(sum);
         System.out.println(arrayLength(cell));
         System.out.println(loop(20000, 1L << 40));
+        System.out.println(earlyExit(80001, 66001));
+        System.out.println(earlyExit(80001, -1));
         System.out.println(read(true, cell));
         System.out.println(base.call(true, 8));
         System.out.println(new Child().call(true, 8));

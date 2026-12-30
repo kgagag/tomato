@@ -100,6 +100,8 @@ pub(crate) enum LeafNative {
     IsInstance,
     IsAssignableFrom,
     ReadReference,
+    ReadInt,
+    ReadLong,
     AtomicWrite,
     ArrayCopy,
     BitCast(fn(&mut StackFrame) -> Result<(), Throwable>),
@@ -123,6 +125,8 @@ pub(crate) fn leaf_native(method: &MethodInfo) -> Option<LeafNative> {
                 "getObject" | "getObjectVolatile",
                 "(Ljava/lang/Object;J)Ljava/lang/Object;",
             ) => ReadReference,
+            ("sun/misc/Unsafe", "getIntVolatile", "(Ljava/lang/Object;J)I") => ReadInt,
+            ("sun/misc/Unsafe", "getLongVolatile", "(Ljava/lang/Object;J)J") => ReadLong,
             ("sun/misc/Unsafe", "compareAndSwapInt", "(Ljava/lang/Object;JII)Z")
             | ("sun/misc/Unsafe", "compareAndSwapLong", "(Ljava/lang/Object;JJJ)Z")
             | (
@@ -179,7 +183,10 @@ fn invoke_native(
                 Ok(())
             }
             LeafNative::IdentityHash => hash_code(frame, heap),
-            LeafNative::ReadReference | LeafNative::AtomicWrite => {
+            LeafNative::ReadReference
+            | LeafNative::ReadInt
+            | LeafNative::ReadLong
+            | LeafNative::AtomicWrite => {
                 super::native_unsafe::atomic(frame, heap, metaspace, &method.method_name)
             }
             LeafNative::ArrayCopy => array_copy(frame, heap, metaspace),

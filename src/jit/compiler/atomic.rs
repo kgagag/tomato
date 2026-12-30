@@ -85,6 +85,66 @@ impl Output<'_> {
         f.atomic_load(I32, slot)
     }
 
+    fn cached_field(
+        f: &mut Function,
+        ptr: Value,
+        tag: Value,
+        offset: Value,
+        cache: &std::sync::atomic::AtomicU64,
+        slow: Block,
+    ) -> Value {
+        // 先排除静态、负数及高位溢出偏移，确保拼出的键不会与另一个类冲突。
+        // 起始位已经以 acquire 读取。缓存精确匹配对象头和偏移才允许跳过字段表。
+        let in_range = f.icmp_imm(IntCC::UnsignedLessThanOrEqual, offset, i32::MAX as i64);
+        let high = f.uextend(I64, tag);
+        let high = f.ishl_imm(high, 32);
+        let key = f.bor(high, offset);
+        let address = f.iconst(I64, std::ptr::from_ref(cache) as i64);
+        let last = f.atomic_load(I64, address);
+        let same = f.icmp(IntCC::Equal, key, last);
+        let hit = f.band(in_range, same);
+        heap::check(f, hit, slow);
+        let base = f.iadd_imm(ptr, i64::from(OBJECT_HEADER_SIZE));
+        f.iadd(base, offset)
+    }
+
+    pub(super) fn read_integer(
+        &mut self,
+        f: &mut Function,
+        r: &Registers,
+        pc: usize,
+        object: Value,
+        offset: Value,
+        kind: Kind,
+    ) -> Reg {
+        self.loops.mark_sync(f);
+        self.scalars.forget(f);
+        let field = self
+            .optimized
+            .then(|| Box::new(std::sync::atomic::AtomicU64::new(u64::MAX)));
+        let join = field.as_ref().map(|cache| {
+            let slow = f.create_block();
+            let done = f.create_block();
+            f.append_block_param(done, kind.ty());
+            let ptr = self.pointer(f, object, slow);
+            let tag = f.load(I32, Memory::Plain, ptr, 0);
+            let slot = Self::cached_field(f, ptr, tag, offset, cache, slow);
+            let value = f.atomic_load(kind.ty(), slot);
+            f.jump(done, &[value]);
+            f.switch_to_block(slow);
+            done
+        });
+        f.store(offset, self.slots, 0);
+        self.access(f, r, pc, Operation::ReadInteger { kind, field }, object);
+        let value = read(f, self.slots, 0, kind);
+        if let Some(done) = join {
+            f.jump(done, &[value.1]);
+            f.switch_to_block(done);
+            return Reg(kind, f.block_params(done)[0]);
+        }
+        value
+    }
+
     pub(super) fn atomic_write(
         &mut self,
         f: &mut Function,
@@ -132,19 +192,7 @@ impl Output<'_> {
                 f.switch_to_block(instance);
             }
 
-            // 先排除静态、负数及高位溢出偏移，确保拼出的键不会与另一个类冲突。
-            // 起始位已经以 acquire 读取。缓存精确匹配对象头和偏移才允许跳过字段表。
-            let in_range = f.icmp_imm(IntCC::UnsignedLessThanOrEqual, offset, i32::MAX as i64);
-            let high = f.uextend(I64, tag);
-            let high = f.ishl_imm(high, 32);
-            let key = f.bor(high, offset);
-            let address = f.iconst(I64, std::ptr::from_ref(cache.as_ref()) as i64);
-            let last = f.atomic_load(I64, address);
-            let same = f.icmp(IntCC::Equal, key, last);
-            let hit = f.band(in_range, same);
-            heap::check(f, hit, slow);
-            let base = f.iadd_imm(ptr, i64::from(OBJECT_HEADER_SIZE));
-            let field_ptr = f.iadd(base, offset);
+            let field_ptr = Self::cached_field(f, ptr, tag, offset, cache, slow);
             f.jump(commit, &[field_ptr]);
             f.switch_to_block(commit);
             let slot = f.block_params(commit)[0];

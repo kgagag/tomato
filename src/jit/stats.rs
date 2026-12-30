@@ -3,6 +3,15 @@ use super::{AttributeInfo, Exit, Metaspace, MethodIndex, ResumeKind, Site};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+// 编译结束时计一次，不给机器码的热路径插入计数指令。
+#[derive(Debug, Default)]
+pub(super) struct Optimizations {
+    pub candidates: usize,
+    pub paths: usize,
+    pub kernels: usize,
+    pub references: usize,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Stats {
     interval: u64,
@@ -14,6 +23,7 @@ pub(super) struct Stats {
     pub continued: u64,
     pub typed_calls: u64,
     pub polls: u64,
+    pub call_refills: u64,
     pub poll_resumes: u64,
     pub poll_deopts: u64,
     pub misses: BTreeMap<&'static str, u64>,
@@ -22,7 +32,8 @@ pub(super) struct Stats {
     pub queued: u64,
     pub shared: u64,
     pub code_bytes: usize,
-    pub eliminated: usize,
+    eliminated: usize,
+    optimized: Optimizations,
     executions: u64,
     returns: u64,
     loop_ends: u64,
@@ -105,6 +116,15 @@ impl Stats {
         Ok(stats)
     }
 
+    pub fn generated(&mut self, code: &super::Compiled) {
+        self.code_bytes += code.size;
+        self.eliminated += code.eliminated;
+        self.optimized.candidates += code.optimized.candidates;
+        self.optimized.paths += code.optimized.paths;
+        self.optimized.kernels += code.optimized.kernels;
+        self.optimized.references += code.optimized.references;
+    }
+
     pub fn compilation(
         &mut self,
         site: Site,
@@ -169,6 +189,11 @@ impl Stats {
             "[jit-stats] safepoints polls={} resumed={} deoptimized={}",
             self.polls, self.poll_resumes, self.poll_deopts
         );
+        let opt = &self.optimized;
+        eprintln!(
+            "[jit-stats] optimizations loop_candidates={} fast_loops={} kernels={} reused_refs={}",
+            opt.candidates, opt.paths, opt.kernels, opt.references
+        );
         if self.queued > 0 {
             eprintln!(
                 "[jit-stats] tier queued={} promoted={} shared={} generated_bytes={} eliminated={} refreshed={}",
@@ -181,6 +206,7 @@ impl Stats {
                 self.continued, self.typed_calls
             );
         }
+        eprintln!("[jit-stats] calls refills={}", self.call_refills);
         for (cause, count) in &self.misses {
             eprintln!("[jit-stats] link-miss {cause} count={count}");
         }
@@ -201,10 +227,12 @@ impl Stats {
                     AttributeInfo::Code(c) => c.body.code.get(pc).copied(),
                     _ => None,
                 });
-            let cause = if kind == ResumeKind::Guard {
-                "guard"
-            } else {
-                "unsupported"
+            let cause = match kind {
+                ResumeKind::Guard => "guard",
+                ResumeKind::LoopArray => "loop-array",
+                ResumeKind::Poll(_) => "poll",
+                ResumeKind::Unsupported => "unsupported",
+                ResumeKind::LoopEnd => unreachable!(),
             };
             let opcode = op.map(mnemonic).unwrap_or_else(|| "unknown".into());
             *ops.entry(opcode.clone()).or_insert(0) += count;

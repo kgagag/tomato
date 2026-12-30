@@ -97,6 +97,7 @@ impl SavedFrame {
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 enum ResumeKind {
     Guard,
+    LoopArray,
     Unsupported,
     LoopEnd,
     Poll(Option<u32>),
@@ -116,6 +117,7 @@ struct Compiled {
     lock_receiver: bool,
     _operations: Vec<Arc<Operation>>,
     eliminated: usize,
+    optimized: stats::Optimizations,
     unresolved: Option<Arc<[Dependency]>>,
     input: Vec<Kind>,
     preserve_locals: bool,
@@ -627,7 +629,11 @@ fn execute(
                 loop_end.is_some(),
             );
             if let (Some(stats), Some(start)) = (&mut jit.stats, start) {
-                stats.lock().unwrap().compilation(
+                let mut stats = stats.lock().unwrap();
+                if let Ok(code) = &result {
+                    stats.generated(code);
+                }
+                stats.compilation(
                     site,
                     result.as_ref().err().map(CompileError::reason),
                     start.elapsed(),
@@ -779,12 +785,11 @@ fn enter(
         let mut stats = stats.lock().unwrap();
         stats.typed_calls += context.typed_calls;
         stats.polls += context.polls;
+        stats.call_refills += context.call_refills;
         stats.poll_resumes += resumed;
         stats.poll_deopts += u64::from(context.safepoint);
-        if jit.tiered {
-            if let Some(cause) = context.missed {
-                *stats.misses.entry(cause).or_default() += 1;
-            }
+        if let Some(cause) = context.missed {
+            *stats.misses.entry(cause).or_default() += 1;
         }
         stats.executed(
             site,

@@ -380,6 +380,46 @@ public final class GuardProbe {
         return sum;
     }
 
+    static int optional(int[] a, int[] b, boolean use) {
+        int sum = 0;
+        for (int i = 0; i < a.length; i++) {
+            sum += a[i];
+            if (use) sum += b[5] + a[5];
+        }
+        return sum;
+    }
+
+    // Different operations make a jump to the wrong compiled loop observable.
+    static int independent(int[] a, int[] b) {
+        int sum = 0;
+        for (int i = 0; i < a.length; i++) sum += a[i];
+        for (int i = 0; i < b.length; i++) sum -= b[i];
+        return sum;
+    }
+
+    static synchronized long loopGuards() {
+        int[] a = {1, 2, 3}, b = new int[8195];
+        for (int i = 0; i < b.length; i++) b[i] = i + 1;
+        long total = 0;
+        for (int i = 0; i < 300; i++) {
+            total += optional(a, null, false);
+            total += optional(b, a, false);
+            total += independent(a, b);
+            total += 2L * independent(b, a);
+        }
+        System.gc();
+        if (optional(new int[0], null, true) != 0) throw new AssertionError();
+        try {
+            optional(a, null, true);
+            throw new AssertionError("expected first access to throw");
+        } catch (NullPointerException expected) {}
+        try {
+            optional(b, a, true);
+            throw new AssertionError("expected short array to throw");
+        } catch (ArrayIndexOutOfBoundsException expected) {}
+        return total + optional(b, b, true) + independent(b, a);
+    }
+
     static synchronized long changingBranches() {
         int[] ids = new int[8195];
         int[] prices = {0, 11, 23};
@@ -454,5 +494,6 @@ public final class GuardProbe {
         System.out.println(arrayLoops());
         System.out.println(countedLoops());
         System.out.println(changingBranches());
+        System.out.println(loopGuards());
     }
 }

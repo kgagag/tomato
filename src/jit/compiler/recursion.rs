@@ -367,10 +367,21 @@ impl Output<'_> {
         let ok = f.smin(depth, next);
         let ok = f.icmp_imm(IntCC::SignedGreaterThan, ok, 0);
         let invoke = f.create_block();
-        f.brif(ok, invoke, &[], fail, &[]);
+        let refill = f.create_block();
+        let remaining = f.append_block_param(invoke, I32);
+        f.brif(ok, invoke, &[next], refill, &[]);
+        f.switch_to_block(refill);
+        f.set_cold_block(refill);
+        let left = abi::helper(
+            f,
+            crate::jit::runtime::refill_calls as *const () as usize,
+            &[(I64, self.heap), (I64, self.table), (I32, depth)],
+            I32,
+        );
+        f.brif(left, invoke, &[left], fail, &[]);
         f.switch_to_block(invoke);
         let child = f.iadd_imm(depth, -1);
-        f.store(next, self.table, CALLS);
+        f.store(remaining, self.table, CALLS);
         if let Some(base) = &call.base {
             let join = *join.get_or_insert_with(|| {
                 let b = f.create_block();

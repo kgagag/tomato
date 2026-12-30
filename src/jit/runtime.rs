@@ -12,6 +12,8 @@ use crate::{
     runtime::{heap::Heap, metaspace::Metaspace},
 };
 
+const CALL_BUDGET: u32 = 32_768;
+
 // 机器码只在本次调用内使用这些指针，GC 压缩后会从堆重新取得。
 #[repr(C)]
 pub(super) struct Runtime<'a> {
@@ -41,6 +43,7 @@ pub(super) struct Runtime<'a> {
     pub space: &'a Metaspace,
     pub tier: Option<&'a super::tiered::Tier>,
     pub polls: u64,
+    pub call_refills: u64,
     pub safepoint: bool,
 }
 
@@ -63,7 +66,7 @@ impl<'a> Runtime<'a> {
             last_hash: (0, 0),
             resume: 0,
             recursion_left: 0,
-            calls_left: 32_768,
+            calls_left: CALL_BUDGET,
             cache: &[],
             methods: &[],
             pending: Vec::new(),
@@ -75,9 +78,26 @@ impl<'a> Runtime<'a> {
             space,
             tier: None,
             polls: 0,
+            call_refills: 0,
             safepoint: false,
         }
     }
+}
+
+// 正在使用的机器栈帧还没有交出 GC 根。这里只查询请求，不能直接暂停或搬迁。
+// 返回扣除本次调用后的余额。深度耗尽仍要交回解释器，不能补充栈空间。
+pub(super) extern "C" fn refill_calls(heap: &Heap, rt: &mut Runtime<'_>, depth: u32) -> u32 {
+    if depth == 0 {
+        rt.missed = Some("depth");
+        return 0;
+    }
+    if heap.roots.needs_poll() {
+        rt.safepoint = true;
+        rt.missed = Some("budget");
+        return 0;
+    }
+    rt.call_refills += 1;
+    CALL_BUDGET - 1
 }
 
 // 循环预算耗尽时只查询请求。此时父调用还可能持有堆地址，绝不能在这里暂停。
@@ -764,6 +784,20 @@ mod tests {
     use super::*;
     use crate::classloader::class_loader::register_class;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn refills_respect_stack_depth_and_gc_requests() {
+        let space = Metaspace::create();
+        let mut heap = Heap::with_limit(4096);
+        let mut rt = Runtime::new(&mut heap, &space);
+        assert_eq!(refill_calls(&heap, &mut rt, 0), 0);
+        assert_eq!(rt.missed, Some("depth"));
+        assert_eq!(refill_calls(&heap, &mut rt, 1), CALL_BUDGET - 1);
+        heap.roots.world.requested.store(true, Ordering::Release);
+        assert_eq!(refill_calls(&heap, &mut rt, 1), 0);
+        assert!(rt.safepoint);
+        assert_eq!(rt.call_refills, 1);
+    }
 
     #[test]
     fn reused_object_id_does_not_reuse_a_type_check() {

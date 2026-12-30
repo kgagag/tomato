@@ -164,6 +164,15 @@ impl Registers {
         code: &[Instruction],
         written: &[Option<usize>],
     ) -> Vec<Option<i32>> {
+        // 仅提升循环头第一个基本块中的访问。第一条分支可以跳过整个循环体，
+        // 也可以绕过同一数组上更大的下标。后续检查由快速路径在首轮执行。
+        let end = code
+            .iter()
+            .position(|i| {
+                i.dest.is_some() || !i.cases.is_empty() || matches!(i.op, 0xac..=0xb1 | 0xbf)
+            })
+            .unwrap_or(code.len());
+        let code = &code[..end];
         let mut lengths = vec![None; self.locals.len()];
         for (pos, ins) in code.iter().enumerate() {
             if !matches!(ins.op, 0x19 | 0x2a..=0x2d) {
@@ -221,7 +230,7 @@ impl Output<'_> {
                 );
                 ok = f.band(ok, fits);
             }
-            self.checked(f, ok, fail, r, pc);
+            self.checked_at(f, ok, fail, r, pc, ResumeKind::LoopArray);
             self.loop_arrays.insert(
                 id,
                 ArrayHeader {
@@ -320,11 +329,23 @@ impl Output<'_> {
         r: &Registers,
         pc: usize,
     ) {
+        self.checked_at(f, ok, fail, r, pc, ResumeKind::Guard);
+    }
+
+    fn checked_at(
+        &mut self,
+        f: &mut Function,
+        ok: Value,
+        fail: Block,
+        r: &Registers,
+        pc: usize,
+        kind: ResumeKind,
+    ) {
         let pass = f.create_block();
         f.brif(ok, pass, &[], fail, &[]);
         f.switch_to_block(fail);
         f.set_cold_block(fail);
-        self.spill(f, r, pc, ResumeKind::Guard);
+        self.spill(f, r, pc, kind);
         f.switch_to_block(pass);
     }
 

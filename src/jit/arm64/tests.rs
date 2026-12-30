@@ -39,7 +39,7 @@ fn only_preserve_registers_on_paths_that_call() {
     let fast_only = f.load(I32, Memory::Plain, ptr, 0);
     f.brif(shared, slow, &[], fast, &[]);
     f.switch_to_block(slow);
-    let call = f.call(Target::Kernel, &[], &[I32]);
+    let call = f.call(Target::Kernel(0), &[], &[I32]);
     let result = f.iadd(f.first_result(call), shared);
     f.return_(&[result]);
     f.switch_to_block(fast);
@@ -102,7 +102,8 @@ mod execution {
     use super::*;
     // 下面的入口只访问测试数组，不使用 Heap 和 Runtime。
     fn run(f: &Function, kernel: Option<&Function>, slots: &mut [u64]) -> i32 {
-        let (_mapping, entry, _, _) = compile(f, kernel, None, false).unwrap();
+        let (_mapping, entry, _, _) =
+            compile(f, kernel.map_or(&[], std::slice::from_ref), None, false).unwrap();
         // SAFETY: 三个参数都符合 Entry 约定，映射和槽位在调用期间存活。
         unsafe {
             entry(
@@ -347,7 +348,7 @@ mod execution {
         }
         let code = kernel.iconst(I32, 17);
         kernel.return_(&[total, code]);
-        let call = f.call(Target::Kernel, &args, &[I64, I32]);
+        let call = f.call(Target::Kernel(0), &args, &[I64, I32]);
         let mut sum = f.first_result(call);
         for v in args {
             sum = f.iadd(sum, v);
@@ -431,7 +432,7 @@ mod execution {
         let (mut f, ptr) = method();
         let arg = f.load(F64, Memory::Plain, ptr, 0);
         let saved = f.load(F64, Memory::Plain, ptr, 8);
-        let call = f.call(Target::Kernel, &[arg], &[F64]);
+        let call = f.call(Target::Kernel(0), &[arg], &[F64]);
         let diff = f.fsub(f.first_result(call), saved);
         f.store(diff, ptr, 0);
         let ok = f.iconst(I32, 0);

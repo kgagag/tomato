@@ -84,7 +84,7 @@ pub enum Memory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Body,
-    Kernel,
+    Kernel(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

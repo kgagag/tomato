@@ -8,8 +8,8 @@ use super::hashmap::Insert;
 use crate::jit::ir::{Type::*, *};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub(super) type Kernel = Box<Function>;
-
+const MAX_FAST_LOOPS: usize = 3;
+const MAX_KERNELS: usize = 2;
 const SHORT_LOOP: usize = 64;
 const MAX_GUARDED_LOOP_VALUES: usize = 160;
 
@@ -50,6 +50,7 @@ pub(super) struct PendingInsert {
 
 #[derive(Default)]
 pub(super) struct Loops {
+    pub optimized: usize,
     pub backedges: Vec<(usize, Inst)>,      // 内联深度和回跳
     pub links: HashSet<Value>,              // 从已验证的引用槽读取的值，地址已经包含偏移
     pub array_reads: HashMap<Value, Value>, // 元素读取结果 -> 来源数组
@@ -144,19 +145,49 @@ impl Loops {
             .insert(f.current_block().expect("missing basic block"));
     }
 
-    pub fn optimize(&mut self, f: &mut Function, versions: &[Value]) -> Option<Kernel> {
+    pub fn optimize(&mut self, f: &mut Function, versions: &[Value]) -> Vec<Function> {
         // 内联后一个方法可能包含多个独立循环。纯算术路径不移动任何内存访问。
         let mut edges = std::mem::take(&mut self.backedges);
         edges.retain(|&(_, edge)| self.fold_affine(f, edge).is_none());
         self.backedges = edges;
         if self.backedges.is_empty() {
-            return None;
+            return Vec::new();
         }
         let dom = DominatorTree::new(f);
+        // 分析完成前不改跳转。额外路径合计最多复制一个复杂循环的指令量。
+        let mut selected = Vec::new();
+        let mut covered = HashSet::new();
+        let mut remaining = MAX_GUARDED_LOOP_VALUES;
         // 内联进来的慢分支也可能有循环。先找调用者自己的路径，找不到再看子方法。
         self.backedges.sort_by_key(|&(depth, _)| depth);
         for &(_, edge) in &self.backedges {
             if let Some(plan) = self.plan(f, edge, versions, &dom, None, true) {
+                let tail = f.inst_block(edge).unwrap();
+                // 调用后的恢复入口可能绕过循环头。保留原来的一条路径，不与其他循环组合。
+                let natural = dom.dominates(plan.head, tail);
+                if !natural && !selected.is_empty() {
+                    continue;
+                }
+                if natural && self.backedges.len() > 1 {
+                    // 从回跳点逆向走到循环头。嵌套循环和同一循环的多个回跳只选一条。
+                    let mut blocks = HashSet::from([plan.head]);
+                    let mut work = vec![tail];
+                    while let Some(b) = work.pop() {
+                        if blocks.insert(b) {
+                            work.extend(&dom.predecessors[b]);
+                        }
+                    }
+                    if !blocks.is_disjoint(&covered) {
+                        continue;
+                    }
+                    if !selected.is_empty() {
+                        if !plan.read_only_array || plan.steps.len() > remaining {
+                            continue;
+                        }
+                        remaining -= plan.steps.len();
+                    }
+                    covered.extend(blocks);
+                }
                 // a == b || a.equals(b) 可能连续命中不同的分支。沿原控制流另找一条
                 // 已内联 String.equals 的只读路径，保留中间的判空、类型检查和实际读取。
                 let fallback = if plan.replacement {
@@ -187,14 +218,23 @@ impl Loops {
                 } else {
                     None
                 };
-                let (retry, kernel) = plan.emit(f, edge, true, &mut self.deferred);
-                if let Some(other) = fallback {
-                    other.emit(f, retry, false, &mut self.deferred);
+                selected.push((edge, plan, fallback));
+                if !natural || selected.len() == MAX_FAST_LOOPS {
+                    break;
                 }
-                return kernel;
             }
         }
-        None
+        self.optimized = selected.len();
+        let mut kernels = Vec::new();
+        for (edge, plan, fallback) in selected {
+            let index = (kernels.len() < MAX_KERNELS).then_some(kernels.len());
+            let (retry, kernel) = plan.emit(f, edge, index, &mut self.deferred);
+            kernels.extend(kernel);
+            if let Some(other) = fallback {
+                other.emit(f, retry, None, &mut self.deferred);
+            }
+        }
+        kernels
     }
 
     // 找到从循环头回到跳转点的最短路径，优先选顺序执行的分支。限制编译时间和代码大小。
@@ -738,9 +778,9 @@ impl Plan {
         mut self,
         f: &mut Function,
         edge: Inst,
-        outline: bool,
+        outline: Option<usize>,
         deferred: &mut Deferred,
-    ) -> (Inst, Option<Kernel>) {
+    ) -> (Inst, Option<Function>) {
         // 实验仅用于单线程测试，保留普通加载。
         let params = f.block_params(self.head).to_vec();
         let mut values: Values = params
@@ -782,9 +822,10 @@ impl Plan {
         }
         let steps = std::mem::take(&mut self.steps);
         self.steps = bounds::simplify(f, end, steps, &values, &self.changing);
-        // 每个方法最多提取一个短循环，减少慢路径的寄存器占用。
-        if outline && self.read_only_array && self.steps.len() <= SHORT_LOOP {
-            if let Some(kernel) = self.outline(f, end, &values) {
+        if let Some(index) =
+            outline.filter(|_| self.read_only_array && self.steps.len() <= SHORT_LOOP)
+        {
+            if let Some(kernel) = self.outline(f, end, &values, index) {
                 return (retry_edge, Some(kernel));
             }
         }

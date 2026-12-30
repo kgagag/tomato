@@ -395,32 +395,40 @@ extern "C" fn grow(
     }
     use std::sync::atomic::{AtomicU32, Ordering::Acquire};
     // 实验仅测线程私有的 map。遇到分段和已初始化的树节点类，交回原方法。
-    if heap.split_count.load(Acquire) != 0
-        || (n >= 64
-            && rt
-                .space
-                .classes
-                .iter()
-                .any(|c| c.class_name == "java/util/HashMap$TreeNode" && c.init.initialized()))
-    {
+    if heap.split_count.load(Acquire) != 0 {
         return 0;
+    }
+    if n >= 64 {
+        // Node 来自启动加载器。查同一名称空间，避免每次扩容遍历所有已加载的类。
+        let Ok(classes) = rt.space.class_map.try_read() else {
+            return 0;
+        };
+        if classes
+            .get("java/util/HashMap$TreeNode")
+            .is_some_and(|&id| rt.space.classes[id].init.initialized())
+        {
+            return 0;
+        }
     }
     let Some(new) = heap.jit_grow_references(rt.space, old, node, n, |heap, slots, heads| {
         let Some(fields) = heap.jit_field_reader(rt.space, node, hash, next) else {
             return false;
         };
-        for (i, slot) in slots.iter().enumerate() {
+        // 容量翻倍后，每个旧桶只对应新表上、下半区的两个固定槽。
+        let (low, high) = heads.split_at(n as usize);
+        for ((slot, lo), hi) in slots.iter().zip(low).zip(high) {
             let mut cur = slot.load(Relaxed);
             if cur == 0 {
                 continue;
             }
             let (h, mut link) = fields.node(cur);
-            heads[i | (h & n) as usize].store(cur, Relaxed);
+            let buckets = [lo, hi];
+            let mut side = usize::from(h & n != 0);
+            buckets[side].store(cur, Relaxed);
             cur = link.load(Relaxed);
             if cur == 0 {
                 continue;
             }
-            let mut side = usize::from(h & n != 0);
             let mut other: Option<&AtomicU32> = None;
             while cur != 0 {
                 let (hash, next_link) = fields.node(cur);
@@ -430,7 +438,7 @@ extern "C" fn grow(
                     if let Some(prev) = other {
                         heap.store_reference(prev, cur);
                     } else {
-                        heads[i | (hash & n) as usize].store(cur, Relaxed);
+                        buckets[dest].store(cur, Relaxed);
                     }
                     other = Some(link);
                     side = dest;

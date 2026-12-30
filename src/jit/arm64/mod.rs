@@ -1,4 +1,4 @@
-//! AArch64 后端。一个方法、可选的循环和入口适配器共享一份只读可执行映射。
+//! AArch64 后端。一个方法、多个独立循环和入口适配器共享一份只读可执行映射。
 mod alloc;
 mod asm;
 mod memory;
@@ -17,22 +17,23 @@ pub const SUPPORTED: bool = cfg!(all(
 struct Generator {
     asm: Asm,
     body: usize,
-    kernel: Option<usize>,
+    kernels: Vec<usize>,
 }
 
 pub fn compile(
     body: &Function,
-    kernel: Option<&Function>,
+    kernels: &[Function],
     adapter: Option<&Function>,
     recursive: bool,
 ) -> Result<(CodeMemory, Entry, Option<usize>, usize), &'static str> {
     let mut g = Generator {
         asm: Asm::default(),
         body: 0,
-        kernel: None,
+        kernels: Vec::with_capacity(kernels.len()),
     };
-    if let Some(f) = kernel {
-        g.kernel = Some(g.emit_function(f)?);
+    for f in kernels {
+        let start = g.emit_function(f)?;
+        g.kernels.push(start);
     }
     // 跨方法入口的 x2 指向 Runtime，调用者已扣掉当前层。将剩余深度补到最后一个参数。
     // 自调用和解释器适配器直接进入 body。若深度需要栈传参，仅保留适配器入口。
@@ -182,7 +183,9 @@ impl Generator {
                         }
                         if let Op::Call(target) = node.op {
                             let dst = match target {
-                                Target::Kernel => self.kernel.ok_or("missing-loop")?,
+                                Target::Kernel(index) => {
+                                    *self.kernels.get(index).ok_or("missing-loop")?
+                                }
                                 Target::Body => self.body,
                             };
                             let at = self.asm.pos();

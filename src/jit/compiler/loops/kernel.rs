@@ -108,9 +108,15 @@ impl Plan {
         })
     }
 
-    pub(super) fn outline(&self, f: &mut Function, at: Block, values: &Values) -> Option<Kernel> {
+    pub(super) fn outline(
+        &self,
+        f: &mut Function,
+        at: Block,
+        values: &Values,
+        index: usize,
+    ) -> Option<Function> {
         let path = self.counted(f, values)?;
-        let mut kernel = Box::new(Function::new());
+        let mut kernel = Function::new();
         let mut args = path.build(f, values, &mut kernel)?;
         let acc_type = f.value_type(path.acc);
         // i + fuel 每轮不变。不能执行预算耗尽的那一轮，留给原来的安全点。
@@ -122,7 +128,7 @@ impl Plan {
         let one = cur.iconst(I32, 1);
         let end = cur.umax(end, one);
         args[2] = cur.iadd_imm(end, -1);
-        let call = cur.call(Target::Kernel, &args, &[acc_type, I32]);
+        let call = cur.call(Target::Kernel(index), &args, &[acc_type, I32]);
         let mut resume = values.clone();
         let results = cur.inst_results(call);
         resume.insert(path.acc, results[0]);

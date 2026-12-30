@@ -1,4 +1,4 @@
-//! 引用范围和对象起始位检查。只在没有调用的单入口路径上复用。
+//! 引用范围和对象起始位检查。只有所有来路都已检查且期间无调用，才复用。
 //! 记录的是引用有效性，不是对象内容。类号、数组边界和可变字段仍按原顺序访问。
 use super::*;
 
@@ -17,10 +17,10 @@ impl Function {
         });
     }
 
-    pub fn reuse_reference_checks(&mut self) {
+    pub fn reuse_reference_checks(&mut self) -> usize {
         let checks = std::mem::take(&mut self.references);
         if checks.len() < 2 {
-            return;
+            return 0;
         }
         let dom = DominatorTree::new(self);
         let mut proven = vec![None; self.blocks.len()];
@@ -28,10 +28,12 @@ impl Function {
             proven[check.pass] = Some(check.id);
         }
         // 先查原控制流，再改跳转，避免分析过程中改变前驱关系。
+        let mut pending = Vec::new();
         let redundant: Vec<_> = checks
             .into_iter()
-            .filter(|c| self.already_checked(c, &dom, &proven))
+            .filter(|c| self.already_checked(c, &dom, &proven, &mut pending))
             .collect();
+        let mut removed = 0;
         for c in redundant {
             let b = self.insts[c.start].owner;
             let code = &mut self.blocks[b].code;
@@ -50,7 +52,9 @@ impl Function {
                 self.insts[i].owner = usize::MAX;
             }
             self.at_bottom(b).jump(c.pass, &[]);
+            removed += 1;
         }
+        removed
     }
 
     fn already_checked(
@@ -58,41 +62,50 @@ impl Function {
         check: &Check,
         dom: &DominatorTree,
         proven: &[Option<Value>],
+        pending: &mut Vec<(Block, Value)>,
     ) -> bool {
-        let mut b = self.insts[check.start].owner;
-        let mut id = check.id;
-        loop {
-            if self
-                .block_insts(b)
-                .any(|i| matches!(self.insts[i].op, Op::Call(_) | Op::Indirect))
+        // 汇合点按每条边的实际参数分别追溯。只要一条路径没有证明，就保留检查。
+        // 限制遍历总量，遇到环或过多分支时保守退出。
+        pending.clear();
+        pending.push((self.insts[check.start].owner, check.id));
+        for _ in 0..64 {
+            let Some((b, id)) = pending.pop() else {
+                return true;
+            };
+            if Some(b) == self.entry_block()
+                || self
+                    .block_insts(b)
+                    .any(|i| matches!(self.insts[i].op, Op::Call(_) | Op::Indirect))
             {
                 return false;
             }
-            let [pred] = dom.predecessors[b].as_slice() else {
-                return false;
-            };
-            if Some(b) == self.entry_block() {
-                return false;
+            if b != check.pass && proven[b] == Some(id) {
+                continue;
             }
-            if proven[b] == Some(id) {
-                return true;
-            }
-            // 内联和字节码跳转会给同一引用换名字，只沿唯一来路追到实参。
-            match self.value_def(id) {
+            let param = match self.value_def(id) {
                 ValueDef::Result(i) if self.inst_block(i) == Some(b) => return false,
-                ValueDef::Param(p) if p == b => {
-                    let pos = self.block_params(b).iter().position(|&v| v == id).unwrap();
-                    let edge = self.insts[self.last_inst(*pred).unwrap()]
-                        .edges
-                        .iter()
-                        .find(|e| e.block == b)
-                        .unwrap();
-                    id = edge.args[pos];
-                }
-                _ => (),
+                ValueDef::Param(p) if p == b => self.block_params(b).iter().position(|&v| v == id),
+                _ => None,
+            };
+            let preds = &dom.predecessors[b];
+            if preds.is_empty() || preds.len() > 64 {
+                return false;
             }
-            b = *pred;
+            // 同一个条件跳转的两条边可能传入不同的值。
+            let mut previous = None;
+            for &pred in preds {
+                if previous == Some(pred) {
+                    continue;
+                }
+                previous = Some(pred);
+                let branch = &self.insts[self.last_inst(pred).unwrap()];
+                for edge in branch.edges.iter().filter(|e| e.block == b) {
+                    let arg = param.map_or(id, |pos| edge.args[pos]);
+                    pending.push((pred, arg));
+                }
+            }
         }
+        false
     }
 }
 
@@ -115,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn only_reuse_proven_references_along_one_path() {
+    fn preserve_checks_after_calls_and_unproven_paths() {
         let mut f = Function::new();
         let [entry, fail, next, join] = std::array::from_fn(|_| f.create_block());
         let table = f.append_block_param(entry, I64);
@@ -140,6 +153,41 @@ mod tests {
         assert_eq!(f.inst_block(same), None);
         for i in [first, other, after_call, merged] {
             assert!(f.inst_block(i).is_some());
+        }
+    }
+
+    #[test]
+    fn a_join_requires_proof_for_each_argument() {
+        for (right_checked, call, reuse) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let mut f = Function::new();
+            let [entry, left, right, join, fail] = std::array::from_fn(|_| f.create_block());
+            let table = f.append_block_param(entry, I64);
+            let a = f.append_block_param(entry, I32);
+            let b = f.append_block_param(entry, I32);
+            let id = f.append_block_param(join, I32);
+            f.switch_to_block(entry);
+            f.brif(a, left, &[], right, &[]);
+            f.switch_to_block(left);
+            guard(&mut f, table, a, fail);
+            f.jump(join, &[a]);
+            f.switch_to_block(right);
+            if right_checked {
+                guard(&mut f, table, b, fail);
+            }
+            if call {
+                f.indirect(table, &[], &[]);
+            }
+            f.jump(join, &[b]);
+            f.switch_to_block(join);
+            let check = guard(&mut f, table, id, fail);
+            f.return_(&[]);
+            f.at_bottom(fail).return_(&[]);
+            assert_eq!(f.reuse_reference_checks(), usize::from(reuse));
+            assert_eq!(f.inst_block(check).is_none(), reuse);
         }
     }
 }

@@ -274,8 +274,7 @@ impl Ticket {
                     jit.verbose,
                 );
                 if let Ok(code) = result {
-                    stats.code_bytes += code.size;
-                    stats.eliminated += code.eliminated;
+                    stats.generated(code);
                 }
             }
         }
@@ -373,7 +372,7 @@ impl Jit {
                 if self.verbose {
                     let m = space.method_at(site.method());
                     eprintln!(
-                        "[jit] promoted {}.{}{} bytes={} -> {} eliminated={} concat={} string_join={} builder_reuse={}",
+                        "[jit] promoted {}.{}{} bytes={} -> {} eliminated={} concat={} string_join={} builder_reuse={} fast_loops={} kernels={} reused_refs={}",
                         m.class_name,
                         m.method_name,
                         m.descriptor,
@@ -391,7 +390,10 @@ impl Jit {
                         code._operations
                             .iter()
                             .filter(|op| matches!(op.as_ref(), Operation::Reuse(..)))
-                            .count()
+                            .count(),
+                        code.optimized.paths,
+                        code.optimized.kernels,
+                        code.optimized.references
                     );
                 }
                 if let Site::Method(method) = site {

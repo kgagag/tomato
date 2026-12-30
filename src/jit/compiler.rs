@@ -1464,7 +1464,7 @@ fn inline(
     // 只给入口附近的小包装方法放宽首选目标的限制，避免复制两份大方法。
     // 未执行过的虚调用只尝试短方法，避免为冷分支展开大量代码。
     let limit = if program.tiered && !out.optimize_loop && out.recursive.is_none() {
-        // 一个入口只优化一个循环。包装方法已有循环后，后续调用沿用基础层的小方法预算。
+        // 限制继续展开的代码量。包装方法已有循环后，后续调用沿用基础层的小方法预算。
         if program.optimized && out.loops.backedges.is_empty() {
             96
         } else {
@@ -1836,7 +1836,8 @@ fn inline_return(
 }
 
 struct Translation {
-    kernel: Option<loops::Kernel>,
+    kernels: Vec<Function>,
+    optimized: super::stats::Optimizations,
     exits: Vec<Exit>,
     operations: Vec<Arc<Operation>>,
     continuations: Vec<super::continuation::Point>,
@@ -1964,9 +1965,13 @@ fn translate(
     } else {
         objects::eliminate(f, &out.fresh, out.classes)
     };
-    let kernel = if program.optimized {
-        f.reuse_reference_checks();
-        let mut kernel = out.loops.optimize(f, &out.guards.versions);
+    let mut optimized = super::stats::Optimizations::default();
+    let kernels = if program.optimized {
+        optimized.references = f.reuse_reference_checks();
+        let mut kernels = out.loops.optimize(f, &out.guards.versions);
+        optimized.candidates = out.loops.backedges.len();
+        optimized.paths = out.loops.optimized;
+        optimized.kernels = kernels.len();
         let deferred = std::mem::take(&mut out.loops.deferred);
         for i in deferred.inserts {
             f.switch_to_block(i.search);
@@ -1982,15 +1987,16 @@ fn translate(
             intrinsics::short_string_equals(f, &out, c.left, c.right, c.pass, c.fail, c.fail);
         }
         f.fold_addresses();
-        if let Some(k) = kernel.as_mut() {
+        for k in &mut kernels {
             k.fold_addresses();
         }
-        kernel
+        kernels
     } else {
-        None
+        Vec::new()
     };
     Ok(Translation {
-        kernel,
+        kernels,
+        optimized,
         exits: out.exits,
         operations: out.operations,
         continuations: out.returns.points,
@@ -2846,7 +2852,8 @@ impl Prepared {
             return_type,
             translation:
                 Translation {
-                    kernel,
+                    kernels,
+                    optimized,
                     exits,
                     operations,
                     continuations,
@@ -2856,7 +2863,7 @@ impl Prepared {
         } = self;
         let adapter = typed.then(|| abi::adapter(&input, recursive));
         let (memory, entry, typed, size) =
-            arm64::compile(&body, kernel.as_deref(), adapter.as_ref(), recursive)?;
+            arm64::compile(&body, &kernels, adapter.as_ref(), recursive)?;
         Ok(Compiled {
             reported: false.into(),
             resumed: false.into(),
@@ -2866,6 +2873,7 @@ impl Prepared {
             typed,
             lock_receiver,
             _operations: operations,
+            optimized,
             unresolved,
             eliminated,
             input,

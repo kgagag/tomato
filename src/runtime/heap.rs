@@ -1409,7 +1409,7 @@ impl Heap {
     unsafe fn narrow_words(&self, start: usize, size: usize) -> &[AtomicU32] {
         debug_assert!((start | size).is_multiple_of(8));
         debug_assert!((start / 8..(start + size) / 8).all(|word| !self.wide.contains(word)));
-        let words = &self.memory[start / 8..(start + size) / 8];
+        let words = &self.memory[start / 8..][..size / 8];
         // SAFETY: 底层存储按 8 字节对齐，调用者保证切片范围内的原子宽度。
         unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<AtomicU32>(), words.len() * 2) }
     }
@@ -1494,35 +1494,69 @@ impl Heap {
             self.write(target, width, self.read(start, width));
             return true;
         }
-        self.copy_words(a, from, b, to, bytes, width);
+        if (from | to | bytes) & 3 == 0 {
+            // 已检查两端的类型和范围，直接取这次复制的整字，避免重读数组头。
+            let words = |pos: usize| {
+                let skip = pos & 7;
+                // SAFETY: 数组连续且只含窄槽。向外对齐到 8 字节不会越过数组的尾部填充。
+                let view =
+                    unsafe { self.narrow_words(pos - skip, (bytes + skip).next_multiple_of(8)) };
+                &view[skip / 4..(skip + bytes) / 4]
+            };
+            Self::copy_aligned_words(words(start), words(target));
+        } else {
+            self.copy_words(a, from, b, to, bytes, width);
+        }
         true
     }
 
-    // 连续基本类型数组的普通读写。每对寄存器仍是两个独立的 32 位单元。
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
     #[inline]
-    fn copy_pairs(src: &[[AtomicU32; 4]], dst: &[[AtomicU32; 4]]) {
+    fn copy_aligned_words(src: &[AtomicU32], dst: &[AtomicU32]) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+        let (src, dst) = {
+            let (reads, tail) = src.as_chunks::<4>();
+            let (writes, rest) = dst.as_chunks::<4>();
+            Self::copy_neon(reads, writes);
+            (tail, rest)
+        };
+        for (x, y) in src.iter().zip(dst) {
+            y.store(x.load(Acquire), Release);
+        }
+    }
+
+    // 每组 16 字节。主循环一次搬 4 组，最后处理不足 4 组的部分。
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    #[inline]
+    fn copy_neon(src: &[[AtomicU32; 4]], dst: &[[AtomicU32; 4]]) {
         let groups = src.len().min(dst.len());
         if groups == 0 {
             return;
         }
         // 将复制前的访问排在目标写入之前，将源读取排在复制后的访问之前。
         std::sync::atomic::fence(Release);
-        // SAFETY: 每轮恰好读写 4 个对齐的 AtomicU32。W 寄存器对按字访问，
-        // 不用 X 或 Q 寄存器覆盖相邻原子单元。两端属于不同数组，期间没有安全点。
+        // SAFETY: 两端是不同数组内对齐的 32 位单元，期间没有安全点。
+        // LD1/ST1 的 .4s 按每个 32 位元素访存，不能换成整宽的 LDR/STR Q。
         unsafe {
             std::arch::asm!(
+                "cbz {blocks}, 3f",
                 "2:",
-                "ldp w8, w9, [{src}, #8]",
-                "ldp w10, w11, [{src}], #16",
-                "stp w8, w9, [{dst}, #8]",
-                "stp w10, w11, [{dst}], #16",
-                "subs {groups}, {groups}, #1",
+                "ld1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{src}], #64",
+                "st1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{dst}], #64",
+                "subs {blocks}, {blocks}, #1",
                 "b.ne 2b",
+                "3:",
+                "cbz {tail}, 5f",
+                "4:",
+                "ld1 {{v0.4s}}, [{src}], #16",
+                "st1 {{v0.4s}}, [{dst}], #16",
+                "subs {tail}, {tail}, #1",
+                "b.ne 4b",
+                "5:",
                 src = inout(reg) src.as_ptr() => _,
                 dst = inout(reg) dst.as_ptr() => _,
-                groups = inout(reg) groups => _,
-                out("x8") _, out("x9") _, out("x10") _, out("x11") _,
+                blocks = inout(reg) groups / 4 => _,
+                tail = inout(reg) groups % 4 => _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
                 options(nostack),
             );
         }
@@ -1541,16 +1575,7 @@ impl Heap {
         } else if end != 0 {
             let src = &self.array_words32(a)[from / 4..(from + end) / 4];
             let dst = &self.array_words32(b)[to / 4..(to + end) / 4];
-            #[cfg(all(target_arch = "aarch64", not(miri)))]
-            let (src, dst) = {
-                let (reads, tail) = src.as_chunks::<4>();
-                let (writes, rest) = dst.as_chunks::<4>();
-                Self::copy_pairs(reads, writes);
-                (tail, rest)
-            };
-            for (x, y) in src.iter().zip(dst) {
-                y.store(x.load(Acquire), Release);
-            }
+            Self::copy_aligned_words(src, dst);
         }
         if end < bytes {
             self.copy_segment(start + end, target + end, bytes - end, width, false, false);

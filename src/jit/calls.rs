@@ -128,12 +128,8 @@ impl Runtime<'_> {
                 return Some(());
             }
         }
-        if self.links_left == 0 || self.calls_left < 2 {
-            self.missed = Some(if self.links_left == 0 {
-                "depth"
-            } else {
-                "budget"
-            });
+        if self.links_left == 0 {
+            self.missed = Some("depth");
             return None;
         }
         let state = self
@@ -161,6 +157,15 @@ impl Runtime<'_> {
             self.missed = Some("parameters");
             return None;
         }
+        let left = if self.calls_left >= 2 {
+            self.calls_left - 1
+        } else {
+            let left = super::runtime::refill_calls(heap, self, self.links_left as u32);
+            if left == 0 {
+                return None;
+            }
+            left
+        };
         let guard = if code.lock_receiver {
             let Some(guard) = try_lock(self.space, self.thread_object, slots[0] as u32) else {
                 self.missed = Some("monitor");
@@ -175,7 +180,7 @@ impl Runtime<'_> {
         let previous_tier = std::mem::replace(&mut self.tier, cached.tier.as_ref());
         self.links_left -= 1;
         let depth = std::mem::replace(&mut self.recursion_left, self.links_left as u32);
-        self.calls_left -= 1;
+        self.calls_left = left;
         // SAFETY: 当前线程的缓存持有所有在用入口的 Arc。已核对参数槽，机器码不会触发 GC 或淘汰代码。
         let id = unsafe { (code.entry)(slots.as_mut_ptr(), heap, self) } as usize;
         self.links_left += 1;

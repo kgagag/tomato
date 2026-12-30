@@ -256,8 +256,9 @@ def main():
         guarded = run(*flags, program_args=("guards",))
         if guarded.stdout != run("java", "-Xint", program_args=("guards",)).stdout:
             raise SystemExit(f"Recursion fallback output mismatch: {guarded.stdout!r}")
-        for detail in ("guard invokestatic RecursionProbe.tree(", "guard invokestatic RecursionProbe.depth(",
-                       "guard idiv RecursionProbe.divide("):
+        if not re.search(r"calls refills=[1-9]", guarded.stderr) or "guard invokestatic RecursionProbe.tree(" in guarded.stderr:
+            raise SystemExit("Expected the long recursive tree to renew its budget in compiled code")
+        for detail in ("guard invokestatic RecursionProbe.depth(", "guard idiv RecursionProbe.divide("):
             if detail not in guarded.stderr:
                 raise SystemExit(f"Missing recursion guard: {detail}")
         tiered = (vm, "-Xjit-tiered", "-Xjit-sync", "-Xjit-threshold=1")
@@ -473,13 +474,17 @@ def main():
         subprocess.run(["jar", "cfe", jar, "GuardProbe", *classes], cwd=temp, check=True)
         expected = run("java", "-Xint").stdout
         for options in (["-Xjit"], ["-Xjit-tiered", "-Xjit-sync"], ["-Xjit-tiered"]):
-            result = run(vm, *options, "-Xjit-threshold=3", "-Xmx2m", "-verbose:jit", "-verbose:gc")
+            result = run(vm, *options, "-Xjit-threshold=3", "-Xmx2m", "-verbose:jit", "-verbose:gc", "-Xjit-stats")
+            if re.search(r"fallback .* loop-array .* GuardProbe\.optional\(", result.stderr):
+                raise SystemExit("A conditional array access caused a loop entry fallback")
             if result.stdout != expected or gc_label not in result.stderr:
                 raise SystemExit(f"GuardProbe output or GC mismatch {options}: {result.stdout!r}")
             if "-Xjit-sync" in options:
+                if not re.search(r"promoted GuardProbe\.independent\(.*fast_loops=2 kernels=2", result.stderr):
+                    raise SystemExit("Expected both independent loops to get a compiled kernel")
                 for name in ("repeat", "indexed", "nested", "resume", "walk", "traverse", "scan", "readList", "locate",
                              "transfer", "afterWrite", "itemSum", "extremes", "fold", "selected",
-                             "rangeSum", "wideSum"):
+                             "rangeSum", "wideSum", "optional", "independent"):
                     if f"promoted GuardProbe.{name}(" not in result.stderr:
                         raise SystemExit(f"Missing optimized loop in GuardProbe.{name}")
                 if "continued GuardProbe.resume(" not in result.stderr:

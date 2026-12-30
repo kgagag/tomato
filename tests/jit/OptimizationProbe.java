@@ -71,6 +71,22 @@ public final class OptimizationProbe {
         if (!java.util.Arrays.equals(dst, saved)) throw new AssertionError("write before exception");
     }
 
+    static void blockCopies() {
+        int[] src = new int[1056], dst = new int[1056];
+        for (int i = 0; i < src.length; i++) src[i] = 0x12340000 + i;
+        // Exercise all tails after a 4 KiB copy, including a range ending at the array boundary.
+        for (int n = 1024; n < 1040; n++) {
+            int from = src.length - n;
+            int to = 1 + n % 4;
+            java.util.Arrays.fill(dst, -1);
+            move(src, from, dst, to, n);
+            for (int i = 0; i < dst.length; i++) {
+                int expected = i >= to && i < to + n ? src[from + i - to] : -1;
+                if (dst[i] != expected) throw new AssertionError("block copy " + n + " at " + i);
+            }
+        }
+    }
+
     static void arrays() {
         Object[] data = {new int[0], new Base[1], new int[1][2], new Counter()};
         Class<?>[] types = {int[].class, Base[].class, int[][].class, Counter.class};
@@ -282,5 +298,6 @@ public final class OptimizationProbe {
         catch (ArrayStoreException expected) { System.out.println(dest[0] == a && dest[1] == null); }
         arrays();
         shortCopies();
+        blockCopies();
     }
 }

@@ -240,10 +240,7 @@ impl Generator {
             Place::Imm(k)
                 if self
                     .asm
-                    .compare_imm(w, x, if w == 0 { k as i32 as i64 } else { k as i64 }) =>
-            {
-                ()
-            }
+                    .compare_imm(w, x, if w == 0 { k as i32 as i64 } else { k as i64 }) => {}
             other => {
                 let y = self.asm.read(other, 1);
                 self.asm.compare(w, x, y);

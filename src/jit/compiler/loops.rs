@@ -781,7 +781,14 @@ impl Plan {
         outline: Option<usize>,
         deferred: &mut Deferred,
     ) -> (Inst, Option<Function>) {
-        // 实验仅用于单线程测试，保留普通加载。
+        // 删除起始位检查时，由引用槽本身承担 acquire。复制循环前统一处理。
+        for &inst in &self.acquire {
+            debug_assert!(matches!(
+                f.insts[inst].op,
+                Op::Load(0, Memory::Java) | Op::AtomicLoad
+            ));
+            f.insts[inst].op = Op::AtomicLoad;
+        }
         let params = f.block_params(self.head).to_vec();
         let mut values: Values = params
             .iter()

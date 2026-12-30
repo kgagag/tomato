@@ -62,9 +62,8 @@ impl Allocation {
                     ranges[v].start = pos;
                     ranges[v].owner = b;
                 }
-                match node.op {
-                    Op::Return => reserved = reserved.max(node.args.len()),
-                    _ => (),
+                if node.op == Op::Return {
+                    reserved = reserved.max(node.args.len());
                 }
                 if matches!(node.op, Op::Call(_) | Op::Indirect) {
                     last_call[b] = pos;

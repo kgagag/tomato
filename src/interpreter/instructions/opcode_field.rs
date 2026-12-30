@@ -284,8 +284,7 @@ pub fn putfield(
     // 解析期间可能回调 Java 并触发 GC，接收者和值先留在栈上。
     let resolved = resolve_instance_field(vm_stack, heap, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
-    let value = frame.pop_operand()?;
-    let receiver = frame.pop_operand()?;
+    let &[receiver, value] = frame.operands()?;
     let (id, field) = instance_field(frame, heap, metaspace, receiver, resolved, true)?;
     // 已匹配声明类型的数值直接写入，窄整数转换、引用检查及错误值走通用路径。
     let (_, order) = numeric_order(field.access_flag);
@@ -306,6 +305,7 @@ pub fn putfield(
             write_value(heap, id, offset, &field.data_type, value)?;
         }
     }
+    frame.op_stack.truncate(frame.op_stack.len() - 2);
     frame.pc += 3;
     Ok(())
 }
@@ -321,7 +321,7 @@ pub fn getfield(
 ) -> Result<(), Throwable> {
     let resolved = resolve_instance_field(vm_stack, heap, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
-    let receiver = frame.pop_operand()?;
+    let &[receiver] = frame.operands()?;
     let (id, field) = instance_field(frame, heap, metaspace, receiver, resolved, false)?;
     // 读取时以线程表中的实时状态为准。
     let value = if is_thread_status(
@@ -349,7 +349,7 @@ pub fn getfield(
             _ => read_value(heap, id, offset, &field.data_type),
         }
     };
-    frame.op_stack.push(value);
+    frame.replace_top(value);
     frame.pc += 3;
     Ok(())
 }

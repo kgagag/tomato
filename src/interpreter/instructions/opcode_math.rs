@@ -1,333 +1,333 @@
 use crate::common::{
     error::{Exception, Throwable},
     stack_frame::StackFrame,
-    value::StackFrameValue,
+    value::StackFrameValue::{self, *},
 };
 
+#[cold]
+fn divide_by_zero() -> Throwable {
+    Exception::ArithmeticException("/ by zero".to_string()).into()
+}
+
+#[inline]
 pub fn iadd(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let right = frame.pop_int()?;
-    let left = frame.pop_int()?;
-    frame
-        .op_stack
-        .push(StackFrameValue::Int(left.wrapping_add(right)));
-    frame.pc += 1;
+    let (a, b) = frame.int_pair()?;
+    frame.replace_pair(Int(a.wrapping_add(b)));
     Ok(())
 }
 
-pub fn fadd(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let i1 = frame.pop_float()?;
-    let i2 = frame.pop_float()?;
-    let result = i1 + i2;
-    frame.op_stack.push(StackFrameValue::Float(result));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn dadd(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let i1 = frame.pop_double()?;
-    let i2 = frame.pop_double()?;
-    let result = i1 + i2;
-    frame.op_stack.push(StackFrameValue::Double(result));
-    frame.pc += 1;
-    Ok(())
-}
-
+#[inline]
 pub fn ladd(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let right = frame.pop_long()?;
-    let left = frame.pop_long()?;
-    frame
-        .op_stack
-        .push(StackFrameValue::Long(left.wrapping_add(right)));
-    frame.pc += 1;
+    let &[Long(a), Long(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
+    frame.replace_pair(Long(a.wrapping_add(b)));
     Ok(())
 }
 
+#[inline]
+pub fn fadd(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Float(a), Float(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected float"));
+    };
+    frame.replace_pair(Float(a + b));
+    Ok(())
+}
+
+#[inline]
+pub fn dadd(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Double(a), Double(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected double"));
+    };
+    frame.replace_pair(Double(a + b));
+    Ok(())
+}
+
+#[inline]
 pub fn isub(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let i2 = frame.pop_int()?;
-    let i1 = frame.pop_int()?;
-    let result = i1.wrapping_sub(i2);
-    frame.op_stack.push(StackFrameValue::Int(result));
-    frame.pc += 1;
+    let (a, b) = frame.int_pair()?;
+    frame.replace_pair(Int(a.wrapping_sub(b)));
     Ok(())
 }
 
-pub fn fsub(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let f2 = frame.pop_float()?;
-    let f1 = frame.pop_float()?;
-    let result = f1 - f2;
-    frame.op_stack.push(StackFrameValue::Float(result));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn dsub(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let d2 = frame.pop_double()?;
-    let d1 = frame.pop_double()?;
-    let result = d1 - d2;
-    frame.op_stack.push(StackFrameValue::Double(result));
-    frame.pc += 1;
-    Ok(())
-}
-
+#[inline]
 pub fn lsub(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let l2 = frame.pop_long()?;
-    let l1 = frame.pop_long()?;
-    let result = l1.wrapping_sub(l2);
-    frame.op_stack.push(StackFrameValue::Long(result));
-    frame.pc += 1;
+    let &[Long(a), Long(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
+    frame.replace_pair(Long(a.wrapping_sub(b)));
     Ok(())
 }
 
-pub fn fmul(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let f2 = frame.pop_float()?;
-    let f1 = frame.pop_float()?;
-    let result = f1 * f2;
-    frame.op_stack.push(StackFrameValue::Float(result));
-    frame.pc += 1;
+#[inline]
+pub fn fsub(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Float(a), Float(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected float"));
+    };
+    frame.replace_pair(Float(a - b));
     Ok(())
 }
 
+#[inline]
+pub fn dsub(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Double(a), Double(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected double"));
+    };
+    frame.replace_pair(Double(a - b));
+    Ok(())
+}
+
+#[inline]
 pub fn imul(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let right = frame.pop_int()?;
-    let left = frame.pop_int()?;
-    frame
-        .op_stack
-        .push(StackFrameValue::Int(left.wrapping_mul(right)));
-    frame.pc += 1;
+    let (a, b) = frame.int_pair()?;
+    frame.replace_pair(Int(a.wrapping_mul(b)));
     Ok(())
 }
 
+#[inline]
 pub fn lmul(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let right = frame.pop_long()?;
-    let left = frame.pop_long()?;
-    frame
-        .op_stack
-        .push(StackFrameValue::Long(left.wrapping_mul(right)));
-    frame.pc += 1;
+    let &[Long(a), Long(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
+    frame.replace_pair(Long(a.wrapping_mul(b)));
     Ok(())
 }
 
+#[inline]
+pub fn fmul(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Float(a), Float(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected float"));
+    };
+    frame.replace_pair(Float(a * b));
+    Ok(())
+}
+
+#[inline]
 pub fn dmul(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let d2 = frame.pop_double()?;
-    let d1 = frame.pop_double()?;
-    let result = d1 * d2;
-    frame.op_stack.push(StackFrameValue::Double(result));
-    frame.pc += 1;
+    let &[Double(a), Double(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected double"));
+    };
+    frame.replace_pair(Double(a * b));
     Ok(())
 }
 
+#[inline]
 pub fn idiv(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let i2 = frame.pop_int()?;
-    let i1 = frame.pop_int()?;
-    if i2 == 0 {
-        return Err(Exception::ArithmeticException("/ by zero".to_string()).into());
+    let (a, b) = frame.int_pair()?;
+    if b == 0 {
+        return Err(divide_by_zero());
     }
-    let result = i1.wrapping_div(i2);
-
-    frame.op_stack.push(StackFrameValue::Int(result));
-    frame.pc += 1;
+    frame.replace_pair(Int(a.wrapping_div(b)));
     Ok(())
 }
 
-pub fn fdiv(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let f2 = frame.pop_float()?;
-    let f1 = frame.pop_float()?;
-    let result = f1 / f2;
-    frame.op_stack.push(StackFrameValue::Float(result));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn ddiv(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let d2 = frame.pop_double()?;
-    let d1 = frame.pop_double()?;
-    let result = d1 / d2;
-    frame.op_stack.push(StackFrameValue::Double(result));
-    frame.pc += 1;
-    Ok(())
-}
-
+#[inline]
 pub fn ldiv(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let l2 = frame.pop_long()?;
-    let l1 = frame.pop_long()?;
-    if l2 == 0 {
-        return Err(Exception::ArithmeticException("/ by zero".to_string()).into());
+    let &[Long(a), Long(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
+    if b == 0 {
+        return Err(divide_by_zero());
     }
-    let result = l1.wrapping_div(l2);
-    frame.op_stack.push(StackFrameValue::Long(result));
-    frame.pc += 1;
+    frame.replace_pair(Long(a.wrapping_div(b)));
     Ok(())
 }
 
+#[inline]
+pub fn fdiv(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Float(a), Float(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected float"));
+    };
+    frame.replace_pair(Float(a / b));
+    Ok(())
+}
+
+#[inline]
+pub fn ddiv(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Double(a), Double(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected double"));
+    };
+    frame.replace_pair(Double(a / b));
+    Ok(())
+}
+
+#[inline]
 pub fn irem(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let l2 = frame.pop_int()?;
-    let l1 = frame.pop_int()?;
-    if l2 == 0 {
-        return Err(Exception::ArithmeticException("/ by zero".to_string()).into());
+    let (a, b) = frame.int_pair()?;
+    if b == 0 {
+        return Err(divide_by_zero());
     }
-    let result = l1.wrapping_rem(l2);
-    frame.op_stack.push(StackFrameValue::Int(result));
-    frame.pc += 1;
+    frame.replace_pair(Int(a.wrapping_rem(b)));
     Ok(())
 }
 
-pub fn frem(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let f2 = frame.pop_float()?;
-    let f1 = frame.pop_float()?;
-    let result = f1 % f2;
-    frame.op_stack.push(StackFrameValue::Float(result));
-    frame.pc += 1;
-    Ok(())
-}
-
+#[inline]
 pub fn lrem(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let l2 = frame.pop_long()?;
-    let l1 = frame.pop_long()?;
-    if l2 == 0 {
-        return Err(Exception::ArithmeticException("/ by zero".to_string()).into());
+    let &[Long(a), Long(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
+    if b == 0 {
+        return Err(divide_by_zero());
     }
-    let result = l1.wrapping_rem(l2);
-    frame.op_stack.push(StackFrameValue::Long(result));
-    frame.pc += 1;
+    frame.replace_pair(Long(a.wrapping_rem(b)));
     Ok(())
 }
 
+#[inline]
+pub fn frem(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Float(a), Float(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected float"));
+    };
+    frame.replace_pair(Float(a % b));
+    Ok(())
+}
+
+#[inline]
 pub fn drem(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let d2 = frame.pop_double()?;
-    let d1 = frame.pop_double()?;
-    let result = d1 % d2;
-    frame.op_stack.push(StackFrameValue::Double(result));
-    frame.pc += 1;
+    let &[Double(a), Double(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected double"));
+    };
+    frame.replace_pair(Double(a % b));
     Ok(())
 }
 
-// 取负
+#[inline]
+pub fn ishl(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let (a, b) = frame.int_pair()?;
+    frame.replace_pair(Int(a.wrapping_shl(b as u32)));
+    Ok(())
+}
+
+#[inline]
+pub fn lshl(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Long(a), distance] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
+    let b = distance
+        .int_value()
+        .ok_or_else(|| frame.verify_error("Expected int"))?;
+    frame.replace_pair(Long(a.wrapping_shl(b as u32)));
+    Ok(())
+}
+
+#[inline]
+pub fn ishr(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let (a, b) = frame.int_pair()?;
+    frame.replace_pair(Int(a.wrapping_shr(b as u32)));
+    Ok(())
+}
+
+#[inline]
+pub fn lshr(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Long(a), distance] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
+    let b = distance
+        .int_value()
+        .ok_or_else(|| frame.verify_error("Expected int"))?;
+    frame.replace_pair(Long(a.wrapping_shr(b as u32)));
+    Ok(())
+}
+
+#[inline]
+pub fn iushr(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let (a, b) = frame.int_pair()?;
+    frame.replace_pair(Int((a as u32).wrapping_shr(b as u32) as i32));
+    Ok(())
+}
+
+#[inline]
+pub fn lushr(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Long(a), distance] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
+    let b = distance
+        .int_value()
+        .ok_or_else(|| frame.verify_error("Expected int"))?;
+    frame.replace_pair(Long((a as u64).wrapping_shr(b as u32) as i64));
+    Ok(())
+}
+
+#[inline]
+pub fn iand(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let (a, b) = frame.int_pair()?;
+    frame.replace_pair(Int(a & b));
+    Ok(())
+}
+
+#[inline]
+pub fn land(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Long(a), Long(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
+    frame.replace_pair(Long(a & b));
+    Ok(())
+}
+
+#[inline]
+pub fn ior(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let (a, b) = frame.int_pair()?;
+    frame.replace_pair(Int(a | b));
+    Ok(())
+}
+
+#[inline]
+pub fn lor(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Long(a), Long(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
+    frame.replace_pair(Long(a | b));
+    Ok(())
+}
+
+#[inline]
+pub fn ixor(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let (a, b) = frame.int_pair()?;
+    frame.replace_pair(Int(a ^ b));
+    Ok(())
+}
+
+#[inline]
+pub fn lxor(frame: &mut StackFrame) -> Result<(), Throwable> {
+    let &[Long(a), Long(b)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
+    frame.replace_pair(Long(a ^ b));
+    Ok(())
+}
+
 pub fn ineg(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let i = frame.pop_int()?;
-    frame.op_stack.push(StackFrameValue::Int(i.wrapping_neg()));
+    let v = frame.operands::<1>()?[0]
+        .int_value()
+        .ok_or_else(|| frame.verify_error("Expected int"))?;
+    frame.replace_top(Int(v.wrapping_neg()));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn lneg(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let l = frame.pop_long()?;
-    frame.op_stack.push(StackFrameValue::Long(l.wrapping_neg()));
+    let &[Long(v)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
+    frame.replace_top(Long(v.wrapping_neg()));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn fneg(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let f = frame.pop_float()?;
-    frame.op_stack.push(StackFrameValue::Float(-f));
+    let &[Float(v)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected float"));
+    };
+    frame.replace_top(Float(-v));
     frame.pc += 1;
     Ok(())
 }
 
 pub fn dneg(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let d = frame.pop_double()?;
-    frame.op_stack.push(StackFrameValue::Double(-d));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn ishl(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let distance = frame.pop_int()? as u32;
-    let value = frame.pop_int()?;
-    let result = value.wrapping_shl(distance);
-    frame.op_stack.push(StackFrameValue::Int(result));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn lshl(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let distance = frame.pop_int()? as u32;
-    let value = frame.pop_long()?;
-    let result = value.wrapping_shl(distance);
-    frame.op_stack.push(StackFrameValue::Long(result));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn ishr(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let distance = frame.pop_int()? as u32;
-    let value = frame.pop_int()?;
-    let result = value.wrapping_shr(distance);
-    frame.op_stack.push(StackFrameValue::Int(result));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn lshr(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let distance = frame.pop_int()? as u32;
-    let value = frame.pop_long()?;
-    let result = value.wrapping_shr(distance);
-    frame.op_stack.push(StackFrameValue::Long(result));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn iushr(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let distance = frame.pop_int()? as u32;
-    let value = frame.pop_int()? as u32;
-    let result = value.wrapping_shr(distance) as i32;
-    frame.op_stack.push(StackFrameValue::Int(result));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn lushr(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let distance = frame.pop_int()? as u32;
-    let value = frame.pop_long()? as u64;
-    let result = value.wrapping_shr(distance) as i64;
-    frame.op_stack.push(StackFrameValue::Long(result));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn iand(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let l2 = frame.pop_int()?;
-    let l1 = frame.pop_int()?;
-    frame.op_stack.push(StackFrameValue::Int(l1 & l2));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn land(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let l2 = frame.pop_long()?;
-    let l1 = frame.pop_long()?;
-    frame.op_stack.push(StackFrameValue::Long(l1 & l2));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn ior(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let l2 = frame.pop_int()?;
-    let l1 = frame.pop_int()?;
-    frame.op_stack.push(StackFrameValue::Int(l1 | l2));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn lor(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let l2 = frame.pop_long()?;
-    let l1 = frame.pop_long()?;
-    frame.op_stack.push(StackFrameValue::Long(l1 | l2));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn ixor(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let l2 = frame.pop_int()?;
-    let l1 = frame.pop_int()?;
-    frame.op_stack.push(StackFrameValue::Int(l1 ^ l2));
-    frame.pc += 1;
-    Ok(())
-}
-
-pub fn lxor(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let l2 = frame.pop_long()?;
-    let l1 = frame.pop_long()?;
-    frame.op_stack.push(StackFrameValue::Long(l1 ^ l2));
+    let &[Double(v)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected double"));
+    };
+    frame.replace_top(Double(-v));
     frame.pc += 1;
     Ok(())
 }

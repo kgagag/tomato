@@ -2,8 +2,9 @@ use super::opcode_goto::jump;
 use crate::common::{error::Throwable, stack_frame::StackFrame, value::StackFrameValue};
 
 pub fn fcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let f2 = frame.pop_float()?;
-    let f1 = frame.pop_float()?;
+    let &[StackFrameValue::Float(f1), StackFrameValue::Float(f2)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected float"));
+    };
 
     // fcmpg 遇到 NaN 时也返回 1。
     let result = if f1.is_nan() || f2.is_nan() || f1 > f2 {
@@ -14,14 +15,14 @@ pub fn fcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
         0
     };
 
-    frame.op_stack.push(StackFrameValue::Int(result));
-    frame.pc += 1;
+    frame.replace_pair(StackFrameValue::Int(result));
     Ok(())
 }
 
 pub fn lcmp(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let l2 = frame.pop_long()?;
-    let l1 = frame.pop_long()?;
+    let &[StackFrameValue::Long(l1), StackFrameValue::Long(l2)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected long"));
+    };
 
     let result = match l1.cmp(&l2) {
         std::cmp::Ordering::Less => -1,
@@ -29,14 +30,14 @@ pub fn lcmp(frame: &mut StackFrame) -> Result<(), Throwable> {
         std::cmp::Ordering::Greater => 1,
     };
 
-    frame.op_stack.push(StackFrameValue::Int(result));
-    frame.pc += 1;
+    frame.replace_pair(StackFrameValue::Int(result));
     Ok(())
 }
 
 pub fn fcmpl(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let f2 = frame.pop_float()?;
-    let f1 = frame.pop_float()?;
+    let &[StackFrameValue::Float(f1), StackFrameValue::Float(f2)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected float"));
+    };
 
     let result = if f1.is_nan() || f2.is_nan() {
         -1 // fcmpl 规则
@@ -48,14 +49,14 @@ pub fn fcmpl(frame: &mut StackFrame) -> Result<(), Throwable> {
         0
     };
 
-    frame.op_stack.push(StackFrameValue::Int(result));
-    frame.pc += 1;
+    frame.replace_pair(StackFrameValue::Int(result));
     Ok(())
 }
 
 pub fn dcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let d2 = frame.pop_double()?;
-    let d1 = frame.pop_double()?;
+    let &[StackFrameValue::Double(d1), StackFrameValue::Double(d2)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected double"));
+    };
 
     // dcmpg 遇到 NaN 时也返回 1。
     let result = if d1.is_nan() || d2.is_nan() || d1 > d2 {
@@ -66,14 +67,14 @@ pub fn dcmpg(frame: &mut StackFrame) -> Result<(), Throwable> {
         0
     };
 
-    frame.op_stack.push(StackFrameValue::Int(result));
-    frame.pc += 1;
+    frame.replace_pair(StackFrameValue::Int(result));
     Ok(())
 }
 
 pub fn dcmpl(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let d2 = frame.pop_double()?;
-    let d1 = frame.pop_double()?;
+    let &[StackFrameValue::Double(d1), StackFrameValue::Double(d2)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected double"));
+    };
 
     let result = if d1.is_nan() || d2.is_nan() {
         -1 // dcmpl 规则：NaN 时返回 -1
@@ -85,8 +86,7 @@ pub fn dcmpl(frame: &mut StackFrame) -> Result<(), Throwable> {
         0
     };
 
-    frame.op_stack.push(StackFrameValue::Int(result));
-    frame.pc += 1;
+    frame.replace_pair(StackFrameValue::Int(result));
     Ok(())
 }
 
@@ -133,51 +133,58 @@ pub fn ifle(frame: &mut StackFrame) -> Result<(), Throwable> {
 }
 
 pub fn if_icmpeq(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let right = frame.pop_int()?;
-    let left = frame.pop_int()?;
+    let (left, right) = frame.int_pair()?;
+    frame.op_stack.truncate(frame.op_stack.len() - 2);
     branch(frame, left == right)
 }
 
 pub fn if_icmpne(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let right = frame.pop_int()?;
-    let left = frame.pop_int()?;
+    let (left, right) = frame.int_pair()?;
+    frame.op_stack.truncate(frame.op_stack.len() - 2);
     branch(frame, left != right)
 }
 
 pub fn if_icmplt(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let right = frame.pop_int()?;
-    let left = frame.pop_int()?;
+    let (left, right) = frame.int_pair()?;
+    frame.op_stack.truncate(frame.op_stack.len() - 2);
     branch(frame, left < right)
 }
 
 pub fn if_icmpge(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let right = frame.pop_int()?;
-    let left = frame.pop_int()?;
+    let (left, right) = frame.int_pair()?;
+    frame.op_stack.truncate(frame.op_stack.len() - 2);
     branch(frame, left >= right)
 }
 
 pub fn if_icmpgt(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let right = frame.pop_int()?;
-    let left = frame.pop_int()?;
+    let (left, right) = frame.int_pair()?;
+    frame.op_stack.truncate(frame.op_stack.len() - 2);
     branch(frame, left > right)
 }
 
 pub fn if_icmple(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let right = frame.pop_int()?;
-    let left = frame.pop_int()?;
+    let (left, right) = frame.int_pair()?;
+    frame.op_stack.truncate(frame.op_stack.len() - 2);
     branch(frame, left <= right)
 }
 
+fn reference_pair(frame: &mut StackFrame) -> Result<bool, Throwable> {
+    use StackFrameValue::{Null, Reference};
+    let &[a @ (Reference(_) | Null), b @ (Reference(_) | Null)] = frame.operands()? else {
+        return Err(frame.verify_error("Expected reference"));
+    };
+    frame.op_stack.truncate(frame.op_stack.len() - 2);
+    Ok(a == b)
+}
+
 pub fn if_acmpeq(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let right = frame.pop_reference()?;
-    let left = frame.pop_reference()?;
-    branch(frame, left == right)
+    let equal = reference_pair(frame)?;
+    branch(frame, equal)
 }
 
 pub fn if_acmpne(frame: &mut StackFrame) -> Result<(), Throwable> {
-    let right = frame.pop_reference()?;
-    let left = frame.pop_reference()?;
-    branch(frame, left != right)
+    let equal = reference_pair(frame)?;
+    branch(frame, !equal)
 }
 
 pub fn ifnonnull(frame: &mut StackFrame) -> Result<(), Throwable> {

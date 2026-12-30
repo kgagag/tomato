@@ -452,7 +452,7 @@ pub fn instanceof(
     let index = target_index(vm_stack, heap, metaspace)?;
     let frame = vm_stack.last_mut().unwrap();
     let target = metaspace.classes[frame.class].class_name_at(index).unwrap();
-    let result = match frame.op_stack.pop() {
+    let result = match frame.op_stack.last().copied() {
         Some(StackFrameValue::Null) => false,
         Some(StackFrameValue::Reference(id)) => matches_in(
             id,
@@ -470,7 +470,7 @@ pub fn instanceof(
             .into())
         }
     };
-    frame.op_stack.push(StackFrameValue::Int(i32::from(result)));
+    frame.replace_top(StackFrameValue::Int(i32::from(result)));
     frame.pc += 3;
     Ok(())
 }

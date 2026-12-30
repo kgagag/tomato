@@ -294,3 +294,39 @@ fn native_arguments_distinguish_missing_wrong_and_null_values() {
         assert_eq!(err.type_name(), expected);
     }
 }
+
+#[test]
+fn in_place_operations_preserve_the_stack_prefix_and_operand_order() {
+    use tomato::interpreter::instructions::{
+        opcode_compare::{dcmpg, fcmpl, if_icmplt},
+        opcode_convert::{i2c, i2l},
+        opcode_math::{idiv, isub, lneg},
+    };
+    let prefix = Reference(42);
+    let mut f = frame(&[0x64, 0x92, 0x85, 0x75], &[prefix, Byte(-1), Short(2)]);
+    isub(&mut f).unwrap();
+    assert_eq!(f.op_stack, [prefix, Int(-3)]);
+    i2c(&mut f).unwrap();
+    i2l(&mut f).unwrap();
+    lneg(&mut f).unwrap();
+    assert_eq!(f.op_stack, [prefix, Long(-65533)]);
+    assert_eq!(f.pc, 4);
+
+    let mut f = frame(&[0x60], &[prefix, Int(i32::MAX), Int(1)]);
+    iadd(&mut f).unwrap();
+    assert_eq!(f.op_stack, [prefix, Int(i32::MIN)]);
+    let mut f = frame(&[0x6c], &[prefix, Int(7), Int(0)]);
+    assert!(idiv(&mut f).is_err());
+    assert_eq!(f.op_stack, [prefix, Int(7), Int(0)]);
+    assert_eq!(f.pc, 0);
+
+    let mut f = frame(&[0x95], &[prefix, Float(f32::NAN), Float(1.0)]);
+    fcmpl(&mut f).unwrap();
+    assert_eq!(f.op_stack, [prefix, Int(-1)]);
+    let mut f = frame(&[0x98], &[prefix, Double(1.0), Double(f64::NAN)]);
+    dcmpg(&mut f).unwrap();
+    assert_eq!(f.op_stack, [prefix, Int(1)]);
+    let mut f = frame(&[0xa1, 0, 4, 0, 0], &[prefix, Int(1), Int(3)]);
+    if_icmplt(&mut f).unwrap();
+    assert_eq!((f.pc, f.op_stack), (4, vec![prefix]));
+}

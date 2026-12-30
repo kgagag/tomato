@@ -367,8 +367,12 @@ pub(crate) fn checked_index(length: u32, index: i32) -> Result<usize, Throwable>
     Ok(index as usize)
 }
 
-fn pop_array<'a>(frame: &mut StackFrame, heap: &'a Heap) -> Result<ArrayView<'a>, Throwable> {
-    match frame.pop_operand()? {
+fn array_view<'a>(
+    frame: &StackFrame,
+    heap: &'a Heap,
+    value: StackFrameValue,
+) -> Result<ArrayView<'a>, Throwable> {
+    match value {
         StackFrameValue::Reference(id) => heap
             .array_view(id)
             .ok_or_else(|| frame.verify_error("Expected array reference")),
@@ -385,9 +389,11 @@ fn xastore(
 ) -> Result<(), Throwable> {
     use StackFrameValue::*;
     let frame = vm_stack.last_mut().unwrap();
-    let value = frame.pop_operand()?;
-    let index = frame.pop_int()?;
-    let array = pop_array(frame, heap)?;
+    let &[reference, index, value] = frame.operands()?;
+    let index = index
+        .int_value()
+        .ok_or_else(|| frame.verify_error("Expected int"))?;
+    let array = array_view(frame, heap, reference)?;
     let index = checked_index(array.len, index)?;
     let atype = array.kind;
     if !element.accepts(atype) {
@@ -408,6 +414,7 @@ fn xastore(
         _ => return Err(invalid()),
     };
     array.put(index, bits);
+    frame.op_stack.truncate(frame.op_stack.len() - 3);
     frame.pc += 1;
     Ok(())
 }
@@ -478,8 +485,8 @@ pub fn saload(
 
 pub fn arraylength(vm_stack: &mut [StackFrame], heap: &mut Heap) -> Result<(), Throwable> {
     let frame = vm_stack.last_mut().unwrap();
-    let array = pop_array(frame, heap)?;
-    frame.op_stack.push(StackFrameValue::Int(array.len as i32));
+    let array = array_view(frame, heap, frame.operands::<1>()?[0])?;
+    frame.replace_top(StackFrameValue::Int(array.len as i32));
     frame.pc += 1;
     Ok(())
 }
@@ -492,8 +499,11 @@ fn xaload(
 ) -> Result<(), Throwable> {
     use StackFrameValue::*;
     let frame = vm_stack.last_mut().unwrap();
-    let index = frame.pop_int()?;
-    let array = pop_array(frame, heap)?;
+    let &[reference, index] = frame.operands()?;
+    let index = index
+        .int_value()
+        .ok_or_else(|| frame.verify_error("Expected int"))?;
+    let array = array_view(frame, heap, reference)?;
     let index = checked_index(array.len, index)?;
     let atype = array.kind;
     if !element.accepts(atype) {
@@ -513,7 +523,6 @@ fn xaload(
         (12, None) => Null,
         _ => return Err(invalid(frame, "Invalid array element").into()),
     };
-    frame.op_stack.push(value);
-    frame.pc += 1;
+    frame.replace_pair(value);
     Ok(())
 }

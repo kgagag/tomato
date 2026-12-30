@@ -140,6 +140,43 @@ impl StackFrame {
         .into()
     }
 
+    // 操作数栈中一个 Value 就是一个值，包括 long 和 double。
+    #[inline]
+    pub(crate) fn operands<const N: usize>(&self) -> Result<&[Value; N], Throwable> {
+        self.op_stack
+            .last_chunk()
+            .ok_or_else(|| self.verify_error("Operand stack underflow"))
+    }
+
+    #[inline]
+    pub(crate) fn int_pair(&self) -> Result<(i32, i32), Throwable> {
+        match self.operands()? {
+            [Value::Int(a), Value::Int(b)] => Ok((*a, *b)),
+            [a, b] => self.narrow_pair(*a, *b),
+        }
+    }
+
+    #[cold]
+    fn narrow_pair(&self, a: Value, b: Value) -> Result<(i32, i32), Throwable> {
+        a.int_value()
+            .zip(b.int_value())
+            .ok_or_else(|| self.verify_error("Expected int"))
+    }
+
+    // 调用方已经用 operands 取过操作数。运算成功才写回，长度只改一次。
+    #[inline]
+    pub(crate) fn replace_pair(&mut self, result: Value) {
+        let n = self.op_stack.len();
+        self.op_stack[n - 2] = result;
+        self.op_stack.truncate(n - 1);
+        self.pc += 1;
+    }
+
+    #[inline]
+    pub(crate) fn replace_top(&mut self, value: Value) {
+        *self.op_stack.last_mut().unwrap() = value;
+    }
+
     #[inline]
     pub fn pop_operand(&mut self) -> Result<Value, Throwable> {
         self.op_stack

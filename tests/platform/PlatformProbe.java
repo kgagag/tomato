@@ -13,12 +13,18 @@ public class PlatformProbe {
                     throw new AssertionError("write");
             }
             try (FileInputStream in = new FileInputStream(f)) {
+                FileChannel channel = in.getChannel();
                 ByteBuffer buffer = ByteBuffer.allocateDirect(2);
-                if (in.getChannel().read(buffer) != 2 || buffer.getShort(0) != 0x709)
+                if (channel.read(buffer) != 2 || buffer.getShort(0) != 0x709)
                     throw new AssertionError("read");
+                if (channel.size() != 2 || channel.position() != 2)
+                    throw new AssertionError("size or position");
+                channel.position(1);
+                if (in.read() != 9 || channel.position() != 2)
+                    throw new AssertionError("shared file position");
             }
         } finally {
-            f.delete();
+            if (!f.delete()) throw new AssertionError("delete");
         }
         System.out.println("FileChannel passed");
         try (Selector selector = Selector.open();

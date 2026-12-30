@@ -129,7 +129,7 @@ pub(super) fn invoke_native(
         | ("sun/nio/fs/UnixNativeDispatcher", "getcwd" | "open0" | "close" | "access0" | "mkdir0"
             | "rmdir0" | "unlink0" | "stat0" | "lstat0" | "fstat" | "utimes0" | "strerror" | "fchmod" | "fchown", _)
         | ("sun/nio/fs/UnixCopyFile", "transfer", "(IIJ)V") => {
-            crate::native::native_nio::unix(vm_stack, heap, metaspace, key.1)
+            crate::native::native_nio::unix_fs::invoke(vm_stack, heap, metaspace, key.1)
         }
         ("sun/nio/ch/ServerSocketChannelImpl" | "sun/nio/ch/DatagramChannelImpl" | "sun/nio/ch/Net", "initIDs", "()V")
         | ("sun/nio/ch/EPollArrayWrapper" | "sun/net/ExtendedOptionsImpl", "init", "()V") => Ok(()),
@@ -169,7 +169,8 @@ pub(super) fn invoke_native(
             frame.pop_int()?; // Windows 额外传入 append，打开文件时已设置。
             crate::native::native_nio::file(frame, heap, metaspace, key.1)
         }
-        ("sun/nio/ch/SocketDispatcher", "read0" | "write0", "(Ljava/io/FileDescriptor;JI)I")
+        ("sun/nio/ch/FileChannelImpl", "position0", "(Ljava/io/FileDescriptor;J)J")
+        | ("sun/nio/ch/SocketDispatcher", "read0" | "write0", "(Ljava/io/FileDescriptor;JI)I")
         | ("sun/nio/ch/SocketDispatcher" | "sun/nio/ch/DatagramDispatcher", "close0", "(Ljava/io/FileDescriptor;)V")
         | ("sun/nio/ch/SocketDispatcher" | "sun/nio/ch/DatagramDispatcher" | "sun/nio/ch/FileDispatcherImpl", "readv0" | "writev0", "(Ljava/io/FileDescriptor;JI)J")
         | ("sun/nio/ch/FileDispatcherImpl", "read0" | "write0" | "pread0" | "pwrite0" | "seek0" | "size0" | "close0" | "truncate0" | "force0", _) => {

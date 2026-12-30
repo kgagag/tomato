@@ -102,10 +102,7 @@ pub(super) fn unpack(
         .unwrap_or_default()
         .as_nanos();
     let root = std::env::temp_dir().join(format!("tomato-boot-{}-{nonce}", std::process::id()));
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&root)?;
+    crate::os::create_dir(&root, 0o700)?;
     let dir = Directory(root);
     let classes = dir.0.join("classes");
     fs::create_dir(&classes)?;

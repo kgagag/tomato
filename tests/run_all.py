@@ -42,6 +42,7 @@ def suites(args):
         "diff": probe("differential", "--timeout", "90"),
         "classloader": probe("classloader/run"),
         "threads": probe("thread_demos"),
+        "platform": probe("platform/run"),
         "concurrency": probe("concurrency/run", "--rounds", "0"),
         "concurrent-gc": probe("concurrency/run", "--rounds", "0", "--concurrent-gc"),
         "gc-stress": probe("concurrency/run", "--stress-gc", "1800"),
@@ -98,7 +99,7 @@ def missing(name):
         for tool in ("openssl", "keytool"):
             if not shutil.which(tool):
                 return tool
-    if name in ("https", "crypto", "netty", "lettuce", "redisson") or name.startswith("boot"):
+    if name in ("https", "crypto", "netty", "lettuce", "redisson", "platform") or name.startswith("boot"):
         if not (ROOT / "bin/lib/rt.jar").is_file():
             return "full Java 8 runtime (TOMATO_JAVA8_HOME)"
     if name == "ruoyi-startup" and not (ROOT / "ruoyi-admin.jar").is_file():

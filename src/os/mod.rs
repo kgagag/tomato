@@ -12,3 +12,17 @@ pub(crate) mod poll;
 #[cfg(unix)]
 #[path = "unix/poll.rs"]
 pub(crate) mod poll;
+
+// Unix 直接在 mkdir 时应用权限。Windows 继承父目录的 ACL。
+pub(crate) fn create_dir(path: impl AsRef<std::path::Path>, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(mode).create(path)
+    }
+    #[cfg(windows)]
+    {
+        let _ = mode;
+        std::fs::create_dir(path)
+    }
+}

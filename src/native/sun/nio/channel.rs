@@ -1,9 +1,10 @@
-// Linux 版 Java 8 的 TCP、UDP Channel 和 Selector。Java 只拿到 VM 内的编号。
+// Java 8 的 TCP、UDP Channel 和 Selector。Java 只拿到 VM 内的编号。
 use super::{
     native_io::{io_error, pop_ref, BlockingIo, IoResult},
     native_socket::{address, ip_address},
     native_unsafe::buffer,
 };
+use crate::os::poll::{self, wait, PollFd, PollFlags, Wake};
 use crate::{
     classloader::class_loader::init_class,
     common::{
@@ -13,25 +14,27 @@ use crate::{
     },
     runtime::{heap::Heap, metaspace::Metaspace},
 };
-use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use socket2::{Domain, Socket, Type};
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr},
-    os::{fd::OwnedFd, unix::net::UnixStream},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const FD_LIMIT: i32 = 65536;
-const EVENT_SIZE: usize = 12; // events: int, data: long，前四字节存 fd
+#[path = "epoll.rs"]
+mod epoll;
+#[path = "windows_selector.rs"]
+mod windows_selector;
 const UNAVAILABLE: i32 = -2; // sun.nio.ch.IOStatus.UNAVAILABLE
 
 struct Channel {
     // Net.socket0 先返回编号，IOUtil.setfdVal 再关联 Java FileDescriptor。唤醒管道只用编号。
     owner: Option<u32>,
     socket: Arc<Socket>,
+    blocking: bool,
     closing: bool,
 }
 
@@ -39,7 +42,7 @@ struct Channel {
 pub(crate) struct Channels {
     sockets: HashMap<i32, Channel>,
     selectors: HashMap<i32, HashMap<i32, i32>>,
-    waiters: HashMap<u32, UnixStream>,
+    waiters: HashMap<u32, Wake>,
 }
 
 fn closed() -> Throwable {
@@ -60,6 +63,7 @@ impl Channels {
             Channel {
                 owner,
                 socket: Arc::new(socket),
+                blocking: true,
                 closing: false,
             },
         );
@@ -210,20 +214,6 @@ pub(super) fn transfer(
     Ok(())
 }
 
-// Selector、限时读写和 finishConnect 共用同一套等待逻辑。中断后只等剩下的时间。
-fn wait(fds: &mut [PollFd<'_>], millis: i64) -> io::Result<()> {
-    let start = Instant::now();
-    let timeout = (millis >= 0).then(|| Duration::from_millis(millis.min(i32::MAX as i64) as u64));
-    loop {
-        let left = timeout.map(|d| Timespec::try_from(d.saturating_sub(start.elapsed())).unwrap());
-        match poll(fds, left.as_ref()) {
-            Ok(_) => return Ok(()),
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-}
-
 // 已连接的读写可以用 shutdown 唤醒。accept、连接建立和限时 poll 还需监听
 // 一个唤醒端点。signal 关闭另一端，Java 的 end() 负责区分关闭和线程中断。
 fn defer_poll(
@@ -232,7 +222,7 @@ fn defer_poll(
     space: &Metaspace,
     id: u32,
     blocking: Option<bool>,
-    task: impl FnOnce(&Socket, Option<&UnixStream>) -> io::Result<IoResult> + Send + 'static,
+    task: impl FnOnce(&Socket, Option<&Wake>) -> io::Result<IoResult> + Send + 'static,
 ) -> Result<(), Throwable> {
     let fd = heap.get_field_i32(id, fd_offset(space));
     let thread = frame.thread_object;
@@ -243,17 +233,12 @@ fn defer_poll(
         .filter(|c| c.owner == Some(id) && !c.closing)
         .ok_or_else(closed)?;
     let socket = channel.socket.clone();
-    let blocking = match blocking {
-        Some(b) => b,
-        None => !rustix::fs::fcntl_getfl(socket.as_ref())
-            .map_err(|e| io_error(e.into()))?
-            .contains(rustix::fs::OFlags::NONBLOCK),
-    };
+    let blocking = blocking.unwrap_or(channel.blocking);
     if !blocking {
         BlockingIo::defer_socket(frame, move || task(&socket, None));
         return Ok(());
     }
-    let (reader, writer) = UnixStream::pair().map_err(io_error)?;
+    let (reader, writer) = poll::pair().map_err(io_error)?;
     channels.waiters.insert(thread, writer);
     let shared = heap.shared.clone();
     BlockingIo::defer_socket(frame, move || {
@@ -268,7 +253,7 @@ fn poll_socket(
     socket: &Socket,
     events: PollFlags,
     millis: i64,
-    wake: Option<&UnixStream>,
+    wake: Option<&Wake>,
 ) -> io::Result<PollFlags> {
     let mut fd = PollFd::new(socket, events);
     if let Some(wake) = wake {
@@ -284,7 +269,7 @@ fn poll_socket(
 }
 
 // 连接失败也会产生可写事件，必须再检查 SO_ERROR。
-fn finish_connect(socket: &Socket, wake: Option<&UnixStream>) -> io::Result<IoResult> {
+fn finish_connect(socket: &Socket, wake: Option<&Wake>) -> io::Result<IoResult> {
     let millis = if wake.is_some() { -1 } else { 0 };
     if poll_socket(socket, PollFlags::OUT, millis, wake)?.is_empty() {
         return Ok(IoResult::Byte(UNAVAILABLE));
@@ -310,17 +295,16 @@ fn datagram(
     space: &Metaspace,
     op: &str,
 ) -> Result<(), Throwable> {
-    use rustix::net::{connect_unspec, recvfrom, RecvFlags};
     if op == "disconnect0" {
         frame.pop_int()?;
         let socket = channel(frame, heap, space)?;
-        if let Err(err) = connect_unspec(socket.as_ref()) {
+        if let Err(err) = poll::disconnect(socket.as_ref()) {
             // BSD 可能在解除关联后仍然报错，以 getpeername 确认最终状态。
             if !socket
                 .peer_addr()
                 .is_err_and(|e| e.kind() == io::ErrorKind::NotConnected)
             {
-                return Err(io_error(err.into()));
+                return Err(io_error(err));
             }
         }
         return Ok(());
@@ -359,21 +343,28 @@ fn datagram(
             if wake.is_some() {
                 poll_socket(socket, PollFlags::IN, -1, wake)?;
             }
-            match recvfrom(socket, &mut bytes[..], RecvFlags::DONTWAIT) {
-                Ok((n, _, peer)) => {
+            match poll::receive(socket, &mut bytes) {
+                Ok((n, peer)) => {
                     bytes.truncate(n);
                     if let Some(id) = receiver {
-                        let peer = peer
-                            .and_then(|addr| SocketAddr::try_from(addr).ok())
-                            .ok_or(io::ErrorKind::InvalidData)?;
+                        let peer = peer.ok_or(io::ErrorKind::InvalidData)?;
                         Ok(IoResult::Datagram(id, peer, offset, bytes))
                     } else {
                         Ok(IoResult::DirectBuffer(offset, bytes, n as i32))
                     }
                 }
-                Err(rustix::io::Errno::AGAIN) if wake.is_none() => Ok(IoResult::Byte(UNAVAILABLE)),
-                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(IoResult::Byte(-3)),
-                Err(err) => Err(err.into()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && wake.is_none() => {
+                    Ok(IoResult::Byte(UNAVAILABLE))
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    Ok(IoResult::Byte(-3))
+                }
+                Err(err) => Err(err),
             }
         });
     }
@@ -407,6 +398,23 @@ fn datagram(
 
 // Java 侧的选项编号由 Linux 版 SocketOptionRegistry 给出，不直接传给宿主。
 fn option(socket: &Socket, level: i32, key: i32, value: Option<i32>) -> Result<i32, Throwable> {
+    // Windows 版 SocketOptionRegistry 采用 WinSock 编号。
+    let (level, key) = if level == 65535 {
+        (
+            1,
+            match key {
+                4 => 2,
+                32 => 6,
+                8 => 9,
+                4097 => 7,
+                4098 => 8,
+                128 => 13,
+                _ => -1,
+            },
+        )
+    } else {
+        (level, key)
+    };
     let result = match (level, key, value) {
         (1, 2, Some(n)) => socket.set_reuse_address(n != 0),
         (1, 6, Some(n)) => socket.set_broadcast(n != 0),
@@ -487,9 +495,16 @@ pub(super) fn invoke(
         "fdVal" => Int(heap.get_field_i32(pop_ref(frame)?, fd_offset(space))),
         "configureBlocking" => {
             let blocking = frame.pop_int()? != 0;
-            channel(frame, heap, space)?
-                .set_nonblocking(!blocking)
-                .map_err(io_error)?;
+            let id = pop_ref(frame)?;
+            let fd = heap.get_field_i32(id, fd_offset(space));
+            let mut channels = heap.channels.lock().unwrap();
+            let c = channels
+                .sockets
+                .get_mut(&fd)
+                .filter(|c| c.owner == Some(id))
+                .ok_or_else(closed)?;
+            c.socket.set_nonblocking(!blocking).map_err(io_error)?;
+            c.blocking = blocking;
             return Ok(());
         }
         "signal" => {
@@ -517,7 +532,7 @@ pub(super) fn invoke(
                 match result {
                     Ok(()) => Ok(IoResult::Byte(1)),
                     Err(e)
-                        if e.raw_os_error() == Some(libc::EINPROGRESS)
+                        if poll::pending(&e)
                             || matches!(
                                 e.kind(),
                                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
@@ -669,120 +684,11 @@ pub(super) fn invoke(
             }
             return Ok(());
         }
-        _ => return selector(frame, heap, op),
+        "poll0" | "setWakeupSocket0" | "resetWakeupSocket0" | "discardUrgentData" => {
+            return windows_selector::invoke(frame, heap, op)
+        }
+        _ => return epoll::selector(frame, heap, op),
     };
     stack.last_mut().unwrap().op_stack.push(result);
-    Ok(())
-}
-
-// 用宿主 poll 实现 Java 8 EPollArrayWrapper 的就绪通知，唤醒通道也参与同一次等待。
-fn selector(frame: &mut StackFrame, heap: &mut Heap, op: &str) -> Result<(), Throwable> {
-    let mut channels = heap.channels.lock().unwrap();
-    let result = match op {
-        "fdLimit" => Int(FD_LIMIT),
-        "sizeofEPollEvent" => Int(EVENT_SIZE as i32),
-        "offsetofData" => Int(4),
-        "makePipe" => {
-            let blocking = frame.pop_int()? != 0;
-            let (a, b) = UnixStream::pair().map_err(io_error)?;
-            a.set_nonblocking(!blocking).map_err(io_error)?;
-            b.set_nonblocking(!blocking).map_err(io_error)?;
-            let reader = channels.insert(Socket::from(OwnedFd::from(a)), None)?;
-            let writer = channels
-                .insert(Socket::from(OwnedFd::from(b)), None)
-                .inspect_err(|_| {
-                    channels.close(reader);
-                })?;
-            Long((i64::from(reader) << 32) | i64::from(writer))
-        }
-        "interrupt" => {
-            let mut pipe = channels.socket(frame.pop_int()?)?;
-            pipe.write_all(&[1]).map_err(io_error)?;
-            return Ok(());
-        }
-        "drain" => {
-            let mut pipe = channels.socket(frame.pop_int()?)?;
-            let mut drained = false;
-            loop {
-                match pipe.read(&mut [0; 128]) {
-                    Ok(0) => break,
-                    Ok(_) => drained = true,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => return Err(io_error(e)),
-                }
-            }
-            Int(drained as i32)
-        }
-        "closeIntFD" => {
-            channels.close(frame.pop_int()?);
-            return Ok(());
-        }
-        "epollCreate" => {
-            pop_ref(frame)?;
-            let fd = channels.next_fd()?;
-            channels.selectors.insert(fd, HashMap::new());
-            Int(fd)
-        }
-        "epollCtl" => {
-            let events = frame.pop_int()?;
-            let fd = frame.pop_int()?;
-            let action = frame.pop_int()?;
-            let selector = frame.pop_int()?;
-            pop_ref(frame)?;
-            let keys = channels.selectors.get_mut(&selector).ok_or_else(closed)?;
-            match action {
-                1 | 3 => {
-                    keys.insert(fd, events);
-                }
-                2 => {
-                    keys.remove(&fd);
-                }
-                _ => return Err(closed()),
-            }
-            return Ok(());
-        }
-        "epollWait" => {
-            let selector = frame.pop_int()?;
-            let millis = frame.pop_long()?;
-            let max = usize::try_from(frame.pop_int()?).map_err(|_| closed())?;
-            let address = frame.pop_long()?;
-            pop_ref(frame)?;
-            let keys = channels.selectors.get(&selector).ok_or_else(closed)?;
-            let mut entries = Vec::with_capacity(keys.len());
-            for (&fd, &events) in keys {
-                if let Some(c) = channels.sockets.get(&fd) {
-                    entries.push((
-                        fd,
-                        c.socket.clone(),
-                        PollFlags::from_bits_truncate(events as _),
-                    ));
-                }
-            }
-            BlockingIo::defer(frame, move || {
-                let mut fds: Vec<_> = entries
-                    .iter()
-                    .map(|(_, s, flags)| PollFd::new(s.as_ref(), *flags))
-                    .collect();
-                wait(&mut fds, millis)?;
-                let mut data = Vec::new();
-                for ((fd, _, _), ready) in entries.iter().zip(fds.iter()) {
-                    if ready.revents().is_empty() {
-                        continue;
-                    }
-                    if data.len() / EVENT_SIZE >= max {
-                        break;
-                    }
-                    data.extend_from_slice(&(ready.revents().bits() as i32).to_ne_bytes());
-                    data.extend_from_slice(&fd.to_ne_bytes());
-                    data.extend_from_slice(&[0; 4]);
-                }
-                let count = (data.len() / EVENT_SIZE) as i32;
-                Ok(IoResult::DirectBuffer(address, data, count))
-            });
-            return Ok(());
-        }
-        _ => unreachable!(),
-    };
-    frame.op_stack.push(result);
     Ok(())
 }

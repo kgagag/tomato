@@ -50,7 +50,6 @@ impl Heap {
         self.archives.lock().unwrap().keys().for_each(pin);
         self.zip_streams.lock().unwrap().keys().for_each(pin);
         self.sockets.lock().unwrap().keys().for_each(pin);
-        #[cfg(unix)]
         self.channels.lock().unwrap().pin_owners(pin);
     }
 

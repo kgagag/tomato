@@ -1,3 +1,15 @@
+#[path = "windows_fs.rs"]
+pub(super) mod windows_fs;
+
+fn register_dir(heap: &Heap, entries: fs::ReadDir) -> i64 {
+    let mut dirs = heap.nio_dirs.lock().unwrap();
+    let mut handle = 1;
+    while dirs.contains_key(&handle) {
+        handle += 1;
+    }
+    dirs.insert(handle, entries);
+    handle
+}
 // Java 8 Unix NIO。路径和缓冲区地址都在 Tomato 的虚拟地址空间内。
 use super::{
     native_io::{can_access, io_error, pop_ref, set_fd, BlockingIo, IoResult},
@@ -103,13 +115,7 @@ pub(super) fn unix(
         "opendir0" => {
             let name = path(heap, frame.pop_long()?)?;
             fs::read_dir(name).map(|dir| {
-                let mut dirs = heap.nio_dirs.lock().unwrap();
-                let mut handle = 1;
-                while dirs.contains_key(&handle) {
-                    handle += 1;
-                }
-                dirs.insert(handle, dir);
-                frame.op_stack.push(Long(handle));
+                frame.op_stack.push(Long(register_dir(heap, dir)));
             })
         }
         "readdir" => {
@@ -407,7 +413,6 @@ pub(super) fn file(
         id,
         space.classes[space.class_id("java/io/FileDescriptor")].field_info["fd"].offset,
     );
-    #[cfg(unix)]
     {
         let mut channels = heap.channels.lock().unwrap();
         if let Some(socket) = channels.owned_socket(fd, id) {

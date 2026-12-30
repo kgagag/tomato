@@ -177,7 +177,6 @@ pub struct SharedHeap {
     // Unsafe 的堆外地址只在当前 VM 的缓冲区内有效，不能访问宿主指针。
     pub(crate) buffers: Mutex<std::collections::BTreeMap<u32, Vec<u8>>>,
     pub(crate) sockets: Mutex<HashMap<u32, socket2::Socket>>,
-    #[cfg(unix)]
     pub(crate) channels: Mutex<crate::native::native_channel::Channels>,
 }
 

@@ -315,10 +315,9 @@ impl std::fmt::Debug for BlockingIo {
 }
 
 pub(crate) enum IoResult {
+    Selected([u32; 3], [Vec<i32>; 3]),
     Connected(u32, socket2::Socket),
-    #[cfg(unix)]
     Accepted(u32, u32, socket2::Socket),
-    #[cfg(unix)]
     Datagram(u32, std::net::SocketAddr, i64, Vec<u8>),
     Addresses(u32, Vec<std::net::IpAddr>),
     Bytes(u32, usize, Vec<u8>),
@@ -381,11 +380,20 @@ impl IoResult {
     ) -> Result<(), Throwable> {
         let frame = stack.last_mut().unwrap();
         match self {
-            #[cfg(unix)]
+            Self::Selected(arrays, ready) => {
+                let mut total = 0;
+                for (id, list) in arrays.into_iter().zip(ready) {
+                    total += list.len() as i32;
+                    heap.put_basic_array_element(id, 0, list.len() as u64);
+                    for (i, fd) in list.into_iter().enumerate() {
+                        heap.put_basic_array_element(id, i + 1, fd as u64);
+                    }
+                }
+                frame.op_stack.push(Int(total));
+            }
             Self::Accepted(fd, addresses, socket) => {
                 super::native_channel::accepted(stack, heap, space, fd, addresses, socket)?
             }
-            #[cfg(unix)]
             Self::Datagram(id, peer, offset, bytes) => {
                 let sender = super::native_channel::socket_address(stack, heap, space, peer)?;
                 let class = &space.classes[space.class_id("sun/nio/ch/DatagramChannelImpl")];

@@ -28,7 +28,6 @@ impl Heap {
         self.archives.lock().unwrap().retain(|&id, _| live(id));
         self.zip_streams.lock().unwrap().retain(|&id, _| live(id));
         self.sockets.lock().unwrap().retain(|&id, _| live(id));
-        #[cfg(unix)]
         self.channels.lock().unwrap().collect(live);
     }
 

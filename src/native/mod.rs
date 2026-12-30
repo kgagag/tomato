@@ -8,7 +8,6 @@ pub(crate) mod native_access;
 pub mod native_access_controller;
 #[path = "java/lang/array.rs"]
 pub mod native_array;
-#[cfg(unix)]
 #[path = "sun/nio/channel.rs"]
 pub(crate) mod native_channel;
 #[path = "java/lang/class.rs"]

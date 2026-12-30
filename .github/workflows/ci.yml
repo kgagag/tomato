@@ -40,6 +40,7 @@ jobs:
         run: cargo test --locked
       - name: Build Tomato and the Java 8 test suite
         run: ./build.sh
+      - run: python3 tests/platform/run.py --tomato bin/tomato
       - name: Check Java test reports
         run: python3 tests/test_reports.py
       - name: Compare Unsafe behavior with OpenJDK and check Java 8 monitors and class definition
@@ -80,6 +81,7 @@ jobs:
       - run: cargo test --locked
       - run: .\build.bat
       - run: .\bin\tomato.exe -Xint tomato/test/ThreadCounterDemo
+      - run: python tests/platform/run.py --tomato bin/tomato.exe
       - run: python tests/jit.py --tomato bin/tomato.exe
       - run: python tests/jit.py --concurrent-gc --tomato bin/tomato.exe
       - run: python tests/concurrency/run.py --rounds 0 --tomato bin/tomato.exe

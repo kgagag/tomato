@@ -413,8 +413,10 @@ pub fn socket(
             let bytes = rustix::io::ioctl_fionread(socket)
                 .map_err(|e| io_error(e.into()))?
                 .min(i32::MAX as u64) as i32;
-            #[cfg(not(unix))]
-            let bytes = 0;
+            #[cfg(windows)]
+            let bytes = crate::os::poll::available(socket)
+                .map_err(io_error)?
+                .min(i32::MAX as u32) as i32;
             frame.op_stack.push(Int(bytes));
         }
         "socketListen" => {

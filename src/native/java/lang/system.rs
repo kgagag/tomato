@@ -15,6 +15,18 @@ use crate::{
 
 const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
+// Windows 版 Java 8 的系统种子源与 NIO 管道都向宿主请求随机字节。
+pub(super) fn random_bytes(frame: &mut StackFrame, heap: &Heap) -> Result<(), Throwable> {
+    let id = super::native_io::pop_ref(frame)?;
+    let mut bytes = vec![0; heap.get_array_length(id) as usize];
+    let ok = getrandom::fill(&mut bytes).is_ok();
+    if ok {
+        heap.write_bytes(id, 0, &bytes)?;
+    }
+    frame.op_stack.push(StackFrameValue::Int(ok as i32));
+    Ok(())
+}
+
 pub fn init_properties(
     stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -38,9 +50,13 @@ pub fn init_properties(
         "Linux"
     };
     let mut tmp = std::env::temp_dir().to_string_lossy().into_owned();
+    let mut user_dir = dir.to_string_lossy().into_owned();
     // 仓库自带的 WinNTFileSystem 将单个 / 开头的路径视作相对路径。
     if windows && cfg!(unix) && tmp.starts_with('/') {
         tmp.insert(0, '/');
+    }
+    if windows && cfg!(unix) && user_dir.starts_with('/') {
+        user_dir.insert(0, '/');
     }
     let boot_path = std::env::join_paths(jars)
         .map_err(|e| Exception::IllegalArgumentException(e.to_string()))?;
@@ -52,7 +68,7 @@ pub fn init_properties(
         ("file.separator", std::path::MAIN_SEPARATOR_STR),
         ("path.separator", if cfg!(windows) { ";" } else { ":" }),
         ("line.separator", NEWLINE),
-        ("user.dir", &dir.to_string_lossy()),
+        ("user.dir", &user_dir),
         ("java.home", &home.to_string_lossy()),
         ("java.class.path", &app.to_string_lossy()),
         ("java.library.path", ""), // 只使用内建 Native，不搜索宿主机的 JNI 库。

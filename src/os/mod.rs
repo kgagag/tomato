@@ -6,3 +6,9 @@ mod code_memory;
 #[path = "windows/code_memory.rs"]
 mod code_memory;
 pub(crate) use code_memory::CodeMemory;
+#[cfg(windows)]
+#[path = "windows/poll.rs"]
+pub(crate) mod poll;
+#[cfg(unix)]
+#[path = "unix/poll.rs"]
+pub(crate) mod poll;

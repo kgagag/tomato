@@ -118,6 +118,11 @@ pub(super) fn invoke_native(
         | ("java/io/UnixFileSystem" | "java/io/WinNTFileSystem", "list", "(Ljava/io/File;)[Ljava/lang/String;") => {
             native_io::file_op(vm_stack, heap, metaspace, key.1)
         }
+        ("sun/nio/fs/WindowsNativeDispatcher", "FindFirstFile0", "(JLsun/nio/fs/WindowsNativeDispatcher$FirstFile;)V")
+        | ("sun/nio/fs/WindowsNativeDispatcher", "FindNextFile", "(JJ)Ljava/lang/String;")
+        | ("sun/nio/fs/WindowsNativeDispatcher", "FindClose", "(J)V") => {
+            crate::native::native_nio::windows_fs::invoke(vm_stack, heap, metaspace, key.1)
+        }
         ("sun/nio/fs/UnixNativeDispatcher", "opendir0", "(J)J")
         | ("sun/nio/fs/UnixNativeDispatcher", "readdir", "(J)[B")
         | ("sun/nio/fs/UnixNativeDispatcher", "closedir", "(J)V")
@@ -126,15 +131,16 @@ pub(super) fn invoke_native(
         | ("sun/nio/fs/UnixCopyFile", "transfer", "(IIJ)V") => {
             crate::native::native_nio::unix(vm_stack, heap, metaspace, key.1)
         }
-        #[cfg(unix)]
         ("sun/nio/ch/ServerSocketChannelImpl" | "sun/nio/ch/DatagramChannelImpl" | "sun/nio/ch/Net", "initIDs", "()V")
         | ("sun/nio/ch/EPollArrayWrapper" | "sun/net/ExtendedOptionsImpl", "init", "()V") => Ok(()),
-        #[cfg(unix)]
         ("sun/net/ExtendedOptionsImpl", "flowSupported" | "keepAliveOptionsSupported", "()Z") => {
             vm_stack.last_mut().unwrap().op_stack.push(StackFrameValue::Int(0));
             Ok(())
         }
-        #[cfg(unix)]
+        ("sun/nio/ch/IOUtil", "randomBytes", "([B)Z")
+        | ("sun/security/provider/NativeSeedGenerator", "nativeGenerateSeed", "([B)Z") => {
+            crate::native::native_system::random_bytes(vm_stack.last_mut().unwrap(), heap)
+        }
         ("sun/nio/ch/Net", "socket0" | "bind0" | "listen" | "shutdown" | "isIPv6Available0"
             | "isExclusiveBindAvailable" | "localPort" | "localInetAddress" | "getIntOption0"
             | "setIntOption0" | "pollinValue" | "polloutValue" | "pollconnValue" | "pollerrValue"
@@ -149,11 +155,23 @@ pub(super) fn invoke_native(
         | ("sun/nio/ch/SocketChannelImpl", "checkConnect", "(Ljava/io/FileDescriptor;ZZ)I")
         | ("sun/nio/ch/ServerSocketChannelImpl", "accept0", "(Ljava/io/FileDescriptor;Ljava/io/FileDescriptor;[Ljava/net/InetSocketAddress;)I")
         | ("sun/nio/ch/IOUtil", "fdVal" | "setfdVal" | "configureBlocking" | "makePipe" | "drain" | "fdLimit", _)
+        | ("sun/nio/ch/WindowsSelectorImpl$SubSelector", "poll0", "(JI[I[I[IJ)I")
+        | ("sun/nio/ch/WindowsSelectorImpl", "setWakeupSocket0" | "resetWakeupSocket0", "(I)V")
+        | ("sun/nio/ch/WindowsSelectorImpl", "discardUrgentData", "(I)Z")
+        | ("sun/nio/ch/SocketDispatcher" | "sun/nio/ch/DatagramDispatcher", "preClose0", "(Ljava/io/FileDescriptor;)V")
         | ("sun/nio/ch/FileDispatcherImpl", "preClose0" | "closeIntFD", _)
         | ("sun/nio/ch/EPollArrayWrapper", "epollCreate" | "epollCtl" | "epollWait" | "interrupt" | "sizeofEPollEvent" | "offsetofData", _) => {
             crate::native::native_channel::invoke(vm_stack, heap, metaspace, key.1)
         }
-        ("sun/nio/ch/FileDispatcherImpl", "readv0" | "writev0", "(Ljava/io/FileDescriptor;JI)J")
+        ("sun/nio/ch/FileDispatcherImpl", "write0", "(Ljava/io/FileDescriptor;JIZ)I")
+        | ("sun/nio/ch/FileDispatcherImpl", "writev0", "(Ljava/io/FileDescriptor;JIZ)J") => {
+            let frame = vm_stack.last_mut().unwrap();
+            frame.pop_int()?; // Windows 额外传入 append，打开文件时已设置。
+            crate::native::native_nio::file(frame, heap, metaspace, key.1)
+        }
+        ("sun/nio/ch/SocketDispatcher", "read0" | "write0", "(Ljava/io/FileDescriptor;JI)I")
+        | ("sun/nio/ch/SocketDispatcher" | "sun/nio/ch/DatagramDispatcher", "close0", "(Ljava/io/FileDescriptor;)V")
+        | ("sun/nio/ch/SocketDispatcher" | "sun/nio/ch/DatagramDispatcher" | "sun/nio/ch/FileDispatcherImpl", "readv0" | "writev0", "(Ljava/io/FileDescriptor;JI)J")
         | ("sun/nio/ch/FileDispatcherImpl", "read0" | "write0" | "pread0" | "pwrite0" | "seek0" | "size0" | "close0" | "truncate0" | "force0", _) => {
             crate::native::native_nio::file(vm_stack.last_mut().unwrap(), heap, metaspace, key.1)
         }
@@ -166,7 +184,7 @@ pub(super) fn invoke_native(
             Ok(())
         }
         ("sun/nio/ch/NativeThread" | "sun/nio/ch/FileDispatcherImpl" | "sun/nio/fs/LinuxNativeDispatcher", "init", "()V")
-        | ("sun/nio/ch/IOUtil", "initIDs", "()V") => Ok(()),
+        | ("sun/nio/ch/IOUtil" | "sun/nio/fs/WindowsNativeDispatcher", "initIDs", "()V") => Ok(()),
         ("sun/nio/ch/NativeThread", "current", "()J") => {
             let frame = vm_stack.last_mut().unwrap();
             frame.op_stack.push(StackFrameValue::Long(frame.thread_object.into()));

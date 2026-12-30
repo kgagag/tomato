@@ -18,6 +18,7 @@ pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux", w
 
 #[derive(Default)]
 struct Generator {
+    host: abi::Abi,
     a: Asm,
     frames: Frames,
     kernels: Vec<usize>,
@@ -36,13 +37,13 @@ pub fn compile(
     }
     // 直接 Java 调用的最后一个隐藏参数来自 runtime.links_left。
     let direct = g.a.pos();
-    let can_link = !recursive || body.params.len() <= abi::JAVA.len();
+    let can_link = !recursive || body.params.len() <= abi::JAVA.regs.len();
     if recursive && can_link {
         let depth = body.params.len().checked_sub(1).ok_or("depth-arg")?;
         g.a.load(
             I32,
-            abi::JAVA[depth],
-            abi::JAVA[2],
+            abi::JAVA.regs[depth],
+            abi::JAVA.regs[2],
             std::mem::offset_of!(crate::jit::Runtime, links_left) as i32,
         );
     }
@@ -63,13 +64,14 @@ pub fn compile(
 }
 impl Generator {
     fn function(&mut self, f: &Function, host: bool) -> Result<usize, &'static str> {
-        let alloc = Allocation::new(f)?;
+        let alloc = Allocation::with_slots(f, |op, n| self.host.for_call(op).slots(n))?;
+        let entry = if host { self.host } else { abi::JAVA };
         let loc = &alloc.places;
         let a = &mut self.a;
         let start = a.pos();
-        let size = self.frames.enter(a, &alloc);
+        let size = self.frames.enter(a, &alloc, self.host.windows());
         for (i, &v) in f.block_params(alloc.order[0]).iter().enumerate() {
-            a.copy(loc[v], abi::arg(host, i, 1 + size / 8));
+            a.copy(loc[v], entry.arg(i, 1 + size / 8));
         }
         let mut labels = vec![0; f.blocks.len()];
         let mut jumps = vec![];
@@ -128,10 +130,10 @@ impl Generator {
                         Frames::leave(a, &alloc)
                     }
                     Op::Call(_) | Op::Indirect | Op::JavaCall => {
-                        let host = node.op == Op::Indirect;
+                        let call_abi = self.host.for_call(node.op);
                         let skip = usize::from(!matches!(node.op, Op::Call(_)));
                         for (n, &v) in node.args[skip..].iter().enumerate() {
-                            a.copy(abi::arg(host, n, 0), loc[v])
+                            a.copy(call_abi.arg(n, 0), loc[v])
                         }
                         if let Op::Call(target) = node.op {
                             let dst = match target {

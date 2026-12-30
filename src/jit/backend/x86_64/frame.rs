@@ -6,7 +6,7 @@ pub(super) struct Frames {
     unwind: Vec<Vec<u8>>,
 }
 impl Frames {
-    pub fn enter(&mut self, a: &mut Asm, alloc: &Allocation) -> usize {
+    pub fn enter(&mut self, a: &mut Asm, alloc: &Allocation, windows: bool) -> usize {
         let start = a.pos();
         let size = alloc.frame + 8;
         let mut codes = Vec::new();
@@ -32,7 +32,7 @@ impl Frames {
                 (off >> 8) as u8,
             ]);
         }
-        if cfg!(windows) {
+        if windows {
             let mut info = vec![1, (a.pos() - start) as u8, (codes.len() * 2) as u8, 0];
             for c in codes.iter().rev() {
                 info.extend(c)

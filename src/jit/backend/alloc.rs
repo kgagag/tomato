@@ -7,7 +7,7 @@ use std::collections::BinaryHeap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
     Reg(u32),
-    Fp(u32),      // v16..v31，仅存放不跨调用的浮点值。v0、v1 留作临时寄存器。
+    Fp(u32),      // 仅存放不跨调用的浮点值。v0、v1 留作临时寄存器。
     Stack(usize), // 相对 sp 的 8 字节槽号
     Imm(u64),
     Flags(Inst), // 比较结果只供紧邻的条件跳转使用
@@ -32,7 +32,19 @@ struct Interval {
 }
 
 impl Allocation {
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     pub fn new(f: &Function) -> Result<Self, &'static str> {
+        #[cfg(target_arch = "x86_64")]
+        let slots = |op, n| x86_64::abi::Abi::default().for_call(op).slots(n);
+        #[cfg(not(target_arch = "x86_64"))]
+        let slots = |_, n: usize| n.saturating_sub(8);
+        Self::with_slots(f, slots)
+    }
+
+    pub fn with_slots(
+        f: &Function,
+        stack_slots: impl Fn(Op, usize) -> usize,
+    ) -> Result<Self, &'static str> {
         let tree = DominatorTree::new(f);
         let mut ranges: Vec<_> = (0..f.num_values())
             .map(|_| Interval {
@@ -75,13 +87,8 @@ impl Allocation {
                     #[cfg(not(target_arch = "x86_64"))]
                     {
                         reserved = reserved.max(n).max(node.results.len());
-                        outgoing = outgoing.max(n.saturating_sub(8));
                     }
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        outgoing =
-                            outgoing.max(super::x86_64::abi::slots(node.op == Op::Indirect, n));
-                    }
+                    outgoing = outgoing.max(stack_slots(node.op, n));
                 }
             }
             ends[b] = pos;

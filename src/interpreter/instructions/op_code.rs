@@ -67,14 +67,13 @@ fn interpret(
 ) -> Result<Option<u32>, Throwable> {
     let mut budget = 0u8;
     let mut loops = crate::jit::LoopProfile::new();
-    while !vm_stack.is_empty() {
+    'outer: while !vm_stack.is_empty() {
         if budget == 0 {
             runtime.safepoint(vm_stack);
             if jit {
                 runtime.1.sample_interpreter(vm_stack.last().unwrap());
             }
         }
-        budget = budget.wrapping_add(1);
         if matches!(
             vm_stack.last().unwrap().method_lock,
             MethodLock::Instance | MethodLock::Static
@@ -86,42 +85,160 @@ fn interpret(
             }
         }
         let frame_index = vm_stack.len() - 1;
-        vm_stack[frame_index].instruction_pc = vm_stack[frame_index].pc;
-        let frame = &vm_stack[frame_index];
-        let Some(&code) = frame.code.get(frame.pc) else {
-            runtime.dispatch(frame.verify_error("Missing opcode"), vm_stack)?;
-            continue;
+        // 连续的栈内指令共用当前帧。调用、异常、OSR 和安全点都可能更换栈帧。
+        let frame = &mut vm_stack[frame_index];
+        let code = loop {
+            budget = budget.wrapping_add(1);
+            frame.instruction_pc = frame.pc;
+            let Some(&code) = frame.code.get(frame.pc) else {
+                let error = frame.verify_error("Missing opcode");
+                runtime.dispatch(error, vm_stack)?;
+                continue 'outer;
+            };
+            log::trace!(
+                "{:x} {}.{}{} pc={}",
+                code,
+                frame.class_name,
+                frame.method_name,
+                frame.descriptor,
+                frame.pc
+            );
+            let result = match code {
+                0x00 => nop(frame),
+                0x01 => aconst_null(frame),
+                0x02 => iconst_m1(frame),
+                0x03 => iconst_0(frame),
+                0x04 => iconst_1(frame),
+                0x05 => iconst_2(frame),
+                0x06 => iconst_3(frame),
+                0x07 => iconst_4(frame),
+                0x08 => iconst_5(frame),
+                0x09 => lconst_0(frame),
+                0x0a => lconst_1(frame),
+                0x0b => fconst_0(frame),
+                0x0c => fconst_1(frame),
+                0x0d => fconst_2(frame),
+                0x0e => dconst_0(frame),
+                0x0f => dconst_1(frame),
+                0x10 => bipush(frame),
+                0x11 => sipush(frame),
+                0x12..=0x14 if cached_ldc(frame) => Ok(()),
+                0x15..=0x2d => load(frame, code),
+                0x36..=0x4e => store(frame, code),
+                0x57 => pop(frame),
+                0x58 => pop2(frame),
+                0x59 => dup(frame),
+                0x5a => dup_x1(frame),
+                0x5b => dup_x2(frame),
+                0x5c => dup2(frame),
+                0x5d => dup2_x1(frame),
+                0x5e => dup2_x2(frame),
+                0x5f => swap(frame),
+                0x60 => iadd(frame),
+                0x61 => ladd(frame),
+                0x62 => fadd(frame),
+                0x63 => dadd(frame),
+                0x64 => isub(frame),
+                0x65 => lsub(frame),
+                0x66 => fsub(frame),
+                0x67 => dsub(frame),
+                0x68 => imul(frame),
+                0x69 => lmul(frame),
+                0x6a => fmul(frame),
+                0x6b => dmul(frame),
+                0x6c => idiv(frame),
+                0x6d => ldiv(frame),
+                0x6e => fdiv(frame),
+                0x6f => ddiv(frame),
+                0x70 => irem(frame),
+                0x71 => lrem(frame),
+                0x72 => frem(frame),
+                0x73 => drem(frame),
+                0x74 => ineg(frame),
+                0x75 => lneg(frame),
+                0x76 => fneg(frame),
+                0x77 => dneg(frame),
+                0x78 => ishl(frame),
+                0x79 => lshl(frame),
+                0x7a => ishr(frame),
+                0x7b => lshr(frame),
+                0x7c => iushr(frame),
+                0x7d => lushr(frame),
+                0x7e => iand(frame),
+                0x7f => land(frame),
+                0x80 => ior(frame),
+                0x81 => lor(frame),
+                0x82 => ixor(frame),
+                0x83 => lxor(frame),
+                0x84 => iinc(frame),
+                0x85 => i2l(frame),
+                0x86 => i2f(frame),
+                0x87 => i2d(frame),
+                0x88 => l2i(frame),
+                0x89 => l2f(frame),
+                0x8a => l2d(frame),
+                0x8b => f2i(frame),
+                0x8c => f2l(frame),
+                0x8d => f2d(frame),
+                0x8e => d2i(frame),
+                0x8f => d2l(frame),
+                0x90 => d2f(frame),
+                0x91 => i2b(frame),
+                0x92 => i2c(frame),
+                0x93 => i2s(frame),
+                0x94 => lcmp(frame),
+                0x95 => fcmpl(frame),
+                0x96 => fcmpg(frame),
+                0x97 => dcmpl(frame),
+                0x98 => dcmpg(frame),
+                0x99 => ifeq(frame),
+                0x9a => ifne(frame),
+                0x9b => iflt(frame),
+                0x9c => ifge(frame),
+                0x9d => ifgt(frame),
+                0x9e => ifle(frame),
+                0x9f => if_icmpeq(frame),
+                0xa0 => if_icmpne(frame),
+                0xa1 => if_icmplt(frame),
+                0xa2 => if_icmpge(frame),
+                0xa3 => if_icmpgt(frame),
+                0xa4 => if_icmple(frame),
+                0xa5 => if_acmpeq(frame),
+                0xa6 => if_acmpne(frame),
+                0xa7 => goto(frame),
+                0xaa => tableswitch(frame),
+                0xab => lookupswitch(frame),
+                0xc4 => opcode_wide::wide(frame),
+                0xc6 => ifnull(frame),
+                0xc7 => ifnonnull(frame),
+                0xc8 => goto_w(frame),
+                _ => break code,
+            };
+            if let Err(error) = result {
+                runtime.dispatch(error, vm_stack)?;
+                continue 'outer;
+            }
+            if jit && matches!(code, 0x99..=0xa7 | 0xc6..=0xc8) {
+                if matches!(code, 0x99..=0xa6) {
+                    if let Some(branches) = &mut runtime.1.classes.branches {
+                        let pc = frame.instruction_pc;
+                        branches.record(frame.class, frame.method_id, pc, frame.pc != pc + 3);
+                    }
+                }
+                if let Some(site) = loops.sample(frame, code) {
+                    runtime.execute(vm_stack, |stack, heap, space| {
+                        loops.execute(site, stack, heap, space)
+                    })?;
+                    runtime.safepoint(vm_stack);
+                    continue 'outer;
+                }
+            }
+            if budget == 0 {
+                continue 'outer;
+            }
         };
-        log::trace!(
-            "{:x} {}.{}{} pc={}",
-            code,
-            vm_stack[frame_index].class_name,
-            vm_stack[frame_index].method_name,
-            vm_stack[frame_index].descriptor,
-            vm_stack[frame_index].pc
-        );
         let result = match code {
-            0x00 => nop(&mut vm_stack[frame_index]),
-            0x01 => aconst_null(&mut vm_stack[frame_index]),
-            0x02 => iconst_m1(&mut vm_stack[frame_index]),
-            0x03 => iconst_0(&mut vm_stack[frame_index]),
-            0x04 => iconst_1(&mut vm_stack[frame_index]),
-            0x05 => iconst_2(&mut vm_stack[frame_index]),
-            0x06 => iconst_3(&mut vm_stack[frame_index]),
-            0x07 => iconst_4(&mut vm_stack[frame_index]),
-            0x08 => iconst_5(&mut vm_stack[frame_index]),
-            0x09 => lconst_0(&mut vm_stack[frame_index]),
-            0x0a => lconst_1(&mut vm_stack[frame_index]),
-            0x0b => fconst_0(&mut vm_stack[frame_index]),
-            0x0c => fconst_1(&mut vm_stack[frame_index]),
-            0x0d => fconst_2(&mut vm_stack[frame_index]),
-            0x0e => dconst_0(&mut vm_stack[frame_index]),
-            0x0f => dconst_1(&mut vm_stack[frame_index]),
-            0x10 => bipush(&mut vm_stack[frame_index]),
-            0x11 => sipush(&mut vm_stack[frame_index]),
-            0x12..=0x14 if cached_ldc(&mut vm_stack[frame_index]) => Ok(()),
             0x12..=0x14 => runtime.execute(vm_stack, ldc),
-            0x15..=0x2d => load(&mut vm_stack[frame_index], code),
             0x2e => runtime.execute(vm_stack, |stack, heap, space| iaload(stack, heap, space)),
             0x2f => runtime.execute(vm_stack, |stack, heap, space| laload(stack, heap, space)),
             0x30 => runtime.execute(vm_stack, |stack, heap, space| faload(stack, heap, space)),
@@ -130,7 +247,6 @@ fn interpret(
             0x33 => runtime.execute(vm_stack, |stack, heap, space| baload(stack, heap, space)),
             0x34 => runtime.execute(vm_stack, |stack, heap, space| caload(stack, heap, space)),
             0x35 => runtime.execute(vm_stack, |stack, heap, space| saload(stack, heap, space)),
-            0x36..=0x4e => store(&mut vm_stack[frame_index], code),
             0x4f => runtime.execute(vm_stack, |stack, heap, space| iastore(stack, heap, space)),
             0x50 => runtime.execute(vm_stack, |stack, heap, space| lastore(stack, heap, space)),
             0x51 => runtime.execute(vm_stack, |stack, heap, space| fastore(stack, heap, space)),
@@ -139,89 +255,6 @@ fn interpret(
             0x54 => runtime.execute(vm_stack, |stack, heap, space| bastore(stack, heap, space)),
             0x55 => runtime.execute(vm_stack, |stack, heap, space| castore(stack, heap, space)),
             0x56 => runtime.execute(vm_stack, |stack, heap, space| sastore(stack, heap, space)),
-            0x57 => pop(&mut vm_stack[frame_index]),
-            0x58 => pop2(&mut vm_stack[frame_index]),
-            0x59 => dup(&mut vm_stack[frame_index]),
-            0x5a => dup_x1(&mut vm_stack[frame_index]),
-            0x5b => dup_x2(&mut vm_stack[frame_index]),
-            0x5c => dup2(&mut vm_stack[frame_index]),
-            0x5d => dup2_x1(&mut vm_stack[frame_index]),
-            0x5e => dup2_x2(&mut vm_stack[frame_index]),
-            0x5f => swap(&mut vm_stack[frame_index]),
-            0x60 => iadd(&mut vm_stack[frame_index]),
-            0x61 => ladd(&mut vm_stack[frame_index]),
-            0x62 => fadd(&mut vm_stack[frame_index]),
-            0x63 => dadd(&mut vm_stack[frame_index]),
-            0x64 => isub(&mut vm_stack[frame_index]),
-            0x65 => lsub(&mut vm_stack[frame_index]),
-            0x66 => fsub(&mut vm_stack[frame_index]),
-            0x67 => dsub(&mut vm_stack[frame_index]),
-            0x68 => imul(&mut vm_stack[frame_index]),
-            0x69 => lmul(&mut vm_stack[frame_index]),
-            0x6a => fmul(&mut vm_stack[frame_index]),
-            0x6b => dmul(&mut vm_stack[frame_index]),
-            0x6c => idiv(&mut vm_stack[frame_index]),
-            0x6d => ldiv(&mut vm_stack[frame_index]),
-            0x6e => fdiv(&mut vm_stack[frame_index]),
-            0x6f => ddiv(&mut vm_stack[frame_index]),
-            0x70 => irem(&mut vm_stack[frame_index]),
-            0x71 => lrem(&mut vm_stack[frame_index]),
-            0x72 => frem(&mut vm_stack[frame_index]),
-            0x73 => drem(&mut vm_stack[frame_index]),
-            0x74 => ineg(&mut vm_stack[frame_index]),
-            0x75 => lneg(&mut vm_stack[frame_index]),
-            0x76 => fneg(&mut vm_stack[frame_index]),
-            0x77 => dneg(&mut vm_stack[frame_index]),
-            0x78 => ishl(&mut vm_stack[frame_index]),
-            0x79 => lshl(&mut vm_stack[frame_index]),
-            0x7a => ishr(&mut vm_stack[frame_index]),
-            0x7b => lshr(&mut vm_stack[frame_index]),
-            0x7c => iushr(&mut vm_stack[frame_index]),
-            0x7d => lushr(&mut vm_stack[frame_index]),
-            0x7e => iand(&mut vm_stack[frame_index]),
-            0x7f => land(&mut vm_stack[frame_index]),
-            0x80 => ior(&mut vm_stack[frame_index]),
-            0x81 => lor(&mut vm_stack[frame_index]),
-            0x82 => ixor(&mut vm_stack[frame_index]),
-            0x83 => lxor(&mut vm_stack[frame_index]),
-            0x84 => iinc(&mut vm_stack[frame_index]),
-            0x85 => i2l(&mut vm_stack[frame_index]),
-            0x86 => i2f(&mut vm_stack[frame_index]),
-            0x87 => i2d(&mut vm_stack[frame_index]),
-            0x88 => l2i(&mut vm_stack[frame_index]),
-            0x89 => l2f(&mut vm_stack[frame_index]),
-            0x8a => l2d(&mut vm_stack[frame_index]),
-            0x8b => f2i(&mut vm_stack[frame_index]),
-            0x8c => f2l(&mut vm_stack[frame_index]),
-            0x8d => f2d(&mut vm_stack[frame_index]),
-            0x8e => d2i(&mut vm_stack[frame_index]),
-            0x8f => d2l(&mut vm_stack[frame_index]),
-            0x90 => d2f(&mut vm_stack[frame_index]),
-            0x91 => i2b(&mut vm_stack[frame_index]),
-            0x92 => i2c(&mut vm_stack[frame_index]),
-            0x93 => i2s(&mut vm_stack[frame_index]),
-            0x94 => lcmp(&mut vm_stack[frame_index]),
-            0x95 => fcmpl(&mut vm_stack[frame_index]),
-            0x96 => fcmpg(&mut vm_stack[frame_index]),
-            0x97 => dcmpl(&mut vm_stack[frame_index]),
-            0x98 => dcmpg(&mut vm_stack[frame_index]),
-            0x99 => ifeq(&mut vm_stack[frame_index]),
-            0x9a => ifne(&mut vm_stack[frame_index]),
-            0x9b => iflt(&mut vm_stack[frame_index]),
-            0x9c => ifge(&mut vm_stack[frame_index]),
-            0x9d => ifgt(&mut vm_stack[frame_index]),
-            0x9e => ifle(&mut vm_stack[frame_index]),
-            0x9f => if_icmpeq(&mut vm_stack[frame_index]),
-            0xa0 => if_icmpne(&mut vm_stack[frame_index]),
-            0xa1 => if_icmplt(&mut vm_stack[frame_index]),
-            0xa2 => if_icmpge(&mut vm_stack[frame_index]),
-            0xa3 => if_icmpgt(&mut vm_stack[frame_index]),
-            0xa4 => if_icmple(&mut vm_stack[frame_index]),
-            0xa5 => if_acmpeq(&mut vm_stack[frame_index]),
-            0xa6 => if_acmpne(&mut vm_stack[frame_index]),
-            0xa7 => goto(&mut vm_stack[frame_index]),
-            0xaa => tableswitch(&mut vm_stack[frame_index]),
-            0xab => lookupswitch(&mut vm_stack[frame_index]),
             0xac..=0xaf => return_value(vm_stack, code),
             0xb0 if frame_index == 0 && return_mirror => {
                 return match vm_stack[0].pop_reference()? {
@@ -248,35 +281,18 @@ fn interpret(
             0xc0 => runtime.execute(vm_stack, checkcast),
             0xc1 => runtime.execute(vm_stack, instanceof),
             0xc2 | 0xc3 => runtime.monitor(vm_stack, code == 0xc2),
-            0xc4 => opcode_wide::wide(&mut vm_stack[frame_index]),
             0xc5 => runtime.execute(vm_stack, multianewarray),
-            0xc6 => ifnull(&mut vm_stack[frame_index]),
-            0xc7 => ifnonnull(&mut vm_stack[frame_index]),
-            0xc8 => goto_w(&mut vm_stack[frame_index]),
             _ => {
                 Err(vm_stack[frame_index].verify_error(&format!("Unsupported opcode 0x{code:02x}")))
             }
         };
         // 调用可能挂起 native，返回可能回到等待装箱的反射调用者。
         let result = match code {
-            0x99..=0xa7 | 0xc6..=0xc8 if jit && result.is_ok() => {
-                let frame = &vm_stack[frame_index];
-                if matches!(code, 0x99..=0xa6) {
-                    if let Some(branches) = &mut runtime.1.classes.branches {
-                        let pc = frame.instruction_pc;
-                        branches.record(frame.class, frame.method_id, pc, frame.pc != pc + 3);
-                    }
-                }
-                if let Some(site) = loops.sample(frame, code) {
-                    runtime.execute(vm_stack, |stack, heap, space| {
-                        loops.execute(site, stack, heap, space)
-                    })?;
-                    runtime.safepoint(vm_stack);
-                }
-                result
-            }
-            0xc2 | 0xc3 if vm_stack[frame_index].jit_return.is_none() => result,
-            0xac..=0xb1 | 0xb6..=0xba | 0xc2 | 0xc3 => {
+            0xac..=0xb1 | 0xb6..=0xba | 0xc2 | 0xc3
+                if vm_stack.last().is_some_and(|f| {
+                    f.jit_return.is_some() || f.pause.is_some() || f.callback.is_some()
+                }) =>
+            {
                 result.and_then(|_| runtime.finish_call(vm_stack))
             }
             _ => result,

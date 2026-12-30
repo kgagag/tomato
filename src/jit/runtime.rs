@@ -285,14 +285,13 @@ impl Field {
             return None;
         };
         if matches!(op, 0xb2 | 0xb3) {
-            let Some((id, name)) = classes.cache(caller.id).static_fields.get(&index) else {
+            let Some(field) = classes.cache(caller.id).static_fields.get(index as usize) else {
                 waiting.push(Dependency::StaticField(caller.id, index));
                 return None;
             };
-            let owner = classes.get(*id)?;
-            let field = owner.field_info.get(name.as_ref())?;
+            let owner = classes.get(field.declaring)?;
             if !owner.init.initialized() {
-                waiting.push(Dependency::Initialization(*id));
+                waiting.push(Dependency::Initialization(field.declaring));
                 return None;
             }
             let k = Kind::descriptor(&field.descriptor)?;

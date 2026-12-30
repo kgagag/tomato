@@ -4,7 +4,9 @@ pub fn bipush(frame: &mut StackFrame) -> Result<(), Throwable> {
     let Some(&[_, value, ..]) = frame.code.get(frame.pc..) else {
         return Err(frame.verify_error("Truncated bipush"));
     };
-    frame.op_stack.push(StackFrameValue::Byte(value as i8));
+    frame
+        .op_stack
+        .push(StackFrameValue::Int(value as i8 as i32));
     frame.pc += 2;
     Ok(())
 }
@@ -15,7 +17,7 @@ pub fn sipush(frame: &mut StackFrame) -> Result<(), Throwable> {
     };
     frame
         .op_stack
-        .push(StackFrameValue::Short(i16::from_be_bytes([hi, lo])));
+        .push(StackFrameValue::Int(i16::from_be_bytes([hi, lo]) as i32));
     frame.pc += 3;
     Ok(())
 }

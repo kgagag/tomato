@@ -437,7 +437,11 @@ pub(super) fn target_index(
     let index = u16::from_be_bytes([hi, lo]);
     // null 只校验常量池索引，不需要加载目标类。
     if matches!(frame.op_stack.last(), Some(StackFrameValue::Reference(_))) {
-        super::access::resolve_type(stack, index, heap, space)?;
+        let caller = frame.class;
+        if !space.classes.cache(caller).checked_types.contains(&index) {
+            super::access::resolve_type(stack, index, heap, space)?;
+            space.classes.cache_mut(caller).checked_types.insert(index);
+        }
     } else if space.classes[frame.class].class_name_at(index).is_none() {
         return Err(frame.verify_error("Invalid type reference"));
     }

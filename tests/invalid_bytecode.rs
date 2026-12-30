@@ -330,3 +330,13 @@ fn in_place_operations_preserve_the_stack_prefix_and_operand_order() {
     if_icmplt(&mut f).unwrap();
     assert_eq!((f.pc, f.op_stack), (4, vec![prefix]));
 }
+
+#[test]
+fn signed_immediates_produce_int_operands() {
+    let mut f = frame(&[0x10, 0x80, 0x11, 0xff, 0xff, 0x60], &[]);
+    bipush(&mut f).unwrap();
+    sipush(&mut f).unwrap();
+    assert_eq!(f.op_stack, [Int(-128), Int(-1)]);
+    iadd(&mut f).unwrap();
+    assert_eq!(f.op_stack, [Int(-129)]);
+}

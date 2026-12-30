@@ -229,7 +229,11 @@ impl Dependency {
             }
             Self::Type(id, index) => compiler::component(classes, &classes[id], index).is_some(),
             Self::Initialization(id) => classes[id].init.initialized(),
-            Self::StaticField(id, index) => classes.cache(id).static_fields.contains_key(&index),
+            Self::StaticField(id, index) => classes
+                .cache(id)
+                .static_fields
+                .get(index as usize)
+                .is_some(),
             Self::InstanceField(id, index) => classes
                 .cache(id)
                 .instance_fields

@@ -112,7 +112,7 @@ pub fn i2b(frame: &mut StackFrame) -> Result<(), Throwable> {
     let v = frame.operands::<1>()?[0]
         .int_value()
         .ok_or_else(|| frame.verify_error("Expected int"))?;
-    frame.replace_top(Byte(v as i8));
+    frame.replace_top(Int(v as i8 as i32));
     frame.pc += 1;
     Ok(())
 }
@@ -130,7 +130,7 @@ pub fn i2s(frame: &mut StackFrame) -> Result<(), Throwable> {
     let v = frame.operands::<1>()?[0]
         .int_value()
         .ok_or_else(|| frame.verify_error("Expected int"))?;
-    frame.replace_top(Short(v as i16));
+    frame.replace_top(Int(v as i16 as i32));
     frame.pc += 1;
     Ok(())
 }

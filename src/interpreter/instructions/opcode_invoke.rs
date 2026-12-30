@@ -315,9 +315,15 @@ fn invoke(
                 .initialized()
         })
     } else {
+        // 普通 JIT 依靠 last_call 的最新接收者选内联目标，不能跳过它的更新。
         match layout.last_call {
             Some((op, id, target)) if op == kind && Some(id) == receiver_class => Some(target),
             _ if tiered => receiver_class.and_then(|id| {
+                if let Some((op, prev, target)) = layout.previous_call {
+                    if op == kind && id == prev {
+                        return Some(target);
+                    }
+                }
                 metaspace
                     .classes
                     .cache(caller)

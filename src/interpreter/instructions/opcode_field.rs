@@ -229,9 +229,11 @@ fn instance_field<'a>(
     let flags = field.access_flag;
     let declaring = field.declaring;
     let actual = match receiver {
-        StackFrameValue::Reference(id) if !heap.is_array(id as usize) => {
-            Some(heap.get_object_class_id(id as usize)? as usize)
-        }
+        StackFrameValue::Reference(id) => Some(
+            heap.instance_class(id)
+                .ok_or_else(|| frame.verify_error("Expected object field receiver"))?
+                as usize,
+        ),
         StackFrameValue::Null => None,
         _ => return Err(frame.verify_error("Expected object field receiver")),
     };

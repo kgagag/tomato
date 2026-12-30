@@ -84,7 +84,8 @@ pub(crate) struct Resolution {
     // 用户加载器可能委派给任意父加载器，JIT 只使用已完成访问检查的解析结果。
     pub(crate) resolved_types: HashMap<String, usize>,
     pub(crate) new_classes: HashMap<u16, usize>,
-    pub(crate) static_fields: HashMap<u16, (usize, Arc<str>)>,
+    pub(crate) static_fields: ResolutionCache<StaticField>,
+    pub(crate) checked_types: std::collections::HashSet<u16>,
     // Fieldref 下标 -> 引用的类和解析到的实例字段（可能声明在父类）。
     pub(crate) instance_fields: ResolutionCache<InstanceField>,
 }
@@ -301,6 +302,16 @@ impl MethodInfo {
     pub(crate) fn is_object_init(&self) -> bool {
         self.method_name == "<init>" && self.class_name == "java/lang/Object"
     }
+}
+
+// 只缓存已解析的静态槽，不复制字段当前值。所有线程、反射和 JIT 共享同一个槽。
+#[derive(Debug)]
+pub(crate) struct StaticField {
+    pub declaring: usize,
+    pub name: String,
+    pub descriptor: String,
+    pub access_flag: u16,
+    pub value: Arc<super::static_value::StaticValue>,
 }
 
 // 实例字段只缓存定位和访问检查需要的信息。字段值始终从当前对象读取。

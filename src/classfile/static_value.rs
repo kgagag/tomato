@@ -41,6 +41,18 @@ impl StaticValue {
         }
     }
 
+    // 写锁释放前已经发布到同一个 64 位槽。引用仍走带类型的读取路径。
+    pub(crate) fn read(&self, descriptor: &str) -> StackFrameValue {
+        use StackFrameValue::*;
+        match descriptor {
+            "I" => Int(self.bits.load(Ordering::SeqCst) as i32),
+            "J" => Long(self.bits.load(Ordering::SeqCst) as i64),
+            "F" => Float(f32::from_bits(self.bits.load(Ordering::SeqCst) as u32)),
+            "D" => Double(f64::from_bits(self.bits.load(Ordering::SeqCst))),
+            _ => *self.lock().unwrap(),
+        }
+    }
+
     pub(crate) fn slot(&self) -> *const AtomicU64 {
         &self.bits
     }

@@ -47,10 +47,14 @@ pub fn return_value(stack: &mut Vec<StackFrame>, opcode: u8) -> Result<(), Throw
         .last_mut()
         .ok_or_else(|| callee.verify_error("Missing caller"))?;
     let value = callee.pop_operand()?;
-    let result = callee
-        .descriptor
-        .rsplit_once(')')
-        .and_then(|(_, ret)| ret.as_bytes().first().copied());
+    // 基本类型返回值的描述符只有一个字节。数组和对象仍按完整类型检查。
+    let result = match callee.descriptor.as_bytes() {
+        [.., b')', ty] => Some(*ty),
+        _ => callee
+            .descriptor
+            .rsplit_once(')')
+            .and_then(|(_, ret)| ret.as_bytes().first().copied()),
+    };
     let invalid =
         || callee.verify_error("Return instruction or value does not match method descriptor");
     let value = match (opcode, result, value) {

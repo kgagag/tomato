@@ -17,6 +17,7 @@ Rust 要求未同步且有写入的原子访问避免部分重叠。两个不重
 | [字段布局](../src/classloader/class_loader.rs) | 实例继承父类的偏移和宽字段清单。字段自然对齐，每个 8 字节块放一个宽槽或两个窄槽 | `long`、`double` 使用 64 位。对象头、数组长度、引用、`int`、`float` 使用 32 位。更窄的字段更新时保留同一 32 位槽里的其他位 |
 | [分配与发布](../src/runtime/heap.rs) | 初始化布局、引用数组的元素类编号和头部。并发标记期间先保护新对象，再用 Release 发布对象起始位，扫描端使用 Acquire 读取 | 普通对象的第一个字段可位于 +4，和对象头共用一个 8 字节块。不能用 64 位操作覆盖它们。所有数组从 +8 开始存放元素 |
 | [解释器和 Unsafe](../src/native/native_unsafe.rs) | 普通堆访问按 `word32` 或 `word64` 的布局检查取值。Unsafe CAS 先核对类型、范围和对齐 | 非对齐的按字节访问须拆开。引用写入仍需 GC 屏障，变更宽度不能省掉它 |
+| [链表扩容](../src/jit/compiler/hashmap.rs) | `jit_field_reader` 只接受没有宽槽的类，两个字段都须按 4 字节对齐且位于实例内 | 每个引用验证发布位、连续性和精确类。只在无安全点的扫描期间使用 `narrow_words`。修改引用时保留标记期屏障 |
 | [数组复制与克隆](../src/runtime/heap.rs) | `array_words32` 只覆盖连续窄数组的有效载荷。重叠复制选择正确方向。克隆遵循来源布局 | [分段边界](../src/memory/free_list.rs)按 8 字节对齐。跨块时重新定位，不能把两段拼成连续原子视图 |
 | [JIT](../src/jit/compiler/heap.rs) | 根据解析后的类型生成正确对齐、正确宽度的原子指令。检查偏移范围和起始位，跨块时回退 | 机器码直接访问堆，绕过 Rust 的宽度断言。不得把旧物理地址带过可能移动对象的安全点 |
 | [回收与复用](../src/runtime/heap.rs) | Full GC 在所有工作线程暂停后整字搬移并复制布局标记。并发 GC 先撤销死对象的起始位，按原宽度清零，再在分配池锁保护下归还空间 | 撤销起始位前必须确保没有仍在使用该对象的读写者。清空起始位或修改 `wide` 无法撤销已发出的指针 |
@@ -63,7 +64,7 @@ A 需要维护布局标记和两处窄原子视图。B 的普通写增加了读�
 | 规则 | Tomato 的实现 |
 |---|---|
 | 默认初始化 | 堆先清零再发布地址，GC 复用空间也要先清零。数组槽和对象字段在 Java 赋值前为零或 `null`。 |
-| 普通实例字段 | [解释器](../src/interpreter/instructions/opcode_field.rs)对独占 32 或 64 位的数值采用 Acquire 读、Release 写。这样保守地限制读写重排，不改变 Java 程序必须正确同步的要求。 |
+| 普通实例字段 | [解释器](../src/interpreter/instructions/opcode_field.rs)对独占 32 或 64 位的数值采用 Acquire 读、Release 写。[ARM64 JIT](../src/jit/compiler/heap.rs) 对普通实例字段和数组的对齐 32 位槽可使用单条 `LDR`，包括引用。它保证单槽读取不撕裂，跨线程发布仍需正确同步。对象起始位的 Acquire 检查、弱引用读屏障和引用写屏障保留。 |
 | 基本类型数组复制 | 两个不同的连续基本类型数组之间复制时，若元素宽度不超过 4 字节，ARM64 的对齐区间每轮复制 4 个字。用 [LDP/STP 的 W 寄存器对](https://documentation-service.arm.com/static/68cd1a81cccf2a5517018d62#page=38) 保持每个对齐 32 位单元的原子性。循环前用 Release 屏障约束先前访问，循环后用 Acquire 屏障约束后续访问。各组之间没有屏障，其他线程可能看到不同组的新旧值。末尾不足 4 个字时逐字执行 Acquire 读和 Release 写。整次复制不保证原子性，跨线程发布仍需同步。 |
 | `volatile` | 以解析到的声明为准，包含父类同名字段。实例访问使用顺序一致的原子操作。每个静态字段有一把锁，解释器、机器码和 Unsafe 通过同一把锁读写。类加载器拒绝同时标记为 `final` 和 `volatile` 的字段。 |
 | 相邻字段与数组元素 | [堆](../src/runtime/heap.rs)用掩码和 CAS 更新共享一个字的窄值。单独读写 `long` 和 `double` 时保留整个 64 位值。复合操作如 `count++` 仍需锁或原子类。 |
@@ -77,7 +78,7 @@ A 需要维护布局标记和两处窄原子视图。B 的普通写增加了读�
 `final int[] data` 的引用赋值后，构造器可能继续写入 `data[0]`。冻结的时间点因此要覆盖构造器退出。只要对象没有提前逸出，即使通过普通引用看到它，也应看到完整的 `final` 值以及冻结前经该引用写入的内容。构造结束后继续修改数组仍需同步。[JLS 17.5](https://docs.oracle.com/javase/specs/jls/se8/html/jls-17.html#jls-17.5)
 
 - [正常返回](../src/interpreter/instructions/opcode_return.rs)和[异常出栈](../src/exception.rs)执行同一个 Release 屏障。异常在本构造器内被捕获时，等到真正离开方法才冻结。
-- [JIT](../src/jit/compiler.rs)在声明实例 `final` 字段的构造器返回处生成屏障，包含内联和机器码之间直接调用的情况。循环优化不能跨过屏障、调用或 `volatile` 访问复用旧值。[ARM64 后端](../src/jit/arm64/asm.rs)用 `LDAR` 和 `STLR` 读写原子槽，用 `LDAXR` 和 `STLXR` 实现 CAS，显式屏障生成 `DMB ISH`。
+- [JIT](../src/jit/compiler.rs)在声明实例 `final` 字段的构造器返回处生成屏障，包含内联和机器码之间直接调用的情况。循环优化不能跨过屏障、调用或 `volatile` 访问复用旧值。[ARM64 后端](../src/jit/arm64/asm.rs)用 `LDAR` 和 `STLR` 读写需要同步的槽，用 `LDAXR` 和 `STLXR` 实现 CAS，显式屏障生成 `DMB ISH`。
 - [Unsafe](../src/native/native_unsafe.rs)按偏移找到实际声明的字段。反射和 Unsafe 在构造后成功改写实例 `final` 字段时再次冻结。引用读写保留 GC 屏障。`System.in`、`out`、`err` 从静态槽读取当前值，允许通过标准方法替换。
 
 ### 构造器和自动终结

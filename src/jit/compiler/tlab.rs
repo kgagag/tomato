@@ -56,7 +56,7 @@ pub(super) fn register(f: &mut Function, out: &Output, first: Value, stride: Val
     }
 }
 
-fn publish(f: &mut Function, out: &Output, id: Value) {
+pub(super) fn publish(f: &mut Function, out: &Output, id: Value) {
     let zero = f.iconst(I32, 0);
     register(f, out, id, zero, 1);
     publish_bit(f, out, id);
@@ -102,6 +102,21 @@ pub(super) fn reserve(f: &mut Function, out: &Output, bytes: Value, slow: Block)
     cursor
 }
 
+pub(super) fn reserve_instance(
+    f: &mut Function,
+    out: &Output,
+    class: &Class,
+    slow: Block,
+) -> Value {
+    // RuntimeAccess::execute 本身占一层。更深的嵌套调用还要登记临时根。
+    let depth = offset_of!(Heap, roots.depth);
+    let nested = f.load(I64, Memory::Plain, out.heap, depth as i32);
+    let normal = f.icmp_imm(IntCC::UnsignedLessThanOrEqual, nested, 1);
+    heap::check(f, normal, slow);
+    let size = f.iconst(I64, i64::from(instance_bytes(class)));
+    reserve(f, out, size, slow)
+}
+
 // 保留通向原分配函数的边，逃逸分析消除对象时可以跳过整个快速路径。
 pub(super) fn instance(
     f: &mut Function,
@@ -118,13 +133,7 @@ pub(super) fn instance(
     f.append_block_param(done, I64);
     let enter = f.jump(fast, &[]);
     f.switch_to_block(fast);
-    // RuntimeAccess::execute 本身占一层。更深的嵌套调用还要登记临时根。
-    let depth = offset_of!(Heap, roots.depth);
-    let nested = f.load(I64, Memory::Plain, out.heap, depth as i32);
-    let normal = f.icmp_imm(IntCC::UnsignedLessThanOrEqual, nested, 1);
-    heap::check(f, normal, slow);
-    let size = f.iconst(I64, i64::from(instance_bytes(class)));
-    let cursor = reserve(f, out, size, slow);
+    let cursor = reserve_instance(f, out, class, slow);
     let id = encode(f, cursor);
     let ptr = out.tlab_address(f, cursor);
     let tag = f.iconst(I32, (class.id << CLASS_SHIFT) as i64);

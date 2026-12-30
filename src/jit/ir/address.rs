@@ -50,6 +50,26 @@ impl Function {
                 self.insts[i].args[1] = index;
             }
         }
+        // 普通数组读取可以把地址计算并入 LDR。地址还有其他用途（例如插入节点）
+        // 或者需要 LDAR 时保留原指令。
+        for i in 0..self.insts.len() {
+            let load = &self.insts[i];
+            if load.owner == usize::MAX
+                || load.op != Op::Load(0, Memory::Java)
+                || self.value_type(load.results[0]) != I32
+            {
+                continue;
+            }
+            let ptr = load.args[0];
+            let Some(def) = self.value_def(ptr).inst() else {
+                continue;
+            };
+            if uses[ptr] == 1 && self.insts[def].op == Op::IaddScaled(2) {
+                self.insts[i].op = Op::LoadIndexed;
+                self.insts[i].args = std::mem::take(&mut self.insts[def].args);
+                self.insts[def].owner = usize::MAX;
+            }
+        }
         for b in &mut self.blocks {
             b.code.retain(|&i| self.insts[i].owner != usize::MAX);
         }

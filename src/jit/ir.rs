@@ -78,6 +78,7 @@ pub enum FloatCC {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Memory {
     Plain,
+    Java, // 对齐的普通 Java 槽。可变，不参与只读表达式消除。
     ReadOnly,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -133,11 +134,13 @@ pub enum Op {
     ToInt,
     FloatWidth,
     Load(i32, Memory),
+    LoadIndexed, // 32 位数组元素，base + index * 4
     Store(i32),
     Load16(i32),
     Store16(i32),
     AtomicLoad,
-    StartBit, // 对象起始位。只返回掩码选中的位，不能缓存整个位图字。
+    GcFlag,   // 地址固定，内容可能在两次对象访问之间改变。
+    StartBit, // 对象起始位。只返回编号选中的位，不能缓存整个位图字。
     AtomicStore,
     AtomicCas,
     AtomicMaskedStore,
@@ -205,6 +208,7 @@ pub struct Function {
     pub variables: Vec<Type>,
     values: Vec<(Type, ValueDef)>,
     references: Vec<references::Check>,
+    pub reference_bounds: std::collections::HashSet<Value>,
     order: Vec<Block>,
     current: Option<Block>,
     before: Option<usize>,
@@ -497,8 +501,8 @@ impl Function {
     pub fn atomic_load(&mut self, t: Type, ptr: Value) -> Value {
         self.result(Op::AtomicLoad, &[ptr], t)
     }
-    pub fn start_bit(&mut self, ptr: Value, mask: Value) -> Value {
-        self.result(Op::StartBit, &[ptr, mask], I64)
+    pub fn start_bit(&mut self, ptr: Value, index: Value) -> Value {
+        self.result(Op::StartBit, &[ptr, index], I64)
     }
     pub fn atomic_store(&mut self, v: Value, ptr: Value) -> Inst {
         self.emit(Op::AtomicStore, &[v, ptr], &[])

@@ -4,25 +4,68 @@ mod affine;
 mod bounds;
 mod kernel;
 
+use super::hashmap::Insert;
 use crate::jit::ir::{Type::*, *};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(super) type Kernel = Box<Function>;
 
 const SHORT_LOOP: usize = 64;
-const MAX_READ_LOOP_VALUES: usize = 160;
+const MAX_GUARDED_LOOP_VALUES: usize = 160;
+
+// 扫描循环只有游标和安全点预算随回跳改变，其余局部变量沿用入口的值。
+#[derive(Clone, Copy)]
+pub(super) struct Scan {
+    pub cursor: Value,
+    pub fuel: Value,
+    pub branch: Inst,
+    pub advance_if: bool,
+    pub ptr: Value,
+    pub offset: i32,
+}
+
+// 优化路径只复制引用相等的一侧。引用不同时的内容比较在循环生成后补齐。
+pub(super) struct StringCompare {
+    pub start: Block,
+    pub left: Value,
+    pub right: Value,
+    pub pass: Block,
+    pub fail: Block,
+}
+
+#[derive(Default)]
+pub(super) struct Deferred {
+    pub comparisons: Vec<StringCompare>,
+    pub inserts: Vec<PendingInsert>,
+}
+
+pub(super) struct PendingInsert {
+    pub site: Insert,
+    pub search: Block,
+    pub vacant: Block,
+    pub commit: Block,
+    pub done: Block,
+    pub fail: Block,
+}
 
 #[derive(Default)]
 pub(super) struct Loops {
-    pub backedges: Vec<(usize, Inst)>, // 内联深度和回跳
-    pub array_reads: HashSet<Value>,
-    pub sync_blocks: HashSet<Block>, // volatile、原子操作和监视器的入口
-    pub final_reads: HashSet<Inst>,  // 已初始化类的非 volatile 静态 final 基本类型读取
+    pub backedges: Vec<(usize, Inst)>,      // 内联深度和回跳
+    pub links: HashSet<Value>,              // 从已验证的引用槽读取的值，地址已经包含偏移
+    pub array_reads: HashMap<Value, Value>, // 元素读取结果 -> 来源数组
+    pub sync_blocks: HashSet<Block>,        // volatile、原子操作和监视器的入口
+    pub final_reads: HashSet<Inst>,         // 已初始化类的非 volatile 静态 final 基本类型读取
     pub null_edges: HashMap<Block, usize>,
     pub cold_edges: HashMap<Block, usize>,
     pub int_fields: HashMap<Inst, u32>, // 普通 int 实例字段的读写位置
     pub private: HashMap<Inst, Value>,  // 写入点 -> 是否仍是未逃逸的新对象
-    pub misses: Vec<Block>,             // 从堆重读跟踪字段或直接返回 null 的分支
+    pub replacements: HashMap<Inst, Value>, // 覆盖节点值的写入点 -> 本次查找的桶数组
+    pub chains: HashMap<Block, Scan>,
+    pub identity: HashMap<Inst, usize>, // if_acmpeq / if_acmpne 的引用相等边
+    pub strings: HashMap<Inst, [Value; 2]>, // 仅标记明确允许比较字符串内容的分支
+    pub deferred: Deferred,
+    pub inserts: HashMap<Inst, Insert>,
+    pub misses: Vec<Block>, // 从堆重读跟踪字段或直接返回 null 的分支
 }
 
 fn branches(f: &Function, block: Block) -> Option<&[BlockCall]> {
@@ -67,6 +110,7 @@ fn computation(op: Op) -> bool {
             // 复制的路径没有 Write 或调用，局部缓存直到下一次回退才可能改变。
             | Read(_)
             | AtomicLoad
+            | GcFlag
             | StartBit
     )
 }
@@ -113,12 +157,27 @@ impl Loops {
         self.backedges.sort_by_key(|&(depth, _)| depth);
         for &(_, edge) in &self.backedges {
             if let Some(plan) = self.plan(f, edge, versions, &dom, None, true) {
-                // 预热可能把很短的只读分支排除掉。若数据反转，允许它接手连续的简单迭代。
-                let fallback = if plan.read_only_array
+                // a == b || a.equals(b) 可能连续命中不同的分支。沿原控制流另找一条
+                // 已内联 String.equals 的只读路径，保留中间的判空、类型检查和实际读取。
+                let fallback = if plan.replacement {
+                    self.plan(f, edge, versions, &dom, None, false)
+                        .filter(|other| other.insertion)
+                } else if plan.read_only_array
+                    && plan.identity.is_some()
+                    && !self.strings.is_empty()
+                    && !plan.steps.iter().any(|s| matches!(s, Step::Equal(..)))
+                {
+                    self.plan(f, edge, versions, &dom, plan.identity, false)
+                        .filter(|other| {
+                            other.read_only_array
+                                && other.steps.iter().any(|s| matches!(s, Step::Equal(..)))
+                        })
+                } else if plan.read_only_array
                     && plan.limit_retries
                     && plan.steps.len() <= SHORT_LOOP
                     && !self.cold_edges.is_empty()
                 {
+                    // 预热可能把很短的只读分支排除掉。若数据反转，允许它接手连续的简单迭代。
                     self.plan(f, edge, versions, &dom, None, false)
                         .filter(|short| {
                             short.read_only_array
@@ -128,9 +187,9 @@ impl Loops {
                 } else {
                     None
                 };
-                let (retry, kernel) = plan.emit(f, edge, true);
-                if let Some(short) = fallback {
-                    short.emit(f, retry, false);
+                let (retry, kernel) = plan.emit(f, edge, true, &mut self.deferred);
+                if let Some(other) = fallback {
+                    other.emit(f, retry, false, &mut self.deferred);
                 }
                 return kernel;
             }
@@ -179,15 +238,27 @@ impl Loops {
             }) {
                 continue;
             }
+            // 另一条路径只接受新键。查空位和插入由同一个内建提供，跳过覆盖分支。
+            if !prefer_hot {
+                if let Some(site) = self.inserts.get(&f.last_inst(b)?) {
+                    if site.hit != head && !from.contains_key(&site.hit) {
+                        from.insert(site.hit, (b, 0));
+                        queue.push_back(site.hit);
+                    }
+                    continue;
+                }
+            }
             let dest = |i: usize| exits[i].block;
             let mut order = [0, 1];
             if exits.len() == 2 && Some(dest(1)) == f.next_block(b) {
                 order.reverse();
             }
             for &side in &order[..exits.len()] {
-                // 空引用和预热时很少执行的分支仍由原循环处理。
+                // 新增键时 put 返回 null。常量折叠已排除非空分支时，允许走空引用边。
+                let known_null =
+                    !prefer_hot && !self.inserts.is_empty() && excluded == Some((b, 1 - side));
                 if excluded == Some((b, side))
-                    || self.null_edges.get(&b) == Some(&side)
+                    || (!known_null && self.null_edges.get(&b) == Some(&side))
                     || (prefer_hot && self.cold_edges.get(&b) == Some(&side))
                 {
                     continue;
@@ -223,10 +294,15 @@ impl Loops {
         let mut steps = Vec::new();
         let mut stores = Vec::new();
         let mut write = None;
+        let mut insert_table = None;
+        let mut replace = None;
         let mut reads = HashSet::new();
         let mut forwarded = false;
         let mut next = Vec::new();
-        for &(block, side) in &path {
+        let mut acquire = HashSet::new();
+        let mut chain: Option<Scan> = None;
+        let mut identity = None;
+        'path: for &(block, side) in &path {
             // 消去路径中间的块参数。循环外的值在原入口和新入口都必须可用。
             let resolve = |v, map: &HashMap<Value, Value>| {
                 if let Some(&source) = map.get(&v) {
@@ -255,6 +331,52 @@ impl Loops {
                 match op {
                     Jump => (),
                     Brif => {
+                        if !prefer_hot {
+                            if let Some(mut site) = self.inserts.get(&inst).copied() {
+                                if insert_table.is_some() || chain.is_some() || side != 0 {
+                                    return None;
+                                }
+                                for arg in &mut site.input {
+                                    *arg = resolve(*arg, &aliases)?;
+                                }
+                                // 新增的返回值为 null，扫描链表后的预算由 search 给出。
+                                aliases.extend(
+                                    f.block_params(site.hit)
+                                        .iter()
+                                        .copied()
+                                        .zip([site.output[1], resolve(site.null, &aliases)?]),
+                                );
+                                insert_table = Some(resolve(site.table, &aliases)?);
+                                steps.push(Step::Search(Box::new(site)));
+                                continue 'path;
+                            }
+                        }
+                        if let Some(scan) = chain {
+                            if scan.branch == inst {
+                                if (side == 0) == scan.advance_if {
+                                    return None;
+                                }
+                                steps.push(Step::Advance(
+                                    args[0],
+                                    scan.advance_if,
+                                    resolve(scan.ptr, &aliases)?,
+                                    scan.offset,
+                                ));
+                                chain = None;
+                                continue;
+                            }
+                        }
+                        if let Some(&[a, b]) = self.strings.get(&inst).filter(|_| side == 0) {
+                            steps.push(Step::Equal(
+                                args[0],
+                                resolve(a, &aliases)?,
+                                resolve(b, &aliases)?,
+                            ));
+                            continue;
+                        }
+                        if self.identity.get(&inst) == Some(&side) {
+                            identity = Some((block, side));
+                        }
                         let taken = side == 0;
                         match known.insert(args[0], taken) {
                             Some(previous) if previous != taken => {
@@ -279,6 +401,12 @@ impl Loops {
                         let value = if known[&args[0]] { args[1] } else { args[2] };
                         aliases.insert(f.first_result(inst), value);
                     }
+                    AtomicStore if self.replacements.contains_key(&inst) => {
+                        if replace.is_some() {
+                            return None;
+                        }
+                        replace = Some((inst, self.replacements[&inst], args[0], args[1]));
+                    }
                     AtomicStore if self.int_fields.contains_key(&inst) => {
                         let pos = self.int_fields[&inst];
                         // 只接纳单次覆盖写。先读后写或还可能命中局部对象缓存时保留原循环。
@@ -299,6 +427,32 @@ impl Loops {
                     }
                     _ if computation(op) || self.final_reads.contains(&inst) => {
                         let result = f.first_result(inst);
+                        if op == StartBit
+                            && self.links.contains(&args[1])
+                            && aliases.contains_key(&args[1])
+                        {
+                            acquire.insert(f.value_def(args[1]).inst()?);
+                            // 同一轮内通过已检查的引用槽读出，原起始位分支只需判空。
+                            aliases.insert(result, args[1]);
+                            continue;
+                        }
+                        if op == Icmp(IntCC::UnsignedLessThanOrEqual)
+                            && f.reference_bounds.contains(&result)
+                            && self.links.contains(&args[0])
+                            && aliases.contains_key(&args[0])
+                        {
+                            known.insert(result, true);
+                        }
+                        // 提交前只允许继续读数组。后续字段读取可能依赖刚更新的值。
+                        if (replace.is_some() || insert_table.is_some())
+                            && matches!(op, AtomicLoad | Load(_, Memory::Java))
+                        {
+                            let &array = self.array_reads.get(&result)?;
+                            // 反射可把 HashMap.table 暴露为 Object[]，不能提前读出插入前的桶。
+                            if let Some(table) = insert_table {
+                                steps.push(Step::Distinct(table, resolve(array, &aliases)?));
+                            }
+                        }
                         // 沿选定路径还原实参后，内联产生的重复寻址和检查才会显现。
                         // 仅在本轮复用；普通字段、数组元素和整个起始位图字仍逐次读取。
                         if matches!(
@@ -331,12 +485,20 @@ impl Loops {
                                 known.insert(result, value);
                             }
                         }
-                        if let Some(&pos) = self.int_fields.get(&inst).filter(|_| op == AtomicLoad)
+                        if let Some(&pos) = self
+                            .int_fields
+                            .get(&inst)
+                            .filter(|_| matches!(op, AtomicLoad | Load(_, Memory::Java)))
                         {
                             reads.insert(pos);
                             if let Some((_, field, value, ptr)) = write {
                                 if field == pos {
-                                    steps.push(Step::SameAddress(ptr, args[0]));
+                                    // LDAR 的地址已包含偏移，普通 LDR 则把字段偏移放在指令里。
+                                    let offset = match op {
+                                        Load(off, _) => off,
+                                        _ => 0,
+                                    };
+                                    steps.push(Step::SameAddress(ptr, args[0], offset));
                                     aliases.insert(result, value);
                                     forwarded = true;
                                     continue;
@@ -366,6 +528,16 @@ impl Loops {
                     .copied()
                     .zip(next.iter().copied()),
             );
+            if let Some(&scan) = self.chains.get(&target).filter(|_| target != head) {
+                if chain.is_some() {
+                    return None;
+                }
+                let params = [scan.cursor, scan.fuel];
+                let args = [*aliases.get(&scan.cursor)?, *aliases.get(&scan.fuel)?];
+                steps.push(Step::Chain(params, args));
+                aliases.extend(params.map(|v| (v, v)));
+                chain = Some(scan);
+            }
         }
 
         // 回边传回原值的参数是不变量。依赖游标、累加器或执行预算的计算必须逐轮执行。
@@ -375,21 +547,58 @@ impl Loops {
             .filter_map(|(&p, &n)| (p != n).then_some(p))
             .collect();
 
+        if chain.is_some() || (insert_table.is_some() && replace.is_some()) {
+            return None;
+        }
+        let table = replace.map(|(_, table, _, _)| table).or(insert_table);
         let mut lifted = 0;
         let mut varying_loads = 0;
         let mut indexed = false;
         for step in &steps {
+            if let Step::Search(site) = step {
+                changing.extend(site.output);
+            }
+            if let Step::Chain(params, _) = step {
+                if !stores.is_empty() || write.is_some() {
+                    return None;
+                }
+                changing.extend(params);
+            }
             if let Step::Compute(i, args) = step {
-                let load = matches!(f.insts[*i].op, Op::AtomicLoad | Op::StartBit);
-                if args.iter().any(|v| changing.contains(v)) {
+                let load = matches!(
+                    f.insts[*i].op,
+                    Op::AtomicLoad | Op::Load(_, Memory::Java) | Op::StartBit
+                );
+                // 覆盖节点值不会改变已验证的桶数组。其他可变槽即使地址不变也逐轮读，
+                // GC 状态也必须逐轮检查。
+                let mutable = table.is_some_and(|table| {
+                    matches!(f.insts[*i].op, Op::AtomicLoad | Op::Load(_, Memory::Java))
+                        && f.first_result(*i) != table
+                });
+                if mutable
+                    || f.insts[*i].op == Op::GcFlag
+                    || args.iter().any(|v| changing.contains(v))
+                {
                     let value = f.first_result(*i);
                     changing.insert(value);
                     varying_loads += usize::from(load);
-                    indexed |= self.array_reads.contains(&value);
+                    indexed |= self.array_reads.contains_key(&value);
                 } else if load || matches!(f.insts[*i].op, Op::Load(_, Memory::ReadOnly)) {
                     // 堆基址、起始位图和容量也能提到循环外，链式遍历不依赖数组下标。
                     lifted += 1;
                 }
+            }
+        }
+        if table.is_some() {
+            if write.is_some()
+                || !stores.is_empty()
+                || version.is_some()
+                || !self.final_reads.is_empty()
+            {
+                return None;
+            }
+            if let Some((inst, _, val, ptr)) = replace {
+                steps.push(Step::Write(inst, val, ptr));
             }
         }
         if let Some((inst, _, val, ptr)) = write {
@@ -399,7 +608,7 @@ impl Loops {
                 return None;
             }
             if steps.iter().any(|s| {
-                matches!(s, Step::SameAddress(a, b) if changing.contains(a) || changing.contains(b))
+                matches!(s, Step::SameAddress(a, b, _) if changing.contains(a) || changing.contains(b))
             }) {
                 return None;
             }
@@ -407,17 +616,16 @@ impl Loops {
             steps.push(Step::Write(inst, val, ptr));
         }
         // 数组头可能已在循环外，逐项读取的短循环仍能合并下标检查、跳过冷分支。
-        let read_only = stores.is_empty() && write.is_none();
+        let read_only = stores.is_empty() && write.is_none() && table.is_none();
         // 含同步操作的方法只放开只读路径。延迟写回仍沿用原来的限制。
         if !read_only && !self.sync_blocks.is_empty() {
             return None;
         }
         let read_only_array = indexed && version.is_none() && read_only;
-        // 内联后的只读路径会包含多次类型检查。有失败限流时允许更长的路径，
-        // 写入路径还需保留提交现场，维持原预算。
+        // 查找和覆盖都包含多次类型检查。限制失败重试后允许更长的路径。
         let limit_retries = varying_loads > 1;
-        let budget = if read_only && limit_retries {
-            MAX_READ_LOOP_VALUES
+        let budget = if (read_only || table.is_some()) && limit_retries {
+            MAX_GUARDED_LOOP_VALUES
         } else {
             SHORT_LOOP
         };
@@ -435,8 +643,12 @@ impl Loops {
         }
         let start = jump.args.clone();
         Some(Plan {
+            acquire,
+            identity,
             // 只读一个变化值的短路径，维护失败计数可能比直接再试更贵。
             limit_retries,
+            replacement: replace.is_some(),
+            insertion: insert_table.is_some(),
             read_only_array,
             version,
             head,
@@ -450,15 +662,24 @@ impl Loops {
 }
 
 enum Step {
+    Search(Box<Insert>),
+    Distinct(Value, Value),
+    Chain([Value; 2], [Value; 2]),
+    Advance(Value, bool, Value, i32),
+    Equal(Value, Value, Value),
     Compute(Inst, Vec<Value>),
     Guard(Value, bool),
     Range(Value, Value),
-    SameAddress(Value, Value),
+    SameAddress(Value, Value, i32),
     Write(Inst, Value, Value),
 }
 
 struct Plan {
+    acquire: HashSet<Inst>,
+    identity: Option<(Block, usize)>,
     limit_retries: bool,
+    replacement: bool,
+    insertion: bool,
     read_only_array: bool,
     version: Option<(Inst, Value)>,
     head: Block,
@@ -513,7 +734,22 @@ fn limit_retries(f: &mut Function, edge: Inst, first: Block, retry: Block) -> (V
 
 impl Plan {
     // 返回首轮失败时的回跳。它携带原始参数，尚未提交任何写入，可接一条只读备选路径。
-    fn emit(mut self, f: &mut Function, edge: Inst, outline: bool) -> (Inst, Option<Kernel>) {
+    fn emit(
+        mut self,
+        f: &mut Function,
+        edge: Inst,
+        outline: bool,
+        deferred: &mut Deferred,
+    ) -> (Inst, Option<Kernel>) {
+        // 起始位原本同时承担 Acquire。只有实际解引用的槽需要改成 Acquire，
+        // 在复制循环前统一处理，首轮、回跳和独立内核沿用相同的读取语义。
+        for &inst in &self.acquire {
+            debug_assert!(matches!(
+                f.insts[inst].op,
+                Op::Load(0, Memory::Java) | Op::AtomicLoad
+            ));
+            f.insts[inst].op = Op::AtomicLoad;
+        }
         let params = f.block_params(self.head).to_vec();
         let mut values: Values = params
             .iter()
@@ -524,7 +760,21 @@ impl Plan {
         let retry = block(f);
         f.set_cold_block(retry);
 
-        let counter = if self.limit_retries {
+        let counter = if self.insertion {
+            f.redirect(edge, None, first);
+            None
+        } else if self.replacement {
+            // 连续插入时不要反复试探更新路径。首个参数是已有的回跳预算，避免另设栈计数器。
+            let skip = f.at_inst(edge).band_imm(self.start[0], 31);
+            let node = &mut f.insts[edge];
+            node.op = Op::Brif;
+            node.args = vec![skip];
+            node.edges.push(BlockCall {
+                block: first,
+                args: vec![],
+            });
+            None
+        } else if self.limit_retries {
             Some(limit_retries(f, edge, first, retry))
         } else {
             f.redirect(edge, None, first);
@@ -534,7 +784,7 @@ impl Plan {
         let retry_edge = f.at_bottom(retry).jump(self.head, original);
 
         // 快速路径的首轮严格按原顺序执行。只有通过所有检查才能复用本轮的不变量。
-        let end = self.iteration(f, first, retry, &mut values);
+        let end = self.iteration(f, first, retry, &mut values, deferred);
         if let Some((misses, zero)) = counter {
             f.at_bottom(end).def_var(misses, zero);
         }
@@ -589,7 +839,7 @@ impl Plan {
         }
         let args: Vec<_> = params.iter().map(|p| values[p]).collect();
         f.at_bottom(commit).jump(self.head, &args);
-        let mut end = self.iteration(f, repeat, exit, &mut values);
+        let mut end = self.iteration(f, repeat, exit, &mut values, deferred);
         // 只展开短的只读路径。第二轮直接用第一轮算出的值，仍逐轮检查边界和暂停请求。
         if self.read_only_array && self.steps.len() <= SHORT_LOOP {
             // 先同时取出所有新值，避免交换两个局部变量时覆盖旧值。
@@ -600,7 +850,7 @@ impl Plan {
             f.set_cold_block(fail);
             let args: Vec<_> = params.iter().map(|p| values[p]).collect();
             f.at_bottom(fail).jump(self.head, &args);
-            end = self.iteration(f, end, fail, &mut values);
+            end = self.iteration(f, end, fail, &mut values, deferred);
         }
         back(f, end, &values);
         (retry_edge, None)
@@ -633,7 +883,10 @@ impl Plan {
         mut at: Block,
         fail: Block,
         values: &mut Values,
+        deferred: &mut Deferred,
     ) -> Block {
+        let mut chain = None;
+        let mut insertion = None;
         for step in &self.steps {
             let (test, yes) = match step {
                 Step::Compute(i, args) => {
@@ -641,13 +894,76 @@ impl Plan {
                     values.insert(f.first_result(*i), f.first_result(new));
                     continue;
                 }
+                Step::Chain(params, args) => {
+                    let scan = block(f);
+                    f.at_bottom(at)
+                        .jump(scan, &args.map(|arg| mapped(values, arg)));
+                    for &v in params {
+                        values.insert(v, f.append_block_param(scan, I32));
+                    }
+                    chain = Some((scan, values[&params[1]]));
+                    at = scan;
+                    continue;
+                }
+                Step::Advance(test, advance_if, ptr, offset) => {
+                    // 只有读链接字段的分支可以直接回跳。预算耗尽或遇到其他检查失败时重走原路径。
+                    let (scan, fuel) = chain.take().unwrap();
+                    let advance = block(f);
+                    let matched = block(f);
+                    let (yes, no) = if *advance_if {
+                        (advance, matched)
+                    } else {
+                        (matched, advance)
+                    };
+                    f.at_bottom(at)
+                        .brif(mapped(values, *test), yes, &[], no, &[]);
+                    let link = f
+                        .at_bottom(advance)
+                        .iadd_imm(mapped(values, *ptr), i64::from(*offset));
+                    let next = f.atomic_load(I32, link);
+                    let left = f.iadd_imm(fuel, -1);
+                    f.brif(left, scan, &[next, left], fail, &[]);
+                    at = matched;
+                    continue;
+                }
+                Step::Search(site) => {
+                    let pass = block(f);
+                    let mut site = **site;
+                    site.input = site.input.map(|v| mapped(values, v));
+                    for p in &mut site.output {
+                        let param = f.append_block_param(pass, f.value_type(*p));
+                        values.insert(*p, param);
+                        *p = param;
+                    }
+                    insertion = Some((site, at, pass));
+                    at = pass;
+                    continue;
+                }
+                Step::Distinct(a, b) => (
+                    f.at_bottom(at)
+                        .icmp(IntCC::NotEqual, mapped(values, *a), mapped(values, *b)),
+                    true,
+                ),
+                Step::Equal(test, a, b) => {
+                    let pass = block(f);
+                    let start = f.create_block();
+                    f.at_bottom(at)
+                        .brif(mapped(values, *test), pass, &[], start, &[]);
+                    deferred.comparisons.push(StringCompare {
+                        start,
+                        left: mapped(values, *a),
+                        right: mapped(values, *b),
+                        pass,
+                        fail,
+                    });
+                    at = pass;
+                    continue;
+                }
                 Step::Guard(v, yes) => (mapped(values, *v), *yes),
-                Step::SameAddress(a, b) => {
+                Step::SameAddress(a, b, offset) => {
                     let cur = f.at_bottom(at);
-                    (
-                        cur.icmp(IntCC::Equal, mapped(values, *a), mapped(values, *b)),
-                        true,
-                    )
+                    let read = cur.iadd_imm(mapped(values, *b), i64::from(*offset));
+                    (cur.icmp(IntCC::Equal, mapped(values, *a), read), true)
                 }
                 Step::Write(inst, value, ptr) => {
                     copy(
@@ -671,6 +987,19 @@ impl Plan {
             f.at_bottom(at).brif(test, t, &[], e, &[]);
             at = cont;
         }
+        // 最后一步才允许分配并写入。每轮至多一处插入，失败边仍指向本轮起点。
+        if let Some((site, search, vacant)) = insertion {
+            let done = block(f);
+            deferred.inserts.push(PendingInsert {
+                site,
+                search,
+                vacant,
+                commit: at,
+                done,
+                fail,
+            });
+            return done;
+        }
         at
     }
 }
@@ -690,16 +1019,18 @@ mod tests {
         f.return_(&[zero]);
         let mut loops = Loops::default();
         let mut current = head;
+        let splits = f.at_bottom(head).result(Op::GcFlag, &[base], I32);
         for bit in [1, 1, 2] {
             let pass = block(&mut f);
             let cur = f.at_bottom(current);
-            let mask = cur.iconst(I64, bit);
-            let live = cur.start_bit(ptr, mask);
+            let id = cur.iconst(I32, bit);
+            let live = cur.start_bit(ptr, id);
             cur.brif(live, pass, &[], fail, &[]);
             let cur = f.at_bottom(pass);
             cur.load(I32, Memory::ReadOnly, ptr, 0);
+            cur.load(I32, Memory::Java, ptr, 4);
             let field = cur.iadd_imm(ptr, 4);
-            loops.array_reads.insert(cur.atomic_load(I32, field));
+            loops.array_reads.insert(cur.atomic_load(I32, field), ptr);
             current = pass;
         }
         f.at_bottom(current).jump(tail, &[]);
@@ -713,9 +1044,11 @@ mod tests {
                 .filter(|step| matches!(step, Step::Compute(i, _) if f.insts[*i].op == op))
                 .count()
         };
+        assert!(plan.changing.contains(&splits));
         assert_eq!(count(Op::StartBit), 2);
         assert_eq!(count(Op::Load(0, Memory::ReadOnly)), 1);
         assert_eq!(count(Op::AtomicLoad), 3);
+        assert_eq!(count(Op::Load(4, Memory::Java)), 3);
     }
 
     #[test]
@@ -731,7 +1064,7 @@ mod tests {
         let next = f.at_bottom(tail).iadd_imm(ptr, 4);
         let edge = f.at_bottom(tail).jump(head, &[next]);
         let mut loops = Loops::default();
-        loops.array_reads.insert(element);
+        loops.array_reads.insert(element, ptr);
         loops.backedges.push((1, edge));
         let dom = DominatorTree::new(&f);
         for b in [head, body, tail] {
@@ -773,7 +1106,7 @@ mod tests {
 
         let dom = DominatorTree::new(&f);
         let mut loops = Loops::default();
-        loops.array_reads.insert(element);
+        loops.array_reads.insert(element, ptr);
         let plan = loops.plan(&f, edge, &[], &dom, None, true).unwrap();
         assert!(!plan.limit_retries);
         assert!(plan.steps.iter().any(|s| matches!(s, Step::Compute(i, args)

@@ -23,7 +23,21 @@ fn split_header(f: &mut Function, tag: Value) -> (Value, Value) {
 }
 
 fn array_header(f: &mut Function, ptr: Value) -> (Value, Value) {
-    (load(f, ptr, 0, I32), load(f, ptr, 4, I32))
+    // 已经以 Acquire 验过起始位。数组头的两个字在发布后不再变化。
+    (
+        f.load(I32, Memory::ReadOnly, ptr, 0),
+        f.load(I32, Memory::ReadOnly, ptr, 4),
+    )
+}
+
+// 标准库内建也必须核对字段声明，不能把定制运行库的 volatile 当作普通字段。
+pub(super) fn plain_offset(class: &Class, name: &str, desc: &str) -> Option<u32> {
+    use crate::classfile::class::FieldAccessFlag as Flag;
+    let flags = class.field_info.get(name)?.access_flag;
+    if Flag::Volatile.is_set(flags) || Flag::Static.is_set(flags) {
+        return None;
+    }
+    concat::offset(class, name, desc)
 }
 
 pub(super) fn load(f: &mut Function, ptr: Value, offset: i32, ty: Type) -> Value {
@@ -316,7 +330,7 @@ impl Output<'_> {
 
     fn gc_flag(&self, f: &mut Function, offset: usize) -> Value {
         let flag = f.load(I64, Memory::ReadOnly, self.table, offset as i32);
-        f.atomic_load(I32, flag)
+        f.result(Op::GcFlag, &[flag], I32)
     }
 
     // 启用屏障后，收集器先握手再采样根。检查与提交之间不能有安全点。
@@ -350,21 +364,30 @@ impl Output<'_> {
             return tlab::decode(f, id);
         }
         // 仅分配成功的 SSA 值已证明是对象起点。参数、堆读取和 GC 后重入仍校验。
-        let count = f.load(
-            I64,
+        let max = f.load(
+            I32,
             Memory::ReadOnly,
             self.table,
-            offset_of!(Runtime, count) as i32,
+            offset_of!(Runtime, max_id) as i32,
         );
-        let wide = f.uextend(I64, id);
-        let valid = f.icmp(IntCC::UnsignedLessThan, wide, count);
+        let valid = f.icmp(IntCC::UnsignedLessThanOrEqual, id, max);
+        if self.optimize_loop {
+            f.reference_bounds.insert(valid);
+        }
         check(f, valid, fail);
         // 起始位同时检查 null、未分配空间和指向对象内部的伪引用。
-        let (ptr, mask) = tlab::start_bit(f, self, id);
-        let live = f.start_bit(ptr, mask);
+        let ptr = tlab::start_word(f, self, id);
+        let live = f.start_bit(ptr, id);
         check(f, live, fail);
+        self.check_contiguous(f, id, fail);
+        if self.optimized {
+            f.record_reference_check(id, max);
+        }
+        tlab::decode(f, id)
+    }
+
+    pub(super) fn check_contiguous(&self, f: &mut Function, id: Value, fail: Block) {
         if self.concurrent_gc {
-            // 没有分段对象时，与移动收集器共用上面的范围和起始位检查。
             let splits = self.gc_flag(f, offset_of!(Runtime, split_count));
             let lookup = f.create_block();
             let done = f.create_block();
@@ -379,30 +402,21 @@ impl Output<'_> {
             f.brif(ok, done, &[], fail, &[]);
             f.switch_to_block(done);
         }
-        if self.optimized {
-            f.record_reference_check(id, count);
-        }
-        tlab::decode(f, id)
     }
 
-    fn heap_base(&self, f: &mut Function) -> Value {
-        f.load(
-            I64,
-            Memory::ReadOnly,
-            self.table,
-            offset_of!(Runtime, memory) as i32,
-        )
-    }
-
-    // TLAB 的游标已经是堆内字节偏移，不能按压缩引用解码。
+    // TLAB 游标从 0 开始，压缩引用从 1 开始。
     pub(super) fn tlab_address(&self, f: &mut Function, cursor: Value) -> Value {
-        let base = self.heap_base(f);
-        f.iadd(base, cursor)
+        let offset = f.iadd_imm(cursor, 8);
+        self.address(f, offset)
     }
 
     pub(super) fn address(&self, f: &mut Function, offset: Value) -> Value {
-        let base = self.heap_base(f);
-        let base = f.iadd_imm(base, -8);
+        let base = f.load(
+            I64,
+            Memory::ReadOnly,
+            self.table,
+            offset_of!(Runtime, reference_base) as i32,
+        );
         f.iadd(base, offset)
     }
 
@@ -453,8 +467,23 @@ impl Output<'_> {
         Reg(Ref, id)
     }
 
+    // 最近访问的字段只用来猜测类型，分支汇合后仍须检查实际对象头。
+    pub(super) fn field_type_hint(&self, desc: &str) -> Option<usize> {
+        let owner = self.last_field?.owner;
+        let class = &self.classes[owner];
+        let name = desc.strip_prefix('L')?.strip_suffix(';')?;
+        (self.optimize_loop && class.loader.namespace() == 0 && class.class_name == name)
+            .then_some(owner)
+    }
+
     // 只内联最近一次普通实例检查通过的情况。类号、版本或形状变化仍查运行时。
-    pub(super) fn type_guard(&mut self, f: &mut Function, id: Value, last: usize) -> Block {
+    pub(super) fn type_guard(
+        &mut self,
+        f: &mut Function,
+        id: Value,
+        last: usize,
+        exact: Option<usize>,
+    ) -> Block {
         let done = f.create_block();
         let slow = f.create_block();
         let nonnull = f.create_block();
@@ -465,6 +494,12 @@ impl Output<'_> {
         f.switch_to_block(nonnull);
         let ptr = self.pointer(f, id, slow);
         let tag = f.load(I32, Memory::ReadOnly, ptr, 0);
+        if let Some(owner) = exact {
+            let same = f.icmp_imm(IntCC::Equal, tag, (owner as i64) << CLASS_SHIFT);
+            let other = f.create_block();
+            f.brif(same, done, &[], other, &[]);
+            f.switch_to_block(other);
+        }
         let (object, class) = split_header(f, tag);
         let versions = f.load(
             I64,
@@ -574,6 +609,91 @@ impl Output<'_> {
         f.switch_to_block(slow);
         f.set_cold_block(slow);
         Some(done)
+    }
+
+    // 比较失败后仅执行 p = p.link 并回跳。要求此前用同一游标读过同类字段，
+    // 这样复制路径已包含空值、起始位和对象类型检查，取 link 时可复用地址。
+    pub(super) fn record_scan(
+        &mut self,
+        f: &Function,
+        program: &Program,
+        body: &Body,
+        code: &[Instruction],
+        branch: Inst,
+        pos: usize,
+    ) -> Option<()> {
+        let check = self.last_field?;
+        if check.block != f.current_block()? {
+            return None;
+        }
+        let dest = code[pos].dest?;
+        let start = code.binary_search_by_key(&dest, |i| i.pc).ok()?;
+        let [load, link, store, jump] = code.get(start..start + 4)? else {
+            return None;
+        };
+        if !matches!(load.op, 0x19 | 0x2a..=0x2d)
+            || link.op != 0xb4
+            || !matches!(store.op, 0x3a | 0x4b..=0x4e)
+            || local_slot(load) != local_slot(store)
+            || !matches!(jump.op, 0xa7 | 0xc8)
+        {
+            return None;
+        }
+        let head_pc = jump.dest?;
+        let (head, regs) = self.labels.get(&head_pc)?;
+        let cursor = regs.get(local_slot(load).1, Ref)?;
+        if cursor != check.id || !regs.stack.is_empty() {
+            return None;
+        }
+        // 表头到比较之间不能改变局部变量，也不能绕过其他循环的安全点。
+        let begin = code.binary_search_by_key(&head_pc, |i| i.pc).ok()?;
+        if !code.get(begin..pos)?.iter().all(|i| match i.op {
+            0x01..=0x11 | 0x15..=0x2d | 0xb4 => true,
+            0xc6 | 0xc7 => i.dest.is_some_and(|exit| exit > code[pos].pc),
+            _ => false,
+        }) {
+            return None;
+        }
+        let (
+            Field::Instance {
+                owner,
+                offset,
+                instance_size,
+                referent: false,
+                ..
+            },
+            Ref,
+            false,
+        ) = Field::resolve(
+            program.classes,
+            body.class,
+            link.arg as u16,
+            link.op,
+            body.constructor,
+            &mut Vec::new(),
+        )?
+        else {
+            return None;
+        };
+        let position = OBJECT_HEADER_SIZE.checked_add(offset)?;
+        if owner != check.owner
+            || offset.checked_add(4)? > instance_size
+            || !position.is_multiple_of(4)
+        {
+            return None;
+        }
+        self.loops.chains.insert(
+            *head,
+            loops::Scan {
+                cursor,
+                fuel: regs.fuel,
+                branch,
+                advance_if: true,
+                ptr: check.ptr,
+                offset: i32::try_from(position).ok()?,
+            },
+        );
+        Some(())
     }
 
     fn field_address(
@@ -835,6 +955,9 @@ impl Output<'_> {
                 f.jump(done, &[val]);
                 f.switch_to_block(done);
                 read
+            } else if !volatile && !referent && width == I32 && !self.fresh.contains_key(&id) {
+                // 普通字段直接使用对齐的 32 位 LDR。volatile、弱引用和待消除的分配沿用原路径。
+                f.load(I32, Memory::Java, ptr, displacement)
             } else {
                 load(f, ptr, displacement, width)
             };
@@ -1223,8 +1346,12 @@ impl Output<'_> {
             self.scalars.publish(f, value);
             self.check_reference_store(f, before, pc, array.id, array.tag, value);
         }
-        let header = ARRAY_HEADER_SIZE;
         let ptr = self.address(f, array.start);
+        let (ptr, header) = if value.is_none() && ty == I32 {
+            (f.iadd_imm(ptr, ARRAY_HEADER_SIZE as i64), 0)
+        } else {
+            (ptr, ARRAY_HEADER_SIZE)
+        };
         let wide = f.uextend(I64, index);
         let delta = f.imul_imm(wide, ty.bytes() as i64);
         let ptr = f.iadd(ptr, delta);
@@ -1250,9 +1377,16 @@ impl Output<'_> {
             }
             store(f, ptr, header as i32, ty, Reg(k, v));
         } else {
-            let raw = load(f, ptr, header as i32, ty);
+            let raw = if ty == I32 {
+                f.load(I32, Memory::Java, ptr, header as i32)
+            } else {
+                load(f, ptr, header as i32, ty)
+            };
             if self.optimize_loop {
-                self.loops.array_reads.insert(raw);
+                self.loops.array_reads.insert(raw, id);
+                if matches!(k, Ref) {
+                    self.loops.links.insert(raw);
+                }
             }
             r.stack
                 .push(widen(f, raw, k, ty, matches!(op, 0x33 | 0x35)));

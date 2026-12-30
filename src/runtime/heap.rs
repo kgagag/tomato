@@ -138,6 +138,33 @@ pub struct Heap {
     pub trace_gc: bool,
 }
 
+// 只在同一次无安全点的堆扫描中使用。字段位置按 32 位槽计数。
+pub(crate) struct FieldReader<'a> {
+    heap: &'a Heap,
+    tag: u32,
+    size: usize,
+    a: usize,
+    b: usize,
+}
+
+impl FieldReader<'_> {
+    #[inline(always)]
+    pub(crate) fn read(&self, id: u32) -> Option<(u32, u32)> {
+        if !self.heap.is_published(id)
+            || (self.heap.split_count.load(Acquire) != 0 && self.heap.split.contains(id as usize))
+        {
+            return None;
+        }
+        let start = decode(id);
+        if self.heap.header_at(start) != self.tag {
+            return None;
+        }
+        // SAFETY: 已确认是该类的连续实例，整个实例没有 long/double 槽。读取期间无安全点。
+        let words = unsafe { self.heap.narrow_words(start, self.size) };
+        Some((words[self.a].load(Relaxed), words[self.b].load(Relaxed)))
+    }
+}
+
 impl std::ops::Deref for Heap {
     type Target = SharedHeap;
     fn deref(&self) -> &SharedHeap {
@@ -376,8 +403,9 @@ impl Heap {
         }
     }
 
-    pub(crate) fn jit_memory(&self) -> *const AtomicU64 {
-        self.memory.as_ptr()
+    // 压缩引用从 1 开始。基址只用于寻址，不直接解引用。
+    pub(crate) fn jit_reference_base(&self) -> *const AtomicU64 {
+        self.memory.as_ptr().wrapping_sub(1)
     }
     pub fn capacity(&self) -> usize {
         self.limit
@@ -853,7 +881,7 @@ impl Allocator<'_> {
         )
     }
 
-    fn allocated(&mut self, id: usize, tag: u32) -> Result<usize, Throwable> {
+    fn publish(&mut self, id: usize, tag: u32) {
         let start = self.pending_entry & !SPLIT;
         self.heap.word32(start).store(tag, Relaxed);
         // 宽度、数组元素类和对象头全部就绪，并保护本轮新对象后才发布地址。
@@ -862,6 +890,10 @@ impl Allocator<'_> {
         if self.heap.roots.depth != 0 || self.full {
             self.heap.roots.temporary.push(id as u32);
         }
+    }
+
+    fn allocated(&mut self, id: usize, tag: u32) -> Result<usize, Throwable> {
+        self.publish(id, tag);
         if self.full {
             self.full = false;
             let result = self.collect_for(Some(0));
@@ -1228,6 +1260,12 @@ impl Heap {
         slot.store(value, SeqCst);
     }
 
+    // JIT 已验证这个地址是连续对象或数组的引用槽。沿用堆内宽度检查和覆盖屏障。
+    pub(crate) fn jit_store_reference(&self, address: usize, value: u32) {
+        let offset = address - self.memory.as_ptr() as usize;
+        self.store_reference(self.word32(offset), value);
+    }
+
     // JIT 已验证连续布局、数组类型和范围。取一次视图，对每个旧值执行同一写屏障。
     pub(crate) fn store_refs(&self, id: u32, index: u32, first: u32, stride: u32, count: u32) {
         let words = self.array_words32(self.location(id));
@@ -1257,6 +1295,90 @@ impl Heap {
         (array.kind, array.get(index))
     }
 
+    // 批量读取两个普通字段。布局和偏移只核对一次，起始位和实际类逐个核对。
+    pub(crate) fn jit_field_reader(
+        &self,
+        space: &Metaspace,
+        class: u32,
+        a: u32,
+        b: u32,
+    ) -> Option<FieldReader<'_>> {
+        let layout = space.classes.get(class as usize)?;
+        if !layout.wide_offsets.is_empty()
+            || !(a | b).is_multiple_of(4)
+            || a.max(b).checked_add(4)? > layout.instance_size
+        {
+            return None;
+        }
+        let size = instance_bytes(layout) as usize;
+        let tag = class_bits(class);
+        let index = |offset| (OBJECT_HEADER_SIZE + offset) as usize / 4;
+        let (a, b) = (index(a), index(b));
+        Some(FieldReader {
+            heap: self,
+            tag,
+            size,
+            a,
+            b,
+        })
+    }
+
+    pub(crate) fn jit_reference_length(&self, id: u32, class: u32) -> Option<u32> {
+        (self.contiguous(id) && self.header(id) == reference_array_tag(class))
+            .then(|| self.get_array_length(id))
+    }
+
+    // 在尚未发布的新数组内填写引用。闭包只能读旧表、写新表，失败时旧表保持原样。
+    pub(crate) fn jit_grow_references(
+        &mut self,
+        space: &Metaspace,
+        old: u32,
+        class: u32,
+        n: u32,
+        fill: impl FnOnce(&Heap, &[AtomicU32], &[AtomicU32]) -> bool,
+    ) -> Option<u32> {
+        let len = n.checked_mul(2)?;
+        let tag = reference_array_tag(class);
+        if !self.contiguous(old) || self.header(old) != tag || self.get_array_length(old) != n {
+            return None;
+        }
+        let mut alloc = self.jit_alloc(space);
+        let id = alloc.allocate_array(len, 4).ok()?;
+        let start = alloc.pending_entry;
+        let heap = &*alloc.heap;
+        let src = &heap.array_words32(decode(old))[..n as usize];
+        // SAFETY: jit_alloc 只预留连续空间。新数组的头和元素全部是 32 位槽。
+        let words = unsafe { heap.narrow_words(start, array_bytes(len, 4) as usize) };
+        let dst = &words[2..];
+        if !fill(heap, src, dst) {
+            // 尚未发布起始位，清除长度和已填的引用后即可复用。大数组可能跨区域。
+            for slot in words {
+                slot.store(0, Relaxed);
+            }
+            heap.starts.reserve(start, heap.local.cursor - 8);
+            alloc.heap.local.cursor = start;
+            return None;
+        }
+        // 新对象在标记期被直接标为存活，先保护预填的子引用。
+        if let Some(gc) = heap.concurrent().filter(|gc| gc.marker.is_active()) {
+            for slot in dst {
+                gc.marker.protect(slot.load(Relaxed));
+            }
+            for slot in src {
+                heap.store_reference(slot, 0);
+            }
+        } else {
+            std::sync::atomic::fence(Release);
+            for slot in src {
+                slot.store(0, Relaxed);
+            }
+        }
+        // jit_alloc 不会触发 GC，预留成功后不会再分配。
+        debug_assert!(!alloc.full);
+        alloc.publish(id, tag);
+        Some(id as u32)
+    }
+
     // 只对连续的窄数组建立视图，不包含头部。
     fn array_words32(&self, start: usize) -> &[AtomicU32] {
         assert_eq!(start & SPLIT, 0);
@@ -1265,9 +1387,18 @@ impl Heap {
         assert!(width <= 4);
         let len = self.word32(start + 4).load(Relaxed);
         let size = array_bytes(len, width) as usize;
-        let words = &self.memory[start / 8 + 1..(start + size) / 8];
-        // SAFETY: 分配时已固定为 32 位原子单元，范围来自实际分配大小，起点按 8 字节对齐。
-        // 复制期间没有 GC 安全点，两端都用共享原子引用，允许同一数组重叠。
+        // SAFETY: 已确认是连续窄数组，长度取自数组头。复制期间没有安全点。
+        let header = ARRAY_HEADER_SIZE as usize;
+        unsafe { self.narrow_words(start + header, size - header) }
+    }
+
+    // 调用者必须确认整个范围已分配给同一连续对象，且只按 32 位原子宽度访问。
+    #[inline]
+    unsafe fn narrow_words(&self, start: usize, size: usize) -> &[AtomicU32] {
+        debug_assert!((start | size).is_multiple_of(8));
+        debug_assert!((start / 8..(start + size) / 8).all(|word| !self.wide.contains(word)));
+        let words = &self.memory[start / 8..(start + size) / 8];
+        // SAFETY: 底层存储按 8 字节对齐，调用者保证切片范围内的原子宽度。
         unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<AtomicU32>(), words.len() * 2) }
     }
 
@@ -1963,6 +2094,64 @@ mod tests {
         for i in 0..66 {
             assert_eq!(heap.get_basic_array_element(dst, i).1, Some(i as u64 + 1));
         }
+    }
+
+    #[test]
+    fn aborted_resize_preserves_old_slots_and_clears_unpublished_space() {
+        for concurrent in [false, true] {
+            let space = Metaspace::create();
+            let mut heap = Heap::with_limit(4096);
+            if concurrent {
+                heap.enable_concurrent_gc().unwrap();
+            }
+            let old = heap.create_reference_array(0, 16, 1, 12).unwrap() as u32;
+            heap.put_reference_array_element(old, 0, old.into());
+            let ids = heap.live_ids();
+            let failed = heap.jit_grow_references(&space, old, 0, 16, |_, _, dst| {
+                dst[17].store(old, Relaxed);
+                false
+            });
+            assert!(failed.is_none());
+            assert_eq!(heap.live_ids(), ids);
+            assert_eq!(heap.get_reference_array_element(old, 0), Some(old.into()));
+            let new = heap
+                .jit_grow_references(&space, old, 0, 16, |_, _, dst| {
+                    assert!(dst.iter().all(|slot| slot.load(Relaxed) == 0));
+                    dst[1].store(old, Relaxed);
+                    true
+                })
+                .unwrap();
+            assert_eq!(heap.get_reference_array_element(old, 0), None);
+            assert_eq!(heap.get_reference_array_element(new, 1), Some(old.into()));
+        }
+    }
+
+    #[test]
+    fn paired_reads_require_a_published_narrow_instance_of_the_exact_class() {
+        let mut heap = Heap::with_limit(1024);
+        let mut space = Metaspace::create();
+        let mut plain = Class::new();
+        plain.id = space.classes.len();
+        let id = plain.id as u32;
+        plain.instance_size = 16;
+        let obj = heap.create_object(&plain).unwrap() as u32;
+        heap.put_field_i32(obj, 0, 17);
+        heap.put_field_i32(obj, 12, -1);
+        space.classes.push(plain);
+        let mut wide = Class::new();
+        wide.id = space.classes.len();
+        wide.instance_size = 16;
+        wide.wide_offsets.push(4);
+        let other = heap.create_object(&wide).unwrap() as u32;
+        space.classes.push(wide);
+        let fields = heap.jit_field_reader(&space, id, 0, 12).unwrap();
+        assert_eq!(fields.read(obj), Some((17, u32::MAX)));
+        assert_eq!(fields.read(0), None);
+        assert_eq!(fields.read(obj + 1), None);
+        assert_eq!(fields.read(other), None);
+        assert!(heap.jit_field_reader(&space, id, 2, 12).is_none());
+        assert!(heap.jit_field_reader(&space, id, 0, 16).is_none());
+        assert!(heap.jit_field_reader(&space, id + 1, 0, 12).is_none());
     }
 
     #[test]

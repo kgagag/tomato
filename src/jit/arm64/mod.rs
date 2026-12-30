@@ -244,7 +244,7 @@ impl Generator {
         // 边界检查合并后可能留下无用的纯计算。原子读取即使结果不用也必须执行。
         if out == Place::Unused
             && !node.results.is_empty()
-            && !matches!(node.op, AtomicLoad | AtomicCas)
+            && !matches!(node.op, AtomicLoad | GcFlag | AtomicCas)
         {
             return;
         }
@@ -364,14 +364,24 @@ impl Generator {
                 };
                 a.rr(w | (w >> 9) | base | ((bits - 1) << 10), d, x); // sbfm / ubfm
             }
+            LoadIndexed => {
+                // ldr wd, [xn, wm, uxtw #2] 或 ldr wd, [xn, xm, lsl #2]
+                let op = if f.value_type(node.args[1]) == I32 {
+                    0xb8605800
+                } else {
+                    0xb8607800
+                };
+                a.rrr(op, d, x, y);
+            }
             Load(offset, _) => a.memory(true, to, d, x, offset),
             Store(offset) => a.memory(false, from, x, y, offset),
             Load16(offset) => a.memory(true, I16, d, x, offset),
             Store16(offset) => a.memory(false, I16, x, y, offset),
-            AtomicLoad => a.rr(0x88dffc00 | (w >> 1), d, x), // ldar
+            AtomicLoad | GcFlag => a.rr(0x88dffc00 | (w >> 1), d, x), // ldar
             StartBit => {
                 a.rr(0xc8dffc00, 16, x); // ldar x16, [ptr]
-                a.rrr(0x8a000000, d, 16, y); // and xd, x16, mask
+                a.rrr(0x9ac02400, d, 16, y); // lsrv xd, x16, id，取低 6 位作为移位量
+                a.rr(0x92400000, d, d); // and xd, xd, #1
             }
             AtomicStore => a.rr(0x889ffc00 | (w >> 1), x, y), // stlr
             AtomicCas => {

@@ -9,10 +9,10 @@ pub(super) struct Check {
 }
 
 impl Function {
-    pub fn record_reference_check(&mut self, id: Value, count: Value) {
+    pub fn record_reference_check(&mut self, id: Value, max_id: Value) {
         self.references.push(Check {
             id,
-            start: self.value_def(count).inst().unwrap(),
+            start: self.value_def(max_id).inst().unwrap(),
             pass: self.current_block().unwrap(),
         });
     }
@@ -37,12 +37,11 @@ impl Function {
             let code = &mut self.blocks[b].code;
             let start = code.iter().position(|&i| i == c.start).unwrap();
             // 只删除原样的范围检查，防止其它优化在分支前插入的操作被一起删除。
-            let [load, extend, compare, branch] = code[start..] else {
+            let [load, compare, branch] = code[start..] else {
                 continue;
             };
             if !matches!(self.insts[load].op, Op::Load(_, Memory::ReadOnly))
-                || self.insts[extend].op != Op::Uextend
-                || self.insts[compare].op != Op::Icmp(IntCC::UnsignedLessThan)
+                || self.insts[compare].op != Op::Icmp(IntCC::UnsignedLessThanOrEqual)
                 || self.insts[branch].op != Op::Brif
             {
                 continue;
@@ -105,15 +104,14 @@ mod tests {
     fn guard(f: &mut Function, table: Value, id: Value, fail: Block) -> Inst {
         let bitmap = f.create_block();
         let pass = f.create_block();
-        let count = f.load(I64, Memory::ReadOnly, table, 16);
-        let wide = f.uextend(I64, id);
-        let valid = f.icmp(IntCC::UnsignedLessThan, wide, count);
+        let max_id = f.load(I32, Memory::ReadOnly, table, 16);
+        let valid = f.icmp(IntCC::UnsignedLessThanOrEqual, id, max_id);
         f.brif(valid, bitmap, &[], fail, &[]);
         let bits = f.at_bottom(bitmap).atomic_load(I64, table);
         f.brif(bits, pass, &[], fail, &[]);
         f.switch_to_block(pass);
-        f.record_reference_check(id, count);
-        f.value_def(count).inst().unwrap()
+        f.record_reference_check(id, max_id);
+        f.value_def(max_id).inst().unwrap()
     }
 
     #[test]

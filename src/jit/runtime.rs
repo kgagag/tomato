@@ -15,9 +15,9 @@ use crate::{
 // 机器码只在本次调用内使用这些指针，GC 压缩后会从堆重新取得。
 #[repr(C)]
 pub(super) struct Runtime<'a> {
-    pub memory: *const std::sync::atomic::AtomicU64,
+    pub reference_base: *const std::sync::atomic::AtomicU64,
     pub starts: *const std::sync::atomic::AtomicU64,
-    pub count: usize,
+    pub max_id: u32,
     pub epoch: usize,
     pub split_count: *const std::sync::atomic::AtomicU32,
     pub marking: *const std::sync::atomic::AtomicU32,
@@ -47,9 +47,9 @@ pub(super) struct Runtime<'a> {
 impl<'a> Runtime<'a> {
     pub fn new(heap: &mut Heap, space: &'a Metaspace) -> Self {
         Self {
-            memory: heap.jit_memory(),
+            reference_base: heap.jit_reference_base(),
             starts: heap.jit_starts(),
-            count: heap.reference_limit(),
+            max_id: (heap.reference_limit() - 1) as u32,
             epoch: heap.tlab_epoch(),
             split_count: &heap.split_count,
             marking: heap
@@ -597,6 +597,15 @@ pub(super) extern "C" fn store_refs(
     count: u32,
 ) {
     heap.store_refs(array, index, first, stride, count);
+}
+
+// 新对象登记时已标为存活，标记器不会再扫描它的初始引用。发布前补上这些边。
+pub(super) extern "C" fn store_link(heap: &Heap, address: usize, value: u32, key: u32, item: u32) {
+    if let Some(gc) = heap.concurrent() {
+        gc.marker.protect(key);
+        gc.marker.protect(item);
+    }
+    heap.jit_store_reference(address, value);
 }
 
 pub(super) extern "C" fn contiguous(heap: &Heap, id: u32) -> i32 {

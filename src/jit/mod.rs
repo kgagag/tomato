@@ -765,7 +765,7 @@ fn enter(
         context.last_class = None;
         context.safepoint = false;
         context.resume = *entry;
-        context.memory = heap.jit_memory();
+        context.reference_base = heap.jit_reference_base();
         context.epoch = heap.tlab_epoch();
         resumed += 1;
     };

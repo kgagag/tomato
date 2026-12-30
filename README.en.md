@@ -2,9 +2,9 @@
 
 [简体中文](README.md) | English · [GitHub](https://github.com/kgagag/tomato) · [Gitee](https://gitee.com/dogqin/tomato)
 
-Tomato is an experimental Java 8 virtual machine written in Rust. It runs Java 8 standard library bytecode directly, manages its own threads and heap, and offers both Full GC and concurrent GC. Tomato’s own JIT compiles hot methods and loops to ARM64 machine code. The JIT targets macOS and Linux on ARM64. Use the interpreter on other platforms.
+Tomato is an experimental Java 8 virtual machine written in Rust. It executes Java 8 standard library bytecode directly and runs a [Spring Boot 2.7.18 order service](docs/web.en.md#spring-boot-web) and [RuoYi 4.8.4](docs/web.en.md#run-the-original-executable-jar). It has its own interpreter, ARM64 JIT compiler, and two garbage collectors.
 
-I'm a Java developer. I started Tomato to prepare for job interviews. I wanted to walk through my own code to explain how the JVM allocates memory and calls a constructor when it executes [`new User()`](docs/runtime.en.md#what-do-allocation-and-field-instructions-cache). Since then, I've run a [Spring Boot 2.7.18 order service](docs/web.en.md#spring-boot-web) on Tomato and tested login, queries, and notice management in [RuoYi 4.8.4](docs/web.en.md#one-hour-ruoyi-stability-test).
+I'm a Java developer. I started Tomato to prepare for job interviews. I wanted to walk through my own code and explain what happens when you write [`new User()`](docs/runtime.en.md#what-do-allocation-and-field-instructions-cache). How does the JVM allocate memory, call the constructor, and find the object again?
 
 ## Quick start
 
@@ -19,13 +19,32 @@ cd tomato
 
 In [this example](jre/src/tomato/test/ThreadCounterDemo.java), two threads each increment a shared counter 1,000 times. The main thread waits for both to finish and prints `synchronized count=2000`.
 
-Tomato defaults to the interpreter, Full GC, and a 4 MiB heap limit. To use the tiered JIT and concurrent GC, replace `app.jar` with the path to your executable Java 8 JAR.
+Tomato defaults to the interpreter, Full GC, and a 4 MiB heap limit. On ARM64 macOS or Linux, replace `app.jar` with your executable Java 8 JAR to try the tiered JIT and concurrent GC. Use the interpreter on other platforms.
 
 ```sh
 ./bin/tomato -Xjit-tiered -Xgc:concurrent -Xmx512m -jar app.jar
 ```
 
 **Run trusted code only.** Bytecode verification has known gaps. Tomato does not yet support class unloading or general JNI library loading. [Install the full Java 8 libraries](docs/usage.en.md#using-a-full-java-8-runtime) before running Spring Boot or using HTTPS.
+
+## Execution and memory management
+
+- The [JIT compiler](src/jit/compiler.rs) translates stack operations in hot methods and loops into a typed intermediate representation, [allocates registers](src/jit/arm64/alloc.rs), and emits ARM64 machine code. When compiled code encounters an unsupported instruction, the interpreter resumes at the corresponding bytecode position.
+- The [Java heap](docs/runtime.en.md#runtime-organization) uses 4-byte references and 4-byte headers for ordinary objects. Full GC pauses application threads and compacts the heap. Concurrent GC marks and sweeps without moving objects while application threads run.
+- Both collectors support [batch allocation](src/jit/compiler/fill.rs). In a loop such as `a[i] = new Point(i, i + 1)`, the JIT can reserve space for eight objects at once when the constructor only assigns integer arguments to its own fields. During concurrent marking, the JIT registers the batch before publishing the objects.
+
+## Local measurements
+
+On macOS ARM64, revision `91cf9a21` and the previous Cranelift build each ran the [53 pure Java benchmarks](tests/benchmark/pure/README.md) once in `--quick` mode. Tomato's own JIT was faster in 39 cases and slower in 14. Its throughput was **1.29×** that of the older build, measured as the geometric mean of the per-test ratios. Both builds matched the OpenJDK 8 interpreter on every result.
+
+The [RuoYi startup test](tests/frameworks/ruoyi/startup.py) launched one process per collector with the tiered JIT and a 512 MiB heap. Both passed the login form, session, and CAPTCHA refresh checks.
+
+| RuoYi 4.8.4 | Full GC | Concurrent GC |
+|---|---:|---:|
+| Process launch to RuoYi's startup message | 13.03 s | 13.68 s |
+| Process launch to first CAPTCHA received | 22.15 s | 24.95 s |
+
+A [local PNG adapter](docs/web.en.md#run-the-original-executable-jar) rendered the CAPTCHA. Time to the first CAPTCHA includes HTTP requests and excludes browser rendering. This run stopped before submitting the login form. The [one-hour test](docs/web.en.md#one-hour-ruoyi-stability-test) covering login, queries, and notice management predates the JIT backend change.
 
 ## Documentation and tests
 

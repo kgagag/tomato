@@ -281,13 +281,18 @@ pub(super) fn instance_call(
     let class = &out.classes[target.class_id as usize];
     let method = &class.method_info[target.method_id as usize];
     let id = args.get(0, Ref)?;
-    if out.optimized
-        && class.class_name == "java/util/HashMap"
-        && method.method_name == "getNode"
-        && method.descriptor == "(ILjava/lang/Object;)Ljava/util/HashMap$Node;"
-    {
-        lookup_node(f, out, args, target, join)?;
-        // 树节点、需要调用 equals 的键等从原 getNode 继续，不重复调用 hashCode。
+    if out.optimized && class.class_name == "java/util/HashMap" {
+        let put = match (method.method_name.as_str(), method.descriptor.as_str()) {
+            ("resize", "()[Ljava/util/HashMap$Node;") => {
+                hashmap::resize(f, out, args, target, join)?;
+                return None;
+            }
+            ("getNode", "(ILjava/lang/Object;)Ljava/util/HashMap$Node;") => false,
+            ("putVal", "(ILjava/lang/Object;Ljava/lang/Object;ZZ)Ljava/lang/Object;") => true,
+            _ => return None,
+        };
+        hashmap::access(f, out, args, target, join, put)?;
+        // 不确定时从 getNode / putVal 进入原方法，不重放 hashCode。
         return None;
     }
     // 基础层保留原调用的类型反馈。扩容直接进入原有调用路径，避免中断整个循环。
@@ -314,6 +319,27 @@ pub(super) fn instance_call(
         | ("java/lang/String", "compareTo", "(Ljava/lang/String;)I") => {
             let value = concat::offset(class, "value", "[C")?;
             let b = args.get(1, Ref)?;
+            if out.optimized && method.method_name == "equals" {
+                let yes = f.create_block();
+                let no = f.create_block();
+                let slow = f.create_block();
+                let compare = f.create_block();
+                let same = f.icmp(IntCC::Equal, id, b);
+                let branch = f.brif(same, yes, &[], compare, &[]);
+                if out.optimize_loop {
+                    out.loops.strings.insert(branch, [id, b]);
+                }
+                f.switch_to_block(compare);
+                short_string_equals(f, out, id, b, yes, no, slow);
+                for (block, answer) in [(yes, 1), (no, 0)] {
+                    f.switch_to_block(block);
+                    out.count_intrinsic(f, target, None);
+                    let result = f.iconst(I32, answer);
+                    f.jump(join, &[r.fuel, result]);
+                }
+                f.switch_to_block(slow);
+                f.set_cold_block(slow);
+            }
             let field = f.iconst(I32, value.into());
             let equals = f.iconst(I32, i64::from(method.method_name == "equals"));
             let result = abi::helper(
@@ -336,11 +362,11 @@ pub(super) fn instance_call(
             return Some(());
         }
         ("java/lang/String", "hashCode", "()I") => {
-            let hash = concat::offset(class, "hash", "I")?;
+            let hash = heap::plain_offset(class, "hash", "I")?;
             let chars = concat::offset(class, "value", "[C")?;
             let start = tlab::decode(f, id);
             let base = out.address(f, start);
-            let cached = heap::load(f, base, (OBJECT_HEADER_SIZE + hash) as i32, I32);
+            let cached = f.load(I32, Memory::Java, base, (OBJECT_HEADER_SIZE + hash) as i32);
             let miss = f.create_block();
             if out.classes.intrinsic_stats {
                 let hit = f.create_block();
@@ -407,105 +433,78 @@ pub(super) fn instance_call(
     Some(())
 }
 
-// Java 8 已经算好 hash。沿普通节点逐个检查，只有键引用相同才直接命中。
-// 每次访问仍验证对象起点和布局。任何不确定的情况都在调用用户方法前转入原实现。
-fn lookup_node(
+// 对短字符串按堆中的 32 位槽比较，每个槽含两个 UTF-16 码元。
+// 奇数长度忽略最后的填充位，长串走原实现，限制无安全点的循环长度。
+pub(super) fn short_string_equals(
     f: &mut Function,
-    out: &mut Output,
-    args: &Registers,
-    target: MethodIndex,
-    join: Block,
-) -> Option<()> {
-    use crate::runtime::heap::{
-        reference_array_tag, ARRAY_HEADER_SIZE, CLASS_SHIFT, OBJECT_HEADER_SIZE,
-    };
-    let map = &out.classes[target.class_id as usize];
-    let node = out
+    out: &Output,
+    a: Value,
+    b: Value,
+    yes: Block,
+    no: Block,
+    slow: Block,
+) {
+    use crate::runtime::heap::{CLASS_SHIFT, OBJECT_HEADER_SIZE};
+    let Some((tag, offset)) = out
         .classes
         .iter()
-        .find(|c| c.loader == Loader::Bootstrap && c.class_name == "java/util/HashMap$Node")?;
-    let offset =
-        |class, name, desc| Some((OBJECT_HEADER_SIZE + concat::offset(class, name, desc)?) as i32);
-    let table = offset(map, "table", "[Ljava/util/HashMap$Node;")?;
-    let hash = offset(node, "hash", "I")?;
-    let key = offset(node, "key", "Ljava/lang/Object;")?;
-    let next = offset(node, "next", "Ljava/util/HashMap$Node;")?;
-    // Java 8 的 HashMap.get 命中后只读 Node.value。此时刚检查过节点，
-    // 可直接返回给 get 的调用者，不必在 getfield 再解码、检查同一节点。
-    let get = out.parents.last().and_then(|parent| {
-        if parent.target.class_id != target.class_id {
-            return None;
-        }
-        let m = map.method_info.get(parent.target.method_id as usize)?;
-        if m.method_name != "get" || m.descriptor != "(Ljava/lang/Object;)Ljava/lang/Object;" {
-            return None;
-        }
-        Some((parent.join, offset(node, "value", "Ljava/lang/Object;")?))
-    });
-    let (id, wanted, query) = (args.get(0, Ref)?, args.get(1, Int)?, args.get(2, Ref)?);
-    let slow = f.create_block();
-    let scan = f.create_block();
-    let hit = f.create_block();
-    let cur = f.append_block_param(scan, I32);
-    let fuel = f.append_block_param(scan, I32);
-    // 不把桶首命中单独提取为循环，避免冲突时从外层循环头重查。
-    out.loops.misses.push(f.current_block()?);
-    let start = tlab::decode(f, id);
-    let ptr = out.address(f, start);
-    let array = heap::load(f, ptr, table, I32);
-    let ptr = out.pointer(f, array, slow);
-    let tag = f.load(I32, Memory::ReadOnly, ptr, 0);
-    let ok = f.icmp_imm(
-        IntCC::Equal,
-        tag,
-        i64::from(reference_array_tag(node.id as u32)),
-    );
-    heap::check(f, ok, slow);
-    let len = f.load(I32, Memory::ReadOnly, ptr, 4);
-    heap::check(f, len, slow);
-    let mask = f.iadd_imm(len, -1);
-    let index = f.band(mask, wanted);
-    let index = f.uextend(I64, index);
-    let bytes = f.ishl_imm(index, 2);
-    let slot = f.iadd(ptr, bytes);
-    let first = heap::load(f, slot, ARRAY_HEADER_SIZE as i32, I32);
-    f.jump(scan, &[first, args.fuel]);
-    f.switch_to_block(scan);
-    let inspect = f.create_block();
-    f.brif(cur, inspect, &[], hit, &[]);
-    f.switch_to_block(inspect);
-    let ptr = out.pointer(f, cur, slow);
-    let tag = f.load(I32, Memory::ReadOnly, ptr, 0);
-    let exact = f.icmp_imm(IntCC::Equal, tag, (node.id as i64) << CLASS_SHIFT);
-    heap::check(f, exact, slow);
-    let stored = heap::load(f, ptr, hash, I32);
-    let same = f.icmp(IntCC::Equal, stored, wanted);
-    let compare = f.create_block();
-    let advance = f.create_block();
-    f.brif(same, compare, &[], advance, &[]);
-    f.switch_to_block(compare);
-    let stored = heap::load(f, ptr, key, I32);
-    let same = f.icmp(IntCC::Equal, stored, query);
-    if let Some((done, value)) = get {
-        heap::check(f, same, slow);
-        let result = heap::load(f, ptr, value, I32);
-        out.count_intrinsic(f, target, None);
-        f.jump(done, &[fuel, result]);
-    } else {
-        f.brif(same, hit, &[], slow, &[]);
-    }
-    f.switch_to_block(advance);
-    let following = heap::load(f, ptr, next, I32);
-    let left = f.iadd_imm(fuel, -1);
-    f.brif(left, scan, &[following, left], slow, &[]);
-    f.switch_to_block(hit);
-    out.count_intrinsic(f, target, None);
-    f.jump(join, &[fuel, cur]);
-    f.switch_to_block(slow);
-    f.set_cold_block(slow);
+        .find(|c| c.loader == Loader::Bootstrap && c.class_name == "java/lang/String")
+        .and_then(|c| {
+            Some((
+                (c.id as i64) << CLASS_SHIFT,
+                heap::plain_offset(c, "value", "[C")?,
+            ))
+        })
+    else {
+        f.jump(slow, &[]);
+        return;
+    };
+    let chars = |f: &mut Function, id| {
+        let ptr = out.pointer(f, id, slow);
+        let actual = f.load(I32, Memory::ReadOnly, ptr, 0);
+        let string = f.icmp_imm(IntCC::Equal, actual, tag);
+        heap::check(f, string, slow);
+        let array = f.load(I32, Memory::Java, ptr, (OBJECT_HEADER_SIZE + offset) as i32);
+        let data = out.pointer(f, array, slow);
+        let actual = f.load(I32, Memory::ReadOnly, data, 0);
+        let valid = f.icmp_imm(IntCC::Equal, actual, 5);
+        heap::check(f, valid, slow);
+        (data, f.load(I32, Memory::ReadOnly, data, 4))
+    };
+    let (left, len) = chars(f, a);
+    let (right, other) = chars(f, b);
+    let same = f.icmp(IntCC::Equal, len, other);
+    heap::check(f, same, no);
+    let short = f.icmp_imm(IntCC::UnsignedLessThanOrEqual, len, 64);
+    heap::check(f, short, slow);
+    let even = f.band_imm(len, -2);
+    let end = f.ishl_imm(even, 1);
+    let pairs = f.create_block();
+    let tail = f.create_block();
+    let pos = f.append_block_param(pairs, I32);
     let zero = f.iconst(I32, 0);
-    out.count_intrinsic(f, target, Some(zero));
-    Some(())
+    f.brif(end, pairs, &[zero], tail, &[]);
+    let diff = |f: &mut Function, pos| {
+        let index = f.uextend(I64, pos);
+        let x = f.iadd(left, index);
+        let y = f.iadd(right, index);
+        let x = f.load(I32, Memory::Java, x, 8);
+        let y = f.load(I32, Memory::Java, y, 8);
+        f.bxor(x, y)
+    };
+    f.switch_to_block(pairs);
+    let bits = diff(f, pos);
+    let same = f.icmp_imm(IntCC::Equal, bits, 0);
+    heap::check(f, same, no);
+    let next = f.iadd_imm(pos, 4);
+    let more = f.icmp(IntCC::UnsignedLessThan, next, end);
+    f.brif(more, pairs, &[next], tail, &[]);
+    f.switch_to_block(tail);
+    let odd = f.band_imm(len, 1);
+    heap::check(f, odd, yes);
+    let bits = diff(f, end);
+    let unit = f.band_imm(bits, 65535);
+    f.brif(unit, no, &[], yes, &[]);
 }
 
 // 这里仅处理单个 append。new 到 toString 的整段拼接仍由 concat 优先处理。

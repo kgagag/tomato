@@ -130,12 +130,169 @@ public class IntrinsicProbe {
         if (lookup(map, new Key(17), 1) != 2 || Key.hashes != 1 || Key.comparisons != 1)
             throw new AssertionError("replayed key callback");
     }
+    static Object write(HashMap<Object,Object> map, Object key, Object value) {
+        return map.put(key, value);
+    }
+
+    static void fill(HashMap<Object,Object> map, Key[] keys) {
+        for (Key key : keys) {
+            if (map.put(key, key) != null) throw new AssertionError("insert");
+        }
+    }
+
+    static void replace(HashMap<Object,Object> map, String[] keys, Object a, Object b) {
+        for (int i = 0; i < 256; i++) {
+            Object previous = map.put(keys[i & 3], (i & 4) == 0 ? a : b);
+            if (previous != (i < 4 ? null : (i & 4) == 0 ? b : a)) throw new AssertionError("replace");
+        }
+    }
+
+    static int sum(HashMap<String,Integer> map, String[] keys) {
+        int sum = 0;
+        for (String key : keys) sum += map.get(key);
+        return sum;
+    }
+
+    static void chainChecks() {
+        // Five thousand lookups cross the loop budget even without counting the links.
+        HashMap<String,Integer> map = new HashMap<>(8192);
+        String[] keys = new String[5000];
+        for (int i = 0; i < keys.length; i++) {
+            keys[i] = String.valueOf((char) (1 + 8 * i));
+            map.put(keys[i], i);
+        }
+        int expected = keys.length * (keys.length - 1) / 2;
+        for (int r = 0; r < 100; r++) {
+            if (sum(map, keys) != expected) throw new AssertionError("chain budget");
+        }
+        System.gc();
+        keys[4500] = new String(keys[4500].toCharArray());
+        if (sum(map, keys) != expected) throw new AssertionError("chain fallback");
+        map.remove(keys[4500]);
+        try { sum(map, keys); throw new AssertionError("missing key"); }
+        catch (NullPointerException expectedException) {}
+
+        // Switch between identity, equal content, a real hash collision and a long string.
+        String[] names = {"Aa", "BB", "奇数字", "abcd", new String(new char[65]).replace('\0', 'x')};
+        for (int i = 0; i < names.length; i++) map.put(names[i], i + 1);
+        int total = 0;
+        for (int i = 0; i < keys.length; i++) {
+            int index = i % names.length;
+            keys[i] = i % 3 == 0 ? names[index] : new String(names[index].toCharArray());
+            total += index + 1;
+        }
+        if (sum(map, keys) != total) throw new AssertionError("string key fallback");
+    }
+
+    static int matchCount(Object[] a, Object[] b) {
+        int count = 0;
+        for (int i = 0; i < a.length; i++) {
+            Object x = a[i], y = b[i];
+            if (x == y || (x != null && x.equals(y))) count++;
+        }
+        return count;
+    }
+
+    static void comparisonChecks() {
+        Object[] a = new Object[256], b = new Object[256];
+        Arrays.fill(a, "Aa");
+        Arrays.fill(b, new String("Aa".toCharArray()));
+        for (int i = 0; i < 100; i++) {
+            if (matchCount(a, b) != a.length) throw new AssertionError("equal content");
+        }
+        b[2] = a[2];
+        b[3] = "BB";
+        a[4] = null;
+        a[5] = b[5] = null;
+        a[6] = new Key(7);
+        b[6] = new Key(7);
+        a[7] = b[7] = new Key(8);
+        Key.comparisons = 0;
+        if (matchCount(a, b) != a.length - 2 || Key.comparisons != 1)
+            throw new AssertionError("replayed equals");
+    }
+
+    static void resizeChecks() {
+        // Splitting bucket zero at capacity 16 must keep both subsequences in insertion order.
+        int[] ids = {0, 16, 32, 48, 64, 80, 1, 2, 3, 4, 5, 6, 7};
+        int[] order = {0, 32, 64, 1, 2, 3, 4, 5, 6, 7, 16, 48, 80};
+        Key[] keys = new Key[ids.length];
+        for (int i = 0; i < keys.length; i++) keys[i] = new Key(ids[i]);
+        for (int r = 0; r < 120; r++) {
+            HashMap<Object,Object> map = new HashMap<>(16);
+            Key.hashes = 0;
+            fill(map, keys);
+            if (map.size() != keys.length || Key.hashes != keys.length) throw new AssertionError("rehash");
+            if (r == 119) System.gc();
+            int i = 0;
+            for (Object k : map.keySet()) {
+                if (((Key) k).value != order[i++] || map.get(k) != k) throw new AssertionError("chain split");
+            }
+            if (i != keys.length) throw new AssertionError("lost keys");
+        }
+        // Resizing a tree bin requires the original JDK split, including untreeification.
+        HashMap<Object,Object> tree = new HashMap<>(64);
+        for (int i = 0; i < 12; i++) tree.put(new Key(i * 64), i);
+        for (int i = 1; i <= 40; i++) tree.put(new Key(i), i);
+        for (int i = 0; i < 12; i++) {
+            if ((Integer) tree.get(new Key(i * 64)) != i) throw new AssertionError("tree split");
+        }
+    }
+
+    static void writeChecks() {
+        HashMap<Object,Object> map = new HashMap<>(64);
+        String[] names = {"Aa", "BB", "q", "a"};
+        for (int i = 0; i < 200; i++) {
+            map.clear();
+            replace(map, names, names, map);
+        }
+        // Same bucket, distinct hashes. The ninth entry triggers treeification on Java 8.
+        Key[] keys = new Key[16];
+        for (int i = 0; i < keys.length; i++) keys[i] = new Key(i * 64);
+        for (int round = 0; round < 20; round++) {
+            map.clear();
+            fill(map, keys);
+            if (map.size() != keys.length) throw new AssertionError("size");
+            for (Key key : keys) {
+                if (write(map, new Key(key.value), keys) != key || map.get(key) != keys)
+                    throw new AssertionError("tree");
+            }
+        }
+        map.clear();
+        Key key = keys[1];
+        write(map, key, keys);
+        Key.hashes = Key.comparisons = 0;
+        if (write(map, new Key(key.value), null) != keys || Key.hashes != 1 || Key.comparisons != 1)
+            throw new AssertionError("replayed put callback");
+
+        // Independent char arrays, odd tails, hash collisions and the inline length boundary.
+        for (int len : new int[] {0, 1, 2, 3, 63, 64, 65}) {
+            char[] chars = new char[len];
+            Arrays.fill(chars, '中');
+            String a = new String(chars), b = new String(chars);
+            if (write(map, a, keys) != null || write(map, b, key) != keys || map.get(a) != key)
+                throw new AssertionError("equal keys " + len);
+            if (len != 0) {
+                chars[len - 1]++;
+                String changed = new String(chars);
+                if (a.equals(changed) || map.get(changed) != null) throw new AssertionError("tail");
+            }
+        }
+        if (write(map, "Aa", keys) != null || write(map, "BB", key) != null
+                || write(map, new String("BB".toCharArray()), null) != key || map.get("Aa") != keys)
+            throw new AssertionError("hash collision");
+    }
+
     static void clocks() {
         long time = System.nanoTime();
         if (System.currentTimeMillis() <= 0 || System.nanoTime() < time) throw new Error();
     }
     public static void main(String[] args) throws Exception {
         lookupChecks();
+        writeChecks();
+        resizeChecks();
+        chainChecks();
+        comparisonChecks();
         double[] data = {-0.0, 0.0, -1.1, 2.5, -3.5, 3.5, 0.1, Double.NaN, Double.POSITIVE_INFINITY};
         int[] values = {0,-1,1,7,31,32,63,64,65,Integer.MAX_VALUE,Integer.MIN_VALUE,0x671234ab};
         Point point = new Point();

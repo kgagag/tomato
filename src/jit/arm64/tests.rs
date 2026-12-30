@@ -105,6 +105,51 @@ mod execution {
         }
     }
     #[test]
+    fn start_bit_selects_exactly_one_bit_of_the_current_word() {
+        let (mut f, ptr) = method();
+        let id = f.load(I32, Memory::Plain, ptr, 8);
+        let bit = f.start_bit(ptr, id);
+        let result = f.ireduce(I32, bit);
+        f.return_(&[result]);
+        // ptr 已指向编号所在的位图字。高位不能改变字内索引。
+        for id in [0, 1, 31, 32, 63, 64, 65, 127, 128, u32::MAX] {
+            let mask = 1u64 << (id & 63);
+            assert_eq!(run(&f, None, &mut [mask, id.into()]), 1);
+            assert_eq!(run(&f, None, &mut [!mask, id.into()]), 0);
+        }
+    }
+
+    #[test]
+    fn indexed_load_folds_only_an_unshared_word_address() {
+        for ty in [I32, I64] {
+            for shared in [false, true] {
+                let (mut f, ptr) = method();
+                let index = f.load(ty, Memory::Plain, ptr, 0);
+                let wide = if ty == I32 {
+                    f.uextend(I64, index)
+                } else {
+                    index
+                };
+                let delta = f.ishl_imm(wide, 2);
+                let address = f.iadd(ptr, delta);
+                let word = f.load(I32, Memory::Java, address, 0);
+                if shared {
+                    f.store(address, ptr, 16);
+                }
+                f.return_(&[word]);
+                f.fold_addresses();
+                let load = &f.insts[f.value_def(word).inst().unwrap()];
+                assert_eq!(load.op == Op::LoadIndexed, !shared);
+                let mut data = [3, 0x1234_5678_90ab_cdef, 0];
+                assert_eq!(run(&f, None, &mut data), 0x1234_5678);
+                if shared {
+                    assert_eq!(data[2], data.as_ptr() as u64 + 12);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scaled_add_zero_extends_and_preserves_shared_values() {
         for shift in 0..=4 {
             let (mut f, ptr) = method();

@@ -53,7 +53,13 @@ pub(super) fn simplify(
                 }
                 body.push(Some(Step::Guard(v, yes)));
             }
-            Step::Write(..) => body.push(Some(step)),
+            Step::Distinct(a, b) if !changing.contains(&a) && !changing.contains(&b) => (),
+            Step::Search(_)
+            | Step::Distinct(..)
+            | Step::Equal(..)
+            | Step::Chain(..)
+            | Step::Advance(..)
+            | Step::Write(..) => body.push(Some(step)),
             _ => (),
         }
     }

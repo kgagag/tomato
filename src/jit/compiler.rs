@@ -7,6 +7,7 @@ mod concat;
 mod continuation;
 mod fill;
 mod guards;
+mod hashmap;
 mod heap;
 mod intrinsics;
 mod liveness;
@@ -385,7 +386,8 @@ impl Output<'_> {
                 }
                 Operation::Descriptor(check) if check.loader.namespace() == 0 => {
                     let last = std::ptr::from_ref(&check.last) as usize;
-                    Some(self.type_guard(f, id, last))
+                    let exact = self.field_type_hint(&check.text);
+                    Some(self.type_guard(f, id, last, exact))
                 }
                 _ => None,
             }
@@ -1435,7 +1437,7 @@ fn inline_java(
     let bytes = &code.body.code;
     // 内联到上限时，和大方法一样尝试调用独立的机器码入口。
     // 同步方法保留独立入口，回退时才能把持有的监视器交给对应的 Java 帧。
-    let link = synchronized
+    let mut link = synchronized
         || out.parents.len() >= super::MAX_INLINE_DEPTH
         || bytes.len() > limit
         || repeated
@@ -1453,9 +1455,22 @@ fn inline_java(
         || (link
             && !program.tiered
             && (limit == COLD_CALL_LIMIT || method.method_name.starts_with('<')))
-        || (!link && program.decode_body(bytes, 0, bytes.len()).is_none())
     {
         return Some(Inline::Unavailable);
+    }
+    if !link {
+        let Some((body, _)) = program.decode_body(bytes, 0, bytes.len()) else {
+            return Some(Inline::Unavailable);
+        };
+        // 调用者只能优化一条循环路径。较大的静态循环单独编译，保留自己的优化机会。
+        // 短包装方法仍然展开，避免多一层调用。
+        link = program.optimized
+            && program.tiered
+            && out.optimize_loop
+            && op == 0xb8
+            && limit <= 192
+            && bytes.len() > 32
+            && body.iter().any(backward);
     }
     let is_instance = usize::from(receiver.is_some());
     let start = r
@@ -1741,6 +1756,20 @@ fn translate(
     let kernel = if program.optimized {
         f.reuse_reference_checks();
         let mut kernel = out.loops.optimize(f, &out.guards.versions);
+        let deferred = std::mem::take(&mut out.loops.deferred);
+        for i in deferred.inserts {
+            f.switch_to_block(i.search);
+            i.site.search(f, &out, i.vacant, i.fail);
+            f.switch_to_block(i.commit);
+            i.site.commit(f, &out, i.fail);
+            f.jump(i.done, &[]);
+        }
+        // 只在两个确切的短 String 内容相同时继续。不同内容、其他类型仍从本轮开头重试。
+        for c in deferred.comparisons {
+            f.switch_to_block(c.start);
+            f.set_cold_block(c.start);
+            intrinsics::short_string_equals(f, &out, c.left, c.right, c.pass, c.fail, c.fail);
+        }
         f.fold_addresses();
         if let Some(k) = kernel.as_mut() {
             k.fold_addresses();
@@ -2187,7 +2216,11 @@ fn emit_body(
                     if written[slot].is_none()
                         || loop_start.is_some_and(|head| pc >= head && written[slot] < Some(head))
                     {
-                        out.guards.stable.insert(r.stack.last()?.1);
+                        let id = r.stack.last()?.1;
+                        // 内联方法没改写参数，但外层每轮可能传入不同的数组元素。
+                        if body.join.is_none() || !out.loops.array_reads.contains_key(&id) {
+                            out.guards.stable.insert(id);
+                        }
                     }
                 }
             }
@@ -2270,8 +2303,14 @@ fn emit_body(
                         out.loops.cold_edges.insert(block, side);
                     }
                 }
+                let branch = f.brif(test, taken, &args, next, &[]);
+                if loop_body && matches!(op, 0xa5 | 0xa6) {
+                    out.loops.identity.insert(branch, usize::from(op == 0xa6));
+                }
+                if loop_body && target > pc && r.stack.is_empty() && matches!(op, 0x99..=0xa6) {
+                    out.record_scan(f, program, body, &instructions, branch, pos);
+                }
                 out.fallthrough(f.current_block()?, next);
-                f.brif(test, taken, &args, next, &[]);
                 f.switch_to_block(next);
             }
             0xa7 | 0xc8 | 0xaa | 0xab => {

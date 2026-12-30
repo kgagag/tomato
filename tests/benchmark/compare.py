@@ -30,7 +30,7 @@ COLLECTIONS = {
 
 
 def build(work, gson, generic=False, access=False, hashmap=False, collections=False,
-          heap_paths=False, byte_io=False, concurrent_paths=False):
+          heap_paths=False, byte_io=False, concurrent_paths=False, hashmap_stages=False):
     sources = [HERE / "Benchmark.java", HERE / "Compare.java"]
     main = "Compare"
     if gson:
@@ -45,6 +45,9 @@ def build(work, gson, generic=False, access=False, hashmap=False, collections=Fa
     if hashmap:
         sources.append(HERE / "HashMapBench.java")
         main = "HashMapBench"
+    if hashmap_stages:
+        sources.append(HERE / "HashMapStages.java")
+        main = "HashMapStages"
     if heap_paths:
         sources.append(HERE / "HeapPaths.java")
         main = "HeapPaths"
@@ -78,7 +81,9 @@ def build(work, gson, generic=False, access=False, hashmap=False, collections=Fa
 
 def run(jar, cases, tomato, jit, report="benchmark", groups=("run",), operations=None):
     vms = {"Tomato": [tomato], "Xint": ["java", "-Xint"], "OpenJDK": ["java"]}
-    if jit:
+    if jit == "quick":
+        vms = {"TieredJIT": [tomato, "-Xjit-tiered"], "OpenJDK": ["java"]}
+    elif jit:
         vms["TomatoJIT"] = [tomato, "-Xjit"]
     if jit == "tiered":
         vms["TieredJIT"] = [tomato, "-Xjit-tiered"]
@@ -87,7 +92,8 @@ def run(jar, cases, tomato, jit, report="benchmark", groups=("run",), operations
     checks = {}
     rows = []
     # Rotate launch order. Time a no-work main separately, including process exit.
-    for startup, launches in [(True, 9), (False, 3)]:
+    rounds = 1 if jit == "quick" else 3
+    for startup, launches in [(True, 3 if jit == "quick" else 9), (False, rounds)]:
         for i in range(-1 if startup else 0, launches):
             offset = i % len(names)
             for vm in names[offset:] + names[:offset]:
@@ -119,9 +125,10 @@ def run(jar, cases, tomato, jit, report="benchmark", groups=("run",), operations
                     if len(values) != 7:
                         raise RuntimeError(f"{vm}: {case} has {len(values)} samples")
                     results[case][vm].append(median(values))
-                print(f"Run {i + 1}/3 {vm} passed", flush=True)
+                print(f"Run {i + 1}/{rounds} {vm} passed", flush=True)
 
-    path = ROOT / "target" / (report + ("-tiered.csv" if jit == "tiered" else "-jit.csv" if jit else ".csv"))
+    suffix = {False: "", True: "-jit", "tiered": "-tiered", "quick": "-quick"}[jit]
+    path = ROOT / "target" / f"{report}{suffix}.csv"
     path.parent.mkdir(exist_ok=True)
     with path.open("w", newline="") as file:
         writer = csv.writer(file)
@@ -135,6 +142,13 @@ def run(jar, cases, tomato, jit, report="benchmark", groups=("run",), operations
 
     unit = "ns per operation (startup in ms)" if operations else "ms per task"
     width = max(14, max(map(len, cases)))
+    if jit == "quick":
+        print(f"Median {unit}")
+        print(f"{'case':{width}} {'TieredJIT':>12} {'OpenJDK':>12}")
+        for case, timings in results.items():
+            tomato_time, java_time = medians(case, timings)
+            print(f"{case:{width}} {tomato_time:12.6f} {java_time:12.6f}")
+        return
     if jit == "tiered":
         print(f"Median {unit}. Speedup = -Xjit time / -Xjit-tiered time")
         print(f"{'case':{width}} {'Tomato':>11} {'TomatoJIT':>11} {'TieredJIT':>11} {'speedup':>9} {'JDK -Xint':>11} {'OpenJDK':>11}")
@@ -161,6 +175,8 @@ def main():
     parser.add_argument("--tomato", type=Path, help="use an existing binary without rebuilding")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--jit", action="store_true", help="also measure the same Tomato binary with -Xjit")
+    mode.add_argument("--quick", dest="jit", action="store_const", const="quick",
+                      help="run one round with tiered Tomato and default HotSpot")
     mode.add_argument("--tiered", dest="jit", action="store_const", const="tiered",
                       help="compare -Xjit and -Xjit-tiered in the same run")
     scenario = parser.add_mutually_exclusive_group()
@@ -168,6 +184,8 @@ def main():
     scenario.add_argument("--generic", action="store_true", help="measure only user-defined Java classes")
     scenario.add_argument("--access", action="store_true", help="compare reads, ordinary and volatile field updates")
     scenario.add_argument("--hashmap", action="store_true", help="compare get, insertion, growth and replacement")
+    scenario.add_argument("--hashmap-stages", action="store_true",
+                          help="measure hashing, bucket lookup, chain traversal and writes in a small Java map")
     scenario.add_argument("--heap-paths", action="store_true",
                           help="compare mixed array access, allocation and unaligned byte copies")
     scenario.add_argument("--byte-io", action="store_true",
@@ -188,7 +206,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         jar = build(Path(temp), args.gson, args.generic, args.access, args.hashmap,
                     collections=bool(args.collections), heap_paths=args.heap_paths, byte_io=args.byte_io,
-                    concurrent_paths=args.concurrent_paths)
+                    concurrent_paths=args.concurrent_paths, hashmap_stages=args.hashmap_stages)
         if args.collections:
             groups = list(COLLECTIONS) if args.collections == "all" else [args.collections]
             cases = [f"{group}.{op}" for group in groups for op in COLLECTIONS[group].split()]
@@ -205,8 +223,15 @@ def main():
         elif args.heap_paths:
             run(jar, ["array_fields", "new_ints", "new_refs", "odd_copy"],
                 tomato, args.jit, "benchmark-heap-paths")
+        elif args.hashmap_stages:
+            run(jar, ["cached_hash", "spread", "bucket_index", "bucket_read", "node_match", "walk_chain",
+                      "mini_get", "mini_get_equal", "jdk_get_equal", "new_node", "mini_insert", "mini_grow",
+                      "mini_replace", *[f"{prefix}_chain_{n}" for n in (1, 2, 4)
+                                        for prefix in ("walk", "mini", "jdk")]],
+                tomato, args.jit, "benchmark-hashmap-stages", operations=4096)
         elif args.hashmap:
-            run(jar, ["get", "put_grow", "put_presized", "put_replace"], tomato, args.jit, "benchmark-hashmap")
+            run(jar, ["get", "put_grow", "put_presized", "put_replace"], tomato, args.jit,
+                "benchmark-hashmap", operations=4096 if args.jit == "quick" else None)
         elif args.access:
             run(jar, ["local", "field", "getter", "array", "field_write", "field_update",
                       "volatile_update", "mixed_fields"], tomato, args.jit, "benchmark-access")

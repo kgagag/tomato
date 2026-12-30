@@ -517,7 +517,8 @@ def main():
         if result.stdout != expected:
             raise SystemExit(f"IntrinsicProbe mismatch with statistics: {result.stdout!r}")
         hits = re.findall(r"^\[intrinsic\] hits=[1-9]\d* fallback=\d+ (\S+)", result.stderr, re.M)
-        for sig in ("java/util/HashMap.getNode(", "Object.clone(", "Object.equals(", "System.nanoTime(",
+        for sig in ("java/util/HashMap.getNode(", "java/util/HashMap.putVal(", "java/util/HashMap.resize(",
+                    "Object.clone(", "Object.equals(", "System.nanoTime(",
                     "Arrays.equals([D", "Arrays.fill([B", "Long.bitCount(", "Integer.reverse(", "Math.sqrt(",
                     "String.charAt(", "String.compareTo(", "StringBuilder.append(I"):
             if not any(sig in name for name in hits):

@@ -278,6 +278,8 @@ mod tests {
         };
         let other_stride = compute(stride_two);
         let mut plan = Plan {
+            acquire: HashSet::new(),
+            identity: None,
             head,
             changing: HashSet::from([fuel, base, sum, index]),
             steps: vec![
@@ -291,6 +293,8 @@ mod tests {
             next: vec![left, array, next, advance],
             read_only_array: true,
             limit_retries: true,
+            replacement: false,
+            insertion: false,
             stores: vec![],
             version: None,
             start: vec![left, array, next, advance],
@@ -304,7 +308,7 @@ mod tests {
             .collect();
         let first = block(&mut f);
         let retry = block(&mut f);
-        plan.iteration(&mut f, first, retry, &mut values);
+        plan.iteration(&mut f, first, retry, &mut values, &mut Default::default());
         let path = plan.counted(&f, &values).unwrap();
         assert_eq!((path.index, path.acc), (index, sum));
         assert!(path.inputs.is_empty());

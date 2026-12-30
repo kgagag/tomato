@@ -207,7 +207,7 @@ fn input(
     ))
 }
 
-pub(super) fn offset(class: &Class, name: &str, desc: &str) -> Option<u32> {
+pub(in crate::jit::compiler) fn offset(class: &Class, name: &str, desc: &str) -> Option<u32> {
     let field = class.field_info.get(name)?;
     (field.descriptor == desc
         && field.offset.is_multiple_of(4)
@@ -216,7 +216,11 @@ pub(super) fn offset(class: &Class, name: &str, desc: &str) -> Option<u32> {
 }
 
 // 只在附近出现清空构建器的代码时尝试复用；执行时仍检查实际类型、长度和容量。
-pub(super) fn after_reset(program: &Program, caller: &Class, code: &[Instruction]) -> bool {
+pub(in crate::jit::compiler) fn after_reset(
+    program: &Program,
+    caller: &Class,
+    code: &[Instruction],
+) -> bool {
     code.windows(2).rev().any(|w| {
         if w[0].op != 0x03 || w[1].op != 0xb6 {
             return false;
@@ -240,7 +244,7 @@ fn receiver<'a>(program: &'a Program, caller: &Class, ins: &Instruction) -> Opti
 }
 
 // 已有构建器上的连续追加。只提前读取局部变量和常量，不能跨越字段读取或调用。
-pub(super) fn append_chain(
+pub(in crate::jit::compiler) fn append_chain(
     f: &mut Function,
     out: &mut Output,
     program: &Program,
@@ -335,7 +339,7 @@ pub(super) fn append_chain(
 }
 
 // 匹配完成之前只生成常量，不修改操作数栈或退出点。
-pub(super) fn emit(
+pub(in crate::jit::compiler) fn emit(
     f: &mut Function,
     out: &mut Output,
     program: &Program,
@@ -571,7 +575,7 @@ pub(super) fn emit(
 }
 
 // 两个 String 都已检查类型。长串、null 或无法直接分配时仍走下面的 Java 调用。
-pub(super) fn string_call(
+pub(in crate::jit::compiler) fn string_call(
     f: &mut Function,
     out: &mut Output,
     r: &Registers,
@@ -629,7 +633,7 @@ fn destination(
 }
 
 // String.concat 后紧跟 aastore。成功路径无需再走普通调用的参数检查。
-pub(super) fn store_join(
+pub(in crate::jit::compiler) fn store_join(
     f: &mut Function,
     out: &mut Output,
     program: &Program,

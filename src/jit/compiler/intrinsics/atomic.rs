@@ -3,7 +3,7 @@
 use super::*;
 use crate::runtime::heap::{ARRAY_HEADER_SIZE, OBJECT_HEADER_SIZE, SHAPE_MASK};
 
-pub(super) struct Write<'a> {
+pub(in crate::jit::compiler) struct Write<'a> {
     object: Value,
     offset: Value,
     expected: Option<Value>,
@@ -12,7 +12,12 @@ pub(super) struct Write<'a> {
 }
 
 impl<'a> Write<'a> {
-    pub(super) fn new(object: Value, offset: Value, values: &[Reg], name: &'a str) -> Option<Self> {
+    pub(in crate::jit::compiler) fn new(
+        object: Value,
+        offset: Value,
+        values: &[Reg],
+        name: &'a str,
+    ) -> Option<Self> {
         let (expected, new) = match values {
             [new] => (None, *new),
             [old, new] if old.0 == new.0 => (Some(old.1), *new),
@@ -55,7 +60,7 @@ impl Output<'_> {
         (f.iadd(ptr, offset), valid)
     }
 
-    pub(super) fn read_reference(
+    pub(in crate::jit::compiler) fn read_reference(
         &mut self,
         f: &mut Function,
         r: &Registers,
@@ -108,7 +113,7 @@ impl Output<'_> {
         f.iadd(base, offset)
     }
 
-    pub(super) fn read_integer(
+    pub(in crate::jit::compiler) fn read_integer(
         &mut self,
         f: &mut Function,
         r: &Registers,
@@ -145,7 +150,7 @@ impl Output<'_> {
         value
     }
 
-    pub(super) fn atomic_write(
+    pub(in crate::jit::compiler) fn atomic_write(
         &mut self,
         f: &mut Function,
         r: &Registers,
@@ -242,7 +247,7 @@ impl Output<'_> {
 
     // 与 Threads 的轻量监视器共用同一个原子字。竞争、重入以及需要
     // 并发 GC 标记的入口仍由运行时处理。成功 CAS 后不能重放指令。
-    pub(super) fn monitor(
+    pub(in crate::jit::compiler) fn monitor(
         &mut self,
         f: &mut Function,
         r: &Registers,

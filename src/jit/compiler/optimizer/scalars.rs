@@ -4,7 +4,7 @@ use super::*;
 use crate::classfile::class::FieldAccessFlag as Flag;
 
 #[derive(Default)]
-pub(super) struct Scalars {
+pub(in crate::jit::compiler) struct Scalars {
     // 第一个跳转目标之后的 new 可能反复执行，暂不跟踪。
     pub closed: bool,
     active: Option<(usize, Variable)>, // 类编号和保存对象编号的寄存器，0 表示失效

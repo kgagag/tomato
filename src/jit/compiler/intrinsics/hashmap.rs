@@ -35,7 +35,7 @@ struct Write {
     insert: Block,
 }
 
-pub(super) fn access(
+pub(in crate::jit::compiler) fn access(
     f: &mut Function,
     out: &mut Output,
     args: &Registers,
@@ -244,7 +244,7 @@ pub(super) fn access(
 
 // 在循环里先找空位，再等调用者的检查全部通过后插入。两步之间不允许写堆。
 #[derive(Clone, Copy)]
-pub(super) struct Insert {
+pub(in crate::jit::compiler) struct Insert {
     pub hit: Block,
     pub table: Value,
     pub input: [Value; 7],
@@ -261,7 +261,13 @@ pub(super) struct Insert {
 }
 
 impl Insert {
-    pub(super) fn search(&self, f: &mut Function, out: &Output, pass: Block, slow: Block) {
+    pub(in crate::jit::compiler) fn search(
+        &self,
+        f: &mut Function,
+        out: &Output,
+        pass: Block,
+        slow: Block,
+    ) {
         let [slot, first, fuel, _, wanted, ..] = self.input;
         let scan = f.create_block();
         let cur = f.append_block_param(scan, I32);
@@ -287,7 +293,7 @@ impl Insert {
         check_tail(f, ptr, self.node, slow);
         f.jump(pass, &[link, left]);
     }
-    pub(super) fn commit(&self, f: &mut Function, out: &Output, slow: Block) {
+    pub(in crate::jit::compiler) fn commit(&self, f: &mut Function, out: &Output, slow: Block) {
         let [_, _, _, owner, wanted, query, item] = self.input;
         let dest = self.output[0];
         let node = &out.classes[self.node];
@@ -337,7 +343,7 @@ fn store_link(
     store
 }
 
-pub(super) fn resize(
+pub(in crate::jit::compiler) fn resize(
     f: &mut Function,
     out: &mut Output,
     args: &Registers,

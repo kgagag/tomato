@@ -1,7 +1,7 @@
 //! 以 Java 对象引用对应的 SSA 值为键。地址只在原机器码路径内有效，
 //! 把引用传给其他调用、分支参数或恢复槽都视为逃逸。
 use super::*;
-pub(super) struct Allocation {
+pub(in crate::jit::compiler) struct Allocation {
     pub receiver: Receiver,
     pub call: Inst,
     pub fast: Option<(Inst, Block)>,
@@ -50,7 +50,7 @@ impl Allocation {
     }
 }
 
-pub(super) fn eliminate(
+pub(in crate::jit::compiler) fn eliminate(
     f: &mut Function,
     objects: &HashMap<Value, Allocation>,
     classes: &crate::runtime::classes::Classes,

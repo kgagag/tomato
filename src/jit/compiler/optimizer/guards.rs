@@ -5,7 +5,7 @@ use crate::jit::runtime::Runtime;
 use std::{collections::HashSet, mem::offset_of};
 
 #[derive(Default)]
-pub(super) struct Guards {
+pub(in crate::jit::compiler) struct Guards {
     pub stable: HashSet<Value>,
     pub versions: Vec<Value>,
     sites: Vec<(Variable, Variable)>,
@@ -14,12 +14,12 @@ pub(super) struct Guards {
 
 // 同一种检查才可共享。字段允许子类，调用接收者要求精确匹配。
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
-pub(super) enum Check {
+pub(in crate::jit::compiler) enum Check {
     Field(usize),
     Receiver(u32),
 }
 
-pub(super) struct Site {
+pub(in crate::jit::compiler) struct Site {
     id: Variable,
     data: Variable,
     pass: Block,

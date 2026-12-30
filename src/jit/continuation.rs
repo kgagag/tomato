@@ -1,5 +1,6 @@
 //! 调用需要解释器时，Java 帧本身就是暂停现场和 GC 根。
 //! 只在正常返回后重入机器码。代码被换代或淘汰时，暂停的帧仍持有原版本。
+use super::execute::{enter, Start};
 use super::*;
 
 pub(super) struct Point {

@@ -335,8 +335,10 @@ fn invoke(
         }
     };
     if let Some(target) = cached {
-        let descriptor = &metaspace.method_at(target).descriptor;
-        check_reference_arguments(frame, layout, descriptor, heap, metaspace)?;
+        if layout.has_reference_args {
+            let descriptor = &metaspace.method_at(target).descriptor;
+            check_reference_arguments(frame, layout, descriptor, heap, metaspace)?;
+        }
         if tiered {
             if let Some(id) = receiver_class {
                 metaspace
@@ -411,6 +413,8 @@ fn check_reference_arguments(
 }
 
 // 只有缓存未命中时才从常量池取方法名和描述符，并根据接收者选择实现。
+#[cold]
+#[inline(never)]
 fn resolve_target(
     kind: Kind,
     cp_index: usize,
@@ -660,11 +664,24 @@ fn call(
     frame.pc += if kind == Kind::Interface { 5 } else { 3 };
     // JDK 8 的 Object.<init>() 只有 return。此时才满足登记条件，接收者
     // 正好是 Finalizer.register(Object) 的参数。this()/super() 链只登记一次。
-    if kind == Kind::Special
-        && method.is_object_init()
-        && receiver_class.is_some_and(|id| metaspace.classes[id as usize].has_finalizer)
-    {
-        return crate::native::native_object::register_finalizer(stack, heap, metaspace);
+    if kind == Kind::Special && method.is_object_init() {
+        if receiver_class.is_some_and(|id| metaspace.classes[id as usize].has_finalizer) {
+            return crate::native::native_object::register_finalizer(stack, heap, metaspace);
+        }
+        // 只省略已解析的空 Object 构造器。跟踪、锁和栈溢出仍走普通调用。
+        if method.code.as_slice() == [0xb1]
+            && method.descriptor == "()V"
+            && metaspace.classes[target.class_id as usize].loader == loader::Loader::Bootstrap
+            && !MethodAccessFlag::Synchronized.is_set(method.access_flag)
+            && stack.len() < crate::common::stack_frame::MAX_STACK_FRAMES
+            && !log::log_enabled!(log::Level::Trace)
+        {
+            let frame = stack.last_mut().unwrap();
+            frame.arguments(method)?;
+            frame.op_stack.pop();
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            return Ok(());
+        }
     }
     if MethodAccessFlag::Native.is_set(method.access_flag) {
         let method = metaspace.native_method(target);
@@ -746,9 +763,11 @@ pub(crate) fn parameter_layout(descriptor: &str) -> Option<ParameterLayout> {
     let mut rest = descriptor.strip_prefix('(')?;
     let mut parameters = Vec::new();
     let mut slots = 0;
+    let mut has_reference_args = false;
     while !rest.starts_with(')') {
         let (ty, next) = next_type(rest)?;
         let start = descriptor.len() - rest.len();
+        has_reference_args |= ty.starts_with(['L', '[']);
         parameters.push(start..start + ty.len());
         rest = next;
         slots += if matches!(ty, "J" | "D") { 2 } else { 1 };
@@ -765,6 +784,7 @@ pub(crate) fn parameter_layout(descriptor: &str) -> Option<ParameterLayout> {
         static_target: None,
         declared: None,
         interface_resolved: false,
+        has_reference_args,
     })
 }
 

@@ -259,3 +259,65 @@ fn cached_static_call_still_checks_reference_arguments() {
     assert_eq!(stack[0].pc, 3);
     assert_eq!(stack[0].op_stack, [longs]);
 }
+
+#[test]
+fn repeated_invocations_only_reuse_empty_buffers() {
+    use tomato::common::value::StackFrameValue::{Double, Uninitialized, WideTail};
+    use tomato::interpreter::instructions::opcode_return::_return;
+
+    let mut vm = parent_and_child();
+    let (heap, space) = (&mut vm.heap, &mut vm.metaspace);
+    let parent = &mut space.classes[0];
+    parent.init.finish(InitState::Initialized);
+    parent.constant_pool[6] = Cp::Utf8("(IJD)V".into());
+    parent.method_info[0].access_flag |= MethodAccessFlag::Static as u16;
+    parent.method_info[0].attributes = vec![AttributeInfo::Code(CodeAttribute::new(
+        2,
+        6,
+        1,
+        vec![0xb1],
+        0,
+        vec![],
+    ))];
+    let mut methods = std::collections::HashMap::new();
+    parse_method_field(parent, &mut methods).unwrap();
+    space.method_area.write().unwrap().extend(methods);
+    let mut stack = vec![StackFrame::new(
+        0,
+        4,
+        0,
+        [0xb8, 0, 1].repeat(3),
+        "test".into(),
+        "()V".into(),
+        "Parent".into(),
+    )];
+    stack[0].op_stack.push(Int(123));
+    for i in [3, 7] {
+        stack[0].op_stack.extend([Int(i), Long(-5), Double(2.5)]);
+        invokestatic(&mut stack, heap, space).unwrap();
+        assert_eq!(stack[0].op_stack, [Int(123)]);
+        assert_eq!(
+            stack[1].local,
+            [
+                Int(i),
+                Long(-5),
+                WideTail,
+                Double(2.5),
+                WideTail,
+                Uninitialized
+            ]
+        );
+        assert!(stack[1].op_stack.is_empty());
+        stack[1].local[5] = Int(42);
+        stack[1].op_stack.push(Int(-1));
+        _return(&mut stack).unwrap();
+    }
+    // 形参表命中缓存也必须逐次拒绝错误的宽参数，并保留调用者栈。
+    stack[0].op_stack.extend([Int(1), Long(2), Int(3)]);
+    assert!(matches!(
+        invokestatic(&mut stack, heap, space),
+        Err(Throwable::Error(JvmError::VerifyError { .. }))
+    ));
+    assert_eq!(stack.len(), 1);
+    assert_eq!(stack[0].op_stack, [Int(123), Int(1), Long(2), Int(3)]);
+}

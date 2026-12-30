@@ -489,7 +489,9 @@ pub(crate) fn invoke(
     {
         return push_stack_frame(stack, method);
     }
-    let args = stack.last().unwrap().arguments(method)?;
+    // 首次编译从校验过的局部变量表记录参数类型。热调用按这个布局边校验边写槽，
+    // 不匹配时保留原参数，交给 push_stack_frame 检查方法签名。
+    let args = stack.last().unwrap().argument_slice(method)?;
     let mut jit = space.jit.take().unwrap();
     if jit.tiered {
         jit.promote(slot, space, heap);

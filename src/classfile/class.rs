@@ -35,6 +35,7 @@ pub(crate) struct ParameterLayout {
     pub declared: Option<MethodIndex>,
     // 接口声明只需解析一次，具体实现仍取决于接收者。
     pub interface_resolved: bool,
+    pub has_reference_args: bool,
     pub slots: usize,
     // 每个参数在原始描述符中的字节范围，避免复制类名。
     pub parameters: Vec<std::ops::Range<usize>>,

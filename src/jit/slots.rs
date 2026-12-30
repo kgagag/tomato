@@ -69,7 +69,7 @@ pub(super) fn arguments(args: &[Java], input: &[Kind], slots: &mut [u64]) -> boo
         let Some(kind) = Kind::of(arg) else {
             return false;
         };
-        if input.get(i) != Some(&kind) {
+        if matches!(kind, Empty | Tail) || input.get(i) != Some(&kind) {
             return false;
         }
         slots[i] = pack(arg);
@@ -82,4 +82,24 @@ pub(super) fn arguments(args: &[Java], input: &[Kind], slots: &mut [u64]) -> boo
         }
     }
     input[i..].iter().all(|&k| k == Empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_entry_rejects_local_markers_and_mismatched_slots() {
+        let mut slots = [0; 4];
+        assert!(arguments(
+            &[Java::Long(-4), Java::Null],
+            &[Long, Tail, Ref, Empty],
+            &mut slots
+        ));
+        assert_eq!(slots[0], (-4i64) as u64);
+        assert!(!arguments(&[Java::Uninitialized], &[Empty], &mut slots));
+        assert!(!arguments(&[Java::WideTail], &[Tail], &mut slots));
+        assert!(!arguments(&[Java::Double(1.0)], &[Long, Tail], &mut slots));
+        assert!(!arguments(&[Java::Long(4)], &[Long, Empty], &mut slots));
+    }
 }

@@ -14,7 +14,7 @@ pub fn _return(stack: &mut Vec<StackFrame>) -> Result<(), Throwable> {
         return Err(frame.verify_error("Expected a return value"));
     }
     frame.freeze_constructor();
-    stack.pop().unwrap().recycle();
+    StackFrame::pop_recycled(stack);
     Ok(())
 }
 
@@ -66,6 +66,6 @@ pub fn return_value(stack: &mut Vec<StackFrame>, opcode: u8) -> Result<(), Throw
         _ => return Err(invalid()),
     };
     caller.op_stack.push(value);
-    stack.pop().unwrap().recycle();
+    StackFrame::pop_recycled(stack);
     Ok(())
 }

@@ -9,4 +9,5 @@ pub mod native;
 pub mod runtime;
 pub mod utils;
 
+mod cpu;
 mod os;

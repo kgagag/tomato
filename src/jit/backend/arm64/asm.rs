@@ -254,6 +254,12 @@ impl Asm {
     }
     // LDAXR/STLXR 在不支持 LSE 的 ARM64 上也可用。比较失败返回读到的旧值。
     pub fn cas(&mut self, w: u32, ptr: u32, old: u32, new: u32) {
+        if crate::cpu::lse() {
+            self.mov(16, old);
+            // casal 返回原值，成功和失败时都保留 acquire 语义。
+            self.rrr(0x88e0fc00 | (w >> 1), new, ptr, 16);
+            return;
+        }
         self.rr(0x885ffc00 | (w >> 1), 16, ptr);
         self.compare(w, 16, old);
         self.emit(0x54000061); // b.ne clrex
@@ -271,8 +277,7 @@ impl Asm {
     }
 
     pub fn atomic_or(&mut self, ptr: u32, mask: u32) {
-        #[cfg(target_arch = "aarch64")]
-        if std::arch::is_aarch64_feature_detected!("lse") {
+        if crate::cpu::lse() {
             // stsetl xMask, [xPtr]，发布对象起始位，无需取回旧值。
             self.rrr(0xf8603000, 31, ptr, mask);
             return;

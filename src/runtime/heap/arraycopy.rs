@@ -112,64 +112,11 @@ impl Heap {
                     unsafe { self.narrow_words(pos - skip, (bytes + skip).next_multiple_of(8)) };
                 &view[skip / 4..(skip + bytes) / 4]
             };
-            Self::copy_aligned_words(words(start), words(target));
+            crate::cpu::copy_words(words(start), words(target));
         } else {
             self.copy_words(a, from, b, to, bytes, width);
         }
         true
-    }
-
-    #[inline]
-    pub(super) fn copy_aligned_words(src: &[AtomicU32], dst: &[AtomicU32]) {
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-        let (src, dst) = {
-            let (reads, tail) = src.as_chunks::<4>();
-            let (writes, rest) = dst.as_chunks::<4>();
-            Self::copy_neon(reads, writes);
-            (tail, rest)
-        };
-        for (x, y) in src.iter().zip(dst) {
-            y.store(x.load(Acquire), Release);
-        }
-    }
-
-    // 每组 16 字节。主循环一次搬 4 组，最后处理不足 4 组的部分。
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-    #[inline]
-    pub(super) fn copy_neon(src: &[[AtomicU32; 4]], dst: &[[AtomicU32; 4]]) {
-        let groups = src.len().min(dst.len());
-        if groups == 0 {
-            return;
-        }
-        // 将复制前的访问排在目标写入之前，将源读取排在复制后的访问之前。
-        std::sync::atomic::fence(Release);
-        // SAFETY: 两端是不同数组内对齐的 32 位单元，期间没有安全点。
-        // LD1/ST1 的 .4s 按每个 32 位元素访存，不能换成整宽的 LDR/STR Q。
-        unsafe {
-            std::arch::asm!(
-                "cbz {blocks}, 3f",
-                "2:",
-                "ld1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{src}], #64",
-                "st1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{dst}], #64",
-                "subs {blocks}, {blocks}, #1",
-                "b.ne 2b",
-                "3:",
-                "cbz {tail}, 5f",
-                "4:",
-                "ld1 {{v0.4s}}, [{src}], #16",
-                "st1 {{v0.4s}}, [{dst}], #16",
-                "subs {tail}, {tail}, #1",
-                "b.ne 4b",
-                "5:",
-                src = inout(reg) src.as_ptr() => _,
-                dst = inout(reg) dst.as_ptr() => _,
-                blocks = inout(reg) groups / 4 => _,
-                tail = inout(reg) groups % 4 => _,
-                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
-                options(nostack),
-            );
-        }
-        std::sync::atomic::fence(Acquire);
     }
 
     // 源和目标均按 4 字节对齐，末尾不足一字的部分仍需保留相邻元素。
@@ -192,7 +139,7 @@ impl Heap {
         } else if end != 0 {
             let src = &self.array_words32(a)[from / 4..(from + end) / 4];
             let dst = &self.array_words32(b)[to / 4..(to + end) / 4];
-            Self::copy_aligned_words(src, dst);
+            crate::cpu::copy_words(src, dst);
         }
         if end < bytes {
             self.copy_segment(start + end, target + end, bytes - end, width, false, false);

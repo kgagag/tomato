@@ -63,7 +63,7 @@ impl Asm {
                     return Ok(());
                 }
                 Floor | Ceil | Rint => {
-                    if !std::is_x86_feature_detected!("sse4.1") {
+                    if !crate::cpu::features().sse41 {
                         return Err("sse4.1-round");
                     }
                     self.put(&[

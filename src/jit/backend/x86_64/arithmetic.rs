@@ -65,7 +65,10 @@ impl Asm {
         self.put(&[0x0f, 0xc8]);
     }
     pub fn count(&mut self, wide: bool, zeros: bool) {
-        if zeros {
+        if zeros && crate::cpu::features().lzcnt {
+            self.put(&[0xf3]);
+            self.rr(&[0x0f, 0xbd], wide, AX, AX);
+        } else if zeros {
             self.rr(&[0x0f, 0xbd], wide, AX, AX); // bsr
             let nonzero = self.jmp(&[0x0f, 0x85]);
             self.imm(AX, u64::MAX);
@@ -73,7 +76,7 @@ impl Asm {
             self.put(&[0x89, 0xc1]);
             self.imm(AX, if wide { 63 } else { 31 });
             self.put(&[0x29, 0xc8]);
-        } else if std::is_x86_feature_detected!("popcnt") {
+        } else if crate::cpu::features().popcnt {
             self.put(&[0xf3]);
             self.rr(&[0x0f, 0xb8], wide, AX, AX);
         } else {

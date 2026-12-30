@@ -89,6 +89,7 @@ impl Metaspace {
         let Some(jit) = &self.jit else { return };
         if let Some(stats) = &jit.stats {
             let limit = if jit.verbose { usize::MAX } else { 10 };
+            crate::cpu::report();
             stats.lock().unwrap().report(self, "final", limit);
         }
     }

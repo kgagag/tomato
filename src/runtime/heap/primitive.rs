@@ -86,12 +86,7 @@ impl Chars<'_> {
         }
         // 按堆中原有的 32 位宽度读取两个 UTF-16 码元，奇数尾部不读填充字符。
         let words = self.heap.array_words32(self.start);
-        let mut hash = 0i32;
-        for pair in &words[..self.len / 2] {
-            let bits = pair.load(Acquire);
-            let add = (bits & 65535) * 31 + (bits >> 16);
-            hash = hash.wrapping_mul(961).wrapping_add(add as i32);
-        }
+        let mut hash = crate::cpu::hash_pairs(&words[..self.len / 2]);
         if !self.len.is_multiple_of(2) {
             let last = words[self.len / 2].load(Acquire) & 65535;
             hash = hash.wrapping_mul(31).wrapping_add(last as i32);

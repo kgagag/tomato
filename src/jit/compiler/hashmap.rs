@@ -14,16 +14,17 @@ fn node_class(classes: &crate::runtime::classes::Classes) -> Option<&Class> {
 // Java 8 在已有 8 个节点的桶尾追加时会尝试树化。
 const MAX_CHAIN_BEFORE_APPEND: i64 = 7;
 
-// 只用于已核对类型的 Node[] 槽或普通 Node.next。引用槽只能写入 null 或对象引用。
-// 直接 Acquire 读取发布的链接，保留并发 GC 的分段检查和 TreeNode 回退。
-fn node_address(f: &mut Function, out: &Output, cur: Value, node: usize, slow: Block) -> Value {
+// 单线程实验。只在即将把普通节点挂到链尾时检查树桶。
+fn node_address(f: &mut Function, out: &Output, cur: Value, slow: Block) -> Value {
     out.check_contiguous(f, cur, slow);
     let start = tlab::decode(f, cur);
-    let ptr = out.address(f, start);
+    out.address(f, start)
+}
+
+fn check_tail(f: &mut Function, ptr: Value, node: usize, slow: Block) {
     let tag = f.load(I32, Memory::ReadOnly, ptr, 0);
-    let exact = f.icmp_imm(IntCC::Equal, tag, (node as i64) << CLASS_SHIFT);
-    heap::check(f, exact, slow);
-    ptr
+    let plain = f.icmp_imm(IntCC::Equal, tag, (node as i64) << CLASS_SHIFT);
+    heap::check(f, plain, slow);
 }
 
 struct Write {
@@ -114,7 +115,7 @@ pub(super) fn access(
     let bytes = f.ishl_imm(index, 2);
     let data = f.iadd_imm(ptr, ARRAY_HEADER_SIZE as i64);
     let slot = f.iadd(data, bytes);
-    let first = f.atomic_load(I32, slot);
+    let first = f.load(I32, Memory::Java, slot, 0);
     let scan_entry = if let Some(w) = &write {
         let zero = f.iconst(I32, 0);
         let depth = f.append_block_param(scan, I32);
@@ -142,7 +143,7 @@ pub(super) fn access(
         f.brif(cur, inspect, &[], hit, &[]);
         f.switch_to_block(inspect);
     }
-    let ptr = node_address(f, out, cur, node.id, slow);
+    let ptr = node_address(f, out, cur, slow);
     let stored = f.load(I32, Memory::Java, ptr, hash);
     let same = f.icmp(IntCC::Equal, stored, wanted);
     let compare = f.create_block();
@@ -189,20 +190,18 @@ pub(super) fn access(
     }
     f.switch_to_block(advance);
     let link = f.iadd_imm(ptr, next as i64);
-    let following = f.atomic_load(I32, link);
+    let following = f.load(I32, Memory::Java, link, 0);
     let left = f.iadd_imm(fuel, -1);
     if let (Some(w), Some((depth, branch, zero))) = (&write, scan_entry) {
         heap::check(f, left, slow);
         let short = f.icmp_imm(IntCC::UnsignedLessThan, depth, MAX_CHAIN_BEFORE_APPEND);
         heap::check(f, short, slow);
         let count = f.iadd_imm(depth, 1);
-        f.brif(
-            following,
-            scan,
-            &[following, left, count],
-            w.insert,
-            &[link, left],
-        );
+        let tail = f.create_block();
+        f.brif(following, scan, &[following, left, count], tail, &[]);
+        f.switch_to_block(tail);
+        check_tail(f, ptr, node.id, slow);
+        f.jump(w.insert, &[link, left]);
 
         f.switch_to_block(w.insert);
         let dest = f.block_params(w.insert)[0];
@@ -272,17 +271,21 @@ impl Insert {
         f.brif(first, scan, &[first, fuel, max], pass, &[slot, fuel]);
         f.switch_to_block(scan);
         heap::check(f, depth, slow);
-        let ptr = node_address(f, out, cur, self.node, slow);
+        let ptr = node_address(f, out, cur, slow);
         // 哈希相同必须走原来的 equals / 覆盖逻辑，不能假设是新键。
         let stored = f.load(I32, Memory::Java, ptr, self.hash);
         let different = f.icmp(IntCC::NotEqual, stored, wanted);
         heap::check(f, different, slow);
         let link = f.iadd_imm(ptr, self.next as i64);
-        let next = f.atomic_load(I32, link);
+        let next = f.load(I32, Memory::Java, link, 0);
         let left = f.iadd_imm(left, -1);
         heap::check(f, left, slow);
         let depth = f.iadd_imm(depth, -1);
-        f.brif(next, scan, &[next, left, depth], pass, &[link, left]);
+        let tail = f.create_block();
+        f.brif(next, scan, &[next, left, depth], tail, &[]);
+        f.switch_to_block(tail);
+        check_tail(f, ptr, self.node, slow);
+        f.jump(pass, &[link, left]);
     }
     pub(super) fn commit(&self, f: &mut Function, out: &Output, slow: Block) {
         let [_, _, _, owner, wanted, query, item] = self.input;
@@ -390,59 +393,59 @@ extern "C" fn grow(
     {
         return 0;
     }
-    let mut changes = Vec::new();
+    use std::sync::atomic::{AtomicU32, Ordering::Acquire};
+    // 实验仅测线程私有的 map。遇到分段和已初始化的树节点类，交回原方法。
+    if heap.split_count.load(Acquire) != 0
+        || (n >= 64
+            && rt
+                .space
+                .classes
+                .iter()
+                .any(|c| c.class_name == "java/util/HashMap$TreeNode" && c.init.initialized()))
+    {
+        return 0;
+    }
     let Some(new) = heap.jit_grow_references(rt.space, old, node, n, |heap, slots, heads| {
         let Some(fields) = heap.jit_field_reader(rt.space, node, hash, next) else {
             return false;
         };
-        let mut links = 0;
         for (i, slot) in slots.iter().enumerate() {
             let mut cur = slot.load(Relaxed);
             if cur == 0 {
                 continue;
             }
-            let read = |id| fields.read(id).filter(|(h, _)| h & (n - 1) == i as u32);
-            let Some((h, mut tail)) = read(cur) else {
-                return false;
-            };
+            let (h, mut link) = fields.node(cur);
             heads[i | (h & n) as usize].store(cur, Relaxed);
-            if tail == 0 {
+            cur = link.load(Relaxed);
+            if cur == 0 {
                 continue;
             }
-            // 按新增的那一位拆成两条链。保留各自的原顺序，只有跨过另一条链才需要接回。
-            let mut last = [0; 2];
-            last[usize::from(h & n != 0)] = cur;
-            while tail != 0 {
-                links += 1;
-                if links > n {
-                    return false;
+            let mut side = usize::from(h & n != 0);
+            let mut other: Option<&AtomicU32> = None;
+            while cur != 0 {
+                let (hash, next_link) = fields.node(cur);
+                let next_id = next_link.load(Relaxed);
+                let dest = usize::from(hash & n != 0);
+                if side != dest {
+                    if let Some(prev) = other {
+                        heap.store_reference(prev, cur);
+                    } else {
+                        heads[i | (hash & n) as usize].store(cur, Relaxed);
+                    }
+                    other = Some(link);
+                    side = dest;
                 }
-                let Some((h, next_id)) = read(tail) else {
-                    return false;
-                };
-                let side = usize::from(h & n != 0);
-                if last[side] == 0 {
-                    heads[i | (h & n) as usize].store(tail, Relaxed);
-                } else if last[side] != cur {
-                    changes.push((last[side], tail));
-                }
-                last[side] = tail;
-                cur = tail;
-                tail = next_id;
+                link = next_link;
+                cur = next_id;
             }
-            for end in last {
-                if end != 0 && end != cur {
-                    changes.push((end, 0));
-                }
+            if let Some(prev) = other {
+                heap.store_reference(prev, 0);
             }
         }
         true
     }) else {
         return 0;
     };
-    for (id, tail) in changes {
-        heap.put_field_reference(id, next, tail);
-    }
     heap.put_field_i32(map, threshold, (limit * 2) as i32);
     heap.put_field_reference(map, table, new);
     new

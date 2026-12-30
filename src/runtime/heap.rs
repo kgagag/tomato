@@ -147,7 +147,19 @@ pub(crate) struct FieldReader<'a> {
     b: usize,
 }
 
-impl FieldReader<'_> {
+impl<'a> FieldReader<'a> {
+    // 实验：仅从已验证的 Node[] 引用槽和同类型的 next 链接进入。
+    #[inline(always)]
+    pub(crate) fn node(&self, id: u32) -> (u32, &'a AtomicU32) {
+        let start = decode(id);
+        debug_assert!(self.heap.contiguous(id));
+        debug_assert_eq!(self.heap.header_at(start), self.tag);
+        // SAFETY: 仅用于连续的普通节点，已在分配新表之前排除树化和分段。
+        let words = unsafe { self.heap.narrow_words(start, self.size) };
+        (words[self.a].load(Relaxed), &words[self.b])
+    }
+
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn read(&self, id: u32) -> Option<(u32, u32)> {
         if !self.heap.is_published(id)
@@ -1243,7 +1255,7 @@ impl Heap {
         )
     }
     // 覆盖前保护旧值和新值。CAS 失败说明另一个线程抢先写入，必须重新保护实际旧值。
-    fn store_reference(&self, slot: &AtomicU32, value: u32) {
+    pub(crate) fn store_reference(&self, slot: &AtomicU32, value: u32) {
         if let Some(gc) = self.concurrent() {
             if gc.marker.is_active() {
                 gc.marker.protect(value);

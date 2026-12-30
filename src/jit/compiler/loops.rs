@@ -741,15 +741,7 @@ impl Plan {
         outline: bool,
         deferred: &mut Deferred,
     ) -> (Inst, Option<Kernel>) {
-        // 起始位原本同时承担 Acquire。只有实际解引用的槽需要改成 Acquire，
-        // 在复制循环前统一处理，首轮、回跳和独立内核沿用相同的读取语义。
-        for &inst in &self.acquire {
-            debug_assert!(matches!(
-                f.insts[inst].op,
-                Op::Load(0, Memory::Java) | Op::AtomicLoad
-            ));
-            f.insts[inst].op = Op::AtomicLoad;
-        }
+        // 实验仅用于单线程测试，保留普通加载。
         let params = f.block_params(self.head).to_vec();
         let mut values: Values = params
             .iter()
@@ -920,7 +912,7 @@ impl Plan {
                     let link = f
                         .at_bottom(advance)
                         .iadd_imm(mapped(values, *ptr), i64::from(*offset));
-                    let next = f.atomic_load(I32, link);
+                    let next = f.load(I32, Memory::Java, link, 0);
                     let left = f.iadd_imm(fuel, -1);
                     f.brif(left, scan, &[next, left], fail, &[]);
                     at = matched;

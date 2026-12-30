@@ -372,4 +372,52 @@ mod execution {
             assert_eq!(slots[0] as i64, n as i64);
         }
     }
+
+    #[test]
+    fn helper_arguments_cross_the_host_stack_boundary() {
+        extern "C" fn combine(
+            a: u64,
+            b: u64,
+            c: u64,
+            d: u64,
+            e: u64,
+            f: u64,
+            g: u64,
+            h: u64,
+            i: u64,
+        ) -> u64 {
+            [a, b, c, d, e, f, g, h, i]
+                .into_iter()
+                .fold(0, |v, n| v * 10 + n)
+        }
+        let (mut f, ptr) = method();
+        let addr = f.iconst(I64, combine as *const () as usize as i64);
+        let inputs: Vec<_> = (1..=9).map(|i| f.iconst(I64, i)).collect();
+        let call = f.indirect(addr, &inputs, &[I64]);
+        let value = f.first_result(call);
+        f.store(value, ptr, 0);
+        let ok = f.iconst(I32, 11);
+        f.return_(&[ok]);
+        let mut slots = [0];
+        assert_eq!(run(&f, None, &mut slots), 11);
+        assert_eq!(slots[0], 123456789);
+    }
+
+    #[test]
+    fn signed_division_preserves_java_overflow() {
+        let (mut f, ptr) = method();
+        let a = f.load(I64, Memory::Plain, ptr, 0);
+        let b = f.load(I64, Memory::Plain, ptr, 8);
+        let q = f.sdiv(a, b);
+        let r = f.srem(a, b);
+        f.store(q, ptr, 0);
+        f.store(r, ptr, 8);
+        let ok = f.iconst(I32, 0);
+        f.return_(&[ok]);
+        for (a, b) in [(i64::MIN, -1), (-37, 5), (37, -5), (i64::MAX, 1)] {
+            let mut data = [a as u64, b as u64];
+            assert_eq!(run(&f, None, &mut data), 0);
+            assert_eq!(data, [a.wrapping_div(b) as u64, a.wrapping_rem(b) as u64]);
+        }
+    }
 }

@@ -22,6 +22,60 @@ pub fn get_length(frame: &mut StackFrame, heap: &Heap) -> Result<(), Throwable> 
     Ok(())
 }
 
+fn element_type(name: &str) -> Option<u8> {
+    Some(match name {
+        "boolean" => 4,
+        "char" => 5,
+        "float" => 6,
+        "double" => 7,
+        "byte" => 8,
+        "short" => 9,
+        "int" => 10,
+        "long" => 11,
+        "void" => return None,
+        _ => 12,
+    })
+}
+
+// 机器码只复用已有的 Class 镜像。首次解析和需要执行 Java 代码的加载器交给解释器。
+pub(crate) fn cached_component(heap: &Heap, mirror: u32) -> Option<u32> {
+    let name = heap.mirror_name(mirror)?;
+    let Some(component) = name.strip_prefix('[') else {
+        return Some(0);
+    };
+    let component = super::native_reflect::component_name(component).ok()?;
+    heap.class_mirror(heap.mirror_loader(mirror), component)
+}
+
+// 与 Array.newInstance(Class, int) 一样只分配最外层。分配器空间不足时不能在机器码内发起 GC。
+pub(crate) fn try_new_array(
+    heap: &mut Heap,
+    space: &Metaspace,
+    mirror: u32,
+    len: i32,
+) -> Option<u32> {
+    let len = u32::try_from(len).ok()?;
+    let name = heap.mirror_name(mirror)?;
+    let atype = element_type(&name)?;
+    if atype != 12 {
+        return Some(heap.jit_alloc(space).basic_array(atype, len, 1).ok()? as u32);
+    }
+    let (rank, atype, base) = if name.starts_with('[') {
+        crate::interpreter::instructions::opcode_array::array_type(&name)?
+    } else {
+        (0, 12, Some(name.as_ref()))
+    };
+    let class = match base {
+        Some(name) => space.loaded(heap.mirror_loader(mirror), name)? as u32,
+        None => 0,
+    };
+    Some(
+        heap.jit_alloc(space)
+            .reference_array(class, len, rank.checked_add(1)?, atype)
+            .ok()? as u32,
+    )
+}
+
 pub fn new_array(
     vm_stack: &mut Vec<StackFrame>,
     heap: &mut Heap,
@@ -67,18 +121,8 @@ pub fn new_array(
         .ok_or_else(|| Exception::null_pointer("Missing component name"))?;
     let name =
         java::convert_to_rust_string(StackFrameValue::Reference(name), vm_stack, heap, metaspace)?;
-    let atype = match name.as_str() {
-        "boolean" => 4,
-        "char" => 5,
-        "float" => 6,
-        "double" => 7,
-        "byte" => 8,
-        "short" => 9,
-        "int" => 10,
-        "long" => 11,
-        "void" => return Err(Exception::IllegalArgumentException("void array".into()).into()),
-        _ => 12,
-    };
+    let atype = element_type(&name)
+        .ok_or_else(|| Exception::IllegalArgumentException("void array".into()))?;
     let id = if atype == 12 {
         new_reference_array(
             heap.mirror_loader(component),

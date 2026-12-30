@@ -45,7 +45,21 @@ def main():
     gc_label = "[Concurrent GC #" if concurrent else "[Full GC #"
     with tempfile.TemporaryDirectory() as temp:
         jar = Path(temp) / "probe.jar"
-        subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-d", temp, SOURCE,
+        # Generate two method bodies on either side of the tiered bytecode limit.
+        large = Path(temp) / "LargeMethodProbe.java"
+        large.write_text("""
+            public class LargeMethodProbe {
+                static int large(int x) { %s return x; }
+                static int oversized(int x) { %s return x; }
+                static int caller(int x) { return large(x) + 7; }
+                public static synchronized void main(String[] args) {
+                    int sum = 0;
+                    for (int i = 0; i < 80; i++) sum += caller(i) + oversized(i);
+                    System.out.println(sum);
+                }
+            }
+        """ % ("x++;" * 800, "x++;" * 1500), encoding="utf-8")
+        subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-d", temp, SOURCE, large,
                         SOURCE.with_name("OpcodeProbe.java"),
                         SOURCE.with_name("LibraryProbe.java"), SOURCE.with_name("GenericProbe.java"),
                         SOURCE.with_name("CacheProbe.java"), SOURCE.with_name("HeapProbe.java"),
@@ -165,6 +179,19 @@ def main():
             raise SystemExit("Expected allocation pressure to return to the interpreter before GC")
         print("AllocationProbe passed, class identity, two receiver types, array stores and GC verified")
 
+        subprocess.run(["jar", "cfe", jar, "LargeMethodProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        for options in (["-Xjit"], ["-Xjit-tiered", "-Xjit-sync"]):
+            result = run(vm, *options, "-Xjit-threshold=3", "-verbose:jit", "-Xjit-stats")
+            if result.stdout != expected:
+                raise SystemExit(f"LargeMethodProbe mismatch {options}: {result.stdout!r}")
+            compiled = "executed method LargeMethodProbe.large(" in result.stderr
+            if compiled != ("-Xjit-tiered" in options) or "executed method LargeMethodProbe.oversized(" in result.stderr:
+                raise SystemExit(f"Unexpected large-method compilation {options}")
+            if "-Xjit-tiered" in options and "executed method LargeMethodProbe.caller(" not in result.stderr:
+                raise SystemExit("Expected a separate compiled caller for the large method")
+        print("LargeMethodProbe passed, tiered method size limits verified")
+
         subprocess.run(["jar", "cfe", jar, "ArrayTypeProbe", *classes], cwd=temp, check=True)
         expected = run("java", "-Xint").stdout
         for options in (["-Xint"], ["-Xjit"], ["-Xjit-tiered", "-Xjit-sync"], ["-Xjit-tiered"]):
@@ -172,7 +199,7 @@ def main():
             if result.stdout != expected:
                 raise SystemExit(f"ArrayTypeProbe mismatch {options}: {result.stdout!r}")
             if "-Xjit" in options or "-Xjit-sync" in options:
-                for method in ("cast", "replace", "putInts", "putParents", "putRows"):
+                for method in ("cast", "replace", "putInts", "putParents", "putRows", "component", "allocate"):
                     if not re.search(rf"executed method ArrayTypeProbe\.{method}\(.* exit=return", result.stderr):
                         raise SystemExit(f"Missing compiled ArrayTypeProbe.{method} {options}")
         print("ArrayTypeProbe passed, covariant arrays, stores, casts, clone and partial copies verified")

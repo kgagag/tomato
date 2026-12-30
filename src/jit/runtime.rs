@@ -218,6 +218,8 @@ pub(super) enum Operation {
         atype: u8,
         dims: u8,
     },
+    ArrayComponent,
+    ReflectArray,
     ArrayStore,
     Subclass(usize),
     EmptyConstructor(usize),
@@ -517,6 +519,13 @@ impl Operation {
                 )
                 .ok()?;
                 Some(root as u64)
+            }
+            Self::ArrayComponent => {
+                crate::native::native_array::cached_component(heap, id).map(u64::from)
+            }
+            Self::ReflectArray => {
+                crate::native::native_array::try_new_array(heap, space, id, slots[0] as i32)
+                    .map(u64::from)
             }
             Self::ArrayStore => {
                 let value = slots[0] as u32;

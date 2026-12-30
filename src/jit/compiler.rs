@@ -1009,6 +1009,16 @@ fn local_virtual(class: &Class, index: usize) -> Option<ParameterLayout> {
 }
 
 const COLD_CALL_LIMIT: usize = 32;
+const NORMAL_BYTES: usize = 2048;
+
+// 分层编译有独立的方法入口和调用后恢复点，大方法不再复制进调用者。
+fn method_limit(tiered: bool) -> usize {
+    if tiered {
+        4096
+    } else {
+        NORMAL_BYTES
+    }
+}
 
 enum Inline {
     Unavailable,
@@ -1187,6 +1197,40 @@ fn inline(
             out.receiver(f, r, pc, id, receiver?, None);
             out.clone_object(f, r, pc, target, id, false);
             return Some(Inline::Continue);
+        }
+        // 反射数组操作可能首次解析类或申请 GC。失败时仍保留调用前的参数。
+        match (
+            op,
+            method.class_name.as_str(),
+            method.method_name.as_str(),
+            method.descriptor.as_str(),
+        ) {
+            (0xb6, "java/lang/Class", "getComponentType", "()Ljava/lang/Class;") => {
+                let Reg(Ref, mirror) = *r.stack.last()? else {
+                    return None;
+                };
+                out.receiver(f, r, pc, mirror, receiver?, None);
+                out.access(f, r, pc, Operation::ArrayComponent, mirror);
+                *r.stack.last_mut()? = read(f, out.slots, 0, Ref);
+                return Some(Inline::Continue);
+            }
+            (
+                0xb8,
+                "java/lang/reflect/Array",
+                "newArray",
+                "(Ljava/lang/Class;I)Ljava/lang/Object;",
+            ) => {
+                let &[Reg(Ref, mirror), Reg(Int, len)] = r.stack.last_chunk()? else {
+                    return None;
+                };
+                let len = f.uextend(I64, len);
+                f.store(len, out.slots, 0);
+                out.access(f, r, pc, Operation::ReflectArray, mirror);
+                r.stack.truncate(r.stack.len() - 2);
+                r.stack.push(read(f, out.slots, 0, Ref));
+                return Some(Inline::Continue);
+            }
+            _ => {}
         }
         let Some(call) = crate::native::native::leaf_native(method) else {
             return Some(Inline::Unavailable);
@@ -1618,7 +1662,7 @@ fn inline_java(
             && limit != COLD_CALL_LIMIT
             && !method.method_name.starts_with('<'));
     let ret = method.descriptor.rsplit_once(')')?.1;
-    if bytes.len() > 2048
+    if bytes.len() > method_limit(program.tiered)
         || (link
             && !program.tiered
             && (limit == COLD_CALL_LIMIT || method.method_name.starts_with('<')))
@@ -2675,6 +2719,15 @@ pub(super) fn prepare(
     end: usize,
     osr: bool,
 ) -> Result<Prepared, CompileError> {
+    let size = end.checked_sub(frame.pc).ok_or("invalid-range")?;
+    if size > method_limit(backend.tiered && !osr)
+        || frame.local.len() + frame.max_stack as usize > SLOTS
+    {
+        return Err("size-limit".into());
+    }
+    if size > NORMAL_BYTES {
+        return compile_method(backend, frame, classes, heap, end, osr, true);
+    }
     let result = compile_method(backend, frame, classes, heap, end, osr, false);
     // 深层内联可能在到达第一个 return 前耗尽预算。只重试一次，改用独立的方法入口。
     if matches!(result, Err(CompileError::Unsupported("no-return"))) {
@@ -2692,11 +2745,6 @@ fn compile_method(
     osr: bool,
     compact: bool,
 ) -> Result<Prepared, CompileError> {
-    if end.checked_sub(frame.pc).ok_or("invalid-range")? > 2048
-        || frame.local.len() + frame.max_stack as usize > SLOTS
-    {
-        return Err("size-limit".into());
-    }
     let method = classes
         .get(frame.class)
         .and_then(|class| class.method_info.get(frame.method_id as usize));

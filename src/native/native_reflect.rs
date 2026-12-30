@@ -141,6 +141,10 @@ pub fn caller_class(
 }
 
 fn type_name(descriptor: &str) -> Result<String, Throwable> {
+    component_name(descriptor).map(str::to_owned)
+}
+
+pub(super) fn component_name(descriptor: &str) -> Result<&str, Throwable> {
     let name = match descriptor {
         "Z" => "boolean",
         "B" => "byte",
@@ -157,7 +161,7 @@ fn type_name(descriptor: &str) -> Result<String, Throwable> {
             return Err(JvmError::class_format(descriptor, "Invalid type descriptor", None).into())
         }
     };
-    Ok(name.to_owned())
+    Ok(name)
 }
 
 pub(super) fn signature(descriptor: &str) -> Result<(Vec<String>, String), Throwable> {

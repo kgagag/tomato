@@ -31,6 +31,11 @@ public final class ArrayTypeProbe {
         }
     }
 
+    static Class<?> component(Class<?> type) { return type.getComponentType(); }
+    static Object allocate(Class<?> type, int len) {
+        return java.lang.reflect.Array.newInstance(type, len);
+    }
+
     static void putInts(Object[] dst, int n) { dst[0] = new int[n]; }
     static void putParents(Object[] dst, int n) { dst[0] = new Parent[n]; }
     static void putRows(Object[] dst, int n) { dst[0] = new int[n][]; }
@@ -108,6 +113,19 @@ public final class ArrayTypeProbe {
 
     public static synchronized void main(String[] args) {
         heapPaths();
+        Class<?>[] types = {String.class, int.class, long.class, int[].class, String[][].class};
+        for (int i = 0; i < 2000; i++) {
+            Class<?> type = types[i % types.length];
+            Object a = allocate(type, i % 7);
+            check(component(a.getClass()) == type && java.lang.reflect.Array.getLength(a) == i % 7);
+        }
+        check(component(String.class) == null);
+        try { allocate(int.class, -1); throw new AssertionError(); }
+        catch (NegativeArraySizeException expected) {}
+        try { allocate(void.class, 2); throw new AssertionError(); }
+        catch (IllegalArgumentException expected) {}
+        try { allocate(null, 1); throw new AssertionError(); }
+        catch (NullPointerException expected) {}
         Object[] objects = new Object[1];
         String[] strings = {"first"};
         int[][] ints = {{1}};

@@ -26,7 +26,7 @@ pub(super) fn whole_method(
     end: usize,
     handlers: &[ExceptionTable],
 ) -> Option<Vec<Live>> {
-    if code.len() > 2048 {
+    if code.len() > super::NORMAL_BYTES {
         return None;
     }
     let (all, _) = decode(code, 0, code.len())?;

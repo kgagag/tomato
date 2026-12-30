@@ -1,15 +1,13 @@
 //! 先写后执行。发布前收回写权限，最后一个 Compiled 被释放时回收整个映射。
 pub struct CodeMemory {
     pub base: usize,
-    #[cfg(unix)]
     len: usize,
 }
 
 impl CodeMemory {
-    #[cfg(unix)]
-    pub fn publish(words: &[u32]) -> Result<Self, &'static str> {
+    pub fn publish(words: &[u8], _functions: Vec<[u32; 3]>) -> Result<Self, &'static str> {
         let len = std::mem::size_of_val(words);
-        if !super::SUPPORTED || len == 0 {
+        if len == 0 {
             return Err("unsupported-jit-target");
         }
         // SAFETY: 匿名私有映射。仅在本函数内写入，复制的字节数与映射长度一致。
@@ -50,12 +48,7 @@ impl CodeMemory {
             Ok(memory)
         }
     }
-    #[cfg(not(unix))]
-    pub fn publish(_: &[u32]) -> Result<Self, &'static str> {
-        Err("unsupported-jit-target")
-    }
 }
-#[cfg(unix)]
 impl Drop for CodeMemory {
     fn drop(&mut self) {
         // SAFETY: 映射由本对象独占，调用方持有 Compiled 直到机器码返回。

@@ -65,9 +65,10 @@ impl Allocation {
                 if node.op == Op::Return {
                     reserved = reserved.max(node.args.len());
                 }
-                if matches!(node.op, Op::Call(_) | Op::Indirect) {
+                if matches!(node.op, Op::Call(_) | Op::Indirect | Op::JavaCall) {
                     last_call[b] = pos;
-                    let n = node.args.len() - usize::from(node.op == Op::Indirect);
+                    let n = node.args.len()
+                        - usize::from(matches!(node.op, Op::Indirect | Op::JavaCall));
                     reserved = reserved.max(n).max(node.results.len());
                     outgoing = outgoing.max(n.saturating_sub(8));
                 }
@@ -114,7 +115,7 @@ impl Allocation {
                         work.push((v, b));
                     }
                 }
-                if matches!(node.op, Op::Call(_) | Op::Indirect) {
+                if matches!(node.op, Op::Call(_) | Op::Indirect | Op::JavaCall) {
                     call = pos;
                 }
             }

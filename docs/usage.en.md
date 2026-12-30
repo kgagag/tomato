@@ -99,7 +99,7 @@ Choose one mode and place the VM options before the main class or `-jar`.
 | `-Xjit-startup` | Reduce initial compilation cost and keep using baseline code | 1,000 | 4,096 |
 | `-Xjit-tiered` | Compile baseline code first, then optimize entries that stay hot | 320 | 4,096 |
 
-[The compiler](../src/jit/compiler.rs) maps Java operand stack values to virtual registers. The [ARM64 backend](../src/jit/arm64/mod.rs) allocates registers and emits machine code. A long loop can switch to compiled code mid-execution even if its method runs only once. This is called on-stack replacement (OSR). In [tiered mode](jit.md#分层编译), Java threads translate bytecode and a background thread generates and publishes machine code. Threads can share compiled entries.
+[The compiler](../src/jit/compiler.rs) maps Java operand stack values to virtual registers. The [ARM64 backend](../src/jit/backend/arm64/mod.rs) allocates registers and emits machine code. A long loop can switch to compiled code mid-execution even if its method runs only once. This is called on-stack replacement (OSR). In [tiered mode](jit.md#分层编译), Java threads translate bytecode and a background thread generates and publishes machine code. Threads can share compiled entries.
 
 Use `-Xjit-threshold=1000` and `-Xjit-cache-entries=2048` to adjust the threshold and cache capacity. CLOCK gives recently reused entries a second chance when the cache fills. `-Xjit-stats` reports compilation and fallbacks at shutdown. `-Xjit-stats=500000` prints [cumulative statistics](jit.md#怎样看-jit-统计) every 500,000 entries into compiled code.
 
@@ -116,7 +116,7 @@ return hash;
 ```
 
 1. **Resolve the call.** The interpreter caches method resolution by constant pool index. The JIT can inline up to two receiver types per call site. When inlining stops, it can call a compiled method directly or resume the caller's machine code after the interpreter returns from a callee.
-2. **Avoid repeated work.** [The loop optimizer](../src/jit/compiler/loops.rs) starts on the original path. Once it establishes which references and lengths stay unchanged on the selected path, later iterations can reuse them, [combine bounds checks](../src/jit/compiler/loops/bounds.rs) and keep some `int` fields of a small, unescaped object in registers. The iterator still lives on the heap. Each element is still loaded and type-checked.
+2. **Avoid repeated work.** [The loop optimizer](../src/jit/compiler/optimizer/loops.rs) starts on the original path. Once it establishes which references and lengths stay unchanged on the selected path, later iterations can reuse them, [combine bounds checks](../src/jit/compiler/optimizer/loops/bounds.rs) and keep some `int` fields of a small, unescaped object in registers. The iterator still lives on the heap. Each element is still loaded and type-checked.
 3. **Preserve progress on exceptions.** On a null reference, type change or bounds failure, Tomato writes back completed iterations and retries the current iteration on the original path. [GuardProbe](../tests/jit/GuardProbe.java) checks that `items[cursor.index++]` advances the cursor exactly once when a load or cast fails.
 
 This optimization uses instructions and data dependencies to select a path. It skips methods that access `volatile` instance or static fields. The chosen path must be free of external calls, synchronization and shared writes.

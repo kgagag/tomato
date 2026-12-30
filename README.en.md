@@ -29,7 +29,7 @@ Tomato defaults to the interpreter, Full GC, and a 4 MiB heap limit. On ARM64 ma
 
 ## Execution and memory management
 
-- The [JIT compiler](src/jit/compiler.rs) translates stack operations in hot methods and loops into a typed intermediate representation, [allocates registers](src/jit/arm64/alloc.rs), and emits ARM64 machine code. When compiled code encounters an unsupported instruction, the interpreter resumes at the corresponding bytecode position.
+- The [JIT compiler](src/jit/compiler.rs) translates stack operations in hot methods and loops into a typed intermediate representation, [allocates registers](src/jit/backend/alloc.rs), and emits ARM64 machine code. When compiled code encounters an unsupported instruction, the interpreter resumes at the corresponding bytecode position.
 - The [Java heap](docs/runtime.en.md#runtime-organization) uses 4-byte references and 4-byte headers for ordinary objects. Full GC pauses application threads and compacts the heap. Concurrent GC marks and sweeps without moving objects while application threads run.
 - Both collectors support [batch allocation](src/jit/compiler/fill.rs). In a loop such as `a[i] = new Point(i, i + 1)`, the JIT can reserve space for eight objects at once when the constructor only assigns integer arguments to its own fields. During concurrent marking, the JIT registers the batch before publishing the objects.
 

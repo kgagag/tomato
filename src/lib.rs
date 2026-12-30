@@ -8,3 +8,5 @@ pub mod memory;
 pub mod native;
 pub mod runtime;
 pub mod utils;
+
+mod os;

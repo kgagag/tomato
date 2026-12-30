@@ -149,7 +149,8 @@ pub enum Op {
     Read(Variable),
     Write(Variable),
     Call(Target),
-    Indirect,
+    Indirect, // 调用宿主的 extern "C" 辅助函数
+    JavaCall, // 调用另一段机器码，返回退出编号和 Java 结果
     Jump,
     JumpTable,
     Brif,

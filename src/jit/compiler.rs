@@ -33,7 +33,7 @@ use resolve::*;
 use translate::*;
 
 use super::{
-    arm64,
+    backend,
     ir::{Type::*, *},
 };
 use super::{
@@ -305,8 +305,8 @@ pub(super) struct Backend {
 
 impl Backend {
     pub fn new(startup: bool, tiered: bool) -> Result<Self, String> {
-        if !arm64::SUPPORTED {
-            return Err("JIT requires ARM64 on macOS or Linux. Use -Xint on this platform".into());
+        if !backend::SUPPORTED {
+            return Err("Unsupported JIT target. Use -Xint on this platform".into());
         }
         Ok(Self {
             tiered,
@@ -473,7 +473,7 @@ impl Prepared {
         } = self;
         let adapter = typed.then(|| abi::adapter(&input, recursive));
         let (memory, entry, typed, size) =
-            arm64::compile(&body, &kernels, adapter.as_ref(), recursive)?;
+            backend::compile(&body, &kernels, adapter.as_ref(), recursive)?;
         Ok(Compiled {
             reported: false.into(),
             resumed: false.into(),

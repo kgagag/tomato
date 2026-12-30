@@ -1,12 +1,8 @@
 //! AArch64 后端。一个方法、多个独立循环和入口适配器共享一份只读可执行映射。
-mod alloc;
 mod asm;
-mod memory;
-use super::{ir::*, Entry};
+use super::*;
 use alloc::{Allocation, Place};
 use asm::{cond, width, Asm, SP};
-pub use memory::CodeMemory;
-use Type::*;
 
 pub const SUPPORTED: bool = cfg!(all(
     target_arch = "aarch64",
@@ -41,7 +37,7 @@ pub fn compile(
     let can_link = !recursive || body.params.len() <= 8;
     if recursive && can_link {
         let depth = body.params.len() as u32 - 1;
-        let links = std::mem::offset_of!(super::Runtime, links_left) as i32;
+        let links = std::mem::offset_of!(crate::jit::Runtime, links_left) as i32;
         g.asm.memory(true, I64, depth, 2, links);
     }
     g.body = g.asm.pos();
@@ -52,7 +48,9 @@ pub fn compile(
         g.body
     };
     let size = g.asm.pos() * 4;
-    let memory = CodeMemory::publish(&g.asm.0)?;
+    // SAFETY: A64 指令小端排列，按字节借用完整指令缓冲，发布时复制。
+    let bytes = unsafe { std::slice::from_raw_parts(g.asm.0.as_ptr().cast::<u8>(), size) };
+    let memory = CodeMemory::publish(bytes, vec![])?;
     // SAFETY: 普通入口和适配器均以 x0..x2 接收 slots、heap、runtime，在 w0 返回退出编号。
     // 只有发布成功后才生成函数指针。Compiled 持有映射，覆盖所有直接和间接调用。
     let entry = unsafe { std::mem::transmute::<usize, Entry>(memory.base + start * 4) };
@@ -176,8 +174,8 @@ impl Generator {
                         }
                         self.frame(&alloc, false);
                     }
-                    Op::Call(_) | Op::Indirect => {
-                        let indirect = node.op == Op::Indirect;
+                    Op::Call(_) | Op::Indirect | Op::JavaCall => {
+                        let indirect = matches!(node.op, Op::Indirect | Op::JavaCall);
                         for (n, &v) in node.args[usize::from(indirect)..].iter().enumerate() {
                             self.asm.copy(loc[v], argument(n, 0));
                         }

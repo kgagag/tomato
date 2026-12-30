@@ -117,6 +117,7 @@ impl Output<'_> {
                 .map(|r| r.1),
         );
         let call = f.indirect(entry, &args, &[I32, I64]);
+        f.insts[call].op = Op::JavaCall;
         let exit = f.inst_results(call)[0];
         let bits = f.inst_results(call)[1];
         f.store(links, self.table, depth);

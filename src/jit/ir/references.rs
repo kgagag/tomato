@@ -75,7 +75,7 @@ impl Function {
             if Some(b) == self.entry_block()
                 || self
                     .block_insts(b)
-                    .any(|i| matches!(self.insts[i].op, Op::Call(_) | Op::Indirect))
+                    .any(|i| matches!(self.insts[i].op, Op::Call(_) | Op::Indirect | Op::JavaCall))
             {
                 return false;
             }

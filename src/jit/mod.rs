@@ -1,7 +1,7 @@
 //! 方法级 JIT。执行上下文和计数属于当前线程，已发布的机器码可由多个线程复用。
 mod execute;
 pub(crate) use execute::{invoke, run};
-mod arm64;
+mod backend;
 mod calls;
 mod compiler;
 mod concat;
@@ -113,7 +113,7 @@ enum Exit {
 struct Compiled {
     reported: std::sync::atomic::AtomicBool,
     resumed: std::sync::atomic::AtomicBool,
-    _memory: arm64::CodeMemory,
+    _memory: crate::os::CodeMemory,
     entry: Entry,
     typed: Option<usize>,
     lock_receiver: bool,

@@ -10,15 +10,17 @@ if not exist "bin" (
 
 :: Build Rust project with Cargo
 echo Building with cargo...
-cargo build
+cargo build --locked --release --bin tomato
 if errorlevel 1 goto :error
 
 :: Copy compiled tomato.exe to bin directory
-if exist "target\debug\tomato.exe" (
+if exist "target\release\tomato.exe" (
     echo Copying tomato.exe to bin directory...
-    copy /Y "target\debug\tomato.exe" "bin\"
+    copy /Y "target\release\tomato.exe" "bin\"
+    if errorlevel 1 goto :error
 ) else (
-    echo Warning: tomato.exe not found in target\debug
+    echo Missing target\release\tomato.exe
+    goto :error
 )
 
 :: Package the Java tests separately from the original Java 8 runtime.
@@ -50,9 +52,7 @@ echo.
 echo ==============================
 echo Build failed! Please check the error information above.
 echo ==============================
-pause
 exit /b 1
 
 :end
-pause
 exit /b 0

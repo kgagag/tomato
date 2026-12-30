@@ -23,7 +23,7 @@ pub(super) fn region(
     let code = code.get(..end)?;
     while pc < end {
         let ins = crate::classfile::bytecode::next(code, &mut pc)?;
-        if ins.op == 0xc5 || ins.cases.len() > 128 {
+        if ins.cases.len() > 128 {
             return None;
         }
         labels.extend(ins.dest);

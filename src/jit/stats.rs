@@ -284,6 +284,7 @@ fn mnemonic(op: u8) -> String {
         0xc1 => "instanceof",
         0xc2 => "monitorenter",
         0xc3 => "monitorexit",
+        0xc5 => "multianewarray",
         _ => return format!("0x{op:02x}"),
     }
     .into()

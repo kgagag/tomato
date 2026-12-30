@@ -212,8 +212,15 @@ pub(super) enum Operation {
         rank: u8,
         atype: u8,
     },
+    MultiArray {
+        class: u32,
+        rank: u8,
+        atype: u8,
+        dims: u8,
+    },
     ArrayStore,
     Subclass(usize),
+    EmptyConstructor(usize),
     Monitor {
         enter: bool,
     },
@@ -479,6 +486,38 @@ impl Operation {
                         .ok()? as u64,
                 )
             }
+            Self::MultiArray {
+                class,
+                rank,
+                atype,
+                dims,
+            } => {
+                // 先检查所有长度（即使外层长度为零），再分配。限制单次辅助调用的工作量。
+                let mut lengths = [0; u8::MAX as usize];
+                let lengths = &mut lengths[..*dims as usize];
+                let mut count = 1u64;
+                let mut remaining = 65536u64;
+                for (len, &value) in lengths.iter_mut().zip(slots) {
+                    *len = u32::try_from(value as i32).ok()?;
+                    count = count.checked_mul(u64::from(*len))?;
+                    remaining = remaining.checked_sub(count)?;
+                }
+                let root = crate::interpreter::instructions::opcode_array::build_dimensions(
+                    heap,
+                    *rank,
+                    lengths,
+                    |heap, len, depth| {
+                        let mut alloc = heap.jit_alloc(space);
+                        if depth == 1 && *atype != 12 {
+                            alloc.basic_array(*atype, len, depth)
+                        } else {
+                            alloc.reference_array(*class, len, depth, *atype)
+                        }
+                    },
+                )
+                .ok()?;
+                Some(root as u64)
+            }
             Self::ArrayStore => {
                 let value = slots[0] as u32;
                 if value != 0 {
@@ -565,6 +604,14 @@ impl Operation {
                 } else {
                     space.threads.exit(thread, id).ok().map(|_| 0)
                 }
+            }
+            Self::EmptyConstructor(owner) => {
+                if id == 0 || !heap.is_published(id) {
+                    return None;
+                }
+                let class = heap.instance_class(id)? as usize;
+                (!space.classes.get(class)?.has_finalizer && space.extends(class, *owner))
+                    .then_some(0)
             }
             Self::Subclass(owner) => {
                 space.classes.get(id as usize)?;

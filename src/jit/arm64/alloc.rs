@@ -1,5 +1,5 @@
 //! 线性扫描寄存器分配。跨调用的值只能用被调用方保存的寄存器或栈槽。
-//! x0..x7 传参和临时运算，x16、x17 用于地址和跳转，x18 留给操作系统。
+//! x0..x7 传参和临时运算，x16、x17 用于地址、跳转和指令内部临时值，x18 留给操作系统。
 use super::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -63,8 +63,6 @@ impl Allocation {
                     ranges[v].owner = b;
                 }
                 match node.op {
-                    Op::AtomicCas | Op::AtomicOr => reserved = reserved.max(6),
-                    Op::Srem => reserved = reserved.max(5),
                     Op::Return => reserved = reserved.max(node.args.len()),
                     _ => (),
                 }
@@ -89,7 +87,9 @@ impl Allocation {
             for i in f.block_insts(b) {
                 pos += 1;
                 let node = &f.insts[i];
-                if matches!(node.op, Op::Return | Op::Jump | Op::Brif) != (i == last) {
+                if matches!(node.op, Op::Return | Op::Jump | Op::JumpTable | Op::Brif)
+                    != (i == last)
+                {
                     return Err("terminator");
                 }
                 for edge in &node.edges {

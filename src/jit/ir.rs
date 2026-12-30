@@ -151,6 +151,7 @@ pub enum Op {
     Call(Target),
     Indirect,
     Jump,
+    JumpTable,
     Brif,
     Return,
 }

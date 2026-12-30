@@ -46,6 +46,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         jar = Path(temp) / "probe.jar"
         subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-d", temp, SOURCE,
+                        SOURCE.with_name("OpcodeProbe.java"),
                         SOURCE.with_name("LibraryProbe.java"), SOURCE.with_name("GenericProbe.java"),
                         SOURCE.with_name("CacheProbe.java"), SOURCE.with_name("HeapProbe.java"),
                         SOURCE.with_name("AllocationProbe.java"), SOURCE.with_name("BranchProbe.java"),
@@ -175,6 +176,18 @@ def main():
                     if not re.search(rf"executed method ArrayTypeProbe\.{method}\(.* exit=return", result.stderr):
                         raise SystemExit(f"Missing compiled ArrayTypeProbe.{method} {options}")
         print("ArrayTypeProbe passed, covariant arrays, stores, casts, clone and partial copies verified")
+
+        subprocess.run(["jar", "cfe", jar, "OpcodeProbe", *classes], cwd=temp, check=True)
+        expected = run("java", "-Xint").stdout
+        for options in (["-Xint"], ["-Xjit"], ["-Xjit-tiered", "-Xjit-sync"]):
+            result = run(vm, *options, "-Xjit-threshold=3", "-Xmx8m", "-verbose:jit")
+            if result.stdout != expected:
+                raise SystemExit(f"OpcodeProbe mismatch {options}: {result.stdout!r}")
+            if "-Xint" not in options:
+                for name in ("increment", "divide", "dense", "sparse", "single", "twice", "matrix", "partial"):
+                    if not re.search(rf"executed method OpcodeProbe\.{name}\(.* exit=return", result.stderr):
+                        raise SystemExit(f"Missing compiled OpcodeProbe.{name} {options}")
+        print("OpcodeProbe passed, stack shuffles, division, switches, remainders and arrays verified")
 
         subprocess.run(["jar", "cfe", jar, "BranchProbe", *classes], cwd=temp, check=True)
         for args in [(), ("primed",)]:

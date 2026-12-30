@@ -227,10 +227,22 @@ pub(crate) fn allocate_dimensions(
     atype: u8,
     lengths: &[u32],
 ) -> Result<usize, Throwable> {
+    build_dimensions(heap, rank, lengths, |heap, len, depth| {
+        allocate_array(heap, stack, metaspace, name, len, depth, atype)
+    })
+}
+
+// JIT 与解释器共用维度遍历和写屏障。机器码只能用不会在中途发起 GC 的分配器。
+pub(crate) fn build_dimensions(
+    heap: &mut Heap,
+    rank: u8,
+    lengths: &[u32],
+    mut allocate: impl FnMut(&mut Heap, u32, u8) -> Result<usize, Throwable>,
+) -> Result<usize, Throwable> {
     if lengths.is_empty() || lengths.len() > rank as usize {
         return Err(Exception::IllegalArgumentException("Invalid array dimensions".into()).into());
     }
-    let root = allocate_array(heap, stack, metaspace, name, lengths[0], rank, atype)?;
+    let root = allocate(heap, lengths[0], rank)?;
     if lengths.len() == 1 {
         return Ok(root);
     }
@@ -242,15 +254,7 @@ pub(crate) fn allocate_dimensions(
         for _ in 0..queue.len() {
             let parent = queue.pop_front().unwrap();
             for index in 0..lengths[i - 1] {
-                let child = allocate_array(
-                    heap,
-                    stack,
-                    metaspace,
-                    name,
-                    lengths[i],
-                    rank - i as u8,
-                    atype,
-                )?;
+                let child = allocate(heap, lengths[i], rank - i as u8)?;
                 heap.put_array_element(parent as u32, index as usize, child as u64);
                 if i + 1 < lengths.len() {
                     queue.push_back(child);

@@ -202,6 +202,16 @@ impl Asm {
             Op::Imul if (k as u64).is_power_of_two() => {
                 self.shift(w, d, x, k.trailing_zeros(), true);
             }
+            Op::Sshr => {
+                // ASR 是 SBFM 的别名，Java 的移位距离只取低 5 或 6 位。
+                let last = ty.bits() - 1;
+                let shift = (k as u32) & last;
+                self.rr(
+                    0x13000000 | w | (w >> 9) | (shift << 16) | (last << 10),
+                    d,
+                    x,
+                );
+            }
             Op::Ishl | Op::Ushr => {
                 self.shift(w, d, x, (k as u32) & (ty.bits() - 1), op == Op::Ishl);
             }
@@ -244,11 +254,11 @@ impl Asm {
     }
     // LDAXR/STLXR 在不支持 LSE 的 ARM64 上也可用。比较失败返回读到的旧值。
     pub fn cas(&mut self, w: u32, ptr: u32, old: u32, new: u32) {
-        self.rr(0x885ffc00 | (w >> 1), 4, ptr);
-        self.compare(w, 4, old);
+        self.rr(0x885ffc00 | (w >> 1), 16, ptr);
+        self.compare(w, 16, old);
         self.emit(0x54000061); // b.ne clrex
-        self.rrr(0x8800fc00 | (w >> 1), new, ptr, 5);
-        self.emit(0x35ffff85); // cbnz w5, ldaxr
+        self.rrr(0x8800fc00 | (w >> 1), new, ptr, 17);
+        self.emit(0x35ffff91); // cbnz w17, ldaxr
         self.emit(0xd5033f5f); // clrex
     }
     // byte/short/char 和邻居共享一个原子字。写入失败就重新读整个字，保留其他线程的更新。
@@ -267,10 +277,10 @@ impl Asm {
             self.rrr(0xf8603000, 31, ptr, mask);
             return;
         }
-        self.rr(0xc85ffc00, 4, ptr);
-        self.rrr(0xaa000000, 4, 4, mask);
-        self.rrr(0xc800fc00, 4, ptr, 5);
-        self.emit(0x35ffffa5); // cbnz w5, ldaxr
+        self.rr(0xc85ffc00, 16, ptr);
+        self.rrr(0xaa000000, 16, 16, mask);
+        self.rrr(0xc800fc00, 16, ptr, 17);
+        self.emit(0x35ffffb1); // cbnz w17, ldaxr
     }
     // 只有常量、栈槽或跨调用的值需要在计算前转入浮点寄存器。
     fn fp_read(&mut self, src: Place, tmp: u32) -> u32 {

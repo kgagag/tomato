@@ -70,6 +70,14 @@ fn pair_saves_use_the_same_slots_as_single_saves() {
 }
 
 #[test]
+fn arithmetic_shifts_mask_the_distance_and_use_one_instruction() {
+    let mut a = Asm::default();
+    assert!(a.immediate(Op::Sshr, I32, 9, 10, -1));
+    assert!(a.immediate(Op::Sshr, I64, 9, 10, 72));
+    assert_eq!(a.0, [0x131f7d49, 0x9348fd49]); // asr w9,w10,#31 和 asr x9,x10,#8
+}
+
+#[test]
 fn negative_and_shifted_compares_fit_one_instruction() {
     let mut a = Asm::default();
     assert!(a.compare_imm(asm::X, 9, -1));
@@ -104,6 +112,40 @@ mod execution {
             )
         }
     }
+    #[test]
+    fn jump_table_moves_each_edges_own_arguments() {
+        let (mut f, ptr) = method();
+        let index = f.load(I32, Memory::Plain, ptr, 0);
+        let join = f.create_block();
+        let default = f.create_block();
+        let table = f.create_block();
+        let inside = f.icmp_imm(IntCC::UnsignedLessThan, index, 6);
+        f.brif(inside, table, &[], default, &[]);
+        f.switch_to_block(default);
+        let miss = f.iconst(I32, -1);
+        f.return_(&[miss]);
+        f.switch_to_block(table);
+        let edges = (0..6)
+            .map(|i| BlockCall {
+                block: join,
+                args: vec![f.iconst(I32, 11 + i)],
+            })
+            .collect();
+        let jump = f.emit(Op::JumpTable, &[index], &[]);
+        f.insts[jump].edges = edges;
+        f.switch_to_block(join);
+        let value = f.append_block_param(join, I32);
+        f.return_(&[value]);
+        for index in -1i32..=6 {
+            let expected = if (0..6).contains(&index) {
+                index + 11
+            } else {
+                -1
+            };
+            assert_eq!(run(&f, None, &mut [index as u64]), expected);
+        }
+    }
+
     #[test]
     fn start_bit_selects_exactly_one_bit_of_the_current_word() {
         let (mut f, ptr) = method();

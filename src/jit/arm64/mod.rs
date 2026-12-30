@@ -107,6 +107,28 @@ impl Generator {
             for i in f.block_insts(b) {
                 let node = &f.insts[i];
                 match node.op {
+                    Op::JumpTable => {
+                        // 入口已完成无符号范围检查。每项是一个可重定位的 b 指令。
+                        let index = self.asm.read(loc[node.args[0]], 0);
+                        self.asm.emit(0x10000070); // adr x16, .+12
+                        self.asm.emit(0x8b204a10 | (index << 16)); // add x16, x16, wIndex, uxtw #2
+                        self.asm.emit(0xd61f0200); // br x16
+                        let table = self.asm.pos();
+                        for _ in &node.edges {
+                            self.asm.emit(0x14000000);
+                        }
+                        for (n, edge) in node.edges.iter().enumerate() {
+                            let start = self.asm.pos();
+                            self.edge(f, loc, edge);
+                            if self.asm.pos() == start {
+                                jumps.push((table + n, edge.block, false));
+                            } else {
+                                self.asm.branch(table + n, start, false)?;
+                                jumps.push((self.asm.pos(), edge.block, false));
+                                self.asm.emit(0x14000000);
+                            }
+                        }
+                    }
                     Op::Jump | Op::Brif => {
                         let edges = &node.edges;
                         let mut skip = None;
@@ -212,7 +234,13 @@ impl Generator {
                     (zero, nonzero)
                 };
             }
-            Place::Imm(k) if self.asm.compare_imm(w, x, k as i64) => (),
+            Place::Imm(k)
+                if self
+                    .asm
+                    .compare_imm(w, x, if w == 0 { k as i32 as i64 } else { k as i64 }) =>
+            {
+                ()
+            }
             other => {
                 let y = self.asm.read(other, 1);
                 self.asm.compare(w, x, y);
@@ -328,8 +356,8 @@ impl Generator {
             Udiv => a.rrr(w | 0x1ac00800, d, x, y),
             Sdiv => a.rrr(w | 0x1ac00c00, d, x, y),
             Srem => {
-                a.rrr(w | 0x1ac00c00, 4, x, y);
-                a.rrr(w | 0x1b008000 | (x << 10), d, 4, y);
+                a.rrr(w | 0x1ac00c00, 16, x, y);
+                a.rrr(w | 0x1b008000 | (x << 10), d, 16, y);
             }
             Band => a.rrr(w | 0x0a000000, d, x, y),
             Bor => a.rrr(w | 0x2a000000, d, x, y),
@@ -386,7 +414,7 @@ impl Generator {
             AtomicStore => a.rr(0x889ffc00 | (w >> 1), x, y), // stlr
             AtomicCas => {
                 a.cas(w, x, y, z);
-                a.mov(d, 4)
+                a.mov(d, 16)
             }
             AtomicMaskedStore => a.masked_store(x, y, z),
             AtomicOr => a.atomic_or(x, y),

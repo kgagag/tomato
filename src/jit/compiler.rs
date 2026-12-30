@@ -53,6 +53,24 @@ impl Registers {
         (k == kind).then_some(v)
     }
 
+    // SSA 中 long/double 只占一个寄存器，dup 指令的深度却按 JVM 槽数计算。
+    fn duplicate(&mut self, width: usize, below: usize) -> Option<()> {
+        fn start(values: &[Reg], mut slots: usize) -> Option<usize> {
+            let mut i = values.len();
+            while slots != 0 {
+                i = i.checked_sub(1)?;
+                slots = slots.checked_sub(1 + usize::from(values[i].0.wide()))?;
+            }
+            Some(i)
+        }
+        let top = start(&self.stack, width)?;
+        let base = start(&self.stack[..top], below)?;
+        let count = self.stack.len() - top;
+        self.stack.extend_from_within(top..);
+        self.stack[base..].rotate_right(count);
+        Some(())
+    }
+
     fn get(&self, i: usize, k: Kind) -> Option<Value> {
         let Reg(kind, v) = *self.locals.get(i)?;
         if k != kind || k.wide() && self.locals.get(i + 1)?.0 != Tail {
@@ -440,6 +458,29 @@ impl Output<'_> {
     }
 }
 
+// 稀疏的 case 已在解码时验证严格递增。小分组顺序比较，避免增加额外跳转。
+fn lookup(f: &mut Function, key: Value, cases: &[(i32, BlockCall)], default: &BlockCall) {
+    if cases.len() <= 4 {
+        for (case, target) in cases {
+            let next = f.create_block();
+            let eq = f.icmp_imm(IntCC::Equal, key, i64::from(*case));
+            f.brif(eq, target.block, &target.args, next, &[]);
+            f.switch_to_block(next);
+        }
+        f.jump(default.block, &default.args);
+        return;
+    }
+    let (left, right) = cases.split_at(cases.len() / 2);
+    let low = f.create_block();
+    let high = f.create_block();
+    let less = f.icmp_imm(IntCC::SignedLessThan, key, i64::from(right[0].0));
+    f.brif(less, low, &[], high, &[]);
+    f.switch_to_block(low);
+    lookup(f, key, left, default);
+    f.switch_to_block(high);
+    lookup(f, key, right, default);
+}
+
 fn branch_condition(op: u8) -> Option<IntCC> {
     Some(match op {
         0x99 | 0x9f | 0xa5 | 0xc6 => IntCC::Equal,
@@ -495,6 +536,48 @@ fn compare_branch(f: &mut Function, r: &mut Registers, cmp: u8, branch: u8) -> O
     Some(f.fcmp(cc, a, b))
 }
 
+// ARM64 没有浮点取余指令。通过整数 ABI 传原始位，保留 -0 和无穷的语义。
+extern "C" fn frem(a: u64, b: u64) -> u64 {
+    u64::from((f32::from_bits(a as u32) % f32::from_bits(b as u32)).to_bits())
+}
+
+extern "C" fn drem(a: u64, b: u64) -> u64 {
+    (f64::from_bits(a) % f64::from_bits(b)).to_bits()
+}
+
+// Java 有符号除法向零取整，负被除数先加上 2^k - 1 再右移。
+fn divide(f: &mut Function, a: Value, b: Value, rem: bool) -> Value {
+    let Some(divisor) = f.constant(b).filter(|v| v.unsigned_abs().is_power_of_two()) else {
+        return if rem { f.srem(a, b) } else { f.sdiv(a, b) };
+    };
+    let ty = f.value_type(a);
+    let shift = divisor.trailing_zeros();
+    if shift == 0 {
+        return if rem {
+            f.iconst(ty, 0)
+        } else if divisor < 0 {
+            f.ineg(a)
+        } else {
+            a
+        };
+    }
+    let sign_bit = f.iconst(ty, i64::from(ty.bits() - 1));
+    let sign = f.sshr(a, sign_bit);
+    let bias = f.ushr_imm(sign, i64::from(ty.bits() - shift));
+    let adjusted = f.iadd(a, bias);
+    if rem {
+        let low = f.band_imm(adjusted, (divisor.unsigned_abs() - 1) as i64);
+        return f.isub(low, bias);
+    }
+    let distance = f.iconst(ty, i64::from(shift));
+    let q = f.sshr(adjusted, distance);
+    if divisor < 0 {
+        f.ineg(q)
+    } else {
+        q
+    }
+}
+
 fn math(f: &mut Function, r: &mut Registers, ins: &Instruction, out: &mut Output) -> Option<()> {
     let op = ins.op;
     let k = if op >= 0x78 {
@@ -522,8 +605,10 @@ fn math(f: &mut Function, r: &mut Registers, ins: &Instruction, out: &mut Output
             return None;
         }
         let rhs = r.stack.last()?.1;
-        let nonzero = f.icmp_imm(IntCC::NotEqual, rhs, 0);
-        out.guard(f, nonzero, r, ins.pc);
+        if f.constant(rhs).is_none_or(|value| value == 0) {
+            let nonzero = f.icmp_imm(IntCC::NotEqual, rhs, 0);
+            out.guard(f, nonzero, r, ins.pc);
+        }
     }
     let b = r.pop(if (0x78..=0x7d).contains(&op) { Int } else { k })?;
     let a = r.pop(k)?;
@@ -535,9 +620,17 @@ fn math(f: &mut Function, r: &mut Registers, ins: &Instruction, out: &mut Output
         0x68 | 0x69 => f.imul(a, b),
         0x6a | 0x6b => f.fmul(a, b),
         0x6e | 0x6f => f.fdiv(a, b),
-        // ARM64 的 SDIV 对 MIN / -1 直接返回 MIN，MSUB 得到余数 0。除零仍走上面的回退。
-        0x6c | 0x6d => f.sdiv(a, b),
-        0x70 | 0x71 => f.srem(a, b),
+        0x6c | 0x6d | 0x70 | 0x71 => divide(f, a, b, op >= 0x70),
+        0x72 | 0x73 => {
+            let helper = if op == 0x72 {
+                frem as *const ()
+            } else {
+                drem as *const ()
+            };
+            let args = [(I64, bits(f, Reg(k, a))), (I64, bits(f, Reg(k, b)))];
+            let value = abi::helper(f, helper as usize, &args, I64);
+            from_bits(f, value, k).1
+        }
         0x78 | 0x79 => f.ishl(a, b),
         0x7a | 0x7b => f.sshr(a, b),
         0x7c | 0x7d => f.ushr(a, b),
@@ -1025,9 +1118,49 @@ fn inline(
             }
         }
     }
-    // 多态调用可能在 Java 和 native 之间切换。先按实际类型分派，再选择入口。
-    let polymorphic =
-        program.tiered && !out.optimize_loop && receiver.is_some() && second.is_some();
+    // Object 的空构造器不依赖子类实现。多个子类共用 super() 时，
+    // 仍按本次实际类型判断是否需要解释器登记 Finalizer。
+    if op == 0xb7
+        && body.constructor
+        && body.class.super_class_id == class.id
+        && method.is_object_init()
+        && class.loader == Loader::Bootstrap
+        && method.descriptor == "()V"
+        && layout.parameters.is_empty()
+        && !MethodAccessFlag::Synchronized.is_set(method.access_flag)
+        && method
+            .attributes
+            .iter()
+            .any(|a| matches!(a, AttributeInfo::Code(c) if c.body.code.as_ref() == [0xb1]))
+    {
+        let Reg(Ref, id) = *r.stack.last()? else {
+            return None;
+        };
+        if out.known_receiver(id).is_none() {
+            out.access(f, r, pc, Operation::EmptyConstructor(body.class.id), id);
+            r.stack.pop();
+            return Some(Inline::Continue);
+        }
+    }
+    // 两个短 Java 方法可以复用已有的双态内联路径。较大方法以及 native 仍动态分派。
+    let small = |target: MethodIndex| {
+        program
+            .classes
+            .get(target.class_id as usize)
+            .and_then(|c| c.method_info.get(target.method_id as usize))
+            .is_some_and(|m| {
+                !MethodAccessFlag::Synchronized.is_set(m.access_flag)
+                    && m.attributes
+                        .iter()
+                        .any(|a| matches!(a, AttributeInfo::Code(c) if c.body.code.len() <= 16))
+            })
+    };
+    let polymorphic = program.tiered
+        && !out.optimize_loop
+        && receiver.is_some()
+        && second.is_some_and(|(_, other)| {
+            !(program.optimized && matches!(op, 0xb6 | 0xb9) && small(target) && small(other))
+        });
     let intrinsic = class.loader == Loader::Bootstrap
         && !MethodAccessFlag::Synchronized.is_set(method.access_flag);
     if intrinsic
@@ -2238,6 +2371,38 @@ fn emit_body(
                 }
                 r.stack.push(result);
             }
+            0xc5 => {
+                let dims = *body.code.get(pc + 3)?;
+                let Some((class_id, rank, atype)) =
+                    component(program.classes, class, ins.arg as u16)
+                else {
+                    out.waiting.push(Dependency::Type(class.id, ins.arg as u16));
+                    out.spill(f, &r, pc, ResumeKind::Unsupported);
+                    live = false;
+                    continue;
+                };
+                if dims == 0 || dims > rank {
+                    return None;
+                }
+                let first = r.stack.len().checked_sub(dims as usize)?;
+                for (i, &value) in r.stack[first..].iter().enumerate() {
+                    if value.0 != Int {
+                        return None;
+                    }
+                    let length = bits(f, value);
+                    f.store(length, out.slots, (i * 8) as i32);
+                }
+                let op = Operation::MultiArray {
+                    class: class_id,
+                    rank,
+                    atype,
+                    dims,
+                };
+                let zero = f.iconst(I32, 0);
+                out.access(f, &r, pc, op, zero);
+                r.stack.truncate(first);
+                r.stack.push(read(f, out.slots, 0, Ref));
+            }
             0xb3 | 0xbf | 0xba => {
                 out.spill(f, &r, pc, ResumeKind::Unsupported);
                 live = false;
@@ -2271,12 +2436,10 @@ fn emit_body(
                     r.stack.push(top);
                 }
             }
-            0x5a => {
-                let n = r.stack.len();
-                if n < 2 || r.stack[n - 2..].iter().any(|v| v.0.wide()) {
-                    return None;
-                }
-                r.stack.insert(n - 2, r.stack[n - 1]);
+            0x5a | 0x5b | 0x5d | 0x5e => {
+                let width = if op < 0x5c { 1 } else { 2 };
+                let below = if matches!(op, 0x5a | 0x5d) { 1 } else { 2 };
+                r.duplicate(width, below)?;
             }
             0x58 | 0x5c => {
                 let n = r.stack.len();
@@ -2347,21 +2510,35 @@ fn emit_body(
                 out.fallthrough(f.current_block()?, next);
                 f.switch_to_block(next);
             }
-            0xa7 | 0xc8 | 0xaa | 0xab => {
-                if matches!(op, 0xaa | 0xab) {
-                    let key = r.pop(Int)?;
-                    for &(case, target) in &ins.cases {
-                        let eq = f.icmp_imm(IntCC::Equal, key, case as i64);
-                        let (taken, args) = out.branch_target(f, target, &r, body, needed)?;
-                        let next = f.create_block();
-                        f.brif(eq, taken, &args, next, &[]);
-                        f.switch_to_block(next);
-                    }
+            0xaa | 0xab => {
+                let key = r.pop(Int)?;
+                let mut target = |pc| {
+                    let (block, args) = out.branch_target(f, pc, &r, body, needed)?;
+                    Some(BlockCall { block, args })
+                };
+                let default = target(ins.dest?)?;
+                let mut cases = Vec::with_capacity(ins.cases.len());
+                for &(case, dest) in &ins.cases {
+                    cases.push((case, target(dest)?));
                 }
+                if op == 0xaa && cases.len() > 4 {
+                    let index = f.iadd_imm(key, -i64::from(cases[0].0));
+                    let inside = f.icmp_imm(IntCC::UnsignedLessThan, index, cases.len() as i64);
+                    let table = f.create_block();
+                    f.brif(inside, table, &[], default.block, &default.args);
+                    f.switch_to_block(table);
+                    let jump = f.emit(Op::JumpTable, &[index], &[]);
+                    f.insts[jump].edges = cases.into_iter().map(|(_, edge)| edge).collect();
+                } else {
+                    lookup(f, key, &cases, &default);
+                }
+                live = false;
+            }
+            0xa7 | 0xc8 => {
                 let target = ins.dest?;
                 let (dest, args) = out.branch_target(f, target, &r, body, needed)?;
                 let edge = f.jump(dest, &args);
-                if target >= body.start && target < pc && matches!(op, 0xa7 | 0xc8) {
+                if target >= body.start && target < pc {
                     out.loops.backedges.push((out.parents.len(), edge));
                 }
                 live = false;
